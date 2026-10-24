@@ -120,6 +120,37 @@ cft_download_model {"model_id": <id>, "version_id": <id>, "file_ids": [<file-id>
 **不要做**：不要默认选第一个版本；不要在未询问时打开 `nsfw=true`；不要一次下载所有版本；
 不要用 `urls` 与 `file_ids` 混用来绕过版本选择。
 
+## 2b. 工作流 / 图片缺模型：本地匹配 → 候选确认 → 精确下载
+
+目标：先回答“缺哪些模型”，再由用户确认候选，最后只下选中的版本/文件。
+
+```text
+cft_analyze_workflow {"path": "<absolute-workflow-or-png>"}
+```
+
+预期：`local_matches[]` 每行有 `match`（`local` / `exact` / `candidate` / `ambiguous`）、
+`path`、`search_query`；对象形式的引用还会带 `model_id` / `version_id`。
+`local` 直接完成；`exact` 可用 ID 精确补齐；`candidate` 只给搜索词，**必须先展示候选**；
+`ambiguous` 表示本地同名多份，先让用户确认路径，不要任选一个。
+
+```text
+# candidate / ambiguous：先搜索，把候选与差异摆给用户
+cft_search_models {"query": "<local_matches[].search_query>", "limit": 10}
+
+# 用户选中模型/版本后，先看文件与落点（不要跳过）
+cft_resolve_model {"model_id": <chosen-model-id>, "version_id": <chosen-version-id>}
+
+# exact 或用户已确认文件：才下载
+cft_download_model {"model_id": <model-id>, "version_id": <version-id>,
+                    "file_ids": [<chosen-file-id>], "wait": true, "verify": true}
+```
+
+预期：下载返回 `task`/`verify`；`skipped="exists"` 表示目标已在盘上，不重下。
+批量补齐只允许对 `exact` 项一次性提交；`candidate`/`ambiguous` 逐项确认。
+
+**不要做**：不要把文件名直接拼成 `cft_download_model`；不要把候选第一项当成确定结果；
+不要在 `ambiguous` 时替用户选路径；不要绕过 `file_ids` 下载整个版本再让用户事后删文件。
+
 ## 3. 失败 / 收尾不完整：先 verify，再 repair
 
 目标：下载任务显示完成但 sidecar/封面缺失，或任务报错；修好而不是重下。

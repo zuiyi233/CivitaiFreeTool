@@ -53,7 +53,11 @@ class WorkflowLayoutTests(unittest.TestCase):
 
     def test_missing_model_root_still_returns_missing_refs(self):
         a=webui.Api.__new__(webui.Api);a.cfg={'models_dir':'','download_dir':''}
-        self.assertEqual(json.loads(a.workflow_model_matches(['x.safetensors'])),[{'ref':'x.safetensors','local':False,'path':''}])
+        got=json.loads(a.workflow_model_matches(['x.safetensors']))
+        self.assertEqual(len(got),1)
+        self.assertEqual({k:got[0][k] for k in ('ref','local','path')},{'ref':'x.safetensors','local':False,'path':''})
+        self.assertEqual(got[0]['match'],'candidate')
+        self.assertEqual(got[0]['search_query'],'x')
 
 
 if __name__ == '__main__': unittest.main()

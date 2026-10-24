@@ -408,8 +408,10 @@ def _build_tools():
     add(_tool(
         "cft_analyze_workflow", "Analyze workflow or generated image",
         "Parse a ComfyUI workflow (.json or embedded PNG/WebP) or Forge/A1111 parameters. "
-        "Returns prompts, models, generation params and local model matches. "
-        "Set include_image=true to also return a capped JPEG preview.",
+        "Returns prompts, models, generation params and local model matches "
+        "(match=local|exact|candidate|ambiguous, plus search_query and ids when known). "
+        "For candidate rows call cft_search_models and let the user choose; never download by "
+        "filename alone. Set include_image=true to also return a capped JPEG preview.",
         "core", "workflow", annotations=_READ,
         input_schema=_obj({
             "path": _str("Absolute workflow/image path.", min_length=1),

@@ -4193,6 +4193,7 @@ document.addEventListener("contextmenu", (e) => {
     '<div class="ctx-item" data-act="img_copy" data-tip="把图片本身复制到剪贴板（可直接粘贴）">复制图片到剪贴板</div>' +
     '<div class="ctx-item" data-act="img_prompt" data-tip="复制该图片的正面提示词（本地 PNG 元数据 / C 站 info）">复制正面提示词</div>' +
     '<div class="ctx-item" data-act="img_neg" data-tip="复制该图片的负面提示词">复制负面提示词</div>' +
+    ((Array.isArray(c.resources) && c.resources.length) ? '<div class="ctx-item" data-act="img_deps" data-tip="解析这张示例图引用的底模/LoRA：本地已有的直接定位，缺失的搜索候选后确认下载">检查示例图依赖</div>' : '') +
     '<div class="ctx-item" data-act="img_tags" data-tip="复制模型级触发词（与图片提示词分开）">复制触发词（模型 tags）</div>' +
     '<div class="ctx-item" data-act="img_ascover" data-tip="把这张图设为该模型在列表/瀑布流里显示的缩略图（覆盖当前封面文件）">设为模型缩略图</div>' +
     '<div class="ctx-item" data-act="img_folder" data-tip="打开资源管理器并选中该图片">打开图片所在文件夹</div>' +
@@ -4299,6 +4300,12 @@ $("#ctxMenu").addEventListener("click", async (e) => {
         showToast("负面提示词已复制");
       } else {
         showToast("该图片没有负面提示词信息");
+      }
+    } else if (act === "img_deps") {
+      if (!Array.isArray(c.resources) || !c.resources.length) {
+        showToast("这张图没有可解析的模型引用");
+      } else if (window.CftModelDeps) {
+        CftModelDeps.open({ refs: c.resources, title: "示例图依赖" });
       }
     } else if (act === "img_orig") {
       if (c.orig_url) await api.call("open_url", c.orig_url);
@@ -5273,12 +5280,12 @@ $("#settingsForm").addEventListener("click", (e) => {
   inp.type = inp.type === "password" ? "text" : "password";
   eye.textContent = inp.type === "password" ? "显示" : "隐藏";
 });
-// 工作流缺失模型搜索下载（Civitai + HuggingFace）
+// 工作流缺失模型：就地打开候选面板（旧入口保留，直接搜索，不再跳浏览器）
 $("#wfModels").addEventListener("click", (e) => {
   const btn = e.target.closest(".wf-search");
   if (!btn) return;
-  const q = encodeURIComponent(btn.dataset.search || "");
-  api.call("open_url", "https://civitai.red/search/models?query=" + q);
+  const query = btn.dataset.search || "";
+  if (window.CftModelDeps) CftModelDeps.openSearch({ query, name: query, title: "补齐缺失模型" });
 });
 
 // ===== 设置 =====
@@ -6139,6 +6146,19 @@ function libSetScanBtns(running) {
   const s = libEl("libScanBtn"), stop = libEl("libStopScanBtn");
   if (s) s.disabled = !!running;
   if (stop) stop.disabled = !running;
+}
+async function libOpenDependencyReport() {
+  if (!window.CftModelDeps) { setStatus("依赖面板未加载，请刷新页面"); return; }
+  setStatus("正在汇总资源库依赖…");
+  try {
+    const raw = await api.call("library_dependency_report");
+    const data = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    if (!data.ok) { setStatus(data.msg || "依赖汇总失败"); return; }
+    setStatus("");
+    CftModelDeps.openReport(data);
+  } catch (e) {
+    setStatus("依赖汇总失败: " + (e && e.message || e));
+  }
 }
 function libSetRootHint() {
   const el = libEl("libRootHint"); if (!el) return;
@@ -7503,6 +7523,11 @@ function libDetailHtml(d) {
     .concat(Array.isArray(d.models) ? d.models : [])
     .concat(Array.isArray(d.loras) ? d.loras : [])
     .filter((v, i, arr) => v && arr.indexOf(v) === i);
+  // 依赖面板要连 checkpoint 一起核对；模型引用 chips 仍只展示 models/loras，避免和“底模”行重复。
+  const dependencyRefs = [d.checkpoint]
+    .concat(Array.isArray(d.loras) ? d.loras : [])
+    .concat(Array.isArray(d.models) ? d.models : [])
+    .filter((v, i, arr) => v && arr.indexOf(v) === i);
   const extra = d.extra && typeof d.extra === "object" ? JSON.stringify(d.extra, null, 2) : "";
   // 提示词来源要诚实：name_fallback 是后端按字段名（prompt/text 等）回退捞出来的，
   // 不是链条解析结果。extra 里没这个字段就不标注，不编造来源说明。
@@ -7553,6 +7578,7 @@ function libDetailHtml(d) {
       "</div></div>" +
       '<div class="dt-ag"><div class="dt-ag-h">分析</div><div class="dt-ag-b">' +
         '<button class="btn" data-lib-act="workflow" type="button"' + (d.has_meta ? "" : " disabled") + ' title="' + (d.has_meta ? "把内嵌工作流送去分析" : "该文件没有内嵌元数据，无工作流可分析") + '">' + _icon("workflow") + "送工作流分析</button>" +
+        '<button class="btn" data-lib-act="deps" type="button"' + (dependencyRefs.length ? "" : " disabled") + ' title="核对这张资源引用的底模、LoRA 与模型；本地已有的直接定位，缺失的搜索候选后确认下载">' + _icon("layers") + "检查模型依赖</button>" +
         (d.kind === "image" ? '<button class="btn" data-lib-act="reverse" type="button" title="按文件哈希加入反向解析列表；到反向解析页点「开始反查」才会联网查询">' + _icon("search") + "送逆向解析</button>" : "") +
       "</div></div>" +
       '<div class="dt-ag"><div class="dt-ag-h">删除</div><div class="dt-ag-b">' +
@@ -7691,6 +7717,16 @@ function libDetailAction(act, btn) {
       setStatus(r && r.ok ? "已打开所在文件夹" : ((r && r.msg) || "文件不存在或已被移动"));
     }).catch(() => setStatus("打开文件夹失败"));
   }
+  if (act === "deps") {
+    // 面板自己会做本地匹配；这里只把资源自带的引用原样交过去，不预先猜缺失。
+    const refs = [d.checkpoint]
+      .concat(Array.isArray(d.loras) ? d.loras : [])
+      .concat(Array.isArray(d.models) ? d.models : [])
+      .filter((v, i, arr) => v && arr.indexOf(v) === i);
+    if (!refs.length) { setStatus("这个资源没有模型引用信息（可能未内嵌生成元数据）"); return; }
+    if (window.CftModelDeps) CftModelDeps.open({ refs, title: "资源依赖" });
+    return;
+  }
   if (act === "workflow") {
     const p = String(d.path || "");
     libCloseDetail(); libLeavePage();
@@ -7794,6 +7830,7 @@ document.addEventListener("click", (e) => {
   // 标注导出／导入：按 closest 而不是 t.id——按钮里包着 <svg>/<use>，点在图标上时 target 自己没有 id
   if (t.closest("#libExportAnn")) { libExportAnnotations(); return; }
   if (t.closest("#libImportAnn")) { libPickImportFile(); return; }
+  if (t.closest("#libDepsBtn")) { libOpenDependencyReport(); return; }
   if (id === "libMore") { libMaybeMore(); return; }
   if (id === "libRootDetect") { libDetectRoots(); return; }
   // 多选：选择行三个控件 + 操作条七个动作 + 标签浮层的应用按钮。

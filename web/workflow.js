@@ -44,14 +44,38 @@ window.CftWorkflow = (() => {
       (outputs.length ? '<h4>输出</h4>' + pairs(outputs.map(p => [p.name,p.type || '未标注类型'])) : '');
   }
   function overview(r, total, matches, status) {
-    const hit = matches.filter(m => m.local).length;
-    const missing = total - hit;
+    const ambiguous = matches.filter(m => m.ambiguous).length;
+    const hit = matches.filter(m => m.local && !m.ambiguous).length;
+    const missing = Math.max(0, total - hit - ambiguous);
     q('#wfOverview').innerHTML = `${icon('check')}<strong>解析完成</strong><span>${h(r.node_count ?? nodes.length)} 个节点</span><span>${total} 个引用模型</span>` +
-      (status === 'done' ? `<span class="wf-ok">${hit} 个已匹配</span><span class="${missing ? 'wf-warning' : ''}">${missing} 个待补齐</span>` : `<span>${status === 'error' ? '模型匹配失败' : '本地匹配中…'}</span>`);
+      (status === 'done' ? `<span class="wf-ok">${hit} 个已匹配</span>` +
+        (ambiguous ? `<span class="wf-warning">${ambiguous} 个待确认</span>` : '') +
+        `<span class="${missing ? 'wf-warning' : ''}">${missing} 个待补齐</span>` : `<span>${status === 'error' ? '模型匹配失败' : '本地匹配中…'}</span>`);
     const alert = q('#wfAlert');
-    alert.hidden = status === 'done' && !missing;
+    alert.hidden = status === 'done' && !missing && !ambiguous;
     alert.classList.toggle('error', status === 'error');
-    alert.textContent = status === 'error' ? '无法完成本地匹配，请重新分析。未将未知结果标为缺失。' : status === 'done' ? `缺少 ${missing} 个引用模型，可搜索下载或检查模型目录。` : '正在核对本地模型与哈希，请稍候…';
+    alert.textContent = status === 'error' ? '无法完成本地匹配，请重新分析。未将未知结果标为缺失。' : status === 'done'
+      ? (missing || ambiguous
+        ? `缺少 ${missing} 个引用模型${ambiguous ? `，另有 ${ambiguous} 个本地多份待确认` : ''}；可搜索候选或检查模型目录。`
+        : '所有引用模型都在本地模型库里。')
+      : '正在核对本地模型与哈希，请稍候…';
+  }
+  function bindDeps(matches) {
+    q('#wfModels').querySelectorAll('.wf-deps').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const m = matches[Number(btn.dataset.index)] || {};
+        if (!window.CftModelDeps) return;
+        if (m.ambiguous) {
+          window.CftModelDeps.open({ refs: [{ name: m.name || m.ref, modelId: m.model_id, modelVersionId: m.version_id }], title: '本地多份模型' });
+        } else {
+          window.CftModelDeps.openSearch({
+            name: m.name || m.ref, query: m.search_query || m.name || m.ref,
+            model_id: m.model_id, version_id: m.version_id, type: m.type, base: m.base,
+            title: '补齐缺失模型',
+          });
+        }
+      });
+    });
   }
   async function render(r) {
     const token = ++revision;
@@ -84,8 +108,26 @@ window.CftWorkflow = (() => {
       const raw = refs.length ? decode(await api.call('workflow_model_matches',refs)) : [];
       if (token !== revision) return;
       if (!Array.isArray(raw)) throw new Error('Invalid matches');
-      const matches = refs.map(ref => raw.find(m => m.ref === ref) || {ref,local:false,path:''});
-      q('#wfModels').innerHTML = matches.length ? `<div class="wf-resource-head"><span>模型名称</span><span>本地状态</span><span>操作</span></div>` + matches.map(m => `<article class="wf-resource"><div class="wf-resource-row"><span class="wf-resource-title"><img class="wf-model-cover" data-wf-cover="${h(m.path)}" alt="模型封面" hidden/><strong class="wf-resource-name" title="${h(m.ref)}">${h(m.ref)}</strong></span><span class="wf-badge ${m.local ? 'hit' : 'miss'}">${icon(m.local ? 'check' : 'info')}${m.local ? '本地匹配' : '本地缺失'}</span>${m.local ? `<button type="button" class="btn wf-open-model" data-path="${h(m.path)}">打开模型</button>` : `<button type="button" class="btn btn-primary wf-search" data-search="${h(m.ref)}">搜索下载</button>`}</div>${m.local ? `<details class="wf-resource-details"><summary>查看路径与哈希</summary><div class="wf-model-path">${h(m.path)}</div><div class="wf-model-sha">SHA256 前缀：${h(m.sha256 || '未获取')}</div></details>` : ''}</article>`).join('') : '<div class="wf-empty">未识别到模型引用</div>';
+      const matches = refs.map((ref, i) => raw[i] || raw.find(m => m.ref === ref) || {ref,local:false,path:''});
+      const rowHtml = (m, i) => {
+        const ambiguous = !!m.ambiguous;
+        const local = !!m.local && !ambiguous;
+        const badge = ambiguous ? 'warn' : (local ? 'hit' : 'miss');
+        const badgeText = ambiguous ? '本地多份' : (local ? '本地匹配' : '本地缺失');
+        const action = local
+          ? `<button type="button" class="btn wf-open-model" data-path="${h(m.path)}">打开模型</button>`
+          : `<button type="button" class="btn ${ambiguous ? '' : 'btn-primary'} wf-deps" data-index="${i}">${ambiguous ? '选择本地' : '搜索候选'}</button>`;
+        const details = m.local
+          ? `<details class="wf-resource-details"><summary>查看路径与哈希</summary>` +
+            (ambiguous && Array.isArray(m.paths)
+              ? m.paths.map(p => `<div class="wf-model-path">${h(p)}</div>`).join('')
+              : `<div class="wf-model-path">${h(m.path)}</div>`) +
+            `<div class="wf-model-sha">SHA256 前缀：${h(m.sha256 || '未获取')}</div></details>`
+          : '';
+        return `<article class="wf-resource"><div class="wf-resource-row"><span class="wf-resource-title"><img class="wf-model-cover" data-wf-cover="${h(m.path)}" alt="模型封面" hidden/><strong class="wf-resource-name" title="${h(m.name || m.ref)}">${h(m.name || m.ref)}</strong></span><span class="wf-badge ${badge}">${icon(local ? 'check' : 'info')}${badgeText}</span>${action}</div>${details}</article>`;
+      };
+      q('#wfModels').innerHTML = matches.length ? `<div class="wf-resource-head"><span>模型名称</span><span>本地状态</span><span>操作</span></div>` + matches.map(rowHtml).join('') : '<div class="wf-empty">未识别到模型引用</div>';
+      bindDeps(matches);
       if(r.disabled_models?.length)q('#wfModels').insertAdjacentHTML('beforeend','<details class="wf-disabled-models"><summary>已关闭 / 未启用的模型 '+r.disabled_models.length+' 个（不计入引用）</summary><ul>'+r.disabled_models.map(n=>'<li>'+h(n)+'</li>').join('')+'</ul></details>');
       overview(r,refs.length,matches,'done');
       const paths=matches.filter(m=>m.local).map(m=>m.path);

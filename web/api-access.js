@@ -1,6 +1,6 @@
 /* Account setup gates new online work; offline model management stays usable. */
 const CIVITAI_LOCKED_PAGES = ['download','dlmanager','updates','reverse'];
-const CIVITAI_KEY_ACTIONS = new Set(['parse_urls','dl_enqueue_url','dl_enqueue_url_sync','dl_submit_url','download_image_models','mm_check_updates','mm_check_update','mm_update_models','rp_start','rp_identify_model','rp_add_paths']);
+const CIVITAI_KEY_ACTIONS = new Set(['parse_urls','dl_enqueue_url','dl_enqueue_url_sync','dl_submit_url','download_model_dependencies','download_image_models','mm_check_updates','mm_check_update','mm_update_models','rp_start','rp_identify_model','rp_add_paths']);
 let savedApiKeyPresent = null;
 function hasCivitaiKey() {return savedApiKeyPresent ?? !!String(state.cfg?.api_key || '').trim();}
 function goToApiKeySettings() {

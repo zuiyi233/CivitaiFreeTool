@@ -1,0 +1,69 @@
+/* 模型依赖面板：详情、候选搜索与补齐。颜色全部走主题变量。 */
+.dep-dialog {
+  width: min(840px, 94vw);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  padding: 18px;
+}
+.dep-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dep-head .rd-title { margin: 0; }
+.dep-summary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 12px; }
+.dep-spacer { flex: 1; }
+.dep-badge {
+  display: inline-flex; align-items: center; min-height: 22px; padding: 2px 8px;
+  border: 1px solid var(--border); border-radius: 999px;
+  font-size: calc(11px * var(--type-scale, 1)); font-weight: 600; white-space: nowrap;
+}
+.dep-badge.ok { color: #18864b; border-color: #18864b55; background: #18864b12; }
+.dep-badge.warn { color: #a16207; border-color: #a1620755; background: #a1620712; }
+.dep-badge.miss { color: #b42318; border-color: #b4231855; background: #b4231812; }
+.dep-badge.exact { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 45%, var(--border)); background: color-mix(in srgb, var(--primary) 10%, transparent); }
+[data-theme^="dark"] .dep-badge.ok { color: #5ee0a0; }
+[data-theme^="dark"] .dep-badge.warn { color: #f2c94c; }
+[data-theme^="dark"] .dep-badge.miss { color: #ff8d8d; }
+.dep-body { overflow: auto; padding-right: 4px; min-height: 80px; }
+.dep-card {
+  border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+  margin-bottom: 10px; background: var(--surface2);
+}
+.dep-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.dep-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.dep-title strong { font-size: calc(13px * var(--type-scale, 1)); overflow-wrap: anywhere; }
+.dep-dim { color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); overflow-wrap: anywhere; }
+.dep-ids { margin-top: 4px; }
+.dep-path {
+  margin-top: 6px; padding: 5px 8px; border-radius: 5px; background: var(--surface);
+  color: var(--text-dim); font-family: ui-monospace, Consolas, monospace;
+  font-size: calc(11px * var(--type-scale, 1)); overflow-wrap: anywhere;
+}
+.dep-note, .dep-error, .dep-status {
+  margin-top: 8px; font-size: calc(12px * var(--type-scale, 1)); line-height: 1.6;
+}
+.dep-note { color: var(--text-dim); }
+.dep-error { color: #b42318; }
+.dep-status { color: var(--text-dim); }
+.dep-message { padding: 7px 9px; border-radius: 6px; background: var(--surface); }
+.dep-samples { margin-top: 8px; }
+.dep-samples summary { cursor: pointer; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); }
+.dep-samples ul { margin: 6px 0 0; padding-left: 18px; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); }
+.dep-samples li { overflow-wrap: anywhere; margin-bottom: 3px; }
+.dep-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.dep-actions .btn { font-size: calc(12px * var(--type-scale, 1)); padding: 6px 10px; }
+.dep-search-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.dep-search-row .input { flex: 1; min-width: 200px; }
+.dep-check { display: inline-flex; align-items: center; gap: 5px; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); white-space: nowrap; }
+.dep-cands { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.dep-cand { border: 1px solid var(--border); border-radius: 7px; padding: 10px; background: var(--surface); }
+.dep-cand-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.dep-cand-head strong { font-size: calc(12px * var(--type-scale, 1)); overflow-wrap: anywhere; }
+.dep-cand-meta { color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); margin-top: 3px; }
+.dep-cand-controls { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.dep-cand-controls label { display: flex; flex-direction: column; gap: 3px; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); min-width: 180px; flex: 1; }
+.dep-cand-controls .input { width: 100%; }
+.dep-cand-controls .btn { white-space: nowrap; }
+@media (max-width: 640px) {
+  .dep-dialog { width: 96vw; max-height: 92vh; padding: 12px; }
+  .dep-cand-controls label { min-width: 100%; }
+  .dep-summary .dep-dim { width: 100%; }
+}

@@ -1020,6 +1020,20 @@ class MediaLibrary(object):
                 "kinds": kinds, "starred": int(starred), "no_meta": int(no_meta),
                 "missing": int(missing), "total": int(total)}
 
+    def dependency_rows(self, limit=10000):
+        """依赖总览用的轻量行：只取模型引用相关列，不重解析文件、不联网。"""
+        limit = max(1, min(50000, int(limit or 10000)))
+        with self._db() as conn:
+            total = conn.execute(
+                "SELECT COUNT(*) FROM items WHERE missing_since IS NULL AND has_meta = 1"
+            ).fetchone()[0]
+            rows = conn.execute(
+                "SELECT id, path, filename, checkpoint, loras_json, models_json, extra_json "
+                "FROM items WHERE missing_since IS NULL AND has_meta = 1 "
+                "ORDER BY mtime DESC LIMIT ?", (limit,)).fetchall()
+        items = [dict(row) for row in rows]
+        return {"items": items, "total": int(total), "truncated": len(items) < int(total)}
+
     def stats(self):
         with self._db() as conn:
             def count(clause, params=()):

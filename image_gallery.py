@@ -292,22 +292,8 @@ def comfy_generation(graph):
 
 def resource_ids(resource):
     """只读明确的模型/版本字段、站点模型 URL 和 AIR，不把普通数字名字当模型 ID。"""
-    from urllib.parse import parse_qs
-    model=resource.get('model');version=resource.get('modelVersion')
-    mid=resource.get('modelId') or (model.get('id') if isinstance(model,dict) else None)
-    vid=resource.get('modelVersionId') or resource.get('versionId') or (version.get('id') if isinstance(version,dict) else None)
-    for value in [resource.get(k) for k in ('air','resource','urn','name','url','modelUrl','modelPage')]:
-        if not isinstance(value,str): continue
-        air=re.search(r'urn:air:[^\s:]+:[^\s:]+:civitai:(\d+)@(\d+)',value)
-        if air: mid=mid or air[1];vid=vid or air[2]
-        parsed=urlsplit(value)
-        if parsed.hostname in ('civitai.com','civitai.red','www.civitai.com','www.civitai.red'):
-            match=re.match(r'^/models/(\d+)(?:/|$)',parsed.path)
-            if match: mid=mid or match[1]
-            q=parse_qs(parsed.query);vid=vid or (q.get('modelVersionId') or [None])[0]
-            match=re.match(r'^/model-versions/(\d+)(?:/|$)',parsed.path)
-            if match: vid=vid or match[1]
-    return (int(mid) if str(mid or '').isdigit() and int(mid)>0 else None,int(vid) if str(vid or '').isdigit() and int(vid)>0 else None)
+    import model_deps
+    return model_deps.resource_ids(resource)
 
 
 DEFAULT_SITE_BASE = 'https://civitai.com'

@@ -607,6 +607,18 @@ class QueryTests(LibraryCase):
         self.assertEqual(videos["vid_a.mp4"]["meta_source"], "mp4_udta")
         self.assertFalse(videos["vid_b.mp4"]["has_meta"])
 
+    def test_dependency_rows_only_returns_meta_rows_and_keeps_raw_json(self):
+        data = self.lib.dependency_rows(100)
+        self.assertEqual(data["total"], 4)          # img_a / img_b / img_c / vid_a；无元数据的两条不参与
+        self.assertFalse(data["truncated"])
+        by_name = {row["filename"]: row for row in data["items"]}
+        self.assertNotIn("img_d.png", by_name)
+        self.assertNotIn("vid_b.mp4", by_name)
+        row = by_name["img_b.png"]
+        self.assertEqual(row["checkpoint"], "ckB.safetensors")
+        self.assertIn("loraB.safetensors", json.loads(row["loras_json"]))
+        self.assertIsInstance(json.loads(row["extra_json"]), dict)
+
     def test_snippet_is_first_120_chars_of_prompt(self):
         long_prompt = ", ".join("word%02d" % i for i in range(30))         # 238 字，远超 snippet
         self.meta_map["img_long.png"] = {"prompt": long_prompt}

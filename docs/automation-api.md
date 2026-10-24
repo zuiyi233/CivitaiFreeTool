@@ -471,8 +471,11 @@ cover 分头补，既不知道补完没有，也没有一次做完的入口。
 解析 ComfyUI 工作流（`.json` / 内嵌 PNG/WebP）或 Forge/A1111 生成参数。
 参数：`path`、`full=0|1`。默认**丢掉** `preview_b64` 与边表，只留
 `node_count` / `models` / `pos_prompt` / `neg_prompt` / `prompt_notes` / `generation_parameters`
-与精简节点表；`full=1` 才返回 `edges`。若解析出模型引用，会自动附 `local_matches`
-（本地库是否有同名文件 + 路径 + SHA256 前缀）。
+与精简节点表；`full=1` 才返回 `edges`。若解析出模型引用，会自动附 `local_matches`：
+`match`（`local` / `exact` / `candidate` / `ambiguous`）、`path`、`search_query`，
+对象引用还会带 `model_id` / `version_id`。`candidate` 只给搜索词，必须由用户确认候选后才能
+下载；`ambiguous` 表示本地同名多份，不替用户选边。解析阶段不再为了展示而重算磁盘 SHA256，
+`sha256` 只读侧车里的 C 站哈希前缀。
 
 ### `GET /api/automation/storage`
 落点与磁盘：`download_dir` / `download_target_dir` / `models_dir` / `comfyui_models_root`

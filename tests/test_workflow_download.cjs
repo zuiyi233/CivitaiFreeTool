@@ -18,12 +18,12 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   await page.evaluate(async()=>{
    window.settingsHaveChanges=()=>false;switchPage('workflow');state.cfg.theme='dark_blue';state.cfg.ui_text_size='standard';state.cfg.ui_font='';document.documentElement.dataset.theme='dark_blue';applyUiAppearance();
    const original=api.call.bind(api);api.call=async(method,...args)=>{
-    if(method==='workflow_model_matches'){if(window.wfMatchFail)throw Error('fixture');if(window.wfDelay)await new Promise(r=>setTimeout(r,window.wfDelay));return JSON.stringify(args[0].map((ref,i)=>({ref,local:i<2,path:'D:/Demo/models/'+ref,sha256:'abcdef0123456789'})));}
+    if(method==='workflow_model_matches'){if(window.wfMatchFail)throw Error('fixture');if(window.wfDelay)await new Promise(r=>setTimeout(r,window.wfDelay));return JSON.stringify(args[0].map((ref,i)=>{const name=String(ref).split(/[\\/]/).pop();return {ref:name,name,local:i<2,path:'D:/Demo/models/'+ref,sha256:'abcdef0123456789'};}));}
     if(method==='get_download_file_choice')return window.dfFixture||null;
     if(method==='respond_download_file_choice'){window.dfResponses=(window.dfResponses||[]).concat([{id:args[0],indices:args[1],pause:args[2]}]);if(args[2]){window.dfFixture.paused=true;return {ok:true};}window.dfFixture=null;return {ok:true};}
     return original(method,...args);
    };
-   window.wfFixture={ok:true,file:'landscape-workflow.png',has_workflow:true,node_count:40,nodes:Array.from({length:40},(_,i)=>({id:i+1,type:i===2?'KSampler':'WorkflowNode',title:i===2?'采样器':'节点 '+(i+1),widgets:['mountain'],parameters:[{name:'steps',value:24},{name:'cfg',value:7}],inputs:[{name:'model',source:1,slot:0}]})),models:['landscape_v1.safetensors','image_vae.safetensors','watercolor_style.safetensors'],pos_prompt:'watercolor landscape, mountain lake, soft morning light, delicate brushwork',neg_prompt:'low quality, blurry, watermark'};
+   window.wfFixture={ok:true,file:'landscape-workflow.png',has_workflow:true,node_count:40,nodes:Array.from({length:40},(_,i)=>({id:i+1,type:i===2?'KSampler':'WorkflowNode',title:i===2?'采样器':'节点 '+(i+1),widgets:['mountain'],parameters:[{name:'steps',value:24},{name:'cfg',value:7}],inputs:[{name:'model',source:1,slot:0}]})),models:['subdir/landscape_v1.safetensors','image_vae.safetensors','watercolor_style.safetensors'],pos_prompt:'watercolor landscape, mountain lake, soft morning light, delicate brushwork',neg_prompt:'low quality, blurry, watermark'};
    await wfRenderResult(window.wfFixture);
   });
   assert.equal(await page.locator('.wf-workspace').getAttribute('data-layout'),'columns');ok('宽内容区三栏');

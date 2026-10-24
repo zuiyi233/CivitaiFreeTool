@@ -806,6 +806,9 @@ class Api:
         self.lock = threading.Lock()
         # 模型管理
         self.model_rows = []
+        self._model_index_cache = None
+        self._model_index_key = None
+        self._model_index_rows = None
         # 封面缩略图缓存：{(path, mtime_ns, size, edge): b64} —— 删除/刷新后无需重算重传
         self._cover_cache = {}
         self.mm_checked_paths = []
@@ -1487,6 +1490,9 @@ class Api:
             self.cfg.clear();self.cfg.update(previous);return False
         self.api = self._new_api()
         self.dl.cfg = self.cfg
+        self._model_index_cache = None
+        self._model_index_key = None
+        self._model_index_rows = None
         if self.cfg["max_concurrent_downloads"] > previous.get("max_concurrent_downloads",3):
             self.dl._ensure_workers()
         # 配置版本号：前端每秒轮询的轻量 flags 里带上它，变了才去拉全量配置。
@@ -2545,6 +2551,9 @@ class Api:
                     })
                 self.mm_scan_state["rows"] = rows
                 self.model_rows = rows
+                self._model_index_cache = None
+                self._model_index_key = None
+                self._model_index_rows = None
                 self.mm_scan_state["msg"] = "扫描完成：%d 个模型" % len(rows)
             except Exception as e:
                 self.mm_scan_state["msg"] = "扫描失败: %s" % e
@@ -4819,40 +4828,275 @@ class Api:
         except Exception:
             return ""
 
-    def workflow_model_matches(self, refs):
-        """工作流引用的模型名 → 本地模型库匹配（返回路径 + SHA256 前缀）"""
-        refs = refs or []
+    def _model_roots(self):
         roots = self.cfg.get("models_dirs") or [self.cfg.get("models_dir") or self.cfg.get("download_dir") or ""]
-        if isinstance(roots, str): roots = [roots]
-        roots = [r for r in roots if isinstance(r, str) and os.path.isdir(r)]
+        if isinstance(roots, str):
+            roots = [roots]
+        return [r for r in roots if isinstance(r, str) and os.path.isdir(r)]
+
+    def _model_index(self, refresh=False):
+        """本地模型索引：优先吃已扫描的 model_rows；没有扫描结果才 walk 一次并缓存。"""
+        import model_deps
+        rows = getattr(self, "model_rows", None) or []
+        roots = self._model_roots()
+        key = (id(rows), len(rows),
+               tuple(os.path.normcase(os.path.abspath(r)) for r in roots))
+        if not refresh:
+            cache = getattr(self, "_model_index_cache", None)
+            if (cache is not None and getattr(self, "_model_index_key", None) == key
+                    and getattr(self, "_model_index_rows", None) is rows):
+                return cache
+        index = model_deps.build_index(rows) if rows else model_deps.build_walk_index(roots)
+        self._model_index_cache = index
+        self._model_index_key = key
+        self._model_index_rows = rows
+        return index
+
+    def resolve_model_dependencies(self, refs, refresh=False):
+        """工作流/示例图/资源库里的模型引用 → 本地命中、精确 ID 或候选。
+
+        只读本机数据，不联网；只有文件名时不替用户猜模型。返回 JSON 字符串与
+        `workflow_model_matches` 保持同一风格，旧调用方无需改。
+        """
+        import model_deps
+        data = refs
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (TypeError, ValueError):
+                data = [data]
+        if not isinstance(data, list):
+            return json.dumps({"ok": False, "msg": "refs 必须是数组"}, ensure_ascii=False)
+        index = self._model_index(bool(refresh))
+        items = model_deps.match_refs(index, data)
+        return json.dumps({
+            "ok": True, "count": len(items), "items": items,
+            "library_ready": bool(getattr(self, "model_rows", None)),
+            "indexed": len(index.get("entries") or []),
+        }, ensure_ascii=False)
+
+    def workflow_model_matches(self, refs):
+        """工作流引用的模型名 → 本地模型库匹配（保留旧字段，追加 match/ids/search_query）。"""
+        import model_deps
+        data = refs
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (TypeError, ValueError):
+                data = [data]
+        if not isinstance(data, list):
+            data = []
+        return json.dumps(model_deps.match_refs(self._model_index(), data), ensure_ascii=False)
+
+    def search_model_candidates(self, query, limit=8, nsfw=False, types="", base_models=""):
+        """文件名 → C 站候选（只读、裁剪字段）。候选只用于选择，不入队。"""
+        import model_deps
+        from civitai_api import DOWNLOADABLE_FILE_TYPES, normalize_file_type
+        q = model_deps.search_query(query) or str(query or "").strip()
+        if not q:
+            return json.dumps({"ok": False, "msg": "搜索词为空", "items": []}, ensure_ascii=False)
+        try:
+            limit = max(1, min(20, int(limit or 8)))
+        except (TypeError, ValueError):
+            limit = 8
+        params = {"query": q, "limit": limit}
+        if str(nsfw).strip().lower() in ("1", "true", "yes", "on"):
+            params["nsfw"] = "true"
+        if str(types or "").strip():
+            params["types"] = str(types).strip()
+        if str(base_models or "").strip():
+            params["baseModels"] = str(base_models).strip()
+        try:
+            data = self.api._get("/models", params)
+        except Exception as e:
+            return json.dumps({"ok": False, "query": q, "items": [],
+                               "msg": "搜索失败: %s" % str(e)[:200]}, ensure_ascii=False)
+        items = []
+        for model in (data.get("items") if isinstance(data, dict) else []) or []:
+            if not isinstance(model, dict):
+                continue
+            versions = []
+            for version in (model.get("modelVersions") or [])[:5]:
+                if not isinstance(version, dict):
+                    continue
+                files = []
+                for f in version.get("files") or []:
+                    if not isinstance(f, dict):
+                        continue
+                    kind = normalize_file_type(f)
+                    if kind not in DOWNLOADABLE_FILE_TYPES:
+                        continue
+                    hashes = f.get("hashes") if isinstance(f.get("hashes"), dict) else {}
+                    files.append({
+                        "id": f.get("id"), "name": str(f.get("name") or "")[:300],
+                        "size_kb": round(float(f.get("sizeKB") or 0), 1),
+                        "type": str(f.get("type") or ""), "primary": bool(f.get("primary")),
+                        "sha256": str(hashes.get("SHA256") or "")[:64],
+                    })
+                total_files = len(files)
+                files.sort(key=lambda x: (not x["primary"], x["type"] not in ("Model", "Pruned Model", "Diffusion Model", "UNet")))
+                files = files[:6]
+                versions.append({
+                    "id": version.get("id"), "name": str(version.get("name") or "")[:200],
+                    "base_model": str(version.get("baseModel") or ""),
+                    "published_at": version.get("publishedAt") or "",
+                    "file_count": total_files, "files": files,
+                })
+            creator = model.get("creator") if isinstance(model.get("creator"), dict) else {}
+            stats = model.get("stats") if isinstance(model.get("stats"), dict) else {}
+            items.append({
+                "id": model.get("id"), "name": str(model.get("name") or "")[:300],
+                "type": str(model.get("type") or ""), "nsfw": bool(model.get("nsfw")),
+                "creator": str(creator.get("username") or "")[:100],
+                "base_models": [str(x)[:80] for x in (model.get("baseModels") or [])[:8]],
+                "stats": {"downloads": stats.get("downloadCount"),
+                          "thumbs_up": stats.get("thumbsUpCount")},
+                "versions": versions,
+            })
+        meta = data.get("metadata") if isinstance(data, dict) and isinstance(data.get("metadata"), dict) else {}
+        return json.dumps({"ok": True, "query": q, "total": meta.get("totalItems"),
+                           "items": items}, ensure_ascii=False)
+
+    @requires_civitai_key("json")
+    def download_model_dependencies(self, items, dest_subdir=""):
+        """显式依赖下载：只接受用户选中的 {model_id, version_id, file_ids}。
+
+        复用 `_enqueue_one` 的分流、防重复、校验与收尾；不覆盖、不删旧版。
+        """
+        data = items
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (TypeError, ValueError):
+                data = []
+        if not isinstance(data, list) or not data:
+            return json.dumps({"ok": False, "msg": "items 必须是非空数组", "items": []},
+                              ensure_ascii=False)
+        if len(data) > 50:
+            return json.dumps({"ok": False, "msg": "单次最多 50 项依赖", "items": []},
+                              ensure_ascii=False)
+        results, task_ids, seen = [], [], set()
+        for raw in data:
+            if not isinstance(raw, dict):
+                continue
+            mid = str(raw.get("model_id") or raw.get("modelId") or "").strip()
+            vid = str(raw.get("version_id") or raw.get("versionId") or "").strip()
+            raw_ids = raw.get("file_ids") or raw.get("fileIds") or []
+            if not isinstance(raw_ids, list):
+                raw_ids = [raw_ids]
+            file_ids = []
+            for fid in raw_ids:
+                text = str(fid).strip()
+                if text.isdigit() and text not in file_ids:
+                    file_ids.append(text)
+            key = (mid, vid, tuple(file_ids))
+            if key in seen:
+                continue
+            seen.add(key)
+            if not vid:
+                results.append({"model_id": mid, "version_id": "", "ok": False,
+                                "msg": "缺少 version_id；依赖补齐不猜测最新版，请先选择版本"})
+                continue
+            try:
+                version = self.api.get_model_version(vid)
+                vid = str(version.get("id") or vid)
+                mid = str(version.get("modelId") or mid)
+                if not mid:
+                    raise ValueError("版本没有 modelId，无法构造下载地址")
+                url = self._site_url(mid, vid)
+                files = [f for f in (version.get("files") or []) if isinstance(f, dict)]
+                by_id = {str(f.get("id")): f for f in files if f.get("id") is not None}
+                chosen = []
+                for fid in file_ids:
+                    f = by_id.get(fid)
+                    if f is None:
+                        results.append({"model_id": mid, "version_id": vid, "file_id": fid,
+                                        "ok": False, "msg": "该文件不属于这个版本"})
+                        continue
+                    chosen.append(f)
+                if file_ids and not chosen:
+                    continue
+                if not file_ids:
+                    chosen = [None]
+                for f in chosen:
+                    item = self._enqueue_one(
+                        url, dest_subdir=str(dest_subdir or ""), skip_if_exists=True,
+                        _version=version, _file=f, _model_id=mid)
+                    if isinstance(item, dict) and isinstance(item.get("items"), list):
+                        for sub in item["items"]:
+                            if isinstance(sub, dict):
+                                sub.setdefault("model_id", mid)
+                                sub.setdefault("version_id", vid)
+                                if f is not None:
+                                    sub.setdefault("file_id", f.get("id"))
+                                results.append(sub)
+                                if sub.get("task_id"):
+                                    task_ids.append(sub["task_id"])
+                        continue
+                    if isinstance(item, dict):
+                        item.setdefault("model_id", mid)
+                        item.setdefault("version_id", vid)
+                        if f is not None:
+                            item.setdefault("file_id", f.get("id"))
+                        results.append(item)
+                        if item.get("task_id"):
+                            task_ids.append(item["task_id"])
+            except Exception as e:
+                results.append({"model_id": mid, "version_id": vid, "ok": False,
+                                "msg": str(e)[:300]})
+        ok = bool(results) and all(r.get("ok") or r.get("skipped") for r in results)
+        return json.dumps({"ok": ok, "items": results, "task_ids": task_ids,
+                           "count": len(results)}, ensure_ascii=False)
+
+    def library_dependency_report(self, limit_items=10000, refresh=False):
+        """全库依赖缺失总览：只读资源库索引 + 本地模型索引，不联网。"""
+        import model_deps
+        try:
+            limit_items = max(1, min(50000, int(limit_items or 10000)))
+        except (TypeError, ValueError):
+            limit_items = 10000
+        try:
+            lib = self._media_lib()
+            data = lib.dependency_rows(limit_items)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "读取资源库失败: %s" % str(e)[:200],
+                               "refs": []}, ensure_ascii=False)
+        rows = data.get("items") if isinstance(data, dict) else []
+        index = self._model_index(bool(refresh))
+        groups = {}
+        for row in rows or []:
+            for ref in model_deps.media_refs(row):
+                key = ref.casefold()
+                group = groups.get(key)
+                if group is None:
+                    group = groups[key] = {"ref": ref, "count": 0, "items": []}
+                group["count"] += 1
+                if len(group["items"]) < 20:
+                    group["items"].append({
+                        "id": row.get("id"),
+                        "filename": str(row.get("filename") or "")[:300],
+                        "path": str(row.get("path") or ""),
+                    })
         out = []
-        if not roots or not refs:
-            return json.dumps([{"ref": str(ref), "local": False, "path": ""} for ref in refs], ensure_ascii=False)
-        # 本地模型文件索引（名字 → 路径）
-        index = {}
-        for root in roots:
-            for dp, dn, fns in os.walk(root):
-                dn[:] = [d for d in dn if not d.lower().endswith(".images")]
-                for fn in fns:
-                    if fn.lower().endswith((".safetensors", ".ckpt", ".pt", ".pth", ".gguf", ".bin", ".onnx")):
-                        index[fn.lower()] = os.path.join(dp, fn)
-        import model_manager as _mm
-        for ref in refs:
-            base = os.path.basename(str(ref)).lower()
-            base = base.replace("\\", "/").split("/")[-1]
-            hit = index.get(base)
-            if not hit and not base.endswith((".safetensors", ".ckpt", ".pt", ".pth", ".gguf", ".bin", ".onnx", ".sft")):
-                candidates = [p for name,p in index.items() if os.path.splitext(name)[0] == base]
-                if len(candidates)==1:hit=candidates[0]
-            item = {"ref": str(ref), "local": bool(hit), "path": hit or ""}
-            if hit:
-                try:
-                    sha = _mm.compute_sha256(hit, cancel_ev=None) or ""
-                    item["sha256"] = sha[:16]
-                except Exception:
-                    item["sha256"] = ""
-            out.append(item)
-        return json.dumps(out, ensure_ascii=False)
+        for group in groups.values():
+            match = model_deps.match_ref(index, group["ref"])
+            match.update({"count": group["count"], "items": group["items"]})
+            out.append(match)
+        out.sort(key=lambda m: (0 if not m.get("local") else (1 if m.get("ambiguous") else 2),
+                                -int(m.get("count") or 0), str(m.get("ref") or "").casefold()))
+        refs_truncated = len(out) > 1000
+        out = out[:1000]
+        result = {
+            "ok": True, "scanned_items": len(rows or []),
+            "total_items": int(data.get("total") or 0) if isinstance(data, dict) else len(rows or []),
+            "truncated": bool(data.get("truncated")) if isinstance(data, dict) else False,
+            "refs_truncated": refs_truncated, "refs": out,
+            "library_ready": bool(getattr(self, "model_rows", None)),
+            "indexed": len(index.get("entries") or []),
+        }
+        if not result["library_ready"]:
+            result["hint"] = "模型库尚未扫描；当前按目录名建立临时索引，建议先扫描模型库再补齐"
+        return json.dumps(result, ensure_ascii=False)
 
     def analyze_workflow(self, path):
         """解析 ComfyUI 工作流文件（.json / .png 内嵌），返回节点与提示词信息"""
