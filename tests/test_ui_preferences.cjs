@@ -387,7 +387,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
     await page.locator('[data-settings-category="general"]').click();
     assert.equal(await page.locator('#storageCurrent').innerText(),'当前：D:\\CFT');
     await page.locator('#storageSuggested').click();assert.equal(await page.locator('#storageNewPath').inputValue(),'D:\\Profile\\CFTData');ok('数据目录提供独立个人目录选项');
-    page.once('dialog',d=>d.accept());await page.locator('#storageMigrate').click();
+    await page.locator('#storageMigrate').click();await page.locator('#cfOk').waitFor();await page.locator('#cfOk').click();
     await page.waitForFunction(()=>window.fixtureCalls.some(c=>c.method==='migrate_data_storage'));ok('迁移需明确确认且调用专用 API');
     await page.locator('[data-settings-category="advanced"]').click();
     await page.locator('#openBrowserPage').click();assert.equal((await page.evaluate(()=>window.fixtureCalls.at(-1))).method,'open_in_browser');ok('可主动用浏览器打开软件页面');
