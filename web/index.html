@@ -11,6 +11,7 @@
 <link rel="stylesheet" href="workbench.css"/>
 <link rel="stylesheet" href="workflow.css"/>
 <link rel="stylesheet" href="model-deps.css"/>
+<link rel="stylesheet" href="inspect.css"/>
 <link rel="stylesheet" href="api-access.css"/>
 </head>
 <body>
@@ -333,6 +334,8 @@
           <button class="btn btn-primary" id="libScanBtn" data-tip="扫描设置页配置的资源目录：只解析新文件或改动过的文件，已入库的不重复读元数据"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-scan"/></svg>扫描资源</button>
           <button class="btn" id="libStopScanBtn" disabled data-tip="停止本次扫描；已入库的内容保留，下次扫描从缺失处继续"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-x"/></svg>停止</button>
           <button class="btn" id="libDepsBtn" data-tip="按资源库里图片/视频的生成元数据，汇总本地缺少的底模、LoRA 与模型引用；只读索引，不会自动下载"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-layers"/></svg>依赖缺失</button>
+          <button class="btn" id="libUsageBtn" data-tip="反向统计每个模型被资源库图片/视频与 ComfyUI 工作流引用的情况；只读报告，未引用项也要二次确认才会移入回收站"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-list"/></svg>模型使用</button>
+          <button class="btn" id="libRecipeBtn" data-tip="导入别人分享或此前导出的依赖配方（JSON / Markdown）：只解析模型与节点，交给依赖面板核对；不会自动下载"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-upload"/></svg>导入配方</button>
         </div>
         <p class="hint" id="libRootHint">资源库只索引「设置 · 资源库目录」里列出的文件夹（默认自动探测 ComfyUI/output）。图片支持 png / jpg / jpeg / webp / gif，视频支持 mp4 / mov / webm / mkv，元数据全部本机解析（PNG 文本块、mp4 atom、webm/mkv 的 EBML），不依赖 ffmpeg。扫描不移动也不删除任何原文件。</p>
         <div class="lib-stats" id="libStatsBar" role="status" aria-live="polite"></div>
@@ -469,6 +472,7 @@
         <button class="btn btn-primary" id="updCheck" data-tip="对比 C 站：找出「和你所用底模相同、且比你的版本新」的版本（只列出，不会自动下载）。勾选了条目时只检查勾选的这几个"><span class="emj">⏫</span> 检查更新</button>
         <button class="btn" id="updDlSel" disabled data-tip="把勾选的模型更新到各自下拉里选中的版本（默认推荐版）"><span class="emj">⬇️</span> 批量更新</button>
         <button class="btn" id="updWl" data-tip="📋 更新白名单：名单里的模型不再提示更新（行右键 / ··· 菜单里可加入）"><span class="emj">📋</span> 白名单</button>
+        <button class="btn" id="updJournal" data-tip="查看更新入队/完成记录；回滚只走回收站，旧版缺失时只重新下载旧版"><svg class="ic" viewBox="0 0 24 24"><use href="#i-clock"/></svg> 更新记录</button>
       </div>
     </div>
     <div class="upd-table-wrap">
@@ -661,6 +665,10 @@
 <script src="ai-overlays.js"></script>
 <script src="app.js"></script>
 <script src="model-deps.js"></script>
+<script src="runtime-check.js"></script>
+<script src="recipe.js"></script>
+<script src="usage.js"></script>
+<script src="update-safety.js"></script>
 <script src="download-columns.js"></script>
 <script src="model-name-scroll.js"></script>
 </body>

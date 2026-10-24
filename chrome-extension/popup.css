@@ -72,3 +72,19 @@ body.side-panel #taskList{max-height:calc(100vh - 420px)}
 .hist-item:last-child{border:0}
 .hist-item a{color:var(--accent);text-decoration:none;overflow-wrap:anywhere}
 .hist-item .hist-meta{color:var(--dim);margin-left:auto;white-space:nowrap}
+
+/* ---- 当前页依赖：只读本地状态，交给桌面端确认；不在扩展里直接下载 ---- */
+#depPanel{margin-top:12px;border-top:1px solid var(--line);padding-top:8px}
+#depPanel h3{font-size:13px;margin:0}
+#depStatus{line-height:1.45}
+#depList{display:flex;flex-direction:column;gap:6px;margin:6px 0}
+.dep-row{display:flex;gap:8px;align-items:flex-start;padding:7px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);font-size:12px}
+.dep-row input{margin-top:3px;flex-shrink:0}
+.dep-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.dep-name{font-weight:600;overflow-wrap:anywhere}
+.dep-meta{color:var(--dim);font-size:11px;overflow-wrap:anywhere}
+.dep-badge{flex-shrink:0;align-self:center;font-size:10px;padding:2px 6px;border-radius:999px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.dep-badge.ok{color:#238b60;border-color:#238b6055}
+.dep-badge.exact{color:var(--accent);border-color:var(--accent)}
+.dep-badge.warn{color:#b26a00;border-color:#b26a0055}
+.dep-badge.miss{color:#c23d50;border-color:#c23d5055}

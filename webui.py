@@ -809,6 +809,12 @@ class Api:
         self._model_index_cache = None
         self._model_index_key = None
         self._model_index_rows = None
+        self._comfy_status_cache = None
+        self._workflow_usage_cache = None
+        self._analyzed_workflows = None
+        self._pending_dep_request = None
+        self._dep_req_rev = 0
+        self._dep_req_at = 0.0
         # 封面缩略图缓存：{(path, mtime_ns, size, edge): b64} —— 删除/刷新后无需重算重传
         self._cover_cache = {}
         self.mm_checked_paths = []
@@ -865,6 +871,9 @@ class Api:
         if task.status in (downloader.ST_ERROR, downloader.ST_CANCELED):
             if getattr(task, "_history_status_cached", None) != task.status:
                 task._history_status_cached = task.status
+                self._journal_update_status(
+                    task, "failed",
+                    str(getattr(task, "error", "") or ("已取消" if task.status == downloader.ST_CANCELED else "下载失败")))
                 threading.Thread(target=self._cache_history_task, args=(task,), daemon=True).start()
             return
         if task.status != downloader.ST_DONE or getattr(task, "_metadata_started", False):
@@ -1039,6 +1048,12 @@ class Api:
             if marker is not None:
                 marker["done"] = True
                 marker["finished_at"] = time.time()
+            try:
+                dest = os.path.join(task.dest_dir, task.filename)
+                self._journal_update_status(task, "done" if os.path.isfile(dest) else "failed",
+                                            "" if os.path.isfile(dest) else "下载完成但目标文件不在原处")
+            except Exception:
+                pass
 
     def repair_download_postprocess(self, task_id, stages=None):
         """按 task_id 重跑下载收尾（可只跑指定阶段）。
@@ -1493,6 +1508,8 @@ class Api:
         self._model_index_cache = None
         self._model_index_key = None
         self._model_index_rows = None
+        self._comfy_status_cache = None
+        self._workflow_usage_cache = None
         if self.cfg["max_concurrent_downloads"] > previous.get("max_concurrent_downloads",3):
             self.dl._ensure_workers()
         # 配置版本号：前端每秒轮询的轻量 flags 里带上它，变了才去拉全量配置。
@@ -1520,6 +1537,8 @@ class Api:
             "ui_dismiss_at": float(getattr(self, "_ui_dismiss_at", 0) or 0),
             "ui_dismiss_targets": list(getattr(self, "_ui_dismiss_targets", []) or []),
             "ui_overlay_count": len(getattr(self, "_ui_overlays", []) or []),
+            "dep_req_rev": int(getattr(self, "_dep_req_rev", 0) or 0),
+            "dep_req_at": float(getattr(self, "_dep_req_at", 0) or 0),
         }
 
     _UI_DISMISS_TARGETS = (
@@ -4852,6 +4871,262 @@ class Api:
         self._model_index_rows = rows
         return index
 
+    @staticmethod
+    def _public_comfy_status(status):
+        """去掉内部的大映射表，只给 UI 摘要。"""
+        out = {k: v for k, v in (status or {}).items()
+               if k not in ("manager", "packs", "available")}
+        out["available_count"] = len((status or {}).get("available") or [])
+        return out
+
+    def _comfy_runtime_status(self, refresh=False):
+        import comfy_runtime
+        import time
+        cache = getattr(self, "_comfy_status_cache", None)
+        if (not refresh and isinstance(cache, dict)
+                and time.time() - float(cache.get("at") or 0) < 30):
+            return cache.get("status") or {}
+        status = comfy_runtime.runtime_status(self.cfg, refresh=refresh)
+        self._comfy_status_cache = {"at": time.time(), "status": status}
+        return status
+
+    def comfy_runtime_status(self, refresh=False):
+        """ComfyUI 根/custom_nodes/路径/在线节点表摘要（只读）。"""
+        try:
+            status = self._comfy_runtime_status(bool(refresh))
+            return json.dumps({"ok": True, **self._public_comfy_status(status)}, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "运行体检失败: %s" % str(e)[:200]}, ensure_ascii=False)
+
+    def workflow_runtime_check(self, path, refresh=False):
+        """工作流运行前体检：模型 + 自定义节点 + 路径；不执行工作流/节点代码。"""
+        import time
+        try:
+            import comfy_runtime
+            import model_deps
+            raw = json.loads(self.analyze_workflow(path))
+            if not raw.get("ok"):
+                return json.dumps(raw, ensure_ascii=False)
+            status = self._comfy_runtime_status(bool(refresh))
+            node_check = comfy_runtime.check_workflow(raw.get("nodes") or [], status)
+            refs = raw.get("models") or []
+            matches = model_deps.match_refs(self._model_index(False), refs)
+            counts = {"total": len(matches), "local": 0, "exact": 0, "candidate": 0, "ambiguous": 0}
+            for m in matches:
+                if m.get("ambiguous"):
+                    counts["ambiguous"] += 1
+                elif m.get("local"):
+                    counts["local"] += 1
+                elif m.get("match") == "exact":
+                    counts["exact"] += 1
+                else:
+                    counts["candidate"] += 1
+            out = {
+                "ok": True,
+                "workflow": {"file": raw.get("file") or os.path.basename(str(path)),
+                             "path": raw.get("source_path") or str(path),
+                             "node_count": raw.get("node_count") or 0},
+                "comfyui": self._public_comfy_status(status),
+                "nodes": node_check,
+                "models": {**counts, "items": matches},
+                "paths": {
+                    "models_root": status.get("models_root") or "",
+                    "exists": bool(status.get("models_root_exists")),
+                    "writable": bool(status.get("models_root_writable")),
+                    "type_dirs": status.get("type_dirs") or [],
+                    "type_dirs_missing": status.get("type_dirs_missing") or [],
+                },
+                "warnings": list(status.get("warnings") or []),
+                "checked_at": int(time.time()),
+            }
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "运行体检失败: %s" % str(e)[:200]}, ensure_ascii=False)
+
+    # ---------------- 模型使用画像（只读） ----------------
+    def _analyzed_workflows_path(self):
+        return os.path.join(config.APP_DIR, "analyzed_workflows.json")
+
+    def _load_analyzed_workflows(self):
+        cached = getattr(self, "_analyzed_workflows", None)
+        if cached is not None:
+            return list(cached)
+        out, seen = [], set()
+        try:
+            with open(self._analyzed_workflows_path(), encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            raw = []
+        for item in raw if isinstance(raw, list) else []:
+            path = str(item or "").strip()
+            key = os.path.normcase(os.path.abspath(path)) if path else ""
+            if not key or key in seen or not path.lower().endswith(".json"):
+                continue
+            seen.add(key)
+            out.append(path)
+            if len(out) >= 200:
+                break
+        self._analyzed_workflows = out
+        return list(out)
+
+    def _remember_workflow(self, path):
+        path = str(path or "").strip()
+        if not path.lower().endswith(".json"):
+            return
+        try:
+            path = os.path.abspath(path)
+            if not os.path.isfile(path):
+                return
+        except OSError:
+            return
+        history = self._load_analyzed_workflows()
+        key = os.path.normcase(path)
+        if any(os.path.normcase(item) == key for item in history):
+            return
+        history.insert(0, path)
+        history = history[:200]
+        self._analyzed_workflows = history
+        self._workflow_usage_cache = None
+        try:
+            config._save_json_atomic(self._analyzed_workflows_path(), history)
+        except Exception:
+            pass
+
+    def _workflow_usage_scan(self, refresh=False):
+        import time
+        import model_usage
+        cache = getattr(self, "_workflow_usage_cache", None)
+        if (not refresh and isinstance(cache, dict)
+                and time.time() - float(cache.get("at") or 0) < 300):
+            return cache.get("scan") or {}
+        parse_cache = (cache or {}).get("parse") if isinstance(cache, dict) else {}
+        try:
+            scan = model_usage.scan_workflows(self.cfg, self._load_analyzed_workflows(),
+                                             parse_cache if isinstance(parse_cache, dict) else None)
+        except Exception as e:
+            scan = {"items": [], "files": 0, "dirs": [], "truncated": False,
+                    "warnings": ["工作流扫描失败：%s" % str(e)[:160]], "errors": [],
+                    "history_count": 0, "cache": {}, "scanned_at": int(time.time())}
+        self._workflow_usage_cache = {
+            "at": time.time(),
+            "scan": {k: v for k, v in scan.items() if k != "cache"},
+            "parse": scan.get("cache") or {},
+        }
+        return self._workflow_usage_cache["scan"]
+
+    def _media_usage_rows(self):
+        try:
+            import media_library
+            lib = getattr(self, "media_lib", None)
+            if lib is None:
+                if not os.path.isfile(media_library.db_path()):
+                    return {"items": [], "total": 0, "truncated": False, "no_meta": 0,
+                            "ready": False, "error": ""}
+                lib = self._media_lib()
+            data = lib.dependency_rows(50000)
+            try:
+                stats = lib.stats()
+            except Exception:
+                stats = {}
+            total = int(stats.get("total") or data.get("total") or 0)
+            items = data.get("items") or []
+            return {
+                "items": items,
+                "total": total,
+                "truncated": bool(data.get("truncated")),
+                "no_meta": int(stats.get("no_meta") or 0),
+                "ready": bool(total or items),
+                "error": "",
+            }
+        except Exception as e:
+            return {"items": [], "total": 0, "truncated": False, "no_meta": 0,
+                    "ready": False, "error": "资源库读取失败：%s" % str(e)[:160]}
+
+    def _model_usage_data(self, refresh=False, sample_limit=3):
+        import model_usage
+        rows = list(getattr(self, "model_rows", []) or [])
+        media = self._media_usage_rows()
+        scan = self._workflow_usage_scan(bool(refresh))
+        workflow_items = [row for row in (scan.get("items") or []) if not row.get("error")]
+        coverage = {
+            "models": len(rows),
+            "media_ready": bool(media.get("ready")),
+            "media_scanned": len(media.get("items") or []),
+            "media_total": int(media.get("total") or 0),
+            "media_truncated": bool(media.get("truncated")),
+            "media_no_meta": int(media.get("no_meta") or 0),
+            "workflows_scanned": len(workflow_items),
+            "workflow_files": int(scan.get("files") or 0),
+            "workflow_sources": list(scan.get("dirs") or []),
+            "workflow_history": int(scan.get("history_count") or 0),
+            "workflows_truncated": bool(scan.get("truncated")),
+            "workflow_errors": list(scan.get("errors") or []),
+            "workflow_warnings": list(scan.get("warnings") or []),
+            "scanned_at": int(scan.get("scanned_at") or 0),
+            "notes": [],
+        }
+        if media.get("error"):
+            coverage["notes"].append(media["error"])
+        for warning in coverage["workflow_warnings"]:
+            coverage["notes"].append(warning)
+        if not rows:
+            coverage["notes"].append("模型库还没有扫描结果，请先在模型管理里扫描目录。")
+        report = model_usage.build_report(
+            rows, media.get("items") or [], workflow_items, coverage=coverage,
+            roots=self._models_roots(), sample_limit=sample_limit)
+        report["ok"] = True
+        return report
+
+    def model_usage_report(self, refresh=False):
+        """模型 → 资源库/工作流引用总览；只读，不移动或删除文件。"""
+        try:
+            return json.dumps(self._model_usage_data(bool(refresh), 3), ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "使用画像生成失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def model_usage_profile(self, path):
+        """单个模型的引用样本（资源库/工作流各最多 50 条）。"""
+        target = os.path.normcase(os.path.abspath(str(path or ""))) if path else ""
+        if not target:
+            return json.dumps({"ok": False, "msg": "模型路径为空"}, ensure_ascii=False)
+        try:
+            report = self._model_usage_data(False, 50)
+            item = next((row for row in (report.get("items") or [])
+                         if os.path.normcase(os.path.abspath(row.get("path") or "")) == target), None)
+            if not item:
+                return json.dumps({"ok": False, "msg": "模型不在当前扫描结果中，请先扫描模型库"},
+                                  ensure_ascii=False)
+            return json.dumps({
+                "ok": True, "item": item,
+                "media": (item.get("media_samples") or [])[:50],
+                "workflows": (item.get("workflow_samples") or [])[:50],
+                "coverage": report.get("coverage") or {},
+            }, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "使用画像生成失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def refresh_workflow_usage(self):
+        """重新扫描标准工作流目录与分析历史；只更新缓存，不删除任何文件。"""
+        try:
+            scan = self._workflow_usage_scan(True)
+            errors = list(scan.get("errors") or [])
+            return json.dumps({
+                "ok": True,
+                "workflows_scanned": len([r for r in (scan.get("items") or []) if not r.get("error")]),
+                "files": int(scan.get("files") or 0),
+                "dirs": list(scan.get("dirs") or []),
+                "history": int(scan.get("history_count") or 0),
+                "truncated": bool(scan.get("truncated")),
+                "errors": errors,
+                "warnings": list(scan.get("warnings") or []),
+                "scanned_at": int(scan.get("scanned_at") or 0),
+            }, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "工作流扫描失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
     def resolve_model_dependencies(self, refs, refresh=False):
         """工作流/示例图/资源库里的模型引用 → 本地命中、精确 ID 或候选。
 
@@ -4874,6 +5149,169 @@ class Api:
             "library_ready": bool(getattr(self, "model_rows", None)),
             "indexed": len(index.get("entries") or []),
         }, ensure_ascii=False)
+
+    def import_dependency_recipe(self, text):
+        """导入依赖配方：只校验/归一化，不联网、不下载。"""
+        import recipe as recipe_mod
+        try:
+            parsed = recipe_mod.parse_recipe(text)
+            if not parsed.get("ok"):
+                return json.dumps(parsed, ensure_ascii=False)
+            rec = parsed["recipe"]
+            return json.dumps({
+                "ok": True, "recipe": rec, "refs": parsed.get("refs") or [],
+                "warnings": parsed.get("warnings") or [],
+                "json": json.dumps(rec, ensure_ascii=False, indent=2),
+                "markdown": recipe_mod.to_markdown(rec, parsed.get("warnings") or []),
+            }, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "导入配方失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def export_dependency_recipe(self, refs, title="", source="", kind="refs", nodes=None):
+        """把模型引用固化成 JSON/Markdown；不写盘、不联网、不含本机路径/密钥。"""
+        import recipe as recipe_mod
+        data = refs
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (TypeError, ValueError):
+                data = [data]
+        if not isinstance(data, list):
+            return json.dumps({"ok": False, "msg": "refs 必须是数组"}, ensure_ascii=False)
+        try:
+            rec, warnings = recipe_mod.build_recipe(
+                data, title=title, source=source, kind=kind, nodes=nodes)
+            json_name = recipe_mod.filename_for(rec, "json")
+            return json.dumps({
+                "ok": True, "recipe": rec,
+                "json": json.dumps(rec, ensure_ascii=False, indent=2),
+                "markdown": recipe_mod.to_markdown(rec, warnings),
+                "json_filename": json_name,
+                "md_filename": recipe_mod.filename_for(rec, "md"),
+                "filename": json_name,
+                "warnings": warnings,
+            }, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "导出配方失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def export_workflow_recipe(self, path, title=""):
+        """工作流分析结果 → 配方（含节点类名）；模型引用只取分析出的文件名。"""
+        try:
+            raw = json.loads(self.analyze_workflow(path))
+            if not raw.get("ok"):
+                return json.dumps(raw, ensure_ascii=False)
+            nodes = [{"class_type": n.get("type")} for n in (raw.get("nodes") or [])
+                     if isinstance(n, dict) and n.get("type")]
+            source = {"file": raw.get("file") or os.path.basename(str(path))}
+            return self.export_dependency_recipe(
+                raw.get("models") or [], title=title or (raw.get("file") or "工作流依赖"),
+                source=source, kind="workflow", nodes=nodes)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "导出工作流配方失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def save_recipe_file(self, content, filename="", fmt="json"):
+        """把配方文本写到用户选定位置；只接受 .json / .md，先写临时文件再替换。"""
+        try:
+            ext = "md" if str(fmt or "").strip().lower() in ("md", "markdown") else "json"
+            text = str(content or "")
+            if not text.strip():
+                return {"ok": False, "msg": "配方内容为空"}
+            if len(text.encode("utf-8")) > 8 * 1024 * 1024:
+                return {"ok": False, "msg": "配方超过 8MB，已拒绝保存"}
+            if not webview.windows:
+                return {"ok": False, "browser": True, "msg": "浏览器模式请使用下载按钮"}
+            base = os.path.basename(str(filename or "").replace("\\", "/")) or ("cft-recipe." + ext)
+            base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", base).strip(" .") or ("cft-recipe." + ext)
+            if not base.lower().endswith("." + ext):
+                base = os.path.splitext(base)[0] + "." + ext
+            result = webview.windows[0].create_file_dialog(
+                webview.SAVE_DIALOG, save_filename=base,
+                file_types=("Markdown (*.md)" if ext == "md" else "JSON (*.json)",))
+            if not result:
+                return {"ok": False, "canceled": True, "msg": "已取消保存"}
+            target = result[0] if isinstance(result, (list, tuple)) else result
+            target = str(target or "")
+            if not target:
+                return {"ok": False, "canceled": True, "msg": "已取消保存"}
+            if not target.lower().endswith("." + ext):
+                target += "." + ext
+            import tempfile
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(target)),
+                                       prefix=".cft-recipe-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+                os.replace(tmp, target)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            return {"ok": True, "path": target, "msg": "配方已保存"}
+        except Exception as e:
+            return {"ok": False, "msg": "保存配方失败: %s" % str(e)[:200]}
+
+    def set_pending_dependency_request(self, refs, source="extension"):
+        """扩展页依赖 → 待处理请求；只登记，不解析、不下载。"""
+        import recipe as recipe_mod
+        data = refs
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (TypeError, ValueError):
+                data = []
+        if not isinstance(data, list):
+            return {"ok": False, "msg": "refs 必须是数组"}
+        try:
+            rec, warnings = recipe_mod.build_recipe(
+                data, title="扩展页依赖", source={"kind": str(source or "extension")[:80]}, kind="refs")
+        except Exception as e:
+            return {"ok": False, "msg": "请求格式无效: %s" % str(e)[:160]}
+        picked = []
+        for item in rec.get("models") or []:
+            ref = {"name": item.get("name") or ""}
+            if item.get("model_id"):
+                ref["modelId"] = item["model_id"]
+            if item.get("version_id"):
+                ref["modelVersionId"] = item["version_id"]
+            if item.get("type"):
+                ref["type"] = item["type"]
+            if item.get("base_model"):
+                ref["baseModel"] = item["base_model"]
+            if item.get("sha256"):
+                ref["sha256"] = item["sha256"]
+            if ref["name"] or ref["modelId"] or ref["modelVersionId"]:
+                picked.append(ref)
+        if not picked:
+            return {"ok": False, "msg": "没有有效的模型引用"}
+        if len(picked) > 200:
+            picked = picked[:200]
+            warnings = list(warnings) + ["引用超过 200 条，已截断"]
+        now = time.time()
+        self._pending_dep_request = {
+            "refs": picked, "source": str(source or "extension")[:80],
+            "received_at": int(now),
+        }
+        self._dep_req_rev = int(getattr(self, "_dep_req_rev", 0) or 0) + 1
+        self._dep_req_at = now
+        return {
+            "ok": True, "count": len(picked), "refs": picked,
+            "source": self._pending_dep_request["source"],
+            "rev": self._dep_req_rev, "warnings": warnings,
+        }
+
+    def get_pending_dependency_request(self):
+        """最后一次扩展依赖请求；只读，不执行解析或下载。"""
+        req = getattr(self, "_pending_dep_request", None)
+        if not isinstance(req, dict) or not req.get("refs"):
+            return {"ok": True, "refs": [], "source": "", "received_at": 0,
+                    "rev": int(getattr(self, "_dep_req_rev", 0) or 0)}
+        return {
+            "ok": True, "refs": list(req.get("refs") or []),
+            "source": req.get("source") or "", "received_at": int(req.get("received_at") or 0),
+            "rev": int(getattr(self, "_dep_req_rev", 0) or 0),
+        }
 
     def workflow_model_matches(self, refs):
         """工作流引用的模型名 → 本地模型库匹配（保留旧字段，追加 match/ids/search_query）。"""
@@ -5231,6 +5669,7 @@ class Api:
                     image=image.convert("RGB");image.thumbnail((512,512));buf=io.BytesIO();image.save(buf,"JPEG",quality=82)
                     preview_b64=base64.b64encode(buf.getvalue()).decode()
             except Exception: pass
+        self._remember_workflow(path)
         return json.dumps({
             "ok": True,
             "file": os.path.basename(path),
@@ -6082,6 +6521,11 @@ class Api:
         if not item.get("ok"):
             return {"ok": False, "msg": item.get("msg") or "入队失败", "skipped": bool(item.get("skipped"))}
         self._mark_replace_old(item.get("task_id"), p)
+        ver = next((v for v in (it.get("ver_list") or []) if str(v.get("id")) == vid), None) or {}
+        rec = dict(it, model_id=mid, local_version=it.get("local_version") or "")
+        self._record_update_journal(item, p, rec, vid, ver.get("name") or it.get("latest_name") or "",
+                                    self._site_url(mid, vid), ver.get("base") or it.get("latest_base") or "",
+                                    ver.get("size"))
         return {"ok": True, "msg": "已加入下载队列：%s" % (item.get("msg") or "")}
 
     def mm_dedupe_delete(self, paths):
@@ -6391,6 +6835,16 @@ class Api:
             api = getattr(self, "api", None)
             items, newer, other = {}, 0, 0
             fails = 0
+
+            def _ver_bytes(v):
+                """版本主文件体积（字节）；C 站只给 sizeKB，缺了就如实留 None。"""
+                try:
+                    files = v.get("files") or []
+                    f = next((x for x in files if x.get("primary")), files[0] if files else None) or {}
+                    kb = float(f.get("sizeKB") or 0)
+                    return int(kb * 1024) if kb > 0 else None
+                except Exception:
+                    return None
             for i, (mid, rs) in enumerate(groups.items()):
                 if self._mm_cancel:                      # ★ 用户点了「停止」：保存已完成的，立刻收尾
                     try:
@@ -6449,7 +6903,8 @@ class Api:
                                     return str(v.get("publishedAt") or v.get("createdAt") or "")
                                 vl0 = [{"id": str(v.get("id")), "name": (v.get("name") or "").strip(),
                                         "date": _vd0(v)[:10], "url": self._site_url(mid, v.get("id")),
-                                        "current": False, "base": (v.get("baseModel") or "").strip()}
+                                        "current": False, "base": (v.get("baseModel") or "").strip(),
+                                        "size": _ver_bytes(v)}
                                        for v in vs[:30]]
                                 vl0.sort(key=lambda x: x.get("date") or "", reverse=True)
                                 rec["ver_list"] = vl0
@@ -6480,7 +6935,8 @@ class Api:
                         def _vl_entry(v, is_cur):
                             return {"id": str(v.get("id")), "name": (v.get("name") or "").strip(),
                                     "date": _vd(v)[:10], "url": self._site_url(mid, v.get("id")),
-                                    "current": bool(is_cur)}
+                                    "current": bool(is_cur), "base": (v.get("baseModel") or "").strip(),
+                                    "size": _ver_bytes(v)}
                         try:
                             vl = []
                             for v in same_all:
@@ -6493,11 +6949,13 @@ class Api:
                             nv = newer_same[0]
                             rec.update({"has_update": True, "latest_version": str(nv.get("id")),
                                         "latest_name": nv.get("name") or "", "latest_base": (nv.get("baseModel") or lb),
-                                        "latest_date": _vd(nv), "behind": len(newer_same),
+                                        "latest_date": _vd(nv), "latest_size": _ver_bytes(nv),
+                                        "behind": len(newer_same),
                                         "url": self._site_url(mid, nv.get("id")),
                                         # 所有"比你新"的同底模版本（版本名 + 日期 + 单独下载入口）
                                         "newer_list": [{"id": str(v.get("id")), "name": (v.get("name") or "").strip(),
-                                                        "date": _vd(v)[:10], "url": self._site_url(mid, v.get("id"))}
+                                                        "date": _vd(v)[:10], "url": self._site_url(mid, v.get("id")),
+                                                        "size": _ver_bytes(v)}
                                                        for v in newer_same[:12]]})
                             newer += 1
                         else:
@@ -6507,6 +6965,7 @@ class Api:
                                             "latest_name": top.get("name") or "",
                                             "latest_base": (top.get("baseModel") or ""),
                                             "latest_date": top.get("publishedAt") or top.get("createdAt") or "",
+                                            "latest_size": _ver_bytes(top),
                                             "url": self._site_url(mid, top.get("id"))})
                                 other += 1
                             else:
@@ -6572,6 +7031,8 @@ class Api:
                     if item.get("ok"):
                         okn += 1
                         self._mark_replace_old(item.get("task_id"), p)
+                        self._record_update_journal(item, p, it, it.get("latest_version"),
+                                                    it.get("latest_name"), url)
                     elif item.get("skipped"):
                         skipped += 1
                     else:
@@ -6592,6 +7053,483 @@ class Api:
         threading.Thread(target=work, daemon=True).start()
         return {"ok": True, "started": True, "total": len(picked),
                 "msg": "开始更新 %d 个模型（下载新版到旧版所在文件夹）" % len(picked)}
+
+    # ---------------- 更新影响 / 更新日志 / 安全回滚 ----------------
+    _JOURNAL_MAX = 500
+
+    def _update_journal_path(self):
+        return os.path.join(config.APP_DIR, "update_journal.json")
+
+    def _load_update_journal(self):
+        try:
+            with open(self._update_journal_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = None
+        entries = (data or {}).get("entries") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            entries = []
+        return {"version": 1, "entries": [e for e in entries if isinstance(e, dict)]}
+
+    def _save_update_journal(self, data):
+        try:
+            return bool(config._save_json_atomic(
+                self._update_journal_path(),
+                {"version": 1, "entries": (data or {}).get("entries") or []}))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _journal_task_ids(entry):
+        ids = [str((entry or {}).get("task_id") or "")]
+        ids += [str(x) for x in ((entry or {}).get("task_ids") or [])]
+        return [x for x in dict.fromkeys(ids) if x]
+
+    def _record_update_journal(self, item, old_path, rec, new_version, new_name="",
+                               new_url="", new_base="", new_size=None):
+        """更新入队时留痕；只记站点 URL，绝不写签名下载链或任何凭据。"""
+        try:
+            ids = []
+            if isinstance(item, dict):
+                ids = [str(x) for x in ([item.get("task_id")] + list(item.get("task_ids") or [])) if x]
+            rec = rec or {}
+            new_version = str(new_version or "").strip()
+            if not old_path or not new_version:
+                return
+            old_abs = os.path.abspath(str(old_path))
+            base = os.path.dirname(old_abs)
+            new_abs = ""
+            # 入队阶段文件名还未定；收尾时按任务回填。这里只保留可读的落点目录。
+            entry = {
+                "id": "%d-%s" % (int(time.time() * 1000), (ids[0][-8:] if ids else "x")),
+                "task_id": ids[0] if ids else "",
+                "task_ids": list(dict.fromkeys(ids)),
+                "model_id": str(rec.get("model_id") or ""),
+                "model_name": str(rec.get("model_name") or ""),
+                "model_type": str(rec.get("model_type") or ""),
+                "old_path": old_abs,
+                "old_version": str(rec.get("local_version") or ""),
+                "old_name": str(rec.get("local_name") or ""),
+                "old_base": str(rec.get("local_base") or ""),
+                "old_exists": os.path.exists(old_abs),
+                "old_bytes": (os.path.getsize(old_abs) if os.path.isfile(old_abs) else None),
+                "new_version": new_version,
+                "new_name": str(new_name or rec.get("latest_name") or ""),
+                "new_base": str(new_base or rec.get("latest_base") or ""),
+                "new_url": str(new_url or rec.get("url") or ""),
+                "new_bytes": (int(new_size) if isinstance(new_size, (int, float)) and new_size > 0
+                              else (rec.get("latest_size") if isinstance(rec.get("latest_size"), int) else None)),
+                "target_dir": base,
+                "new_path": new_abs,
+                "created_at": int(time.time()),
+                "updated_at": int(time.time()),
+                "status": "queued",
+            }
+            if not entry["new_url"].startswith(("http://", "https://")):
+                entry["new_url"] = ""
+            data = self._load_update_journal()
+            entries = [e for e in data["entries"] if not (ids and set(self._journal_task_ids(e)) & set(ids))]
+            entries.insert(0, entry)
+            data["entries"] = entries[:self._JOURNAL_MAX]
+            self._save_update_journal(data)
+        except Exception:
+            pass
+
+    def _journal_update_status(self, task, status, note=""):
+        """下载回调里回填日志状态；只按任务 id 命中，绝不猜测其它条目。"""
+        try:
+            tid = str(getattr(task, "id", "") or "")
+            if not tid:
+                return
+            data = self._load_update_journal()
+            changed = False
+            dest = os.path.join(str(getattr(task, "dest_dir", "") or ""),
+                                str(getattr(task, "filename", "") or ""))
+            real_status = status
+            if status == "done" and not (dest and os.path.isfile(dest)):
+                real_status = "failed"
+                note = "下载完成但目标文件不在原处"
+            for e in data["entries"]:
+                main_hit = tid in self._journal_task_ids(e)
+                rb = e.get("rollback") if isinstance(e.get("rollback"), dict) else {}
+                rollback_hit = str(rb.get("task_id") or "") == tid
+                if not main_hit and not rollback_hit:
+                    continue
+                e["updated_at"] = int(time.time())
+                if main_hit:
+                    e["status"] = real_status
+                    if note:
+                        e["note"] = str(note)[:300]
+                    if real_status == "done":
+                        e["new_path"] = os.path.abspath(dest)
+                        e["new_exists"] = True
+                    e["old_exists"] = bool(e.get("old_path") and os.path.exists(e.get("old_path")))
+                if rollback_hit:
+                    rb["status"] = "done" if real_status == "done" else "failed"
+                    rb["msg"] = ("旧版文件已恢复；新版未被删除" if real_status == "done"
+                                 else ("旧版重新下载失败：%s；新版未被删除" % (note or "下载中断")))
+                    e["rollback"] = rb
+                    if real_status == "done":
+                        e["old_exists"] = bool(e.get("old_path") and os.path.exists(e.get("old_path")))
+                changed = True
+            if changed:
+                self._save_update_journal(data)
+        except Exception:
+            pass
+
+    def _update_item_for_path(self, path):
+        items = self._updates.get("items") or {}
+        if path in items:
+            return items.get(path) or {}
+        try:
+            key = os.path.normcase(os.path.abspath(path))
+        except Exception:
+            return {}
+        for p, it in items.items():
+            try:
+                if os.path.normcase(os.path.abspath(p)) == key:
+                    return it or {}
+            except Exception:
+                continue
+        return {}
+
+    def update_impact(self, paths=None, version_id=""):
+        """只读更新影响：引用计数 + 底模/目录/空间检查；不下载、不改文件。"""
+        try:
+            raw = paths if isinstance(paths, (list, tuple)) else ([paths] if paths else [])
+            wanted = [str(p).strip() for p in raw if str(p or "").strip()]
+            wanted = list(dict.fromkeys(wanted))
+            truncated = len(wanted) > 50
+            if truncated:
+                wanted = wanted[:50]
+            if not wanted:
+                items = self._updates.get("items") or {}
+                wanted = [p for p, it in items.items() if isinstance(it, dict) and it.get("has_update")][:50]
+            if not wanted:
+                return json.dumps({"ok": False, "msg": "没有可分析的更新（先检查更新，或指定模型路径）"},
+                                  ensure_ascii=False)
+            usage, coverage, usage_error = {}, {}, ""
+            try:
+                report = self._model_usage_data(False, 3)
+                coverage = report.get("coverage") or {}
+                for row in report.get("items") or []:
+                    try:
+                        usage[os.path.normcase(os.path.abspath(row.get("path") or ""))] = row
+                    except Exception:
+                        continue
+            except Exception as e:
+                usage_error = "引用统计不可用：%s" % str(e)[:160]
+            row_by = {}
+            for r in (getattr(self, "model_rows", None) or []):
+                try:
+                    row_by[os.path.normcase(os.path.abspath(r.get("path") or ""))] = r
+                except Exception:
+                    continue
+            vid_arg = str(version_id or "").strip()
+            if not re.fullmatch(r"[1-9]\d{0,19}", vid_arg):
+                vid_arg = ""
+            out, all_warnings = [], []
+            if truncated:
+                all_warnings.append("一次最多分析 50 个模型，已截断")
+            if usage_error:
+                all_warnings.append(usage_error)
+            for path in wanted:
+                try:
+                    key = os.path.normcase(os.path.abspath(path))
+                except Exception:
+                    key = path
+                it = self._update_item_for_path(path)
+                row = row_by.get(key) or {}
+                warnings = []
+                if not it:
+                    warnings.append("没有这个模型的更新检查记录；影响分析只基于本地扫描")
+                if it.get("unknown"):
+                    warnings.append("本地版本不在 C 站版本列表里，升级可能不是同一条版本线")
+                latest = str(it.get("latest_version") or "")
+                ver_list = it.get("ver_list") or []
+                vid = vid_arg or latest
+                if vid_arg and latest and vid_arg != latest:
+                    warnings.append("分析的是指定版本（不是检查更新推荐的最新版）")
+                ver = next((v for v in ver_list if str(v.get("id")) == vid), None) or {}
+                if not ver and vid and vid == latest:
+                    ver = {"id": vid, "name": it.get("latest_name") or "",
+                           "base": it.get("latest_base") or "", "size": it.get("latest_size")}
+                if not vid:
+                    warnings.append("没有可分析的新版版本号；先检查更新或指定版本")
+                new_name = str(ver.get("name") or it.get("latest_name") or "")
+                latest_fallback = (vid == latest)
+                new_base = str(ver.get("base") or (it.get("latest_base") if latest_fallback else "") or "").strip()
+                new_size = ver.get("size")
+                if isinstance(new_size, (int, float)) and new_size > 0:
+                    new_size = int(new_size)
+                elif latest_fallback and isinstance(it.get("latest_size"), int):
+                    new_size = it["latest_size"]
+                else:
+                    new_size = None
+                local_base = str(it.get("local_base") or row.get("base") or "").strip()
+                if local_base and new_base and local_base.casefold() != new_base.casefold():
+                    warnings.append("底模会从 %s 换成 %s：依赖它的工作流/资源库条目可能需要重新验证"
+                                    % (local_base, new_base))
+                elif not new_base:
+                    warnings.append("新版底模未知，无法判断兼容性")
+                target = os.path.dirname(os.path.abspath(path))
+                dir_exists = bool(target and os.path.isdir(target))
+                writable = bool(dir_exists and os.access(target, os.W_OK))
+                free = None
+                if dir_exists:
+                    try:
+                        free = int(shutil.disk_usage(target).free)
+                    except Exception:
+                        free = None
+                if not dir_exists:
+                    warnings.append("目标目录不存在：%s" % target)
+                elif not writable:
+                    warnings.append("目标目录不可写：%s" % target)
+                if new_size is None:
+                    warnings.append("新版文件体积未知（重新检查更新后可显示；不影响下载）")
+                elif free is not None and free < int(new_size * 1.1):
+                    warnings.append("磁盘空间可能不足：剩余 %s，新版约 %s"
+                                    % (self._fmt_bytes(free), self._fmt_bytes(new_size)))
+                u = usage.get(key) or {}
+                media_n = int(u.get("media_count") or 0)
+                wf_n = int(u.get("workflow_count") or 0)
+                out.append({
+                    "path": os.path.abspath(path),
+                    "name": os.path.basename(path),
+                    "model_id": str(it.get("model_id") or row.get("modelId") or ""),
+                    "model_name": str(it.get("model_name") or row.get("civitai_name") or ""),
+                    "type": str(it.get("model_type") or row.get("type") or ""),
+                    "base": local_base,
+                    "local_version": str(it.get("local_version") or row.get("verId") or ""),
+                    "local_name": str(it.get("local_name") or row.get("versionName") or ""),
+                    "new_version": vid,
+                    "new_name": new_name,
+                    "new_base": new_base,
+                    "new_url": str(ver.get("url") or it.get("url") or ""),
+                    "new_bytes": new_size,
+                    "target_dir": target,
+                    "dir_exists": dir_exists,
+                    "dir_writable": writable,
+                    "free_bytes": free,
+                    "usage": {"media_count": media_n, "workflow_count": wf_n,
+                              "usage_count": media_n + wf_n,
+                              "last_used": u.get("last_used") or 0,
+                              "duplicate_group": u.get("duplicate_group") or ""},
+                    "samples": {"media": (u.get("media_samples") or [])[:3],
+                                "workflow": (u.get("workflow_samples") or [])[:3]},
+                    "warnings": warnings,
+                })
+                all_warnings.extend(["%s：%s" % (os.path.basename(path), w) for w in warnings])
+            summary = {
+                "count": len(out),
+                "referenced": sum(1 for x in out if x["usage"]["usage_count"] > 0),
+                "with_warnings": sum(1 for x in out if x["warnings"]),
+                "total_new_bytes": sum(x["new_bytes"] or 0 for x in out),
+                "truncated": truncated,
+            }
+            return json.dumps({"ok": True, "items": out, "summary": summary,
+                               "warnings": all_warnings, "coverage": coverage}, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "更新影响分析失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    @staticmethod
+    def _fmt_bytes(n):
+        try:
+            n = float(n)
+        except Exception:
+            return "未知"
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if n < 1024 or unit == "TB":
+                return ("%.1f %s" % (n, unit)) if unit != "B" else ("%d B" % n)
+            n /= 1024.0
+        return "未知"
+
+    def update_journal(self, refresh=False):
+        """更新日志（最近 100 条）；refresh 时按任务队列/历史回填未落定的状态。"""
+        try:
+            data = self._load_update_journal()
+            entries = data["entries"]
+            tasks = {}
+            try:
+                for t in (getattr(getattr(self, "dl", None), "tasks", None) or []):
+                    tasks[str(getattr(t, "id", ""))] = t
+            except Exception:
+                pass
+            history = {}
+            try:
+                history = getattr(getattr(self, "dl", None), "history", None) or {}
+            except Exception:
+                history = {}
+            def task_state(tid):
+                t = tasks.get(str(tid or ""))
+                if t is not None:
+                    return (str(getattr(t, "status", "") or ""),
+                            os.path.join(str(getattr(t, "dest_dir", "") or ""),
+                                         str(getattr(t, "filename", "") or "")),
+                            str(getattr(t, "error", "") or ""))
+                row = history.get(str(tid or ""))
+                if isinstance(row, dict):
+                    return (str(row.get("status") or ""),
+                            os.path.join(str(row.get("dest_dir") or ""), str(row.get("filename") or "")),
+                            str(row.get("error") or ""))
+                return "", "", ""
+
+            changed = False
+            rows = []
+            for e in entries:
+                cur = dict(e)
+                old_path = str(cur.get("old_path") or "")
+                new_path = str(cur.get("new_path") or "")
+                cur["old_exists"] = bool(old_path and os.path.exists(old_path))
+                cur["new_exists"] = bool(new_path and os.path.exists(new_path))
+                if refresh and cur.get("status") == "queued":
+                    st, dest, err = "", "", ""
+                    for tid in self._journal_task_ids(cur):
+                        st, dest, err = task_state(tid)
+                        if st:
+                            break
+                    if st == downloader.ST_DONE:
+                        if dest and os.path.isfile(dest):
+                            cur["status"] = "done"
+                            cur["new_path"] = os.path.abspath(dest)
+                            cur["new_exists"] = True
+                            changed = True
+                    elif st in (downloader.ST_ERROR, downloader.ST_CANCELED):
+                        cur["status"] = "failed"
+                        cur["note"] = (err or ("已取消" if st == downloader.ST_CANCELED else "下载失败"))[:300]
+                        changed = True
+                rb = cur.get("rollback") if isinstance(cur.get("rollback"), dict) else {}
+                if refresh and rb.get("status") == "redownload_queued":
+                    st, dest, err = task_state(rb.get("task_id"))
+                    if st == downloader.ST_DONE and dest and os.path.isfile(dest):
+                        rb["status"] = "done"
+                        rb["msg"] = "旧版文件已恢复；新版未被删除"
+                        cur["old_exists"] = True
+                        changed = True
+                    elif st in (downloader.ST_ERROR, downloader.ST_CANCELED):
+                        rb["status"] = "failed"
+                        rb["msg"] = "旧版重新下载失败：%s；新版未被删除" % (
+                            err or ("已取消" if st == downloader.ST_CANCELED else "下载中断"))
+                        changed = True
+                    if rb:
+                        cur["rollback"] = rb
+                if cur != e:
+                    changed = True
+                rows.append(cur)
+            if changed:
+                data["entries"] = rows
+                self._save_update_journal(data)
+            rows.sort(key=lambda x: int(x.get("created_at") or 0), reverse=True)
+            return json.dumps({"ok": True, "count": len(rows), "items": rows[:100]},
+                              ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "更新日志读取失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def rollback_update(self, entry_id, confirm=False):
+        """安全回滚：旧版还在 → 只回收新版；旧版不在 → 只重新下载旧版，不动新版。"""
+        try:
+            eid = str(entry_id or "").strip()
+            if not eid:
+                return json.dumps({"ok": False, "msg": "缺少更新记录 ID"}, ensure_ascii=False)
+            data = self._load_update_journal()
+            entry = next((e for e in data["entries"] if str(e.get("id") or "") == eid), None)
+            if entry is None:
+                return json.dumps({"ok": False, "msg": "更新记录不存在"}, ensure_ascii=False)
+            old_path = str(entry.get("old_path") or "")
+            new_path = str(entry.get("new_path") or "")
+            old_exists = bool(old_path and os.path.exists(old_path))
+            new_exists = bool(new_path and os.path.isfile(new_path))
+            if old_exists and new_exists:
+                plan = "trash_new"
+            elif old_exists:
+                plan = "already"
+            else:
+                plan = "redownload_old"
+            entry["old_exists"] = old_exists
+            entry["new_exists"] = new_exists
+            confirmed = (confirm is True
+                         or (isinstance(confirm, str) and confirm.strip().lower() in ("true", "1", "yes"))
+                         or (isinstance(confirm, int) and not isinstance(confirm, bool) and confirm == 1))
+            if not confirmed:
+                hint = {
+                    "trash_new": "确认后把新版主文件与附属文件移入回收站，旧版保持原位",
+                    "already": "旧版还在、新版已不在原处，无需回滚",
+                    "redownload_old": "旧版不在；确认后只重新下载旧版，新版不会被删除",
+                }[plan]
+                return json.dumps({"ok": True, "need_confirm": True, "plan": plan,
+                                   "entry": entry, "msg": hint}, ensure_ascii=False)
+            if plan == "already":
+                entry["rollback"] = {"at": int(time.time()), "status": "done", "mode": "none",
+                                     "msg": "旧版仍在，新版不在原处；没有执行任何删除"}
+                self._save_update_journal(data)
+                return json.dumps({"ok": True, "mode": "none", "entry": entry,
+                                   "msg": entry["rollback"]["msg"]}, ensure_ascii=False)
+            if plan == "trash_new":
+                if os.path.normcase(os.path.abspath(old_path)) == os.path.normcase(os.path.abspath(new_path)):
+                    return json.dumps({"ok": False, "msg": "新旧路径相同，拒绝回收"},
+                                      ensure_ascii=False)
+                res = self.rm_file(new_path)
+                if not isinstance(res, dict) or not res.get("ok"):
+                    msg = (res or {}).get("msg") if isinstance(res, dict) else "回滚失败"
+                    return json.dumps({"ok": False, "msg": msg or "回滚失败",
+                                       "entry": entry}, ensure_ascii=False)
+                # 示例图目录不在 rm_file 的已知侧车清单里；只回收，失败就留痕不中断
+                images_dir = os.path.splitext(new_path)[0] + ".images"
+                images_note = ""
+                if os.path.isdir(images_dir):
+                    try:
+                        if posix_compat.IS_WINDOWS:
+                            ok_img = _recycle_to_trash([images_dir])
+                        else:
+                            ok_img = posix_compat.trash([images_dir])
+                        if not ok_img:
+                            images_note = "；示例图目录未能移入回收站，已保留"
+                    except Exception:
+                        images_note = "；示例图目录回收失败，已保留"
+                entry["rollback"] = {"at": int(time.time()), "status": "done", "mode": "trash_new",
+                                     "path": os.path.abspath(new_path),
+                                     "msg": "新版已移入回收站，旧版未改动" + images_note}
+                entry["new_exists"] = False
+                entry["updated_at"] = int(time.time())
+                self._save_update_journal(data)
+                try:
+                    self.scan_models()
+                except Exception:
+                    pass
+                return json.dumps({"ok": True, "mode": "trash_new", "entry": entry,
+                                   "msg": entry["rollback"]["msg"]}, ensure_ascii=False)
+            # 旧版不在：只恢复旧版，绝不删除新版
+            mid = str(entry.get("model_id") or "")
+            oldv = str(entry.get("old_version") or "")
+            if not (mid and oldv):
+                return json.dumps({"ok": False, "msg": "日志缺少旧版模型/版本号，无法重新下载；新版未改动"},
+                                  ensure_ascii=False)
+            target = os.path.dirname(old_path) if old_path else str(entry.get("target_dir") or "")
+            item = self._enqueue_one(self._site_url(mid, oldv), dest_dir=target, skip_if_exists=True)
+            if not item.get("ok"):
+                if item.get("skipped"):
+                    entry["rollback"] = {"at": int(time.time()), "status": "skipped",
+                                         "mode": "redownload_old",
+                                         "msg": "旧版文件已存在或已在校验队列，未重复下载；新版未改动"}
+                    self._save_update_journal(data)
+                    return json.dumps({"ok": True, "mode": "redownload_old", "skipped": True,
+                                       "entry": entry, "msg": entry["rollback"]["msg"]},
+                                      ensure_ascii=False)
+                return json.dumps({"ok": False, "msg": item.get("msg") or "旧版重新下载入队失败",
+                                   "entry": entry}, ensure_ascii=False)
+            tid = item.get("task_id") or next(iter(item.get("task_ids") or []), "")
+            entry["rollback"] = {"at": int(time.time()), "status": "redownload_queued",
+                                 "mode": "redownload_old", "task_id": str(tid or ""),
+                                 "msg": "旧版已加入下载队列；新版文件保持不动，下载完成后再由你决定"}
+            entry["updated_at"] = int(time.time())
+            self._save_update_journal(data)
+            return json.dumps({"ok": True, "mode": "redownload_old", "entry": entry,
+                               "msg": entry["rollback"]["msg"]}, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "回滚失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
 
     def _site_base(self):
         """站点根（带 scheme、无尾斜杠）：设置里的 site_domain，缺省 civitai.red。

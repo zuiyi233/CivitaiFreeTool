@@ -6,6 +6,14 @@ user_config.json.bak
 download_tasks.json.bak
 download_history.json.bak
 
+# ===== 运行时状态（开发态写在源码目录，绝不入库）=====
+analyzed_workflows.json
+analyzed_workflows.json.bak
+model_updates.json
+model_updates.json.bak
+update_journal.json
+update_journal.json.bak
+
 # ===== 构建产物 =====
 build/
 dist/

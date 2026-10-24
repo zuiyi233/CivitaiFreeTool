@@ -265,22 +265,23 @@ function popupWorld(opt = {}) {
   world.wait = async (fn, label, ms = 6000) => {
     for (let i = 0; i < Math.max(1, ms / 15); i++) { if (await fn()) return; await sleep(15); }
     throw new Error('等待条件未成立: ' + label + ' || tabSummary=' + world.el('tabSummary').textContent
-      + ' || enrichSummary=' + world.el('enrichSummary').textContent + ' || rows=' + world.rowsText().join('\n'));
+      + ' || enrichSummary=' + world.el('enrichSummary').textContent + ' || feedback=' + (world.el('feedback') ? world.el('feedback').textContent : '')
+      + ' || rows=' + world.rowsText().join('\n'));
   };
   return world;
 }
 
 (async () => {
   // ============ 1. 共用的纯逻辑模块必须与 chrome 版逐字节相同 ============
-  for (const rel of ['tabs-common.js', 'lib/tabrows.js', 'lib/enrich.js', 'lib/model-status.js', 'lib/tab-index.js']) {
+  for (const rel of ['tabs-common.js', 'lib/tabrows.js', 'lib/enrich.js', 'lib/model-status.js', 'lib/tab-index.js', 'lib/page-deps.js']) {
     const a = read('chrome-extension/' + rel), b = read('firefox-extension/' + rel);
     assert.equal(b.length, a.length, rel + ' 字节数不同');
     assert.equal(Buffer.compare(a, b), 0, rel + ' 与 chrome 版不是逐字节相同（两份分叉就是下一个 bug 的来源）');
   }
-  ok('firefox-extension 的 tabs-common.js / lib/tabrows.js / lib/enrich.js / lib/model-status.js / lib/tab-index.js 与 chrome 版逐字节相同');
+  ok('firefox-extension 的 tabs-common.js / lib/tabrows.js / lib/enrich.js / lib/model-status.js / lib/tab-index.js / lib/page-deps.js 与 chrome 版逐字节相同');
   // Firefox 侧不该把归档链路那套（civitai-api/pageFetch/util）拖进来：能力集不同，拖进来就是假功能
-  same(fs.readdirSync(path.join(root, 'firefox-extension', 'lib')).sort(), ['enrich.js', 'model-status.js', 'tab-index.js', 'tabrows.js'],
-    'firefox-extension/lib 只该有这四个共用模块');
+  same(fs.readdirSync(path.join(root, 'firefox-extension', 'lib')).sort(), ['enrich.js', 'model-status.js', 'page-deps.js', 'tab-index.js', 'tabrows.js'],
+    'firefox-extension/lib 只该有这五个共用模块');
   for (const f of ['content', 'offscreen', 'sidepanel']) {
     assert(!fs.existsSync(path.join(root, 'firefox-extension', f)), 'Firefox 侧不该有 ' + f + ' 目录');
   }
@@ -341,8 +342,8 @@ function popupWorld(opt = {}) {
   same(jsIds.filter((i) => !htmlIds.has(i)), [], 'popup.js 引用的控件都在 popup.html 里（共 ' + jsIds.length + ' 个）');
 
   // ============ 3. 弹层跑通：筛选 / 汇总 / 富化徽章 ============
-  same(popupWorld().scriptSrcs, ['tabs-common.js', 'lib/tabrows.js', 'lib/enrich.js', 'lib/model-status.js', 'popup.js'],
-    'popup.html 的加载顺序必须是 tabs-common → lib/tabrows → lib/enrich → lib/model-status → popup');
+  same(popupWorld().scriptSrcs, ['tabs-common.js', 'lib/page-deps.js', 'lib/tabrows.js', 'lib/enrich.js', 'lib/model-status.js', 'popup.js'],
+    'popup.html 的加载顺序必须是 tabs-common → lib/page-deps → lib/tabrows → lib/enrich → lib/model-status → popup');
 
   const w = popupWorld({ apiStatus: { 101: 401, 303: 429 } });   // 101 匿名被拒、303 限流、202/404 正常
   w.document.fire('DOMContentLoaded');
@@ -559,7 +560,7 @@ function popupWorld(opt = {}) {
     const stored = opt.stored || {};
     const man = JSON.parse(read('firefox-extension/manifest.json').toString('utf8'));
     const world = {
-      stored, requests: [], badges: [], colors: [], titles: [], alarmsCreated: [],
+      stored, requests: [], rpcCalls: [], badges: [], colors: [], titles: [], alarmsCreated: [],
       reloads: [], senders: {}, tabs: opt.tabs || [], scriptHits: 0, tabMsgSends: 0,
     };
     const send = (name) => (world.senders[name] = world.senders[name] || []);
@@ -604,8 +605,18 @@ function popupWorld(opt = {}) {
       alarms: ns('alarms', { create: (name, info) => { world.alarmsCreated.push([name, info]); } }),
       contextMenus: ns('contextMenus'),
     };
-    const answer = (u, o) => {
+    const answer = async (u, o) => {
       const url = String(u);
+      if (new URL(url).pathname === '/api/rpc') {
+        const req = JSON.parse((o && o.body) || '{}');
+        world.rpcCalls.push(req);
+        if (typeof opt.rpc === 'function') return await opt.rpc(req);
+        return { ok: false, error: '测试未配置 RPC：' + req.method };
+      }
+      if (/^https:\/\/(www\.)?civitai\.(com|red)\/api\/v1\/images/.test(url)) {
+        if (typeof opt.imageApi === 'function') return await opt.imageApi(url, o);
+        throw new Error('测试未配置公开图片接口');
+      }
       if (url.indexOf('127.0.0.1:47531') < 0) throw new Error('Firefox 后台只该连本机桥：' + url);
       if (opt.bridgeOnline === false) throw new Error('Failed to fetch');
       const p = new URL(url).pathname;
@@ -626,8 +637,9 @@ function popupWorld(opt = {}) {
       setInterval: vmSetInterval, clearInterval, queueMicrotask, console, TextEncoder, TextDecoder,
       structuredClone: clone, Promise, Date, Math, JSON,
       fetch: async (u, o) => {
-        world.requests.push({ url: String(u), body: o && o.body ? JSON.parse(o.body) : null });
-        const body = answer(u, o);
+        world.requests.push({ url: String(u), body: o && o.body ? JSON.parse(o.body) : null,
+          headers: (o && o.headers) || {}, credentials: o && o.credentials });
+        const body = await answer(u, o);
         return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
       },
       // 真 importScripts 的语义：同一份全局作用域里按顺序执行脚本正文
@@ -636,6 +648,19 @@ function popupWorld(opt = {}) {
     vm.runInContext(read('firefox-extension/background.js').toString('utf8'), ctx, { filename: 'firefox-extension/background.js' });
     world.ctx = ctx;
     world.fire = async (name, ...args) => { for (const f of (world.senders[name] || [])) await f(...args); };
+    // 与 MV3 语义一致：监听器返回 true 表示异步答复；外部来源返回 false 时应当无人受理
+    world.message = (msg, sender = { id: 'test-id' }) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('消息无答复：' + msg.type)), 4000);
+      const done = (v) => { clearTimeout(timer); resolve(v); };
+      for (const f of (world.senders['runtime.onMessage'] || [])) {
+        const ret = f(msg, sender, done);
+        if (ret === true) return;
+        if (ret === false) continue;
+        done(ret);
+        return;
+      }
+      done(null);
+    });
     world.badgeOf = (tabId) => { const h = world.badges.filter((b) => b.tabId === tabId).pop(); return h ? h.text : null; };
     world.statusReqs = () => world.requests.filter((r) => r.url.includes('/api/model/status'));
     return world;
@@ -716,6 +741,77 @@ function popupWorld(opt = {}) {
   for (let i = 0; i < 200 && !bgCap.statusReqs().length; i++) await sleep(10);
   assert.equal(bgCap.statusReqs()[0].body.items.length, 60, '一轮最多 60 个标签');
   ok('批量查询有上限，开一堆标签页不会把本机桥打爆');
+
+  // ============ 3.8 当前页依赖：只读 URL/ID；图片页桌面优先、失败再走公开接口 ============
+  const dep = bgWorld({ tabs: [], rpc: async (req) => {
+    if (req.method === 'parse_image_models') return { ok: true, result: { ok: true, resources: [
+      { name: 'alpha.safetensors', modelId: 101, versionId: 1001, type: 'LORA' },
+      { name: 'local.safetensors', modelId: 102, versionId: 1002, type: 'Checkpoint' },
+    ] } };
+    if (req.method === 'resolve_model_dependencies') return { ok: true, result: { ok: true,
+      library_ready: true, indexed: 2, items: [{ name: 'alpha.safetensors', local: false, match: 'exact' }] } };
+    if (req.method === 'set_pending_dependency_request') return { ok: true, result: { ok: true, count: 2, rev: 7 } };
+    return { ok: false, error: '测试未配置的 RPC：' + req.method };
+  } });
+  const depMsg = (type, payload, sender) => dep.message({ __cft: true, to: 'bg', type, payload }, sender);
+  const depModel = await depMsg('pageDependencies', {
+    url: 'https://civitai.com/models/101/a?modelVersionId=1001&fileId=9&token=SECRET', title: 'Alpha Model | Civitai' });
+  assert.equal(depModel.ok, true);
+  same(depModel.refs.map((r) => [r.name, r.modelId, r.modelVersionId]), [['Alpha Model', '101', '1001']]);
+  assert.equal(dep.requests.length, 0, '模型页只读 URL，不该发任何请求');
+  const depImg = await depMsg('pageDependencies', { url: 'https://civitai.red/images/555' });
+  assert.equal(depImg.kind, 'image');
+  same(depImg.refs.map((r) => [r.name, r.modelId, r.modelVersionId]),
+    [['alpha.safetensors', '101', '1001'], ['local.safetensors', '102', '1002']]);
+  const parseReq = dep.rpcCalls.find((r) => r.method === 'parse_image_models');
+  same(parseReq.args, ['https://civitai.red/images/555'], '图片页先用桌面端解析（只发规范 URL）');
+  assert.equal(dep.rpcCalls.filter((r) => r.method === 'parse_image_models').length, 1);
+  const depResolve = await depMsg('dependencyResolve', { refs: [
+    { filename: 'C:\\models\\alpha.safetensors', modelVersionId: 1001 },
+    { name: '..\\..\\secret.safetensors' },
+    { name: '', modelId: 'bad' },
+  ] });
+  assert.equal(depResolve.ok, true);
+  const resolveReq = dep.rpcCalls.find((r) => r.method === 'resolve_model_dependencies');
+  same(resolveReq.args[1], false);
+  same(resolveReq.args[0].map((r) => r.name), ['alpha.safetensors', 'secret.safetensors']);
+  assert(!JSON.stringify(resolveReq.args).includes('C:\\\\models') && !JSON.stringify(resolveReq.args).includes('..'),
+    '本地路径与上跳路径不得进请求：' + JSON.stringify(resolveReq.args));
+  const depSend = await depMsg('dependencySend', { refs: [
+    { name: 'alpha.safetensors', modelVersionId: '1001' }, { name: 'maybe.safetensors' }] });
+  assert.equal(depSend.ok, true);
+  assert.equal(depSend.count, 2);
+  assert.equal(depSend.rev, 7);
+  const sendReq = dep.rpcCalls.find((r) => r.method === 'set_pending_dependency_request');
+  same(sendReq.args[1], 'firefox-extension');
+  same(sendReq.args[0].map((r) => r.name), ['alpha.safetensors', 'maybe.safetensors']);
+  const beforeForeign = dep.rpcCalls.length;
+  assert.equal(await depMsg('pageDependencies', { url: 'https://civitai.com/models/101' }, { id: 'other' }), null);
+  assert.equal(dep.rpcCalls.length, beforeForeign, '其它来源的依赖消息一条请求都不该触发');
+  const oldBg = bgWorld({ tabs: [], rpc: async () => ({ ok: false, error: '方法不存在' }) });
+  const oldSend = await oldBg.message({ __cft: true, to: 'bg', type: 'dependencySend',
+    payload: { refs: [{ name: 'alpha.safetensors' }] } });
+  assert.equal(oldSend.ok, false);
+  assert(/版本过旧/.test(oldSend.msg), '老桌面端要明确要求升级：' + oldSend.msg);
+  ok('依赖交接：模型页零网络，引用去路径，解析/交接走本机桥并拒绝外来源，旧桥明确报升级');
+
+  const pub = bgWorld({ tabs: [], rpc: async () => ({ ok: false, error: 'CFT 未连接' }), imageApi: async () => ({
+    items: [{ id: 555, meta: { meta: {
+      resources: [{ name: 'pub.safetensors', type: 'LORA', hash: 'ABCDEF12' }],
+      civitaiResources: [{ modelVersionId: 999, type: 'LORA' }],
+    } } }],
+  }) });
+  const pubImg = await pub.message({ __cft: true, to: 'bg', type: 'pageDependencies',
+    payload: { url: 'https://civitai.com/images/555' } });
+  assert.equal(pubImg.ok, true);
+  same(pubImg.refs.map((r) => [r.name, r.modelVersionId, r.type, r.sha256]),
+    [['pub.safetensors', '999', 'LORA', 'ABCDEF12']]);
+  assert(pubImg.warnings.some((w) => /公开接口/.test(w)), JSON.stringify(pubImg.warnings));
+  const imgReq = pub.requests.find((r) => r.url.includes('/api/v1/images'));
+  assert(imgReq && imgReq.url.includes('imageId=555') && imgReq.url.includes('withMeta=true'), JSON.stringify(pub.requests));
+  assert.equal(imgReq.credentials, 'omit', '公开图片接口不得带登录态');
+  same(imgReq.headers, { Accept: 'application/json' });
+  ok('图片页兜底：桌面端未连接时只匿名读公开生成元数据，版本 ID 与文件名按类型配对');
 
   // Firefox 侧的"做不到"必须是真的做不到：代码里既没有注入也没有页面消息通道
   assert(!/scripting\.|executeScript|insertCSS/.test(stripComments(bgJs)), 'Firefox 后台不得出现注入 API');

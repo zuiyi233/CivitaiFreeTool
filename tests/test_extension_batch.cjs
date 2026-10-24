@@ -47,6 +47,9 @@ function worker(saved=null,hold=null,options={}){
   structuredClone:(v)=>clone(v),crypto:{randomUUID:()=>'00000000-0000-4000-8000-000000000000'},
   fetch:async(url,o)=>{const body=o&&o.body?JSON.parse(o.body):{};requests.push({url:String(url),body});if(String(url).includes('/api/download'))calls.push(body.url);if(hold)await hold;
    const payload=Object.assign({ok:true},String(url).includes('/api/ext/tabs')?(options.tabIndexData||{}):{});
+   if(String(url).includes('/api/rpc')&&options.rpc&&Object.prototype.hasOwnProperty.call(options.rpc,body.method)){
+     payload.result=options.rpc[body.method];
+   }
    return {ok:true,json:async()=>payload};}});
  vm.runInContext(common,ctx);loadIn(ctx,'chrome-extension/background.js');
  // MV3 语义：处理器可以（a）同步返回答复、（b）返回 Promise、（c）返回 true 之后异步 sendResponse。
@@ -64,6 +67,11 @@ function worker(saved=null,hold=null,options={}){
  return {ctx,calls,requests,stored,message,events,senders,listenerCount,reloads};
 }
 const wait=async f=>{for(let i=0;i<200;i++){if(await f())return;await new Promise(r=>setTimeout(r,10));}throw Error('timeout');};
+const payloadMessage=(w,type,payload,sender={id:'test-id'})=>new Promise((resolve,reject)=>{
+ let done=false;const finish=(v)=>{if(!done){done=true;clearTimeout(timer);resolve(v);}};
+ const timer=setTimeout(()=>{if(!done){done=true;reject(new Error('消息无答复: '+type));}},3000);
+ for(const f of (w.senders['runtime.onMessage']||[])){const ret=f({__cft:true,to:'bg',type,payload:payload||{}},sender,finish);if(ret!==false&&ret!==undefined)break;}
+});
 (async()=>{
  const w=worker(),T=w.ctx.CftTabs;
  assert.equal(T.modelLink('https://evil.example/models/1'),null);assert.equal(T.modelLink('https://civitai.red.evil.example/models/1'),null);assert.equal(T.modelLink('https://civitai.red/models/bad'),null);assert.equal(T.modelLink('https://civitai.red/models/1?fileId=2&fileId=3'),null);ok('只接受合法 C 站模型 URL');
@@ -94,6 +102,39 @@ const wait=async f=>{for(let i=0;i<200;i++){if(await f())return;await new Promis
  assert.equal(dr.stored.cftDevReloadSeenV1,123456);
  fireAlarm(dr);await new Promise(r=>setTimeout(r,80));
  assert.equal(dr.reloads.length,1);ok('开发态重载标记只生效一次，不会因心跳反复重载');
+ // 当前页依赖：页面分类/图片资源/桌面交接都只在扩展内完成；不读正文、不抓 Cookie
+ const pd=worker(null,null,{rpc:{
+  'parse_image_models':{ok:true,resources:[
+   {name:'base.safetensors',modelId:11,versionId:111,type:'Checkpoint'},
+   {name:'style.safetensors',modelId:22,versionId:222,type:'LORA'}]},
+  'resolve_model_dependencies':{ok:true,library_ready:true,indexed:5,items:[
+   {ref:'base',name:'base.safetensors',local:true,match:'local',path:'D:/models/base.safetensors'},
+   {ref:'style',name:'style.safetensors',local:false,match:'exact',version_id:'222'}]},
+  'set_pending_dependency_request':{ok:true,count:1,rev:3,warnings:[]},
+ }});
+ const pdModel=await payloadMessage(pd,'pageDependencies',{url:'https://civitai.com/models/101/alpha?modelVersionId=1001',title:'Alpha | Civitai'});
+ assert.equal(pdModel.ok,true);assert.equal(pdModel.kind,'model');assert.equal(pdModel.refs.length,1);
+ assert.equal(pdModel.refs[0].modelId,'101');assert.equal(pdModel.refs[0].modelVersionId,'1001');
+ assert.equal(pd.requests.filter(r=>r.url.includes('/api/rpc')).length,0);ok('模型页只在扩展内取 refs，不访问页面正文/桥');
+ const pdImage=await payloadMessage(pd,'pageDependencies',{url:'https://civitai.com/images/9001',title:'image'});
+ assert.equal(pdImage.ok,true);assert.equal(pdImage.kind,'image');assert.equal(pdImage.refs.length,2);
+ assert(pdImage.refs.some(r=>(r.modelVersionId==='111'&&r.name==='base.safetensors')));
+ assert(pdImage.refs.some(r=>(r.modelVersionId==='222'&&r.name==='style.safetensors')));
+ assert(pd.requests.some(r=>r.url.includes('/api/rpc')&&r.body&&r.body.method==='parse_image_models'));
+ ok('图片页经桌面解析出资源；引用只含名称/ID，不含正文或 Cookie');
+ const pdResolved=await payloadMessage(pd,'dependencyResolve',{refs:pdImage.refs});
+ assert.equal(pdResolved.ok,true);assert.equal(pdResolved.items.length,2);assert.equal(pdResolved.library_ready,true);
+ const resolveReq=[...pd.requests].reverse().find(r=>r.body&&r.body.method==='resolve_model_dependencies');
+ assert.equal(resolveReq.body.args[0].length,2);assert.equal(resolveReq.body.args[0][0].modelVersionId,'111');
+ ok('检查依赖通过本机桥 resolve_model_dependencies，原样回传本地命中/精确项');
+ const pdSent=await payloadMessage(pd,'dependencySend',{refs:[pdImage.refs[1]]});
+ assert.equal(pdSent.ok,true);assert.equal(pdSent.rev,3);
+ const sendReq=[...pd.requests].reverse().find(r=>r.body&&r.body.method==='set_pending_dependency_request');
+ assert.equal(sendReq.body.args[0].length,1);assert.equal(sendReq.body.args[1],'extension');
+ ok('交给桌面端只登记引用（source=extension），不在扩展里下载');
+ assert.equal(await payloadMessage(pd,'dependencySend',{refs:[pdImage.refs[0]]},{id:'other'}).then(r=>r&&r.ok),false);
+ assert(!pd.requests.some(r=>r.body&&r.body.method==='set_pending_dependency_request'&&String(r.body.args&&r.body.args[1])==='extension'&&r.body.args[0][0].modelVersionId==='111'));
+ ok('拒绝来源不明的依赖交接');
  // 注入面是隐私声明的一部分，必须钉住：Chrome 只允许在 C 站的 models/images/posts 注入，
  // Firefox 侧目前根本没有 content script（它没有 offscreen，能力集不同，见任务#4）。
  const cm=JSON.parse(fs.readFileSync(path.join(root,'chrome-extension/manifest.json'),'utf8'));

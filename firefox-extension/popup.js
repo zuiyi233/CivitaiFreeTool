@@ -8,10 +8,14 @@ const CT = globalThis.CftTabs || {};
 const ROWS = globalThis.CftRows || {};
 const ENRICH = (globalThis.CFT && globalThis.CFT.enrich) || {};
 const MS = (globalThis.CFT && globalThis.CFT.modelStatus) || null;
+const PD = globalThis.CftPageDeps || {};
 const BRIDGE = 'http://127.0.0.1:47531';
 const TASK_KEY = 'cftExtTasks';   // 「发送到 CFT 之后」的跟踪快照：必须过 storage，小窗关掉再开还在
 const HISTORY_KEY = 'cftPageHistoryV1';   // 页面级历史：只看过哪些模型页，与下载历史无关
 let tabs = [], rows = [], selected = new Set(), seenKeys = new Set(), firstRows = true, active = null, job = null, online = false, busy = false, refreshSerial = 0;
+let currentPage = null, currentTitle = '';
+let depState = { loading: false, checked: false, sending: false, sent: false,
+  refs: [], items: [], warnings: [], status: '', selected: new Set(), libraryReady: true };
 let built = { rows: [], others: [], summary: null }, enrichSummary = null, enriching = false;
 let taskState = { at: 0, items: [] };
 let pageHistory = [], historyLoading = false, checkingUpdates = false;
@@ -55,6 +59,157 @@ async function storeSet(key, value) {
   } catch (_) { return false; }
 }
 
+// ---- 当前页依赖：只把 URL/ID/标题交给本机 CFT；不读页面正文或 Cookie ----
+const depSendMessage = (type, payload) => ext.runtime.sendMessage({ __cft: true, to: 'bg', type, payload });
+function depLabel(ref, item) {
+  const m = item || {};
+  return String(m.name || ref.name || (ref.modelVersionId ? '版本 #' + ref.modelVersionId : '模型 #' + (ref.modelId || '?')));
+}
+function depStateLabel(item) {
+  const m = item || {};
+  if (m.ambiguous) return { text: '本地多份', cls: 'warn' };
+  if (m.local) return { text: '本地已有', cls: 'ok' };
+  if (m.match === 'exact') return { text: '可精确补齐', cls: 'exact' };
+  return { text: '需确认', cls: 'miss' };
+}
+function depMeta(ref, item) {
+  const m = item || {};
+  const parts = [];
+  if (m.type || ref.type) parts.push(m.type || ref.type);
+  if (m.model_id || ref.modelId) parts.push('模型 ' + (m.model_id || ref.modelId));
+  if (m.version_id || ref.modelVersionId) parts.push('版本 ' + (m.version_id || ref.modelVersionId));
+  if (m.base || ref.baseModel) parts.push(m.base || ref.baseModel);
+  return parts.join(' · ');
+}
+function renderDepPanel() {
+  const panel = $('depPanel'), list = $('depList'), status = $('depStatus'), send = $('depSend'), check = $('depCheck');
+  if (!panel || !list) return;
+  const supported = !!(currentPage && (currentPage.kind === 'model' || currentPage.kind === 'image') && PD.classify);
+  panel.hidden = !supported;
+  if (!supported) return;
+  if (check) { check.disabled = depState.loading || depState.sending; check.textContent = depState.loading ? '检查中…' : '检查'; }
+  if (send) {
+    send.disabled = depState.loading || depState.sending || !online || !depState.selected.size;
+    send.textContent = depState.sending ? '正在交给桌面端…' : ('在桌面端补齐' + (depState.selected.size ? '（' + depState.selected.size + '）' : ''));
+    send.title = !online ? 'CFT 未连接：启动桌面版后再交给它；扩展不会直接下载'
+      : depState.sent ? '已经交给桌面端；可在 CFT 依赖面板继续确认' : '只登记引用并打开桌面端依赖面板，不会直接下载';
+  }
+  if (status) status.textContent = depState.status || (depState.checked ? '' : '点「检查」读取当前页的模型引用；只读 URL 与模型/版本 ID。');
+  if (!depState.checked) { list.replaceChildren(); return; }
+  const rows = [];
+  (depState.refs || []).forEach((ref, i) => {
+    const item = (depState.items || [])[i] || {};
+    const st = depStateLabel(item);
+    const row = document.createElement('label');
+    row.className = 'dep-row';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.dataset.depIndex = String(i);
+    cb.checked = depState.selected.has(i);
+    cb.disabled = !!(item.local && !item.ambiguous);
+    const main = document.createElement('span');
+    main.className = 'dep-main';
+    const name = document.createElement('span');
+    name.className = 'dep-name';
+    name.textContent = depLabel(ref, item);
+    const meta = document.createElement('span');
+    meta.className = 'dep-meta';
+    meta.textContent = [depMeta(ref, item), item.path || ''].filter(Boolean).join(' · ');
+    const badge = document.createElement('span');
+    badge.className = 'dep-badge ' + st.cls;
+    badge.textContent = st.text;
+    main.append(name, meta);
+    row.append(cb, main, badge);
+    rows.push(row);
+  });
+  if (!rows.length) {
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.textContent = (depState.warnings || []).join('；') || '当前页没有可解析的模型引用。';
+    rows.push(p);
+  } else if ((depState.warnings || []).length) {
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.textContent = depState.warnings.join('；');
+    rows.push(p);
+  }
+  list.replaceChildren(...rows);
+}
+async function checkPageDependencies() {
+  if (!currentPage || !PD.classify || depState.loading || depState.sending) return;
+  depState = { loading: true, checked: false, sending: false, sent: false,
+    refs: [], items: [], warnings: [], status: '正在读取当前页依赖…', selected: new Set(), libraryReady: true };
+  renderDepPanel();
+  try {
+    const pageResp = await depSendMessage('pageDependencies', {
+      url: currentPage.url, title: currentTitle, kind: currentPage.kind,
+    });
+    if (!pageResp || !pageResp.ok) {
+      depState.loading = false; depState.checked = true;
+      depState.status = (pageResp && pageResp.msg) || '当前页依赖读取失败';
+      depState.warnings = (pageResp && pageResp.warnings) || [];
+      renderDepPanel();
+      return;
+    }
+    depState.refs = Array.isArray(pageResp.refs) ? pageResp.refs : [];
+    depState.warnings = Array.isArray(pageResp.warnings) ? pageResp.warnings : [];
+    if (!depState.refs.length) {
+      depState.loading = false; depState.checked = true; depState.sent = false;
+      depState.status = depState.warnings.join('；') || '当前页没有可解析的模型引用。';
+      renderDepPanel();
+      return;
+    }
+    if (online) {
+      const resolved = await depSendMessage('dependencyResolve', { refs: depState.refs });
+      if (resolved && resolved.ok) {
+        depState.items = Array.isArray(resolved.items) ? resolved.items : [];
+        depState.libraryReady = resolved.library_ready !== false;
+        depState.items.forEach((item, i) => { if (!item.local || item.ambiguous) depState.selected.add(i); });
+        depState.status = `共 ${depState.refs.length} 个引用；本地已有 ${depState.items.filter((x) => x.local && !x.ambiguous).length}，` +
+          `待确认/缺失 ${depState.items.filter((x) => !(x.local && !x.ambiguous)).length}。`;
+        if (!depState.libraryReady) depState.status += ' 模型库还没有扫描结果，本地状态可能不完整。';
+      } else {
+        depState.items = depState.refs.map(() => ({}));
+        depState.selected = new Set(depState.refs.map((_, i) => i));
+        depState.status = ((resolved && resolved.msg) || '本地状态查询失败') + '；仍可交给桌面端后在依赖面板核对。';
+      }
+    } else {
+      depState.items = depState.refs.map(() => ({}));
+      depState.selected = new Set(depState.refs.map((_, i) => i));
+      depState.status = 'CFT 未连接，无法核对本地状态；启动桌面端后重新检查，或先把引用交给桌面端。';
+    }
+    depState.loading = false; depState.checked = true;
+    renderDepPanel();
+  } catch (e) {
+    depState.loading = false; depState.checked = true;
+    depState.status = '依赖读取失败：' + String((e && e.message) || e);
+    renderDepPanel();
+  }
+}
+async function sendPageDependencies() {
+  if (!depState.refs.length || !depState.selected.size || depState.loading || depState.sending) return;
+  if (!online) { depState.status = 'CFT 未连接：请先启动桌面版，扩展不会直接下载。'; renderDepPanel(); return; }
+  const picked = depState.refs.filter((_, i) => depState.selected.has(i));
+  depState.sending = true; depState.status = '正在把引用交给桌面端…';
+  renderDepPanel();
+  try {
+    const r = await depSendMessage('dependencySend', { refs: picked });
+    depState.sending = false;
+    if (r && r.ok) {
+      depState.sent = true; depState.selected = new Set();
+      depState.status = `已交给桌面端 ${Number(r.count || picked.length)} 个引用；依赖面板应在 CFT 中打开，仍由你确认版本与文件。`;
+      if (Array.isArray(r.warnings) && r.warnings.length) depState.status += ' ' + r.warnings.join('；');
+    } else {
+      depState.status = (r && r.msg) || '交给桌面端失败';
+    }
+    renderDepPanel();
+  } catch (e) {
+    depState.sending = false;
+    depState.status = '交给桌面端失败：' + String((e && e.message) || e);
+    renderDepPanel();
+  }
+}
+
 function updateButtons() {
   const lock = busy || !!job?.running;
   const cur = $('sendCurrent'), batch = $('sendBatch');
@@ -96,6 +251,7 @@ function updateButtons() {
   // #sendHint 在 popup.html 里；元素缺失时只跳过提示，别把整窗按钮逻辑带崩
   const el = $('sendHint');
   if (el) { el.textContent = hint; el.hidden = !hint; el.classList.toggle('warn', !online && !!hint); }
+  if (typeof renderDepPanel === 'function') renderDepPanel();
 }
 
 // ---- 筛选/排序：全部交给 CftRows（纯函数），popup 只负责把控件值翻译成 filters ----
@@ -944,6 +1100,17 @@ function stopPolling() {
 
 $('clearResults').onclick=async()=>{if(!confirm('清除扩展提交记录后，这些页面可再次发送。请先核对 CFT，避免重复任务；不会删除 CFT 中的下载记录。'))return;try{const r=await ext.runtime.sendMessage({type:'cft-batch-clear'});if(r.ok){renderJob(null);$('feedback').textContent='扩展提交记录已清除；CFT 中的任务未改动';}else $('feedback').textContent=r.msg;}catch(_){$('feedback').textContent='清除失败，请重试';}};
 $('modeCurrent').onclick=()=>mode(false);$('modeBatch').onclick=()=>mode(true);
+if ($('depCheck')) $('depCheck').onclick = checkPageDependencies;
+if ($('depSend')) $('depSend').onclick = sendPageDependencies;
+if ($('depList')) $('depList').addEventListener('change', (e) => {
+  const cb = e.target.closest('[data-dep-index]');
+  if (!cb) return;
+  const i = Number(cb.dataset.depIndex);
+  if (!Number.isFinite(i)) return;
+  if (cb.checked) depState.selected.add(i); else depState.selected.delete(i);
+  depState.sent = false;
+  renderDepPanel();
+});
 $('scope').onchange=refresh;$('refresh').onclick=()=>{refresh();health();};$('search').oninput=render;
 for (const id of ['fType', 'fBase', 'fState', 'fSub', 'fDl', 'sort']) { const el = $(id); if (el) el.onchange = render; }
 const selectUndownloadedBtn = $('selectUndownloaded');
@@ -1007,7 +1174,25 @@ async function send(urls, pickedRows, opts) {
 document.addEventListener('DOMContentLoaded',async()=>{
   try {
     await loadTasks();   // 先恢复"发送到 CFT 之后"的跟踪，再读标签页：重开小窗也不能空屏
-    const [tab]=await ext.tabs.query({active:true,currentWindow:true});active=CftTabs.modelLink(tab?.url);$('modelName').textContent=active?CftTabs.cleanTitle(tab.title):'当前页面不是 C 站模型页';$('modelUrl').textContent=active?active.url:'可以切换到“批量标签页”，发送其它已打开的模型页。';if(!active)mode(true);await status();await refresh();await health();
+    const [tab]=await ext.tabs.query({active:true,currentWindow:true});
+    currentTitle = String((tab && tab.title) || '');
+    currentPage = PD.classify ? PD.classify(tab && tab.url) : null;
+    active = CftTabs.modelLink(tab && tab.url);   // 依赖面板缺库时仍要能识别模型页
+    if (active) {
+      $('modelName').textContent = CftTabs.cleanTitle(tab.title);
+      $('modelUrl').textContent = active.url;
+    } else if (currentPage && (currentPage.kind === 'model' || currentPage.kind === 'image')) {
+      $('modelName').textContent = currentPage.kind === 'image'
+        ? ('Civitai 图片 #' + currentPage.imageId) : (PD.cleanTitle(tab.title) || ('Civitai 模型 #' + currentPage.modelId));
+      $('modelUrl').textContent = currentPage.url;
+      mode(false);
+    } else {
+      $('modelName').textContent = '当前页面不是 C 站模型页';
+      $('modelUrl').textContent = '可以切换到“批量标签页”，发送其它已打开的模型页。';
+      mode(true);
+    }
+    renderDepPanel();
+    await status();await refresh();await health();
   }
   catch(_){$('feedback').textContent='扩展初始化失败，请重新加载';}
   startPolling();

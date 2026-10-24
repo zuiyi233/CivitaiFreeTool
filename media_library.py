@@ -1028,7 +1028,7 @@ class MediaLibrary(object):
                 "SELECT COUNT(*) FROM items WHERE missing_since IS NULL AND has_meta = 1"
             ).fetchone()[0]
             rows = conn.execute(
-                "SELECT id, path, filename, checkpoint, loras_json, models_json, extra_json "
+                "SELECT id, path, filename, checkpoint, loras_json, models_json, extra_json, mtime "
                 "FROM items WHERE missing_since IS NULL AND has_meta = 1 "
                 "ORDER BY mtime DESC LIMIT ?", (limit,)).fetchall()
         items = [dict(row) for row in rows]

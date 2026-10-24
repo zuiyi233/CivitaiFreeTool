@@ -215,6 +215,7 @@
         (report.truncated ? '（已截断）' : '') + '</span>' : '') +
       '<span class="dep-spacer"></span>' +
       (report ? '<button class="btn dep-refresh" type="button">刷新</button>' : '') +
+      '<button class="btn dep-recipe" type="button">导出配方</button>' +
       '<button class="btn dep-exact-all" type="button">补齐可确定项</button>' +
       '</div>' +
       (st.busy ? '<div class="dep-note">正在提交下载…</div>' : '') +
@@ -377,6 +378,24 @@
     downloadItems(items, "补齐可确定项");
   }
 
+  function exportRecipe() {
+    const st = current;
+    if (!st) return;
+    const refs = [];
+    for (const entry of st.refs || []) {
+      const m = entry.match || {};
+      const ref = { name: m.name || m.ref || "" };
+      if (m.model_id) ref.modelId = m.model_id;
+      if (m.version_id) ref.modelVersionId = m.version_id;
+      if (m.type) ref.type = m.type;
+      if (m.base) ref.baseModel = m.base;
+      if (ref.name || ref.modelId || ref.modelVersionId) refs.push(ref);
+    }
+    if (!refs.length) { st.message = "没有可导出的模型引用"; render(); return; }
+    if (!window.CftRecipe) { st.message = "配方脚本未加载，请刷新页面"; render(); return; }
+    window.CftRecipe.exportRefs({ refs, title: "模型依赖配方", kind: "refs" });
+  }
+
   async function refreshReport() {
     const st = current;
     if (!st) return;
@@ -404,6 +423,7 @@
     if (!st) return;
     if (e.target.closest(".dep-close")) { close(); return; }
     if (e.target.closest(".dep-exact-all")) { downloadAllExact(); return; }
+    if (e.target.closest(".dep-recipe")) { exportRecipe(); return; }
     if (e.target.closest(".dep-refresh")) { refreshReport(); return; }
     const openModel = e.target.closest(".dep-open-model");
     if (openModel) {

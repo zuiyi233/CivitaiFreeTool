@@ -42,6 +42,8 @@ DEFAULTS = {
     "download_target_dir": "",          # 下载落地文件夹（下载页/设置里选；空 = 用 download_dir）
     # —— 按类型分流（model_routing 决策层 + webui._route_dest_dir 接入，落点形状 <root>\<类型key>\<文件名主干>\）——
     "comfyui_models_root": "",           # ComfyUI 的 models 根目录绝对路径；空/不存在 = 不分流
+    "comfyui_root": "",                  # ComfyUI 根目录（含 custom_nodes）；空则从 models 根推导
+    "comfyui_url": "http://127.0.0.1:8188",  # 运行前体检读取 /object_info；不连接时退回离线清单
     "route_by_type": False,              # 默认关：保守发布。开=模型本体与全部附属文件落进嵌套类型目录
     "gen_metadata": True,               # 下载完成后自动生成 json/info
     "download_cover": True,             # 下载完成后自动下载封面
@@ -237,6 +239,8 @@ def normalize_ui_preferences(cfg):
     # —— 分流：默认关，只有显式 true 才开（脏值 "true"/1 一律当关，避免半开状态）——
     cfg['route_by_type']=cfg.get('route_by_type') is True
     cfg['comfyui_models_root']=str(cfg.get('comfyui_models_root') or '').strip()
+    cfg['comfyui_root']=str(cfg.get('comfyui_root') or '').strip()
+    cfg['comfyui_url']=str(cfg.get('comfyui_url') or 'http://127.0.0.1:8188').strip()[:500]
     cfg['mcp_http_autostart']=cfg.get('mcp_http_autostart', True) is not False
     cfg['shortcuts_enabled']=cfg.get('shortcuts_enabled') is True
     legacy_shortcuts=cfg.pop("shortcuts_preset", None)

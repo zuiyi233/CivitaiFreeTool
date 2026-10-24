@@ -1,6 +1,7 @@
 /* Requests run in the background, not in the short-lived popup. */
 if (typeof importScripts === 'function') {
   importScripts('tabs-common.js');
+  importScripts('lib/page-deps.js');
   importScripts('lib/tab-index.js');
   importScripts('lib/model-status.js');
 }
@@ -371,6 +372,114 @@ function submitResultMsg(data) {
   if (!dest) return '已提交，在 CFT 查看解析结果';
   return (d.routed === true ? '已提交，将按类型保存到 ' : '已提交，将保存到 ') + dest;
 }
+
+// ---- 当前页依赖：只读 URL/ID；图片解析优先桌面端，失败再走公开接口 ----
+async function bridgeRpc(method, args, timeoutMs) {
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), timeoutMs || 12000);
+  try {
+    const res = await fetch(BRIDGE + '/api/rpc', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method, args: args || [] }), signal: ctrl.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data && data.ok !== false && !data.error) return { ok: true, result: data.result };
+    const msg = (data && (data.error || data.msg)) || ('HTTP ' + res.status);
+    return { ok: false, msg, requiresApiKey: /api\s*key/i.test(String(msg)) };
+  } catch (_) {
+    return { ok: false, msg: 'CFT 未连接' };
+  } finally { clearTimeout(timer); }
+}
+function depAsResult(raw) {
+  if (raw && typeof raw === 'object') return raw;
+  try { return JSON.parse(String(raw || '{}')); } catch (_) { return {}; }
+}
+function depRefs(payload) {
+  const P = globalThis.CftPageDeps;
+  return P ? P.normalizeRefs((payload && payload.refs) || []) : [];
+}
+async function publicImageGeneration(imageId, page) {
+  const host = String((page && page.site) || 'civitai.com').toLowerCase().replace(/[^a-z0-9.-]/g, '');
+  if (!/^(www\.)?civitai\.(com|red)$/.test(host)) throw new Error('站点不在白名单');
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const url = 'https://' + host + '/api/v1/images?imageId=' + encodeURIComponent(imageId) + '&withMeta=true&limit=1';
+    const res = await fetch(url, { headers: { Accept: 'application/json' }, credentials: 'omit', signal: ctrl.signal });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const body = await res.json().catch(() => null);
+    const items = body && Array.isArray(body.items) ? body.items : [];
+    if (!items.length) return { found: false, reason: 'empty-items', resources: [], civitaiResources: [], modelVersionIds: [] };
+    const item = items.find((it) => it && String(it.id) === String(imageId));
+    if (!item) return { found: false, reason: 'id-mismatch', resources: [], civitaiResources: [], modelVersionIds: [] };
+    let flat = item.meta && typeof item.meta === 'object' ? item.meta : null;
+    if (flat && flat.meta && typeof flat.meta === 'object') flat = flat.meta;
+    const resources = Array.isArray(flat && flat.resources) ? flat.resources : (Array.isArray(item.resources) ? item.resources : []);
+    const civitaiResources = Array.isArray(flat && flat.civitaiResources) ? flat.civitaiResources : [];
+    const modelVersionIds = Array.isArray(item.modelVersionIds) ? item.modelVersionIds : [];
+    return { found: !!(flat && Object.keys(flat).length), reason: flat ? '' : 'no-meta',
+      resources, civitaiResources, modelVersionIds };
+  } finally { clearTimeout(timer); }
+}
+async function handlePageDependencies(payload) {
+  const P = globalThis.CftPageDeps;
+  if (!P) return { ok: false, msg: '扩展缺少页面依赖模块，请重新加载扩展' };
+  const page = P.classify(String((payload && payload.url) || ''));
+  if (page.kind === 'model') {
+    return { ok: true, kind: 'model', page,
+      refs: P.modelRefs(page, (payload && payload.title) || ''), warnings: [] };
+  }
+  if (page.kind !== 'image') return { ok: false, kind: page.kind, msg: '当前页不是 C 站模型页或图片页' };
+  const warnings = [];
+  let refs = [];
+  const desk = await bridgeRpc('parse_image_models', [page.url], 20000);
+  if (desk.ok) {
+    const data = depAsResult(desk.result);
+    if (data.ok && Array.isArray(data.resources) && data.resources.length) {
+      refs = P.normalizeRefs(data.resources.map((r) => ({
+        name: r.name || r.modelName || '', modelId: r.modelId,
+        modelVersionId: r.versionId ?? r.modelVersionId, type: r.type || r.modelType,
+      })));
+    } else if (!data.ok) {
+      warnings.push('桌面端未解析出图片资源：' + String(data.msg || '未知原因').slice(0, 120));
+    }
+  } else {
+    warnings.push('桌面端未连接，改用扩展公开接口读取图片资源');
+  }
+  if (!refs.length) {
+    try {
+      const core = await publicImageGeneration(page.imageId, page);
+      refs = P.imageRefs(core);
+      if (core && core.reason) warnings.push('公开接口未找到完整生成元数据：' + String(core.reason));
+    } catch (e) {
+      warnings.push('公开接口读取失败：' + String((e && e.message) || e).slice(0, 120));
+    }
+  }
+  return { ok: true, kind: 'image', page, refs, warnings };
+}
+async function handleDependencyResolve(payload) {
+  const refs = depRefs(payload);
+  if (!refs.length) return { ok: false, msg: '当前页没有可解析的模型引用' };
+  const r = await bridgeRpc('resolve_model_dependencies', [refs, false], 15000);
+  if (!r.ok) return { ok: false, msg: r.msg || 'CFT 未连接', requiresApiKey: r.requiresApiKey };
+  const data = depAsResult(r.result);
+  if (!data.ok) return { ok: false, msg: data.msg || '依赖解析失败' };
+  return { ok: true, refs, items: Array.isArray(data.items) ? data.items : [],
+    library_ready: !!data.library_ready, indexed: Number(data.indexed || 0) };
+}
+async function handleDependencySend(payload) {
+  const refs = depRefs(payload);
+  if (!refs.length) return { ok: false, msg: '没有勾选要交给桌面端的引用' };
+  const r = await bridgeRpc('set_pending_dependency_request', [refs, 'firefox-extension'], 10000);
+  if (!r.ok) {
+    if (/不存在|not found|不允许的方法/i.test(String(r.msg || ''))) {
+      return { ok: false, msg: 'CFT 版本过旧，请升级到 2.8.0 及以上再使用依赖交接' };
+    }
+    return { ok: false, msg: r.msg || 'CFT 未连接' };
+  }
+  const data = depAsResult(r.result);
+  if (!data.ok) return { ok: false, msg: data.msg || '交接失败' };
+  return { ok: true, count: Number(data.count || refs.length), rev: Number(data.rev || 0),
+    warnings: Array.isArray(data.warnings) ? data.warnings : [] };
+}
 async function run() {
   try {
     for (const row of job.items) {
@@ -408,6 +517,19 @@ async function start(urls) {
   } finally {starting = false;}
 }
 ext.runtime.onMessage.addListener((msg, sender, respond) => {
+  if (msg && msg.__cft === true && msg.to === 'bg') {
+    if (sender.id !== ext.runtime.id) return false;
+    const type = msg.type, payload = msg.payload || {};
+    (async () => {
+      switch (type) {
+        case 'pageDependencies': return handlePageDependencies(payload);
+        case 'dependencyResolve': return handleDependencyResolve(payload);
+        case 'dependencySend': return handleDependencySend(payload);
+        default: return { ok: false, msg: '未知消息类型: ' + type };
+      }
+    })().then(respond, (e) => respond({ ok: false, msg: String((e && e.message) || e) }));
+    return true;
+  }
   if (sender.id !== ext.runtime.id || !['cft-batch-start','cft-batch-status','cft-batch-clear'].includes(msg?.type)) return false;
   (async () => {await ready;if(msg.type==='cft-batch-clear'){if(starting||job?.running)return {ok:false,msg:'提交中不能清除记录'};job=null;await save();badge('','#0a84ff');return {ok:true,job};}return msg.type === 'cft-batch-start' ? start(msg.urls) : {ok:true,job};})()
     .then(respond, () => respond({ok:false,msg:'扩展状态读取失败，请重新加载扩展'}));

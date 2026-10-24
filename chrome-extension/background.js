@@ -10,6 +10,7 @@ import './lib/config.js';
 import './lib/log.js';
 import './lib/model-status.js';
 import './tabs-common.js';
+import './lib/page-deps.js';
 import './lib/tab-index.js';
 
 const ext = typeof browser !== 'undefined' ? browser : chrome;
@@ -696,6 +697,88 @@ async function handleCheckModelUpdates(payload) {
 async function handleModelUpdateState() {
   const r = await bridgeRpc('get_mm_update_state', [], 8000);
   return r.ok ? { ok: true, state: r.result || {} } : { ok: false, msg: r.msg };
+}
+
+// ---- 当前页依赖：页面分类 → refs → 桌面依赖面板；不抓正文/不读 Cookie ----
+function dependencyRefs(payload) {
+  const P = globalThis.CftPageDeps;
+  return P ? P.normalizeRefs((payload && payload.refs) || []) : [];
+}
+function asResult(raw) {
+  if (raw && typeof raw === 'object') return raw;
+  try { return JSON.parse(String(raw || '{}')); } catch (_) { return {}; }
+}
+async function handlePageDependencies(payload) {
+  const P = globalThis.CftPageDeps;
+  if (!P) return { ok: false, msg: '扩展缺少页面依赖模块，请重新加载扩展' };
+  const page = P.classify(String((payload && payload.url) || ''));
+  if (page.kind === 'model') {
+    return {
+      ok: true, kind: 'model', page,
+      refs: P.modelRefs(page, (payload && payload.title) || ''),
+      warnings: [],
+    };
+  }
+  if (page.kind !== 'image') {
+    return { ok: false, kind: page.kind, msg: '当前页不是 C 站模型页或图片页' };
+  }
+  const warnings = [];
+  let refs = [];
+  const desk = await bridgeRpc('parse_image_models', [page.url], 20000);
+  if (desk.ok) {
+    const data = asResult(desk.result);
+    if (data.ok && Array.isArray(data.resources) && data.resources.length) {
+      refs = P.normalizeRefs(data.resources.map((r) => ({
+        name: r.name || r.modelName || '',
+        modelId: r.modelId,
+        modelVersionId: r.versionId ?? r.modelVersionId,
+        type: r.type || r.modelType,
+      })));
+    } else if (!data.ok) {
+      warnings.push('桌面端未解析出图片资源：' + String(data.msg || '未知原因').slice(0, 120));
+    }
+  } else {
+    warnings.push('桌面端未连接，改用扩展公开接口读取图片资源');
+  }
+  if (!refs.length) {
+    try {
+      const core = await CFT.api.getImageGenerationData(page.imageId, page.url);
+      refs = P.imageRefs(core);
+      if (core && core.reason) warnings.push('公开接口未找到完整生成元数据：' + String(core.reason));
+      if (core && core.pageError) warnings.push('页面通道失败：' + String(core.pageError).slice(0, 120));
+    } catch (e) {
+      warnings.push('公开接口读取失败：' + String((e && e.message) || e).slice(0, 120));
+    }
+  }
+  return { ok: true, kind: 'image', page, refs, warnings };
+}
+
+async function handleDependencyResolve(payload) {
+  const refs = dependencyRefs(payload);
+  if (!refs.length) return { ok: false, msg: '当前页没有可解析的模型引用' };
+  const r = await bridgeRpc('resolve_model_dependencies', [refs, false], 15000);
+  if (!r.ok) return { ok: false, msg: r.msg || 'CFT 未连接', requiresApiKey: r.requiresApiKey };
+  const data = asResult(r.result);
+  if (!data.ok) return { ok: false, msg: data.msg || '依赖解析失败' };
+  return { ok: true, refs, items: Array.isArray(data.items) ? data.items : [],
+    library_ready: !!data.library_ready, indexed: Number(data.indexed || 0) };
+}
+
+async function handleDependencySend(payload) {
+  const refs = dependencyRefs(payload);
+  if (!refs.length) return { ok: false, msg: '没有勾选要交给桌面端的引用' };
+  const r = await bridgeRpc('set_pending_dependency_request', [refs, 'extension'], 10000);
+  if (!r.ok) {
+    const msg = String(r.msg || '');
+    if (/不存在|not found|不允许的方法/i.test(msg)) {
+      return { ok: false, msg: 'CFT 版本过旧，请升级到 2.8.0 及以上再使用依赖交接' };
+    }
+    return { ok: false, msg: msg || 'CFT 未连接' };
+  }
+  const data = asResult(r.result);
+  if (!data.ok) return { ok: false, msg: data.msg || '交接失败' };
+  return { ok: true, count: Number(data.count || refs.length), rev: Number(data.rev || 0),
+    warnings: Array.isArray(data.warnings) ? data.warnings : [] };
 }
 async function handleRevealPath(payload) {
   const path = String((payload && payload.path) || '').trim();
@@ -1449,6 +1532,21 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           respond(sender && sender.id === ext.runtime.id
             ? await handleModelUpdateState()
             : { ok: false, msg: '拒绝来源不明的查询' });
+          break;
+        case 'pageDependencies':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handlePageDependencies(payload)
+            : { ok: false, msg: '拒绝来源不明的依赖请求' });
+          break;
+        case 'dependencyResolve':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleDependencyResolve(payload)
+            : { ok: false, msg: '拒绝来源不明的依赖请求' });
+          break;
+        case 'dependencySend':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleDependencySend(payload)
+            : { ok: false, msg: '拒绝来源不明的依赖交接' });
           break;
         case 'revealPath':
           respond(sender && sender.id === ext.runtime.id

@@ -1111,7 +1111,17 @@ let dlDragging=false;
 // 配置版本号轮询：后端（包括 AI / 自动化接口）改了配置后，前端不必等刷新页面才生效。
 // 每 2 拍问一次轻量 get_ui_flags：版本号变了拉全量 get_config；无论如何都用 flags 里的
 // 几个判定键覆盖 state.cfg —— 这样「页面刚加载、首次轮询之前改了配置」的竞态也能收敛。
-let _cfgRev=null,_cfgTick=0,_uiDismissRev=null;
+let _cfgRev=null,_cfgTick=0,_uiDismissRev=null,_depReqRev=null;
+async function openPendingDependencyRequest() {
+  try {
+    const raw = await api.call("get_pending_dependency_request");
+    const data = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    if (!data.ok || !Array.isArray(data.refs) || !data.refs.length) return;
+    if (!window.CftModelDeps) { setStatus("依赖面板未加载，请刷新页面"); return; }
+    setStatus("扩展发来 " + data.refs.length + " 个模型引用，正在打开依赖面板");
+    CftModelDeps.open({ refs: data.refs, title: "扩展页依赖" });
+  } catch (_) { /* 桥未就绪：下次轮询再说 */ }
+}
 async function pollCfgRev() {
   // 首个周期立即取一次 baseline：否则「页面刚打开 + AI 立刻 dismiss」会把新 rev 当基线吞掉。
   if (++_cfgTick % 2 !== 0 && _cfgRev !== null) return;
@@ -1153,6 +1163,18 @@ async function pollCfgRev() {
       } else if (rev !== _uiDismissRev) {
         _uiDismissRev = rev;
         applyDismiss();
+      }
+    }
+    if (typeof flags.dep_req_rev === "number") {
+      const rev = flags.dep_req_rev;
+      if (_depReqRev === null) {
+        _depReqRev = rev;
+        // 重开页面时只接最近半分钟内的请求，避免把上次会话的交接重放成新弹窗。
+        const at = Number(flags.dep_req_at || 0);
+        if (rev > 0 && at > 0 && (Date.now() / 1000 - at) < 30) openPendingDependencyRequest();
+      } else if (rev !== _depReqRev) {
+        _depReqRev = rev;
+        openPendingDependencyRequest();
       }
     }
     applyGuideFlags(flags);
@@ -2657,6 +2679,7 @@ function _updRowHtml(x) {
     '<td class="c-date">' + esc(date || "—") + "</td>" +
     '<td class="c-st"><span class="st-badge ' + st.cls + '">' + st.t + "</span></td>" +
     '<td class="c-act"><div class="upd-acts2">' +
+      (isUpd ? '<button class="btn btn-tiny upd-impact" data-path="' + esc(x.path) + '" data-vid="' + esc(sel) + '" data-tip="只读分析：引用次数、底模、目标目录与空间；不会下载或删除">影响</button>' : "") +
       ((!selIsCurrent && sel) ? '<button class="btn btn-tiny upd-go' + (isDown ? " is-down" : " btn-primary") + '" data-path="' + esc(x.path) + '" data-vid="' + esc(sel) + '" data-tip="' + actTip + '">' + actLabel + "</button>" : "") +
       (it.url ? '<a href="#" class="upd-site" data-url="' + esc(it.url) + '" data-tip="在浏览器打开 C 站页面"><img class="thumb upd-cov" data-path="' + esc(x.path) + '" alt=""/></a>' : "") +
       '<button class="icon-btn upd-more" data-path="' + esc(x.path) + '" data-tip="更多：打开文件夹 / 复制路径 / 不再提醒">···</button>' +
@@ -2843,6 +2866,8 @@ function _updSyncRowButton(tr, path, vid) {
     });
   }
   btn.dataset.vid = vid;
+  const impactBtn = tr.querySelector(".upd-impact");
+  if (impactBtn) impactBtn.dataset.vid = vid;
   btn.textContent = isDown ? "降级到 " + ((e.name) || vid) : "更新到 " + ((e.name) || vid);
   btn.classList.toggle("is-down", isDown);
   btn.classList.toggle("btn-primary", !isDown);
@@ -2878,6 +2903,10 @@ function _updBind(tbody) {
     b.textContent = (r && r.ok) ? "已加入" : ((r && r.msg) || "失败");
     setStatus((r && r.msg) || "");
     setTimeout(() => { b.disabled = false; b.textContent = old; }, 1800);
+  }));
+  tbody.querySelectorAll(".upd-impact").forEach((b) => b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (window.CftUpdateSafety) window.CftUpdateSafety.openImpact([b.dataset.path], b.dataset.vid);
   }));
   tbody.querySelectorAll(".chip-go, .upd-site").forEach((a) => a.addEventListener("click", (e) => {
     e.preventDefault();
@@ -2948,6 +2977,19 @@ $("#ctxMenu").addEventListener("click", async (e) => {
   }
 });
 
+// 批量更新确认框的影响摘要：只读；按推荐版本估算，不阻塞更新
+async function updImpactSummaryHtml(paths) {
+  try {
+    const r = JSON.parse((await api.call("update_impact", paths)) || "{}");
+    if (!r || !r.ok) return "";
+    const s = r.summary || {};
+    return '<div class="dedup-dir">影响摘要（按推荐版本估算）：<b>' + Number(s.count || 0) + '</b> 个模型，' +
+      '<b>' + Number(s.referenced || 0) + '</b> 个存在引用' +
+      (s.with_warnings ? '，<b style="color:var(--warn,#d29922)">' + Number(s.with_warnings) + '</b> 个有兼容/空间提示' : '') +
+      (s.total_new_bytes ? '；新版合计约 ' + fmtSize(s.total_new_bytes) : '') + '。</div>';
+  } catch (_) { return ""; }
+}
+
 // 批量更新：逐条按各自下拉选中的版本入队（每条几百毫秒，带进度）
 async function updBatchDownload(paths) {
   const items = state.mmUpdItems || {};
@@ -2960,14 +3002,17 @@ async function updBatchDownload(paths) {
   });
   if (!picks.length) { setStatus("勾选的条目里没有「有更新」的（先点「检查更新」）"); return; }
   const keepTxt = (state.cfg && state.cfg.update_keep_old === "delete") ? "旧版将移入回收站" : "旧版保留";
+  setStatus("正在分析更新影响…");
+  const impact = await updImpactSummaryHtml(picks.map((x) => x.path));
   const ok = await confirmBoxRaw(
     "将把以下 <b>" + picks.length + "</b> 个模型更新到各自选择的版本（新版下到旧版所在文件夹）：<br/>" +
     '<div class="dedup-dir" style="max-height:200px;overflow:auto">' +
     picks.slice(0, 40).map((x) => "· " + esc(x.name) + " → " + esc(((_updVers({ path: x.path, it: items[x.path] }).list.find((v) => String(v.id) === String(x.vid)) || {}).name) || x.vid)).join("<br/>") +
     (picks.length > 40 ? "<br/>… 等 " + picks.length + " 个" : "") + "</div>" +
-    '<div class="dedup-dir">' + keepTxt + "（设置里可改）。</div>",
+    impact +
+    '<div class="dedup-dir">' + keepTxt + "（设置里可改）。更新记录可在更新页「更新记录」里查看与回滚。</div>",
     "确认批量更新");
-  if (!ok) return;
+  if (!ok) { setStatus("已取消批量更新"); return; }
   if (ok.root) ok.root.remove();          // 关掉确认框（confirmBoxRaw 只收遮罩，内容框要调用方自己收）
   const btn = $("#updDlSel");
   if (state.updBatchBusy) return;
@@ -3086,6 +3131,9 @@ if ($("#updCheck")) $("#updCheck").addEventListener("click", async () => {
   mmCheckUpdatesFlow(false);
 });
 if ($("#updWl")) $("#updWl").addEventListener("click", updWhitelistDialog);
+if ($("#updJournal")) $("#updJournal").addEventListener("click", () => {
+  if (window.CftUpdateSafety) window.CftUpdateSafety.openJournal();
+});
 if ($("#updDlSel")) $("#updDlSel").addEventListener("click", () => updBatchDownload([...state.updSel]));
 if ($("#updAll")) $("#updAll").addEventListener("change", (e) => {
   const on = e.target.checked;
@@ -3201,6 +3249,7 @@ async function showUpdateResults(items) {
             '" data-vid="' + esc(v.id) + '" data-tip="只下载这一版"></a></span>').join(" ") + "</div>"
         : "") +
       (it.url ? '<a href="#" class="dd-link" data-url="' + esc(it.url) + '">去 C 站看新版</a>' : "") +
+      (it.has_update ? ' <button class="btn btn-tiny upd-impact" data-path="' + esc(r[0]) + '" data-vid="' + esc(it.latest_version || "") + '">影响</button>' : "") +
       (it.has_update ? ' <button class="btn btn-tiny upd-one" data-path="' + esc(r[0]) + '">更新</button>' : "") +
       "</div></div>";
   };
@@ -3263,6 +3312,11 @@ async function showUpdateResults(items) {
     b.textContent = "已加入";
     b.disabled = false;
   }));
+  box.querySelectorAll(".upd-impact").forEach((b) => b.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (window.CftUpdateSafety) window.CftUpdateSafety.openImpact([b.dataset.path], b.dataset.vid);
+  }));
   loadDdThumbs(box, rows.concat(others).map((r) => r[0]));
 }
 if ($("#mmCheckUpd")) $("#mmCheckUpd").addEventListener("click", async () => {
@@ -3302,13 +3356,16 @@ async function mmUpdateSelectedFlow() {
     setStatus("没有勾选「有新版」的模型：先点「检查更新」，再用「有更新」筛出来并全选");
     return;
   }
+  setStatus("正在分析更新影响…");
+  const impact = await updImpactSummaryHtml(paths);
   const ok = await confirmBoxRaw(
     "<div style='font-size:calc(13px * var(--type-scale, 1));line-height:1.8'>将下载以下 <b>" + paths.length + "</b> 个模型的<b>新版</b>：" +
     "<div style='max-height:200px;overflow:auto;margin-top:6px'>" +
     paths.map((p) => "· " + esc(p.replace(/\\/g, "/").split("/").pop())).join("<br/>") + "</div>" +
+    impact +
     "<div style='font-size:calc(12px * var(--type-scale, 1));color:var(--text-dim);margin-top:6px'>新版会下到旧版所在文件夹；<b>旧版文件不会被动</b>（要清理可用「查重」的删旧留新）。</div></div>",
     "更新选中的 " + paths.length + " 个模型");
-  if (!ok) return;
+  if (!ok) { setStatus("已取消更新"); return; }
   if (ok.root) ok.root.remove();
   await mmUpdateFlow(paths);
 }
@@ -3775,6 +3832,35 @@ function startAutofillWatch(d, generation, panel) {
   tick();
 }
 
+async function loadModelUsageInline(path, token) {
+  const box = document.querySelector("#dUsageBody");
+  if (!box) return;
+  box.innerHTML = '<span class="dt-dim">读取中…</span>';
+  let data;
+  try {
+    const raw = await api.call("model_usage_profile", path);
+    data = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
+  } catch (_) { data = null; }
+  if (token !== detailGeneration) return;
+  if (!data || !data.ok) {
+    box.innerHTML = '<span class="dt-dim">' + esc((data && data.msg) || "使用统计读取失败") + '</span>';
+    return;
+  }
+  const item = data.item || {}, coverage = data.coverage || {};
+  const media = Array.isArray(data.media) ? data.media : [];
+  const workflows = Array.isArray(data.workflows) ? data.workflows : [];
+  const samples = media.slice(0, 3).map((row) =>
+    '<button class="usage-file" type="button" data-usage-folder="' + esc(row.path || "") + '" title="' + esc(row.path || "") + '">' +
+    esc(row.filename || row.path || "资源") + '</button>').join("") +
+    workflows.slice(0, 3).map((row) =>
+    '<button class="usage-file" type="button" data-usage-folder="' + esc(row.path || "") + '" title="' + esc(row.path || "") + '">' +
+    esc(row.title || row.path || "工作流") + '</button>').join("");
+  box.innerHTML = '<div class="usage-inline-line"><b>资源库 ' + Number(item.media_count || 0) + '</b> · 工作流 ' +
+    Number(item.workflow_count || 0) + ' · 最后使用 ' + esc(item.last_used ? new Date(item.last_used * 1000).toLocaleString() : "—") + '</div>' +
+    (samples ? '<div class="usage-inline-samples">' + samples + '</div>' : '<div class="usage-inline-note">暂无资源库或工作流引用。</div>') +
+    (coverage.unused_reliable === false ? '<div class="usage-inline-note">覆盖范围不完整，未引用结论仅供参考。</div>' : "");
+}
+
 async function showModelDetail(path, historyId = "") {
   const generation = ++detailGeneration;
   let json;try{json = await api.call(historyId ? "get_history_detail" : "get_model_detail", historyId || path);}catch(_){if(generation===detailGeneration)setStatus('详情读取异常，请检查元数据或刷新后重试');return;}
@@ -3852,6 +3938,10 @@ async function showModelDetail(path, historyId = "") {
         : (descPlain || descZh ? esc(descPlain || descZh) : '<span class="dt-dim">暂无简介</span>')) + '</div>' +
       (descZh ? '<div class="detail-desc-zh' + (descZhIsRich ? "" : " plain") + '"><span class="dz-label">' + _icon("globe") + '中文翻译</span>' +
         (descZhIsRich ? sanitizeDescHtml(descZh) : esc(descZh)) + "</div>" : "") + "</div>" +
+    '<div class="dt-sec"><div class="dt-sec-h">' + _icon("list") + '使用情况<span class="dt-sec-hint">只读</span>' +
+      '<button class="btn dt-copy" id="dUsageOpen" type="button" data-tip="查看资源库与工作流引用样本">查看全部</button>' +
+      '<button class="btn dt-copy" id="dUsageRefresh" type="button" data-tip="重新统计当前模型的引用">刷新</button></div>' +
+      '<div id="dUsageBody" class="usage-inline"><span class="dt-dim">读取中…</span></div></div>' +
     '<div class="dt-sec"><div class="dt-sec-h">' + _icon("settings") + '操作</div>' +
       '<div class="dt-ag"><div class="dt-ag-h">主要操作</div><div class="dt-ag-b">' +
         '<button class="btn btn-primary" id="dEditInfo">' + _icon("pencil") + '编辑信息</button>' +
@@ -4165,6 +4255,18 @@ async function showModelDetail(path, historyId = "") {
     setStatus(ok ? "简介已复制" : "复制失败（可手动选中复制）");
   });
   $("#dFavorite", panel).addEventListener("click", () => toggleModelFavorite(d.path));
+  const usageOpen = $("#dUsageOpen", panel), usageRefresh = $("#dUsageRefresh", panel), usageBody = $("#dUsageBody", panel);
+  if (usageOpen) usageOpen.addEventListener("click", () => {
+    if (!window.CftUsage) { setStatus("使用画像脚本未加载，请刷新页面"); return; }
+    CftUsage.openProfile(d.path);
+  });
+  if (usageRefresh) usageRefresh.addEventListener("click", () => loadModelUsageInline(d.path, generation));
+  if (usageBody) usageBody.addEventListener("click", (e) => {
+    const target = e.target.closest("[data-usage-folder]");
+    if (!target) return;
+    api.call("open_in_folder", target.dataset.usageFolder || "").catch(() => setStatus("打开位置失败"));
+  });
+  loadModelUsageInline(d.path, generation);
   // 只准备本地已有缓存的在线图；未知在线图不会后台下载。串行、空闲调度，避免同时解码整组图片。
   if(typeof warmViewedGallery==='function'){
     const prepare=async i=>{
@@ -4405,7 +4507,15 @@ $("#wfPick").addEventListener("click", async () => {
   }); }
 { const rl = $("#wfResultTitle");
   if (rl) rl.addEventListener("click", async (e) => {
-    if (e.target.closest("#wfRechoose")) {
+    if (e.target.closest("#wfRuntime")) {
+      if (!window.CftRuntime) { setStatus("运行体检脚本未加载，请刷新页面"); return; }
+      if (!wfLastPath) { setStatus("先分析一个工作流文件"); return; }
+      CftRuntime.open(wfLastPath);
+    } else if (e.target.closest("#wfRecipe")) {
+      if (!window.CftRecipe) { setStatus("配方脚本未加载，请刷新页面"); return; }
+      if (!wfLastPath) { setStatus("先分析一个工作流文件"); return; }
+      CftRecipe.exportWorkflow(wfLastPath);
+    } else if (e.target.closest("#wfRechoose")) {
       const p2 = await api.call("pick_file");
       if (p2) wfAnalyze(p2);
     } else if (e.target.closest("#wfReanalyze")) {
@@ -5022,6 +5132,8 @@ const SETTING_FIELDS = [
   ["下载", "download_target_dir", "下载目标文件夹（预设）", "dir"],
   ["下载", "route_by_type", "按类型自动分流到 ComfyUI", "bool"],
   ["下载", "comfyui_models_root", "ComfyUI 模型根目录（models）", "dir"],
+  ["下载", "comfyui_root", "ComfyUI 根目录（含 custom_nodes，可留空自动推导）", "dir"],
+  ["下载", "comfyui_url", "ComfyUI 地址（运行体检用，默认 127.0.0.1:8188）", "text"],
   ["下载", "rename_clean_rules", "文件名清理符号", "select", [["", "不清理"], ["comma", "去逗号（推荐）"], ["comma,paren", "去逗号 + 括号"], ["comma,paren,dash", "去逗号+括号，横线/下划线→空格"]]],
   ["下载", "metadata_format", "metadata 格式", "select", ["sd", "civitai", "both"]],
   ["翻译", "baidu_appid", "百度翻译 APP ID", "text"],
@@ -7579,6 +7691,7 @@ function libDetailHtml(d) {
       '<div class="dt-ag"><div class="dt-ag-h">分析</div><div class="dt-ag-b">' +
         '<button class="btn" data-lib-act="workflow" type="button"' + (d.has_meta ? "" : " disabled") + ' title="' + (d.has_meta ? "把内嵌工作流送去分析" : "该文件没有内嵌元数据，无工作流可分析") + '">' + _icon("workflow") + "送工作流分析</button>" +
         '<button class="btn" data-lib-act="deps" type="button"' + (dependencyRefs.length ? "" : " disabled") + ' title="核对这张资源引用的底模、LoRA 与模型；本地已有的直接定位，缺失的搜索候选后确认下载">' + _icon("layers") + "检查模型依赖</button>" +
+        '<button class="btn" data-lib-act="recipe" type="button"' + (dependencyRefs.length ? "" : " disabled") + ' title="把这张资源的模型引用导出成 JSON / Markdown 配方；不含本机路径，不会下载">' + _icon("download") + "导出资源配方</button>" +
         (d.kind === "image" ? '<button class="btn" data-lib-act="reverse" type="button" title="按文件哈希加入反向解析列表；到反向解析页点「开始反查」才会联网查询">' + _icon("search") + "送逆向解析</button>" : "") +
       "</div></div>" +
       '<div class="dt-ag"><div class="dt-ag-h">删除</div><div class="dt-ag-b">' +
@@ -7727,6 +7840,19 @@ function libDetailAction(act, btn) {
     if (window.CftModelDeps) CftModelDeps.open({ refs, title: "资源依赖" });
     return;
   }
+  if (act === "recipe") {
+    const refs = [d.checkpoint]
+      .concat(Array.isArray(d.loras) ? d.loras : [])
+      .concat(Array.isArray(d.models) ? d.models : [])
+      .filter((v, i, arr) => v && arr.indexOf(v) === i);
+    if (!refs.length) { setStatus("这个资源没有模型引用信息（可能未内嵌生成元数据）"); return; }
+    if (!window.CftRecipe) { setStatus("配方脚本未加载，请刷新页面"); return; }
+    CftRecipe.exportRefs({
+      refs, title: String(d.filename || "资源依赖"), kind: "media",
+      source: { file: String(d.filename || ""), kind: "media" },
+    });
+    return;
+  }
   if (act === "workflow") {
     const p = String(d.path || "");
     libCloseDetail(); libLeavePage();
@@ -7831,6 +7957,16 @@ document.addEventListener("click", (e) => {
   if (t.closest("#libExportAnn")) { libExportAnnotations(); return; }
   if (t.closest("#libImportAnn")) { libPickImportFile(); return; }
   if (t.closest("#libDepsBtn")) { libOpenDependencyReport(); return; }
+  if (t.closest("#libUsageBtn")) {
+    if (!window.CftUsage) { setStatus("使用画像脚本未加载，请刷新页面"); return; }
+    CftUsage.openReport();
+    return;
+  }
+  if (t.closest("#libRecipeBtn")) {
+    if (!window.CftRecipe) { setStatus("配方脚本未加载，请刷新页面"); return; }
+    CftRecipe.openImport();
+    return;
+  }
   if (id === "libMore") { libMaybeMore(); return; }
   if (id === "libRootDetect") { libDetectRoots(); return; }
   // 多选：选择行三个控件 + 操作条七个动作 + 标签浮层的应用按钮。

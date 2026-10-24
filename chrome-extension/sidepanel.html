@@ -5,7 +5,8 @@
 <nav aria-label="发送模式"><button id="modeCurrent" class="active" aria-pressed="true">当前页面</button><button id="modeBatch" aria-pressed="false">批量标签页</button></nav>
 <p id="sendHint" class="muted" hidden></p>
 <section id="currentPanel"><h2 id="modelName">正在读取…</h2><p id="modelUrl" class="muted"></p><button id="sendCurrent" class="primary" disabled>发送当前页到 CFT</button>
-<button id="btnArchive" class="primary" disabled>🗂 一键归档到本地</button><p id="archiveNote" class="muted" hidden></p><p id="archiveStatus" class="muted" hidden></p></section>
+<button id="btnArchive" class="primary" disabled>🗂 一键归档到本地</button><p id="archiveNote" class="muted" hidden></p><p id="archiveStatus" class="muted" hidden></p>
+<section id="depPanel" hidden aria-label="当前页依赖"><div class="tools"><h3>当前页依赖</h3><button id="depCheck" class="quiet" type="button">检查</button></div><p id="depStatus" class="muted"></p><div id="depList"></div><div class="tools"><button id="depSend" class="primary" type="button" disabled>在桌面端补齐</button></div></section></section>
 <section id="batchPanel" hidden>
 <div class="tools"><label>范围 <select id="scope"><option value="all">所有浏览器窗口</option><option value="current">当前窗口</option></select></label><button id="refresh">刷新</button></div>
 <input id="search" type="search" placeholder="搜索模型名、ID、类型、底模或标签" aria-label="搜索模型标签页"/>
@@ -42,5 +43,5 @@
 </section>
 <p id="feedback" role="status" aria-live="polite"></p><details id="results" hidden><summary id="resultSummary"></summary><div id="resultList"></div></details>
 <button id="clearResults" hidden>清除提交记录（允许重新发送）</button>
-<footer>列表只列 C 站模型页，非 C 站／CDN／列表页被筛掉的数量写在列表下方那几行里；只读取标签页标题和链接，不读取网页内容。<br/>下载状态来自本机 CFT 的模型库、下载历史与任务队列；离线时显示上次缓存并标「离线」，不会把“没查到”说成“未下载”。<br/>提交后可关闭小窗；下载状态会记在扩展里，重开小窗还能看到。<br/>「一键归档」把当前模型页的封面/配图/评论等存档到本地归档目录。<br/>「批量归档」先批量把选中页的模型文件加入 CFT 下载，再逐页归档图片/提示词，最后统一抓取评论；可关闭小窗后台继续。</footer>
-</main><script src="tabs-common.js"></script><script src="lib/tabrows.js"></script><script src="lib/enrich.js"></script><script src="lib/model-status.js"></script><script src="sidepanel.js"></script><script src="popup.js"></script></body></html>
+<footer>列表只列 C 站模型页，非 C 站／CDN／列表页被筛掉的数量写在列表下方那几行里；只读取标签页标题和链接，不读取网页内容。<br/>下载状态来自本机 CFT 的模型库、下载历史与任务队列；离线时显示上次缓存并标「离线」，不会把“没查到”说成“未下载”。<br/>提交后可关闭小窗；下载状态会记在扩展里，重开小窗还能看到。<br/>「一键归档」把当前模型页的封面/配图/评论等存档到本地归档目录。<br/>「批量归档」先批量把选中页的模型文件加入 CFT 下载，再逐页归档图片/提示词，最后统一抓取评论；可关闭小窗后台继续。<br/>「当前页依赖」只读页面 URL、模型/版本 ID 与标题；检查本地状态通过本机 CFT，交给桌面端后仍由你在依赖面板确认，不会直接下载。</footer>
+</main><script src="tabs-common.js"></script><script src="lib/page-deps.js"></script><script src="lib/tabrows.js"></script><script src="lib/enrich.js"></script><script src="lib/model-status.js"></script><script src="sidepanel.js"></script><script src="popup.js"></script></body></html>

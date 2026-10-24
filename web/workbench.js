@@ -30,6 +30,8 @@ const WORKBENCH_SETTING_HELP = {
   ssl_verify: "建议开启。仅排查代理证书问题时暂时关闭，不要长期关闭。",
   route_by_type: "开启后模型本体按 C 站类型直接落进 ComfyUI 对应目录（loras / checkpoints / diffusion_models / vae / controlnet / embeddings / upscale_models / clip_vision / text_encoders / hypernetworks），本体与 json/info/封面/配图/视频/提示词/评论都在同一个以模型文件名命名的目录里（形如 loras\\kurachi_mizuki\\kurachi_mizuki.safetensors），下载完成后不再弹「询问移动分类」。判定优先读 safetensors 文件头（只取头部几 KB，不重下、不重新哈希），Checkpoint 与纯 UNet 大模型靠它区分；读不到退回 C 站类型，再判不出就不分流，按原目录落盘并在下载列表写明原因。代价要说清：只往你机器上**已经存在**的 ComfyUI 目录里放，一个都不新建，所以 MotionModule 这类要自定义节点才生效的类型不会自动分流；工作流、触发词等非模型文件一律不分流，继续留在归档根目录。另外浏览器扩展要与软件同时更新——扩展没声明落点令牌能力时，为避免本体进了 ComfyUI 而图片评论还留在归档目录，这类提交不分流。",
   comfyui_models_root: "填 ComfyUI 的 models 根目录（形如 D:\\ComfyUI_Mie_2026_V8.0\\ComfyUI\\models），不是 ComfyUI 根目录、也不是 loras 这类子目录——填错会得到 models\\models\\...。开启分流后软件按类型自动拼子目录，并把该根目录并入模型管理扫描范围，否则落到 vae/controlnet 的文件软件自己看不见、也就没有预览图。留空或目录不存在 = 不分流。",
+  comfyui_root: "ComfyUI 主目录（含 custom_nodes、main.py）。留空时自动从「ComfyUI 模型根目录」的父目录推导；只读扫描，不执行自定义节点代码、不自动安装。",
+  comfyui_url: "运行前体检优先读取这个地址的 /object_info，用来确认节点是否真的可用。默认 http://127.0.0.1:8188；连不上时退回 custom_nodes + ComfyUI-Manager 映射，并把无法证明的节点标成未知。",
   target_env: "选择模型最终使用的环境，让自动整理采用对应目录结构。",
   organize_mode: "先用手动分类熟悉流程，再根据右侧介绍选择自动分类。",
   window_wait_seconds: "30–600 秒，默认 30 秒。正在初始化时会继续宽限，避免 5–8 秒就打断正常启动。改动重启后生效。",

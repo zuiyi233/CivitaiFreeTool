@@ -86,7 +86,7 @@ window.CftWorkflow = (() => {
     const refs = Array.isArray(r.models) ? r.models : [];
     adapt();
     q('#wfNodeSection').open = workspace.dataset.layout === 'columns';
-    q('#wfResultTitle').innerHTML = `<div class="wf-file">${r.preview_b64 ? `<img class="wf-file-preview" src="data:image/jpeg;base64,${h(r.preview_b64)}" alt="工作流图片预览"/>` : icon('file')}<span class="wf-file-name" title="${h(r.file)}">${h(r.file || '工作流文件')}</span><span class="wf-tags"><span class="wf-tag">${/\.png$/i.test(r.file || '') ? 'PNG' : 'JSON'}</span><span class="wf-tag">${r.source==='forge' ? 'Forge / A1111 参数' : r.has_workflow ? '内嵌 Workflow' : 'API / 提示词'}</span></span><span class="wf-file-actions"><button class="btn" id="wfRechoose">重新选择</button><button class="btn btn-primary" id="wfReanalyze">重新分析</button></span></div>`;
+    q('#wfResultTitle').innerHTML = `<div class="wf-file">${r.preview_b64 ? `<img class="wf-file-preview" src="data:image/jpeg;base64,${h(r.preview_b64)}" alt="工作流图片预览"/>` : icon('file')}<span class="wf-file-name" title="${h(r.file)}">${h(r.file || '工作流文件')}</span><span class="wf-tags"><span class="wf-tag">${/\.png$/i.test(r.file || '') ? 'PNG' : 'JSON'}</span><span class="wf-tag">${r.source==='forge' ? 'Forge / A1111 参数' : r.has_workflow ? '内嵌 Workflow' : 'API / 提示词'}</span></span><span class="wf-file-actions"><button class="btn" id="wfRuntime">运行体检</button><button class="btn" id="wfRecipe">导出配方</button><button class="btn" id="wfRechoose">重新选择</button><button class="btn btn-primary" id="wfReanalyze">重新分析</button></span></div>`;
     q('#wfNodeCount').textContent = `${nodes.length} 个`;
     q('#wfModelCount').textContent = `${refs.length} 个`;
     q('#wfNodeSearch').value = '';
