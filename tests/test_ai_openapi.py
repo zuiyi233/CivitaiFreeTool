@@ -29,7 +29,7 @@ class OpenApiProjectionTest(unittest.TestCase):
                                        ctx or make_ctx())
 
     def test_document_counts_and_schema_identity(self):
-        expected = {"text": 19, "vision": 24, "admin": 24, "all": 29}
+        expected = {"text": 22, "vision": 27, "admin": 28, "all": 33}
         for profile, count in expected.items():
             st, doc = self.call("/api/automation/openapi.json", query={"profile": [profile]})
             self.assertEqual(st, 200, doc)

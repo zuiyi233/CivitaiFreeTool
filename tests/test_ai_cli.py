@@ -200,7 +200,7 @@ class CliTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(cft_cli.main(["--version"]), 0)
-        self.assertIn("29 tools / 21 events", out.getvalue())
+        self.assertIn("33 tools / 21 events", out.getvalue())
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(cft_cli.main([]), 2)
@@ -216,10 +216,10 @@ class CliTest(unittest.TestCase):
     def test_tools_profiles_and_format(self):
         code, out, err = self.run_cli("tools", "--profile", "all", "--json")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["count"], 29)
+        self.assertEqual(json.loads(out)["count"], 33)
         code, out, err = self.run_cli("tools", "--profile", "text")
         self.assertEqual(code, 0)
-        self.assertEqual(len([line for line in out.splitlines() if line.strip()]), 19)
+        self.assertEqual(len([line for line in out.splitlines() if line.strip()]), 22)
         self.assertEqual(err, "")
         code, _, _ = self.run_cli("tools", "--profile", "nope")
         self.assertEqual(code, 2)
@@ -337,7 +337,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("# guide", out)
         code, out, _ = self.run_cli("openapi", "--profile", "text", "--json")
         self.assertEqual(code, 0)
-        self.assertEqual(len(json.loads(out)["paths"]), 19)
+        self.assertEqual(len(json.loads(out)["paths"]), 22)
 
     def test_global_options_before_subcommand(self):
         out, err = io.StringIO(), io.StringIO()

@@ -494,8 +494,9 @@ class Downloader:
 
         1. `dest_explicit` + `task.dest_dir`：用户单独指定过的落点（更新下载、归档桥子目录、
            下载管理「保存到」列）—— 显式意图永远压过分流与全局目标。
-        2. `info["routed_dir"]`：按类型分流的嵌套落点 `<models_root>\\<类型key>\\<模型名>\\`
-           （由 webui._route_dest_dir 在入队时算好）。**目录已不存在/不可写就回落**，
+        2. `info["routed_dir"]`：按类型分流的嵌套落点 `<models_root>\\<类型key>\\<模型名>\\`（开「按模型分组」，
+           权重与附属文件同窝同级）或 `<models_root>\\<类型key>\\<文件名主干>\\`（关分组）；
+           由 webui._route_dest_dir 在入队时算好。**目录已不存在/不可写就回落**，
            绝不在这里 mkdir 分流目录（用户手删或换盘时不能报错，也不能造出扫不到的空目录）。
         3. 「当前」全局目标 `download_target_dir`（含 HF 相对子目录）→ 任务自带目录 → 默认下载目录。
 

@@ -72,7 +72,9 @@ placement.status = routed | under_root | outside_root | pending
 placement.hint   = 可直接执行的方向
 ```
 
-- `routed`：已在 `<comfyui_models_root>/<类型key>/...`，正常。
+- `routed`：已在 `<comfyui_models_root>/<类型key>/...`，正常。默认还多一层模型窝
+  （`<类型key>/<模型名>/`，`route_model_group`），权重与它的侧车、`<名>.images/` 都躺在窝里同一层；
+  路径里那一层不是你猜出来的，别去搬。
 - `under_root`：在模型根但没进类型目录。先 `cft_diagnostics {"source":"storage"}` 看
   `suggested_root`，用户确认后 `cft_configure {"action":"set","config":{"comfyui_models_root":"...","route_by_type":true}}`；
   不想改全局配置时，下次下载传 `dest_subdir`。
@@ -294,7 +296,7 @@ POST http://127.0.0.1:47531/api/automation/tool/cft_get_state
 Body: {"compact": true}
 ```
 
-- `profile`：`text` 19 / `vision` 24 / `admin` 24 / `all` 29；默认 text。
+- `profile`：`text` 22 / `vision` 27 / `admin` 28 / `all` 33；默认 text。
 - 每个 operation 是一个具体 path：`POST /api/automation/tool/{cft_name}`；body 只放该工具的
   arguments，不要包 `{name,arguments}`。
 - 图片工具可用 `?content_format=openai|anthropic|mcp`；默认 neutral。

@@ -143,6 +143,32 @@ def _unwrap(tool, result, t0, next_actions=None):
     return _ok(tool, payload, next_actions=next_actions, t0=t0)
 
 
+def _api_json(api, method, *args):
+    """调用 Api 的 JSON-string 方法；返回 (data, failure)。"""
+    fn = getattr(api, method, None) if api is not None else None
+    if not callable(fn):
+        return None, {"msg": "应用接口不可用: %s" % method}
+    try:
+        raw = fn(*args)
+    except Exception as e:
+        return None, {"msg": "%s 执行失败: %s" % (method, str(e)[:200])}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except ValueError:
+            return None, {"msg": "%s 返回了非 JSON 结果" % method}
+    if not isinstance(raw, dict):
+        return None, {"msg": "%s 返回格式错误" % method}
+    return raw, None
+
+
+def _arg_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _q1(value, default=""):
     return [str(value if value is not None else default)]
 
@@ -239,7 +265,7 @@ def _state_payload(api, ctx, compact=True, task_limit=5, fields=None):
     if compact:
         out["config"] = {k: out["config"].get(k) for k in (
             "download_dir", "download_target_dir", "models_dir", "comfyui_models_root",
-            "route_by_type", "ask_move_after_download", "site_domain", "proxy_enabled",
+            "route_by_type", "route_model_group", "ask_move_after_download", "site_domain", "proxy_enabled",
             "ssl_verify", "target_env", "organize_mode",
             "onboarding_done", "auto_guides") if k in (out.get("config") or {})}
     blockers = []
@@ -736,6 +762,174 @@ def execute_tool(name, arguments, api, ctx, dispatch_fn):
             if status >= 400 or not isinstance(payload, dict) or payload.get("ok") is False:
                 return _err(name, status, payload if isinstance(payload, dict) else {"msg": str(payload)}, t0)
             return _ok(name, payload, t0=t0)
+
+        if handler == "workflow_library":
+            data, failure = _api_json(
+                api, "workflow_library", bool(args.get("refresh")),
+                str(args.get("query") or ""), str(args.get("status") or ""),
+                str(args.get("source") or ""), _arg_int(args.get("offset"), 0),
+                _arg_int(args.get("limit"), 50))
+            if failure:
+                return _err(name, 500, failure, t0)
+            if data.get("ok") is False:
+                return _err(name, 400, data, t0)
+            next_actions = []
+            blocked = next((item for item in data.get("items") or []
+                            if isinstance(item, dict) and item.get("status") == "blocked"
+                            and item.get("path")), None)
+            if blocked:
+                next_actions = _zip_next("cft_analyze_workflow", {"path": blocked["path"]},
+                                         "查看该工作流的模型引用与本地匹配")
+            return _ok(name, data, next_actions=next_actions, t0=t0)
+
+        if handler == "download_preflight":
+            items = args.get("items")
+            if not isinstance(items, list) or not items:
+                return _err(name, 400, {"msg": "items 必须是非空数组",
+                                        "hint": "每个元素至少包含 version_id"}, t0)
+            if len(items) > int(ai_contract.LIMITS.get("max_batch") or 50):
+                return _err(name, 400, {"msg": "items 最多 %d 项" % int(ai_contract.LIMITS["max_batch"])}, t0)
+            data, failure = _api_json(api, "download_preflight", items,
+                                      str(args.get("dest_subdir") or ""))
+            if failure:
+                return _err(name, 500, failure, t0)
+            if data.get("ok") is False:
+                return _err(name, 400, data, t0)
+            next_actions = []
+            blockers = [b for b in data.get("blockers") or [] if isinstance(b, dict)]
+            if any(b.get("code") == "disk_space" for b in blockers):
+                next_actions = _zip_next("cft_diagnostics", {"source": "storage"},
+                                         "磁盘不足：查看模型根候选与剩余空间，不要自动改配置")
+            else:
+                first = next((item for item in data.get("items") or []
+                              if isinstance(item, dict) and not item.get("skip")
+                              and item.get("version_id")), None)
+                if first:
+                    def id_int(value):
+                        try:
+                            return int(value)
+                        except (TypeError, ValueError):
+                            return value
+                    download = {"version_id": id_int(first.get("version_id"))}
+                    if first.get("model_id"):
+                        download["model_id"] = id_int(first.get("model_id"))
+                    if first.get("file_id"):
+                        download["file_ids"] = [id_int(first["file_id"])]
+                    next_actions = _zip_next("cft_download_model", download,
+                                             "只对用户确认的未跳过项下载")
+            return _ok(name, data, next_actions=next_actions, t0=t0)
+
+        if handler == "global_search":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return _err(name, 400, {"msg": "query 不能为空"}, t0)
+            kinds = args.get("kinds")
+            if isinstance(kinds, str):
+                kinds = [kinds]
+            data, failure = _api_json(api, "global_search", query[:100], kinds,
+                                      _arg_int(args.get("limit"), 20))
+            if failure:
+                return _err(name, 500, failure, t0)
+            if data.get("ok") is False:
+                return _err(name, 400, data, t0)
+            next_actions = []
+            first = None
+            for group in data.get("groups") or []:
+                rows = [row for row in (group.get("items") or []) if isinstance(row, dict)]
+                if rows:
+                    first = dict(rows[0], kind=group.get("kind"))
+                    break
+            if first:
+                path = first.get("path") or ""
+                action = first.get("action")
+                if action == "model" and path:
+                    next_actions = _zip_next("cft_describe_model", {"path": path}, "读取该模型元数据")
+                elif action == "media" and first.get("id") is not None:
+                    next_actions = _zip_next("cft_view_gallery", {"ids": [first["id"]]},
+                                             "查看该媒体条目")
+                elif action == "workflow" and path:
+                    next_actions = _zip_next("cft_analyze_workflow", {"path": path},
+                                             "分析该工作流")
+                elif action == "download" and first.get("id"):
+                    next_actions = _zip_next("cft_list_tasks", {"ids": [str(first["id"])]},
+                                             "查看该下载任务")
+                elif action == "tag" and first.get("id") is not None:
+                    next_actions = _zip_next("cft_browse_gallery", {"tag_ids": [first["id"]]},
+                                             "按该标签浏览资源库")
+            return _ok(name, data, next_actions=next_actions, t0=t0)
+
+        if handler == "app_state":
+            action = str(args.get("action") or "").strip().lower()
+            if action == "audit":
+                data, failure = _api_json(api, "app_state_audit")
+                if failure:
+                    return _err(name, 500, failure, t0)
+                if data.get("ok") is False:
+                    return _err(name, 500, data, t0)
+                return _ok(name, data, t0=t0)
+            if action == "recovery-list":
+                data, failure = _api_json(api, "app_state_recovery_points")
+                if failure:
+                    return _err(name, 500, failure, t0)
+                if data.get("ok") is False:
+                    return _err(name, 400, data, t0)
+                return _ok(name, data, t0=t0)
+            if action == "storage-report":
+                data, failure = _api_json(api, "storage_report", True)
+                if failure:
+                    return _err(name, 500, failure, t0)
+                if data.get("ok") is False:
+                    return _err(name, 400, data, t0)
+                return _ok(name, data, t0=t0)
+            if action == "health":
+                data, failure = _api_json(api, "app_state_health", bool(args.get("deep")))
+                if failure:
+                    return _err(name, 500, failure, t0)
+                if data.get("ok") is False:
+                    return _err(name, 400, data, t0)
+                return _ok(name, data, t0=t0)
+            if action == "backup":
+                dest = str(args.get("dest_path") or "").strip()
+                if not dest:
+                    return _err(name, 400, {"msg": "action=backup 需要 dest_path",
+                                            "hint": "给一个用户可写的绝对 ZIP 路径"}, t0)
+                data, failure = _api_json(
+                    api, "app_state_backup", dest, bool(args.get("include_hash_index")),
+                    bool(args.get("include_posters")), bool(args.get("confirm_overwrite")))
+                if failure:
+                    return _err(name, 500, failure, t0)
+                if data.get("ok") is False:
+                    if data.get("need_confirm"):
+                        conflict = dict(data)
+                        conflict.setdefault("hint", "目标已存在；用户确认覆盖后传 confirm_overwrite=true")
+                        return _err(name, 409, conflict, t0)
+                    return _err(name, 400, data, t0)
+                return _ok(name, data, t0=t0)
+            if action == "restore":
+                zip_path = str(args.get("zip_path") or "").strip()
+                if not zip_path:
+                    return _err(name, 400, {"msg": "action=restore 需要 zip_path"}, t0)
+                if not args.get("confirm"):
+                    preview, failure = _api_json(api, "app_state_restore_preview", zip_path)
+                    if failure:
+                        return _err(name, 500, failure, t0)
+                    if not isinstance(preview, dict) or preview.get("ok") is False:
+                        return _err(name, 400, preview if isinstance(preview, dict)
+                                    else {"msg": "备份预览失败"}, t0)
+                    payload = {"code": "destructive_requires_confirm",
+                               "msg": "恢复会覆盖本机应用状态，必须显式 confirm=true",
+                               "hint": "把 preview 交给用户确认；恢复前会自动生成当前状态备份",
+                               "preview": preview.get("preview") or preview}
+                    return _err(name, 400, payload, t0)
+                data, failure = _api_json(
+                    api, "app_state_restore", zip_path, True,
+                    bool(args.get("keep_current_secrets", True)))
+                if failure:
+                    return _err(name, 500, failure, t0)
+                if data.get("ok") is False:
+                    return _err(name, 400, data, t0)
+                return _ok(name, data, t0=t0)
+            return _err(name, 400, {"msg": "action 必须是 audit|backup|restore"}, t0)
 
         if handler == "diagnostics":
             source = str(args.get("source") or "all")

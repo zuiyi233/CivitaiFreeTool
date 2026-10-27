@@ -16,6 +16,8 @@ let tabs = [], rows = [], selected = new Set(), seenKeys = new Set(), firstRows 
 let currentPage = null, currentTitle = '';
 let depState = { loading: false, checked: false, sending: false, sent: false,
   refs: [], items: [], warnings: [], status: '', selected: new Set(), libraryReady: true };
+let depBatchState = { active: false, loading: false, sending: false, sent: false,
+  data: null, refs: [], items: [], warnings: [], status: '', selected: new Set() };
 let built = { rows: [], others: [], summary: null }, enrichSummary = null, enriching = false;
 let taskState = { at: 0, items: [] };
 let pageHistory = [], historyLoading = false, checkingUpdates = false;
@@ -193,7 +195,8 @@ async function sendPageDependencies() {
   depState.sending = true; depState.status = '正在把引用交给桌面端…';
   renderDepPanel();
   try {
-    const r = await depSendMessage('dependencySend', { refs: picked });
+    const pages = currentPage ? [{ url: currentPage.url, title: currentTitle }] : [];
+    const r = await depSendMessage('dependencySend', { refs: picked, pages });
     depState.sending = false;
     if (r && r.ok) {
       depState.sent = true; depState.selected = new Set();
@@ -207,6 +210,154 @@ async function sendPageDependencies() {
     depState.sending = false;
     depState.status = '交给桌面端失败：' + String((e && e.message) || e);
     renderDepPanel();
+  }
+}
+
+// ---- 批量依赖：多页收集 → 跨页去重 → 勾选后一次性交给桌面端（不在扩展里下载） ----
+function renderDepBatchPanel() {
+  const panel = $('depBatchPanel'), status = $('depBatchStatus'), pagesEl = $('depBatchPages');
+  const list = $('depBatchList'), send = $('depBatchSend'), collect = $('depBatchCollect');
+  if (!panel || !list) return;
+  panel.hidden = !depBatchState.active;
+  if (collect) {
+    collect.disabled = depBatchState.loading || depBatchState.sending;
+    collect.textContent = depBatchState.loading ? '正在收集…' : '⧉ 收集全部 C 站标签页依赖';
+  }
+  if (!depBatchState.active) return;
+  if (status) status.textContent = depBatchState.status || '点上方按钮收集所有窗口里的 C 站模型页与图片页。';
+  if (send) {
+    send.disabled = depBatchState.loading || depBatchState.sending || !online || !depBatchState.selected.size;
+    send.textContent = depBatchState.sending ? '正在交给桌面端…'
+      : ('交给桌面端' + (depBatchState.selected.size ? '（' + depBatchState.selected.size + '）' : ''));
+    send.title = !online ? 'CFT 未连接：启动桌面版后再交接；扩展不会直接下载'
+      : '一次登记选中引用与来源页面；依赖面板仍由你确认版本与文件';
+  }
+  if (pagesEl) {
+    const pages = (depBatchState.data && depBatchState.data.pages) || [];
+    pagesEl.replaceChildren(...pages.map((page) => {
+      const row = document.createElement('div');
+      row.className = 'dep-batch-page';
+      const name = document.createElement('span');
+      name.className = 'dep-name';
+      name.textContent = page.title || page.url || 'C站页面';
+      const meta = document.createElement('span');
+      meta.className = 'dep-meta';
+      meta.textContent = (page.kind === 'image' ? '图片页' : '模型页') + ' · ' +
+        (Array.isArray(page.refs) ? page.refs.length : 0) + ' 个引用' +
+        ((page.warnings || []).length ? ' · ' + page.warnings.join('；') : '');
+      row.append(name, meta);
+      return row;
+    }));
+  }
+  const rows = [];
+  (depBatchState.refs || []).slice(0, 200).forEach((ref, i) => {
+    const item = (depBatchState.items || [])[i] || {};
+    const st = depStateLabel(item);
+    const row = document.createElement('label');
+    row.className = 'dep-row';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.dataset.depBatchIndex = String(i);
+    cb.checked = depBatchState.selected.has(i);
+    cb.disabled = !!(item.local && !item.ambiguous);
+    const main = document.createElement('span');
+    main.className = 'dep-main';
+    const name = document.createElement('span');
+    name.className = 'dep-name';
+    name.textContent = depLabel(ref, item);
+    const meta = document.createElement('span');
+    meta.className = 'dep-meta';
+    meta.textContent = [depMeta(ref, item), item.path || ''].filter(Boolean).join(' · ');
+    const badge = document.createElement('span');
+    badge.className = 'dep-badge ' + st.cls;
+    badge.textContent = st.text;
+    main.append(name, meta);
+    row.append(cb, main, badge);
+    rows.push(row);
+  });
+  if (!rows.length) {
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.textContent = depBatchState.loading ? '正在读取各页依赖…'
+      : ((depBatchState.warnings || []).join('；') || '没有收集到模型引用。');
+    rows.push(p);
+  }
+  list.replaceChildren(...rows);
+}
+async function collectAllPageDependencies() {
+  if (depBatchState.loading || depBatchState.sending) return;
+  depBatchState = { active: true, loading: true, sending: false, sent: false,
+    data: null, refs: [], items: [], warnings: [], status: '正在读取所有 C 站标签页…', selected: new Set() };
+  renderDepBatchPanel();
+  try {
+    const pageResp = await depSendMessage('pageDependenciesBatch', {});
+    if (!pageResp || !pageResp.ok) {
+      depBatchState.loading = false;
+      depBatchState.status = (pageResp && pageResp.msg) || '批量依赖读取失败';
+      depBatchState.warnings = (pageResp && pageResp.warnings) || [];
+      renderDepBatchPanel();
+      return;
+    }
+    depBatchState.data = pageResp;
+    depBatchState.refs = Array.isArray(pageResp.refs) ? pageResp.refs : [];
+    depBatchState.warnings = Array.isArray(pageResp.warnings) ? pageResp.warnings : [];
+    if (!depBatchState.refs.length) {
+      depBatchState.loading = false;
+      depBatchState.status = depBatchState.warnings.join('；') || '这些页面没有可解析的模型引用。';
+      renderDepBatchPanel();
+      return;
+    }
+    if (online) {
+      const resolved = await depSendMessage('dependencyResolve', { refs: depBatchState.refs });
+      if (resolved && resolved.ok) {
+        depBatchState.items = Array.isArray(resolved.items) ? resolved.items : [];
+        depBatchState.items.forEach((item, i) => { if (!item.local || item.ambiguous) depBatchState.selected.add(i); });
+        const local = depBatchState.items.filter((x) => x.local && !x.ambiguous).length;
+        depBatchState.status = `来自 ${((pageResp.pages || []).length)} 个页面，去重后 ${depBatchState.refs.length} 个引用；` +
+          `本地已有 ${local}，待确认/缺失 ${depBatchState.refs.length - local}。`;
+      } else {
+        depBatchState.items = depBatchState.refs.map(() => ({}));
+        depBatchState.selected = new Set(depBatchState.refs.map((_, i) => i));
+        depBatchState.status = ((resolved && resolved.msg) || '本地状态查询失败') + '；仍可交给桌面端后在依赖面板核对。';
+      }
+    } else {
+      depBatchState.items = depBatchState.refs.map(() => ({}));
+      depBatchState.selected = new Set(depBatchState.refs.map((_, i) => i));
+      depBatchState.status = `来自 ${((pageResp.pages || []).length)} 个页面，去重后 ${depBatchState.refs.length} 个引用；CFT 未连接，启动桌面端后再核对本地状态或交接。`;
+    }
+    depBatchState.loading = false;
+    renderDepBatchPanel();
+  } catch (e) {
+    depBatchState.loading = false;
+    depBatchState.status = '批量依赖读取失败：' + String((e && e.message) || e);
+    renderDepBatchPanel();
+  }
+}
+async function sendBatchPageDependencies() {
+  if (!depBatchState.refs.length || !depBatchState.selected.size || depBatchState.loading || depBatchState.sending) return;
+  if (!online) { depBatchState.status = 'CFT 未连接：请先启动桌面版，扩展不会直接下载。'; renderDepBatchPanel(); return; }
+  const picked = depBatchState.refs.filter((_, i) => depBatchState.selected.has(i));
+  const pages = ((depBatchState.data && depBatchState.data.pages) || [])
+    .map((p) => ({ url: p.url, title: p.title }));
+  depBatchState.sending = true; depBatchState.status = '正在把批量引用交给桌面端…';
+  renderDepBatchPanel();
+  try {
+    const r = await depSendMessage('dependencySend', { refs: picked, pages });
+    depBatchState.sending = false;
+    if (r && r.ok) {
+      depBatchState.sent = true; depBatchState.selected = new Set();
+      depBatchState.status = `已交给桌面端 ${Number(r.count || picked.length)} 个引用` +
+        (pages.length ? `（来自 ${pages.length} 个页面）` : '') +
+        '；依赖面板应在 CFT 中打开，仍由你确认版本与文件。';
+      if (Array.isArray(r.warnings) && r.warnings.length) depBatchState.status += ' ' + r.warnings.join('；');
+    } else {
+      depBatchState.status = (r && r.msg) || '交给桌面端失败';
+    }
+    renderDepBatchPanel();
+  } catch (e) {
+    depBatchState.sending = false;
+    depBatchState.status = '交给桌面端失败：' + String((e && e.message) || e);
+    renderDepBatchPanel();
   }
 }
 
@@ -252,6 +403,7 @@ function updateButtons() {
   const el = $('sendHint');
   if (el) { el.textContent = hint; el.hidden = !hint; el.classList.toggle('warn', !online && !!hint); }
   if (typeof renderDepPanel === 'function') renderDepPanel();
+  if (typeof renderDepBatchPanel === 'function') renderDepBatchPanel();
 }
 
 // ---- 筛选/排序：全部交给 CftRows（纯函数），popup 只负责把控件值翻译成 filters ----
@@ -270,7 +422,7 @@ function currentFilters() {
 function currentDlFilter() { return $('fDl') ? $('fDl').value : ''; }
 function visibleRows() {
   const f = currentFilters();
-  let list = typeof ROWS.applyFilters === 'function' ? ROWS.applyFilters(rows, f) : rows.filter(r => !f.q || (r.title + ' ' + r.url).toLowerCase().includes(f.q.toLowerCase()));
+  let list = typeof ROWS.applyFilters === 'function' ? ROWS.applyFilters(allRows(), f) : allRows().filter(r => !f.q || (r.title + ' ' + r.url).toLowerCase().includes(f.q.toLowerCase()));
   // 「是否可提交」不在 CftRows 的词表里（它是 tabrows+enrich 两段的结论），在这里补；缺省按可提交对待，
   // 否则联网还没回来时会整列表被"仅可提交"筛空 —— 那正是"看起来没数据"的旧毛病。
   const sub = $('fSub') ? $('fSub').value : '';
@@ -333,6 +485,12 @@ function rowMetaText(row) {
   if (m.baseModel) bits.push(m.baseModel);
   if (m.totalMB != null) bits.push(m.totalMB + ' MB');
   else if (m.fileCount != null) bits.push(m.fileCount + ' 个文件');
+  if (row.synthetic) bits.push('同模型其他版本');
+  else if (siblingCount(row)) {
+    const hidden = Number(m.siblingHidden) || 0;
+    bits.push('其他版本 ' + (Array.isArray(m.siblings) ? m.siblings.length : 0)
+      + (hidden ? '（另有 ' + hidden + ' 个详情未缓存）' : ''));
+  }
   if (m.downloadCount != null) bits.push('下载 ' + m.downloadCount);
   if (row.copies > 1) bits.push('合并 ' + row.copies + ' 个标签');
   if (row.submittable === false) bits.push('不可提交');
@@ -378,6 +536,18 @@ function render() {
     if (why) meta.textContent += ' · ' + why;
     label.title = row.url + (row.enrichReason ? '\n' + row.enrichReason : '');
     text.append(name, meta); label.append(text);
+    // 「其他版本」展开钮：整模型一起下的入口。它装在 <label> 里，点它绝不能顺手改掉勾选
+    const sibs = siblingCount(row);
+    if (sibs && !row.synthetic) {
+      const t = document.createElement('button');
+      t.type = 'button'; t.className = 'row-sib-toggle';
+      const open = sibExpanded.has(row.key);
+      t.textContent = open ? '收起其他版本' : ('展开其他版本（' + sibs + '）');
+      t.title = '把同一个 C 站模型的其余版本补成可勾选的行；勾选后点「发送选中到 CFT」整模型一起提交';
+      t.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); toggleSiblings(row.key); });
+      text.append(t);
+    }
+    if (row.synthetic) label.classList.add('sib-row');
     list.append(label);
   }
   if (!shown.length) {
@@ -538,6 +708,62 @@ function buildRows(list) {
   if (typeof ROWS.build === 'function') return ROWS.build(list);
   return { rows: typeof CT.candidates === 'function' ? CT.candidates(list) : [], others: [], summary: null };
 }
+// ================= 同模型其他版本（展开 = 补成可勾选行；与 Chrome 版同一份逻辑） =================
+// 一个 C 站模型可以挂几十个版本（不同底模 / 不同风格），但行只按打开的标签页生成：
+// 用户想看全、想整模型一起下，过去只能一个个开标签页。展开后其余版本变成**同一种行**
+// ——同一个 key 口径、同一套勾选/发送/本机状态徽章，不另开一条提交链路。
+const sibExpanded = new Set();
+const sibCache = new Map();          // parentKey -> Map(rowKey -> row)，行对象要稳定，否则 dl 状态每帧丢
+function siblingSite(row) {
+  try { return new URL(row.url).hostname; } catch (_) { return 'civitai.com'; }
+}
+function buildSiblingRows(parent) {
+  const m = parent.meta || {};
+  const out = [], cache = sibCache.get(parent.key) || new Map();
+  const realKeys = new Set(rows.map(r => r.key));
+  for (const v of (Array.isArray(m.siblings) ? m.siblings : [])) {
+    const vid = String((v && v.versionId) || '');
+    if (!vid) continue;
+    const key = 'version:' + vid + ':file:choose';
+    if (realKeys.has(key)) continue;                       // 已经有真标签页行，不重复列一遍
+    let row = cache.get(key);
+    if (!row || row.srcName !== v.versionName || row.srcMB !== (v.totalMB == null ? null : v.totalMB)) {
+      row = {
+        key, tabId: null, synthetic: true, parentKey: parent.key, copies: 1,
+        srcName: v.versionName, srcMB: (v.totalMB == null ? null : v.totalMB),
+        // 与 tabs-common.modelLink 生成真行时同一形状的 URL：桌面端按 modelVersionId 精确处理这一个版本
+        url: 'https://' + siblingSite(parent) + '/models/' + parent.id + '?modelVersionId=' + vid,
+        id: String(parent.id || ''), version: vid, submittable: true,
+        // 分类字段沿用父行：筛选/排序/汇总都按「模型详情页」对待，别让合成行掉出词表
+        kind: 'model', section: 'model', civitai: true, detail: true,
+        host: siblingSite(parent), windowId: parent.windowId,
+        state: parent.state, enriched: parent.enriched,
+        title: (m.name || parent.title || ('ID ' + parent.id)) + ' · ' + (v.versionName || ('版本 ' + vid)),
+        meta: { name: m.name || parent.title, type: m.type, versionName: v.versionName,
+                baseModel: v.baseModel, fileCount: v.fileCount || 0,
+                totalMB: (v.totalMB == null ? null : v.totalMB) },
+      };
+      cache.set(key, row);
+    }
+    out.push(row);
+  }
+  sibCache.set(parent.key, cache);
+  return out;
+}
+function allRows() {
+  if (!sibExpanded.size) return rows;
+  const out = [];
+  for (const r of rows) { out.push(r); if (sibExpanded.has(r.key)) for (const s of buildSiblingRows(r)) out.push(s); }
+  return out;
+}
+function siblingCount(row) {
+  const m = row.meta || {};
+  return (Array.isArray(m.siblings) ? m.siblings.length : 0) + (Number(m.siblingHidden) || 0);
+}
+function toggleSiblings(key) {
+  if (sibExpanded.has(key)) sibExpanded.delete(key); else sibExpanded.add(key);
+  render();
+}
 // 首屏 → 缓存 → 联网三段：慢网络时先出标题（state=loading 的行留在列表里），补全回来再刷元数据
 async function runEnrich(items, openTabIds, network) {
   if (typeof ENRICH.enrich !== 'function' || !items.length) return null;
@@ -602,7 +828,7 @@ function statusFromCache(items, cache, now) {
 async function refreshStatuses(opts) {
   const o = opts || {};
   if (!MS || typeof MS.buildItems !== 'function') return;
-  const items = MS.buildItems(rows);
+  const items = MS.buildItems(allRows());
   if (!items.length) {
     dlMeta = { loaded: true, at: Date.now(), offline: false, error: '', library: null, updates: null };
     renderDlSummary(); updateButtons();
@@ -627,7 +853,7 @@ async function refreshStatuses(opts) {
         result = Object.assign({}, result, { items: items2, byKey: byKey2 });
       }
     }
-    if (typeof MS.applyToRows === 'function') MS.applyToRows(rows, result);
+    if (typeof MS.applyToRows === 'function') MS.applyToRows(allRows(), result);
     dlMeta = {
       loaded: true, at: result.cacheAt || Date.now(), offline: !!result.offline,
       error: result.error || (result.offline ? 'CFT 未连接，显示上次缓存' : ''),
@@ -875,7 +1101,8 @@ function recordSubmission(items, sourceRows) {
   }
   for (const raw of list) {
     // 「下载新版」发的是 version:<最新版>，在 rows 里找不到同 key；按模型 ID 回退到来源行取名/标题
-    const row = rows.find(r => r.key === raw.key)
+    // 先查 allRows()：展开出来的「其他版本」行不在 rows 里，按 key 直查才不会错认成同模型的另一行
+    const row = allRows().find(r => r.key === raw.key)
       || byMid.get(String(raw.id || modelIdOf(raw.url) || '')) || {};
     const key = raw.key || row.key || raw.url;
     const prev = byKey.get(key);
@@ -1111,6 +1338,17 @@ if ($('depList')) $('depList').addEventListener('change', (e) => {
   depState.sent = false;
   renderDepPanel();
 });
+if ($('depBatchCollect')) $('depBatchCollect').onclick = collectAllPageDependencies;
+if ($('depBatchSend')) $('depBatchSend').onclick = sendBatchPageDependencies;
+if ($('depBatchList')) $('depBatchList').addEventListener('change', (e) => {
+  const cb = e.target.closest('[data-dep-batch-index]');
+  if (!cb) return;
+  const i = Number(cb.dataset.depBatchIndex);
+  if (!Number.isFinite(i)) return;
+  if (cb.checked) depBatchState.selected.add(i); else depBatchState.selected.delete(i);
+  depBatchState.sent = false;
+  renderDepBatchPanel();
+});
 $('scope').onchange=refresh;$('refresh').onclick=()=>{refresh();health();};$('search').oninput=render;
 for (const id of ['fType', 'fBase', 'fState', 'fSub', 'fDl', 'sort']) { const el = $(id); if (el) el.onchange = render; }
 const selectUndownloadedBtn = $('selectUndownloaded');
@@ -1144,7 +1382,7 @@ if (taskRefresh) taskRefresh.onclick = () => { taskState.items.forEach(it => { i
 const clearTasksBtn = $('clearTasks');
 if (clearTasksBtn) clearTasksBtn.onclick = async () => { await clearTasks(); stopTaskPolling(); $('feedback').textContent = '已清除扩展里的下载状态跟踪；CFT 中的任务与文件没有改动。'; };
 $('selectAll').onchange=()=>{for(const r of visibleRows().filter(r=>!blocked().has(r.key))){if($('selectAll').checked)selected.add(r.key);else selected.delete(r.key);}render();};
-const selectedRows = () => rows.filter(r=>selected.has(r.key)&&!blocked().has(r.key));
+const selectedRows = () => allRows().filter(r=>selected.has(r.key)&&!blocked().has(r.key));
 $('sendCurrent').onclick=()=>{const row=rows.find(r=>active&&r.key===active.key);return send(active?[active.url]:[],row?[row]:[]);};
 $('sendBatch').onclick=()=>{const picked=selectedRows();return send(picked.map(r=>r.url),picked);};
 async function send(urls, pickedRows, opts) {

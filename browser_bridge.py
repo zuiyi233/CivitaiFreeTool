@@ -281,9 +281,10 @@ def page_alive(max_silence=8.0):
 # 设计目标：把「人肉点界面才能拿到/改到的东西」变成一条 HTTP 调用，省掉截图-点击-轮询。
 # 不新增写盘/下载能力：下载仍走 /api/download，归档仍走 /api/archive/*，这里只做观测与配置。
 AUTOMATION_CONFIG_KEYS = (
-    "route_by_type", "comfyui_models_root", "ask_move_after_download",
+    "route_by_type", "route_model_group", "comfyui_models_root", "ask_move_after_download",
     "multi_file_download", "download_target_dir", "download_dir",
     "models_dirs", "site_domain", "max_images_per_model", "download_cover",
+    "images_dir_autofill",   # 决定「要不要往模型同目录写示例图」，AI 面必须能一键停
     "proxy_enabled", "proxy_address", "ssl_verify",
     # 影响文件名/目录名与批量吞吐：自动化脚本常需要显式固定这些
     "download_name_mode", "filename_include_version", "rename_clean_rules",

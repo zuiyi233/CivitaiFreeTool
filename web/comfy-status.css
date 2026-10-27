@@ -1,0 +1,32 @@
+/* ComfyUI 队列与设备状态浮层：显存/内存条与队列卡片 */
+.cs-dialog { width: min(780px, 94vw); }
+.cs-device {
+  margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface);
+}
+.cs-device-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.cs-device-name { font-weight: 600; overflow-wrap: anywhere; }
+.cs-bar {
+  height: 7px; border-radius: 999px; background: var(--surface-2, #e9edf2);
+  overflow: hidden; margin-top: 6px;
+}
+.cs-bar-fill { height: 100%; border-radius: 999px; background: var(--accent, #3b82f6); }
+.cs-bar-fill.warn { background: var(--warn, #d29922); }
+.cs-bar-fill.bad { background: var(--danger, #d9534f); }
+.cs-queue { margin-top: 10px; }
+.cs-queue-title { font-weight: 600; margin-top: 10px; }
+.cs-item {
+  margin-top: 6px; padding: 7px 9px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface);
+}
+.cs-item-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.cs-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.cs-chip {
+  padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px;
+  font-size: calc(11px * var(--type-scale, 1)); color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.cs-note {
+  margin-top: 10px; padding: 7px 9px; border-left: 3px solid var(--border);
+  color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1));
+}

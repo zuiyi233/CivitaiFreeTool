@@ -10,7 +10,20 @@
 <link rel="stylesheet" href="preferences.css"/>
 <link rel="stylesheet" href="workbench.css"/>
 <link rel="stylesheet" href="workflow.css"/>
+<link rel="stylesheet" href="workflow-prepare.css"/>
+<link rel="stylesheet" href="workflow-library.css"/>
 <link rel="stylesheet" href="model-deps.css"/>
+<link rel="stylesheet" href="integrity.css"/>
+<link rel="stylesheet" href="app-backup.css"/>
+<link rel="stylesheet" href="tag-health.css"/>
+<link rel="stylesheet" href="media-duplicates.css"/>
+<link rel="stylesheet" href="smart-albums.css"/>
+<link rel="stylesheet" href="comfy-history.css"/>
+<link rel="stylesheet" href="comfy-status.css"/>
+<link rel="stylesheet" href="media-similar.css"/>
+<link rel="stylesheet" href="download-failure.css"/>
+<link rel="stylesheet" href="collections.css"/>
+<link rel="stylesheet" href="global-search.css"/>
 <link rel="stylesheet" href="inspect.css"/>
 <link rel="stylesheet" href="api-access.css"/>
 </head>
@@ -82,6 +95,7 @@
       <button class="nav-tab" data-page="settings" data-nav-icon="settings">设置</button>
     </div>
     <div class="nav-right">
+      <button class="btn nav-search-btn" id="globalSearchBtn" type="button" aria-label="全局搜索（Ctrl+K）" data-tip="跨模型、资源库、工作流、下载记录与标签搜索（Ctrl+K）"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-search"/></svg><span>搜索</span><kbd>Ctrl K</kbd></button>
       <span id="statusText" class="status-pill">就绪</span>
     </div>
   </div>
@@ -143,7 +157,7 @@
       <div class="detail" id="dlInfo"></div>
       </div>
       <div id="dlHistoryPanel" role="tabpanel" aria-labelledby="dlHistoryTab" hidden>
-        <div class="history-toolbar"><input class="input" id="dlHistorySearch" type="search" aria-label="搜索下载历史" placeholder="搜索文件名、模型名、路径或状态"/><span id="dlHistoryCount" aria-live="polite"></span><button class="btn" id="dlHistoryRefresh">刷新记录</button><button class="btn" id="dlHistoryClear" title="只删除记录与缩略图缓存，不删除模型文件">清空历史</button></div>
+        <div class="history-toolbar"><input class="input" id="dlHistorySearch" type="search" aria-label="搜索下载历史" placeholder="搜索文件名、模型名、路径或状态"/><span id="dlHistoryCount" aria-live="polite"></span><button class="btn" id="dlFailureBtn" data-tip="把下载历史里的失败任务按网络、权限、限流、哈希不一致等原因归类，并给出处理建议；只读，不自动重试、不修改任务">失败诊断</button><button class="btn" id="dlHistoryRefresh">刷新记录</button><button class="btn" id="dlHistoryClear" title="只删除记录与缩略图缓存，不删除模型文件">清空历史</button></div>
         <p class="history-warning" id="dlHistoryError" role="status" hidden></p>
         <div class="table-wrap"><table class="grid" id="dlHistoryTable"><thead><tr><th class="c-file">文件 / 模型</th><th>结果</th><th>大小</th><th class="c-time">结束时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
         <div class="history-pagination"><button class="btn" id="historyPrev">上一页</button><span id="historyPage"></span><button class="btn" id="historyNext">下一页</button></div>
@@ -199,6 +213,7 @@
             <div class="mm-menu" id="mmOrganizeMenu">
               <div class="mm-item" data-proxy="mmOrganize" data-icon="folder">整理模型</div>
               <div class="mm-item" data-proxy="mmMoveTo" data-icon="folder">批量移动到…文件夹</div>
+              <div class="mm-item" data-proxy="mmArchiveModel" data-icon="folder">归档未使用模型…</div>
               <div class="mm-item" data-proxy="mmRestore" data-icon="refresh">恢复误整理</div>
             </div>
           </span>
@@ -264,6 +279,7 @@
         <button class="btn btn-primary" id="mmScan" data-tip="扫描所有模型管理目录，发现模型并读取元数据/封面"><span class="emj">🔍</span> 扫描模型</button>
         <button class="btn" id="mmRefresh" data-tip="重新扫描（不读元数据，只刷新列表）"><span class="emj">🔄</span> 刷新</button>
         <button class="btn" id="mmVerify" data-tip="计算文件哈希并与 C 站比对，校验文件是否完整"><span class="emj">✅</span> 校验完整性</button>
+        <button class="btn" id="mmHashIndex" data-tip="后台为模型目录建立内容 SHA256 索引（增量、可暂停）；打开内容索引与只读完整性体检面板"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-shield"/></svg>内容索引</button>
         <button class="btn" id="mmDedupe" data-tip="按 SHA256 查找重复模型（同一文件放了多份）+ 同一模型的新旧版本，可勾选把多余的移入回收站"><span class="emj">🧬</span> 查重</button>
         <button class="btn" id="mmCheckUpd" data-tip="检查更新：对比 C 站，找出同底模有新版的模型（不会自动下载）。有更新的卡片右上角出现 ❗，点击可去 C 站看新版"><span class="emj">⏫</span> 检查更新</button>
         <button class="btn" id="mmUpdDl" data-tip="更新选中：把勾选的、带 ❗ 的模型加入下载队列（新版默认下到旧版所在文件夹；不会动旧版文件）"><span class="emj">⬇️</span> 更新选中</button>
@@ -282,6 +298,7 @@
       </div>
       <div class="btn-row mm-legacy">
         <button class="btn" id="mmMoveTo" data-tip="勾选多个模型后，一次选择目标目录">批量移动到…文件夹</button>
+        <button class="btn" id="mmArchiveModel" data-tip="把长期未用的模型移到归档目录：可恢复、不删除；勾选后只归档勾选项">归档未使用模型…</button>
         <button class="btn" id="mmOrganize" data-tip="把选中的模型按规则移动到分类文件夹（需先在设置选 目标环境）"><span class="emj">📂</span> 整理模型</button>
         <button class="btn" id="mmRestore" style="display:none" data-tip="恢复误整理的模型到原位置（按移动日志回退）"><span class="emj">🔧</span> 恢复误整理</button>
         <button class="btn btn-danger" id="mmCleanup" data-tip="清理冗余文件：删除失效 info、孤儿封面等多余文件"><span class="emj">🗑️</span> 清理冗余文件</button>
@@ -334,8 +351,12 @@
           <button class="btn btn-primary" id="libScanBtn" data-tip="扫描设置页配置的资源目录：只解析新文件或改动过的文件，已入库的不重复读元数据"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-scan"/></svg>扫描资源</button>
           <button class="btn" id="libStopScanBtn" disabled data-tip="停止本次扫描；已入库的内容保留，下次扫描从缺失处继续"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-x"/></svg>停止</button>
           <button class="btn" id="libDepsBtn" data-tip="按资源库里图片/视频的生成元数据，汇总本地缺少的底模、LoRA 与模型引用；只读索引，不会自动下载"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-layers"/></svg>依赖缺失</button>
+          <button class="btn" id="libIntegrityBtn" data-tip="内容索引覆盖率、开始/暂停与只读完整性体检；发现截断、哈希不一致或可疑旧格式文件时，重新下载/回收站仍要二次确认"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-shield"/></svg>内容索引</button>
           <button class="btn" id="libUsageBtn" data-tip="反向统计每个模型被资源库图片/视频与 ComfyUI 工作流引用的情况；只读报告，未引用项也要二次确认才会移入回收站"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-list"/></svg>模型使用</button>
+          <button class="btn" id="libHistoryBtn" data-tip="只读读取本机 ComfyUI 的 /history：最近运行状态、耗时、模型与输出文件，并标出哪些输出已经入库；不会重跑、取消队列或执行节点"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-clock"/></svg>生成历史</button>
+          <button class="btn" id="libRunStatusBtn" data-tip="只读读取本机 ComfyUI 的 /queue 与 /system_stats：运行中/排队中的任务、模型、节点数与设备显存/内存；不提供取消或清队列"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-play"/></svg>运行状态</button>
           <button class="btn" id="libRecipeBtn" data-tip="导入别人分享或此前导出的依赖配方（JSON / Markdown）：只解析模型与节点，交给依赖面板核对；不会自动下载"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-upload"/></svg>导入配方</button>
+          <button class="btn" id="libBundleBtn" data-tip="导入一个工作流迁移包（.cftbundle）：先预览本机缺哪些模型/节点；下载与写入文件都要再次确认，不会自动运行工作流"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-upload"/></svg>导入迁移包</button>
         </div>
         <p class="hint" id="libRootHint">资源库只索引「设置 · 资源库目录」里列出的文件夹（默认自动探测 ComfyUI/output）。图片支持 png / jpg / jpeg / webp / gif，视频支持 mp4 / mov / webm / mkv，元数据全部本机解析（PNG 文本块、mp4 atom、webm/mkv 的 EBML），不依赖 ffmpeg。扫描不移动也不删除任何原文件。</p>
         <div class="lib-stats" id="libStatsBar" role="status" aria-live="polite"></div>
@@ -348,6 +369,14 @@
                  （那些跟着文件本身走，换机重扫就有）。导入先试算给你看六个计数，确认后才写。 -->
             <button class="btn" type="button" id="libExportAnn" data-tip="把资源库里的收藏与标签导出成一个 JSON 文件（只含人工做过的标注，不含机器解析的元数据）。换机、重装或误删后用「导入标注」导回来。没有任何收藏与标签时不会下载空文件。"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-download"/></svg>导出标注</button>
             <button class="btn" type="button" id="libImportAnn" data-tip="选择之前导出的标注 JSON：先按当前库试算一次，把「匹配到 / 要收藏 / 标签关联 / 新建标签 / 认不出 / 有歧义」六个数摆给你看，你点「确认导入」才写入。导入只新增收藏与标签，不会取消或删除你已有的任何标注。"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-upload"/></svg>导入标注</button>
+            <button class="btn" type="button" id="libDupBtn" data-tip="按 dHash 指纹找出缩放、重新编码或轻微改动产生的近似重复图片；建议保留项默认不勾，只有你确认后才会把勾选项移入系统回收站"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-copy"/></svg>近重复…</button>
+            <span class="lib-album" id="libAlbumBox">
+              <select class="input" id="libAlbumSel" aria-label="智能相册" data-tip="智能相册只保存筛选条件，不复制或移动文件；选中后点「套用」把条件恢复到筛选栏"><option value="">智能相册</option></select>
+              <button class="btn" type="button" id="libAlbumApply" data-tip="把所选相册的筛选条件套用到资源库；只改筛选，不写后端、不动文件">套用</button>
+              <button class="btn" type="button" id="libAlbumSave" data-tip="把当前筛选条件保存为命名相册；只保存条件，不保存文件路径、选中状态或搜索结果">存为相册…</button>
+              <button class="btn" type="button" id="libAlbumDel" data-tip="删除所选相册配置；不会删除任何媒体文件">删除相册</button>
+            </span>
+            <button class="btn" type="button" id="libCollectionsBtn" data-tip="手动合集：把明确挑选的条目放进命名合集（静态），可查看、加入已选、重命名或删除；只写资源库索引，不复制、不移动、不删除文件"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-layers"/></svg>合集…</button>
             <!-- 真正的选文件入口：按钮只负责转点它。accept 限 .json，选了之后先 FileReader 读文本再走
                  lib_import_annotations(text, true) 试算；不写后端文件通路，也不参与布局。 -->
             <input type="file" id="libImportFile" class="lib-file-input" accept=".json,application/json" aria-label="选择要导入的资源库标注档案（JSON 文件）" hidden/>
@@ -548,7 +577,7 @@
   <!-- 工作流分析：同一份内容，大窗检查器 / 小窗阅读报告 -->
   <section class="page" id="page-workflow">
     <div class="card wf-workspace" data-layout="report">
-      <div class="title-row"><span class="page-title">工作流分析</span><span class="hint">分析 ComfyUI 工作流与 Forge / A1111 图片生成参数</span><span class="wf-view-switch"><button type="button" class="btn" id="wfSimple">精简</button><button type="button" class="btn" id="wfFull">完整</button></span><span class="wf-status" id="wfStatus" role="status"></span></div>
+      <div class="title-row"><span class="page-title">工作流分析</span><span class="hint">分析 ComfyUI 工作流与 Forge / A1111 图片生成参数</span><button type="button" class="btn" id="wfLibrary" data-tip="扫描标准工作流目录与分析历史，查看每个工作流的模型/节点就绪度；只读">工作流库</button><span class="wf-view-switch"><button type="button" class="btn" id="wfSimple">精简</button><button type="button" class="btn" id="wfFull">完整</button></span><span class="wf-status" id="wfStatus" role="status"></span></div>
       <div class="wf-drop" id="wfDrop">
         <div class="wf-drop-icon"><svg class="ic" viewBox="0 0 24 24"><use href="#i-upload"/></svg></div>
         <div class="wf-drop-text">拖入工作流文件，或 <button class="btn btn-primary" id="wfPick">选择文件</button></div>
@@ -609,6 +638,10 @@
           <div class="setting-copy"><label for="setMediaPageSize">资源库每批条数</label><p id="setMediaPageSize-help">滚动到底时一次追加读取的条数，默认 200，可填 20–500。数值越大首屏越全，但缩略图与渲染更慢。</p></div>
           <div class="setting-control"><input class="input" type="number" id="setMediaPageSize" aria-label="资源库每批条数" aria-describedby="setMediaPageSize-help" min="20" max="500" step="10" value="200" data-tip="资源库列表分页每批读取的条数；超过 500 会按 500 处理，小于 20 会按 20 处理"/></div>
         </div>
+        <div class="setting-row" data-setting-search="备份 恢复 自检 状态 数据 设置 下载历史 标签 backup restore">
+          <div class="setting-copy"><label>数据与备份</label><p>检查应用状态文件、导出脱敏备份，或从备份恢复。恢复前会自动备份当前状态；模型、媒体与回收站不会被修改。</p></div>
+          <div class="setting-control"><button class="btn" type="button" id="appStateOpen">打开数据与备份</button></div>
+        </div>
       </section>
       <div class="btn-row sticky-actions" id="settingsActions">
         <button class="btn btn-danger" id="btnSaveSettings">保存设置</button>
@@ -665,8 +698,23 @@
 <script src="ai-overlays.js"></script>
 <script src="app.js"></script>
 <script src="model-deps.js"></script>
+<script src="integrity.js"></script>
+<script src="workflow-prepare.js"></script>
+<script src="workflow-library.js"></script>
+<script src="workflow-env-lock.js"></script>
+<script src="app-backup.js"></script>
+<script src="tag-health.js"></script>
+<script src="media-duplicates.js"></script>
+<script src="comfy-history.js"></script>
+<script src="comfy-status.js"></script>
+<script src="media-similar.js"></script>
+<script src="download-failure.js"></script>
+<script src="collections.js"></script>
+<script src="model-archive.js"></script>
+<script src="global-search.js"></script>
 <script src="runtime-check.js"></script>
 <script src="recipe.js"></script>
+<script src="workflow-bundle.js"></script>
 <script src="usage.js"></script>
 <script src="update-safety.js"></script>
 <script src="download-columns.js"></script>

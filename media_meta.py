@@ -1253,6 +1253,18 @@ def _apply_graph(out, api, ui, notes, extra):
         refs = extract_model_references(workflow=ui) or {}
         extra["graph"] = "ui"
     extra["graph_nodes"] = len(api if api is not None else (ui or {}))
+    types = []
+    if api is not None:
+        for node in api.values():
+            cls = _text(node.get("class_type"))[:200] if isinstance(node, dict) else ""
+            if cls and cls not in types:
+                types.append(cls)
+    elif isinstance(ui, dict):
+        for node in ui.get("nodes") or []:
+            cls = _text(node.get("type"))[:200] if isinstance(node, dict) else ""
+            if cls and cls not in types:
+                types.append(cls)
+    extra["node_types"] = types[:200]
     if api is not None and isinstance(ui, dict):
         extra["ui_nodes"] = len(ui.get("nodes") or [])
     if not out["prompt"]:

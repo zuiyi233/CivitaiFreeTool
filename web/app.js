@@ -1118,8 +1118,15 @@ async function openPendingDependencyRequest() {
     const data = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
     if (!data.ok || !Array.isArray(data.refs) || !data.refs.length) return;
     if (!window.CftModelDeps) { setStatus("依赖面板未加载，请刷新页面"); return; }
-    setStatus("扩展发来 " + data.refs.length + " 个模型引用，正在打开依赖面板");
-    CftModelDeps.open({ refs: data.refs, title: "扩展页依赖" });
+    const pages = Array.isArray(data.pages) ? data.pages : [];
+    const title = pages.length > 1 ? "扩展依赖 · " + pages.length + " 个页面" : "扩展页依赖";
+    const subtitle = pages.length
+      ? pages.slice(0, 3).map((p) => p.title || p.url || "").filter(Boolean).join(" / ") +
+        (pages.length > 3 ? " 等 " + pages.length + " 个页面" : "")
+      : "";
+    setStatus("扩展发来 " + data.refs.length + " 个模型引用" +
+      (pages.length ? "（" + pages.length + " 个页面）" : "") + "，正在打开依赖面板");
+    CftModelDeps.open({ refs: data.refs, title, subtitle });
   } catch (_) { /* 桥未就绪：下次轮询再说 */ }
 }
 async function pollCfgRev() {
@@ -1143,6 +1150,7 @@ async function pollCfgRev() {
     state.cfg.download_target_dir = flags.download_target_dir;
     state.cfg.multi_file_download = flags.multi_file_download;
     state.cfg.route_by_type = flags.route_by_type;
+    state.cfg.route_model_group = flags.route_model_group;
     state.cfg.onboarding_done = flags.onboarding_done;
     state.cfg.auto_guides = flags.auto_guides;
     // 后端（AI/MCP）要求关闭弹层：版本号一变就立即收起，不等页面刷新。
@@ -3373,6 +3381,10 @@ if ($("#openLogs")) $("#openLogs").addEventListener("click", async () => {
   const r = await api.call("open_logs_dir");
   setStatus((r && r.msg) || "已打开日志文件夹");
 });
+if ($("#appStateOpen")) $("#appStateOpen").addEventListener("click", () => {
+  if (!window.CftAppState) { setStatus("数据与备份脚本未加载，请刷新页面"); return; }
+  CftAppState.open();
+});
 
 if ($("#mmGoUpdates")) $("#mmGoUpdates").addEventListener("click", () => {
   state.updState = "upd";                 // 默认只看「有更新」
@@ -3433,6 +3445,11 @@ async function moveCheckedModels(){
   finally{mmMoving=false;$('#mmMoveTo').disabled=false;}
 }
 $('#mmMoveTo').addEventListener('click',moveCheckedModels);
+$('#mmArchiveModel').addEventListener('click',()=>{
+  if(typeof window.CftModelArchive?.openPlan!=='function'){setStatus('归档面板未加载');return;}
+  const paths=mmCheckedPaths()||[];
+  window.CftModelArchive.openPlan(paths);
+});
 
 function mmCheckedPaths() {
   const checked = state.display.filter((r) => state.mmChecked.has(r.path)).map((r) => r.path);
@@ -3942,6 +3959,9 @@ async function showModelDetail(path, historyId = "") {
       '<button class="btn dt-copy" id="dUsageOpen" type="button" data-tip="查看资源库与工作流引用样本">查看全部</button>' +
       '<button class="btn dt-copy" id="dUsageRefresh" type="button" data-tip="重新统计当前模型的引用">刷新</button></div>' +
       '<div id="dUsageBody" class="usage-inline"><span class="dt-dim">读取中…</span></div></div>' +
+    '<div class="dt-sec"><div class="dt-sec-h">' + _icon("shield") + '完整性<span class="dt-sec-hint">只读</span>' +
+      '<button class="btn dt-copy" id="dIntegrityOpen" type="button" data-tip="打开内容索引与完整性体检面板（不下载、不删除）">完整面板</button></div>' +
+      '<div id="dIntegrityBody" class="int-inline"><span class="dt-dim">体检中…</span></div></div>' +
     '<div class="dt-sec"><div class="dt-sec-h">' + _icon("settings") + '操作</div>' +
       '<div class="dt-ag"><div class="dt-ag-h">主要操作</div><div class="dt-ag-b">' +
         '<button class="btn btn-primary" id="dEditInfo">' + _icon("pencil") + '编辑信息</button>' +
@@ -4261,12 +4281,18 @@ async function showModelDetail(path, historyId = "") {
     CftUsage.openProfile(d.path);
   });
   if (usageRefresh) usageRefresh.addEventListener("click", () => loadModelUsageInline(d.path, generation));
+  const integrityOpen = $("#dIntegrityOpen", panel);
+  if (integrityOpen) integrityOpen.addEventListener("click", () => {
+    if (!window.CftIntegrity) { setStatus("完整性脚本未加载，请刷新页面"); return; }
+    CftIntegrity.openForModel(d.path);
+  });
   if (usageBody) usageBody.addEventListener("click", (e) => {
     const target = e.target.closest("[data-usage-folder]");
     if (!target) return;
     api.call("open_in_folder", target.dataset.usageFolder || "").catch(() => setStatus("打开位置失败"));
   });
   loadModelUsageInline(d.path, generation);
+  if (window.CftIntegrity) CftIntegrity.mountDetail($("#dIntegrityBody", panel), d.path);
   // 只准备本地已有缓存的在线图；未知在线图不会后台下载。串行、空闲调度，避免同时解码整组图片。
   if(typeof warmViewedGallery==='function'){
     const prepare=async i=>{
@@ -4461,7 +4487,9 @@ async function wfAnalyze(path) {
 }
 async function wfRenderResult(r) {
   if (r.source_path) wfLastPath = r.source_path;
-  return window.CftWorkflow.render(r);
+  const rendered = await window.CftWorkflow.render(r);
+  if (window.CftPrepare) CftPrepare.onWorkflowAnalyzed(r.source_path || wfLastPath);
+  return rendered;
 }
 const wfDrop = $(".wf-workspace");
 wfDrop.addEventListener("dragover", (e) => { e.preventDefault(); wfDrop.classList.add("over"); });
@@ -4499,6 +4527,11 @@ $("#wfPick").addEventListener("click", async () => {
   const p = await api.call("pick_file");
   if (p) wfAnalyze(p);
 });
+{ const wfLibBtn = $("#wfLibrary");
+  if (wfLibBtn) wfLibBtn.addEventListener("click", () => {
+    if (!window.CftWorkflowLibrary) { setStatus("工作流库脚本未加载，请刷新页面"); return; }
+    CftWorkflowLibrary.open();
+  }); }
 { const wfCopyBtn = $("#wfCopy");
   if (wfCopyBtn) wfCopyBtn.addEventListener("click", async () => {
     if (!wfLastPromptText) return;
@@ -4507,7 +4540,11 @@ $("#wfPick").addEventListener("click", async () => {
   }); }
 { const rl = $("#wfResultTitle");
   if (rl) rl.addEventListener("click", async (e) => {
-    if (e.target.closest("#wfRuntime")) {
+    if (e.target.closest("#wfPrepare")) {
+      if (!window.CftPrepare) { setStatus("一键准备脚本未加载，请刷新页面"); return; }
+      if (!wfLastPath) { setStatus("先分析一个工作流文件"); return; }
+      CftPrepare.open(wfLastPath);
+    } else if (e.target.closest("#wfRuntime")) {
       if (!window.CftRuntime) { setStatus("运行体检脚本未加载，请刷新页面"); return; }
       if (!wfLastPath) { setStatus("先分析一个工作流文件"); return; }
       CftRuntime.open(wfLastPath);
@@ -4515,6 +4552,10 @@ $("#wfPick").addEventListener("click", async () => {
       if (!window.CftRecipe) { setStatus("配方脚本未加载，请刷新页面"); return; }
       if (!wfLastPath) { setStatus("先分析一个工作流文件"); return; }
       CftRecipe.exportWorkflow(wfLastPath);
+    } else if (e.target.closest("#wfBundle")) {
+      if (!window.CftBundle) { setStatus("迁移包脚本未加载，请刷新页面"); return; }
+      if (!wfLastPath) { setStatus("先分析一个工作流文件"); return; }
+      CftBundle.exportWorkflow(wfLastPath);
     } else if (e.target.closest("#wfRechoose")) {
       const p2 = await api.call("pick_file");
       if (p2) wfAnalyze(p2);
@@ -4803,6 +4844,10 @@ function pollMmProgress() {
 }
 
 mmOp("mmVerify", (p) => api.call("mm_verify", p));
+$("#mmHashIndex").addEventListener("click", () => {
+  if (!window.CftIntegrity) { setStatus("完整性脚本未加载，请刷新页面"); return; }
+  CftIntegrity.openIndex();
+});
 mmOp("mmJson", (p) => api.call("mm_gen_json", p, true));
 mmOp("mmCovers", (p) => api.call("mm_download_covers", p));
 mmOp("mmTranslate", (p) => api.call("mm_translate_descs", p));
@@ -5128,9 +5173,11 @@ const SETTING_FIELDS = [
   ["下载", "multi_file_download", "多文件版本下载方式", "select", [["ask", "弹窗多选（无人操作 10 秒选第一个）"], ["first", "直接下载第一个"], ["all", "直接下载全部模型文件"]]],
   ["下载", "gen_metadata", "完成后自动生成 json/info", "bool"],
   ["下载", "download_cover", "完成后自动下载封面", "bool"],
+  ["下载", "max_images_per_model", "完成后自动补齐示例图张数（0=不补）", "number"],
   ["下载", "ask_move_after_download", "完成后询问移动分类", "bool"],
   ["下载", "download_target_dir", "下载目标文件夹（预设）", "dir"],
   ["下载", "route_by_type", "按类型自动分流到 ComfyUI", "bool"],
+  ["下载", "route_model_group", "分流时按模型分组（一个模型一个窝）", "bool"],
   ["下载", "comfyui_models_root", "ComfyUI 模型根目录（models）", "dir"],
   ["下载", "comfyui_root", "ComfyUI 根目录（含 custom_nodes，可留空自动推导）", "dir"],
   ["下载", "comfyui_url", "ComfyUI 地址（运行体检用，默认 127.0.0.1:8188）", "text"],
@@ -5316,7 +5363,8 @@ const SETTING_TIPS = {
   "rename_clean_rules": "下载命名与「改成 C 站名」一键改名时清理符号：ComfyUI 会把文件名里的逗号当成提示词分隔符，导致找不到 lora（如 py,ill,xl 这种名字）。推荐「去逗号」",
   "hash_threads": "计算文件哈希（校验/反向解析用）的线程数",
   "gen_metadata": "下载完成后自动生成 <模型名>.civitai.info / .json 元数据；没有它，模型管理里看不到名称/触发词",
-  "download_cover": "下载完成后自动把 C 站预览图保存到模型目录（模型管理显示缩略图用）",
+  "download_cover": "下载完成后自动把 C 站预览图保存到模型目录（模型管理显示缩略图用）。示例图另见下一项",
+  "max_images_per_model": "下载完成后自动把该模型的示例图补到「模型名.images」目录里，这里限每个模型最多补几张（同时只跑 1 个任务、串行 1 张、已存在即跳过；0=下载后不自动补，打开详情也不补。详情里的「下载全部示例图」按钮不受此限，按字面意思下全部）",
   "ask_move_after_download": "下载完成后询问是否把文件移动到指定文件夹（适合按类型归档；设了「下载目标文件夹」后本项自动不弹）",
   "window_wait_seconds": "窗口启动默认至少等待 30 秒（范围 30–600 秒），仍有启动活动时继续宽限。旧版过短设置自动按 30 秒处理；真正无法显示时使用浏览器兜底。想直接用浏览器可修改运行方式",
   "update_keep_old": "「更新页面」下载新版完成后的旧版处理：默认【保留旧版文件】（新版和旧版并存，要清理可用「查重 → 删旧留新」）；选【删除旧版】则下载完成后把旧版文件移入回收站（含预览图/元数据，可还原）。只影响「更新下载」，不影响普通批量下载",
@@ -6146,7 +6194,8 @@ const lib = {
   facets: null, tags: [], tagsLoaded: false,
   // samplers / schedulers / sizes / duration_min / duration_max 的键名与服务端 §15.2.4 严格一致，
   // durations 用 null 表达「不限」（libBuildFlt 只在有值时才带上，别把 null 当 0 发出去）。
-  filters: { kind: "", checkpoints: [], loras: [], dirs: [], tag_ids: [], starred: false, no_meta: false, q: "", sort: "time_desc", group_by: "", samplers: [], schedulers: [], sizes: [], duration_min: null, duration_max: null },
+  filters: { kind: "", checkpoints: [], loras: [], dirs: [], tag_ids: [], collection_ids: [], starred: false, no_meta: false, q: "", sort: "time_desc", group_by: "", samplers: [], schedulers: [], sizes: [], duration_min: null, duration_max: null },
+  albums: [], albumsLoaded: false, albumWarnings: [], collectionLabel: "",
   loading: false, thumbCache: new Map(), sel: new Set(), detail: null,
   // ---- 多选与批量操作（sel 里的键一律存 String(id)，跟 data-id 同一口径）----
   // selectMode：#libSelectMode 开关；current：非多选态下「详情对应的那张卡」；
@@ -6289,6 +6338,7 @@ function libSetRootHint() {
 }
 function libScanIfNeeded() {
   // 进页只做一次「是否该增量扫描」的判断（后端按 last_scan_at ≥60s 或有新文件迹象决定）
+  libLoadAlbums();
   libHookCardVideos(libEl("libGrid"));      // 回页先把在场的卡片交回观察器，哪怕本轮不重绘网格
   libFacetRemeasure();                      // 页面刚转为可见：分面组溢出与否要按当前布局重量一次
   api.call("lib_rescan_if_stale").then((r) => {
@@ -6383,6 +6433,7 @@ function libBuildFlt(offset) {
   const f = lib.filters;
   const flt = {
     kind: f.kind, checkpoints: f.checkpoints, loras: f.loras, dirs: f.dirs, tag_ids: f.tag_ids,
+    collection_ids: f.collection_ids,
     starred: f.starred, no_meta: f.no_meta, q: f.q, sort: f.sort, group_by: f.group_by,
     samplers: f.samplers, schedulers: f.schedulers, sizes: f.sizes,
     offset: offset, limit: libLimit(),
@@ -6395,14 +6446,17 @@ function libBuildFlt(offset) {
 function libHasFilter() {
   const f = lib.filters;
   return !!(f.kind || f.q || f.starred || f.no_meta || f.checkpoints.length || f.loras.length || f.dirs.length || f.tag_ids.length ||
+    (f.collection_ids || []).length ||
     f.samplers.length || f.schedulers.length || f.sizes.length || f.duration_min != null || f.duration_max != null);
 }
-async function libLoad(reset) {
+async function libLoad(reset, keepFilters) {
   const grid = libEl("libGrid"); if (!grid) return;
   // 先读控件再作废当前列表：时长区间非法时只提示、直接返回，屏幕上的列表保持原样（不发请求）。
   if (reset) {
-    libReadControls();
-    if (lib._durError) { setStatus(lib._durError); return; }
+    if (!keepFilters) {
+      libReadControls();
+      if (lib._durError) { setStatus(lib._durError); return; }
+    }
     lib.request++; lib.rows = []; lib.offset = 0;
   }
   const flt = libBuildFlt(reset ? 0 : lib.offset);
@@ -6524,7 +6578,11 @@ function libUpdateStats() {
   if (f.missing) parts.push("文件已删 " + f.missing);
   parts.push("已加载 " + lib.rows.length);
   if (lib.sel.size) parts.push("选中 " + lib.sel.size);
-  bar.innerHTML = parts.map((p) => "<span>" + esc(p) + "</span>").join("");   // .lib-stats 是 flex+gap，一项一个 span
+  bar.innerHTML = parts.map((p) => "<span>" + esc(p) + "</span>").join("") +
+    ((lib.filters.collection_ids || []).length
+      ? '<button class="btn btn-tiny" id="libCollectionClear" type="button" title="清除合集筛选，恢复全部资源">合集 ' +
+        esc(lib.collectionLabel || ("#" + lib.filters.collection_ids.join(" / #"))) + " ×</button>"
+      : "");
 }
 function libUpdateEmpty() {
   const empty = libEl("libEmpty"); if (!empty) return;
@@ -6555,6 +6613,24 @@ function libChunk(arr) {
   return out;
 }
 function libSelIds() { return Array.from(lib.sel).map((s) => Number(s)).filter((n) => n > 0); }
+function libApplyCollection(ids, label) {
+  lib.filters.collection_ids = (Array.isArray(ids) ? ids : []).map(Number).filter((n) => n > 0);
+  lib.collectionLabel = String(label || "");
+  libLoad(true, true);
+}
+window.cftCollectionsState = function () {
+  return { selected: libSelIds(), activeIds: (lib.filters.collection_ids || []).slice(),
+           activeLabel: lib.collectionLabel || "" };
+};
+window.libCollectionsChanged = function (existingIds) {
+  const active = lib.filters.collection_ids || [];
+  if (active.length && Array.isArray(existingIds)
+      && !active.some((id) => existingIds.map(Number).includes(Number(id)))) {
+    libApplyCollection([], "");
+  } else {
+    libUpdateStats();
+  }
+};
 // id → {path, kind, hasMeta}：列表加载与「选中筛选全部」都会登记。跨页选中的条目本地没有行数据，
 // 送逆向／送工作流要靠这本账把 id 还原成文件路径；拿不到就如实跳过并报数，绝不猜。
 function libRememberRows(items) {
@@ -6960,6 +7036,144 @@ function libSelBarAction(act, btn) {
 // 导出的档案只含「人工做过的事」：收藏 + 标签。身份键是库内相对路径 relpath（＋大小），
 // 换盘符/改目录名后仍认得回来；机器解析出来的提示词与参数不进档案（它们跟着文件走，重扫即得）。
 // 写文件这一步完全在前端做（Blob + a.download，与 image-viewer.js 的 #ivExport 同一条已验证写法，
+// ---------- 智能相册（只保存筛选条件，不复制/移动文件） ----------
+function libAlbumFilters() {
+  const f = lib.filters;
+  return {
+    kind: f.kind, checkpoints: f.checkpoints.slice(), loras: f.loras.slice(),
+    dirs: f.dirs.slice(), tag_ids: f.tag_ids.slice(), collection_ids: (f.collection_ids || []).slice(),
+    starred: !!f.starred,
+    no_meta: !!f.no_meta, q: f.q, sort: f.sort, group_by: f.group_by,
+    samplers: f.samplers.slice(), schedulers: f.schedulers.slice(), sizes: f.sizes.slice(),
+    duration_min: f.duration_min, duration_max: f.duration_max,
+  };
+}
+function libSetSelectValue(id, value, addMissing) {
+  const el = libEl(id); if (!el) return;
+  const text = String(value == null ? "" : value);
+  if (text && addMissing && !Array.from(el.options).some((opt) => opt.value === text)) {
+    const opt = document.createElement("option");
+    opt.value = text;
+    opt.textContent = text;
+    el.appendChild(opt);
+  }
+  el.value = text;
+}
+function libAlbumByName(name) {
+  const key = String(name || "");
+  return (lib.albums || []).find((album) => String(album.name || "") === key) || null;
+}
+function libAlbumReply(raw) {
+  if (typeof raw !== "string") return raw || null;
+  try { return JSON.parse(raw || "null"); } catch (_) { return null; }
+}
+async function libLoadAlbums(selectName) {
+  let raw = null;
+  try { raw = await api.call("lib_smart_albums"); } catch (_) { raw = null; }
+  const data = typeof raw === "string" ? (() => { try { return JSON.parse(raw || "{}"); } catch (_) { return {}; } })() : (raw || {});
+  const albums = Array.isArray(data.albums) ? data.albums : [];
+  lib.albums = albums;
+  lib.albumsLoaded = true;
+  lib.albumWarnings = Array.isArray(data.warnings) ? data.warnings : [];
+  const sel = libEl("libAlbumSel");
+  if (sel) {
+    const keep = selectName != null ? String(selectName) : String(sel.value || "");
+    sel.innerHTML = '<option value="">智能相册' +
+      (Number(data.total || albums.length) ? "（" + Number(data.total || albums.length) + "）" : "") +
+      "</option>" + albums.map((album) => {
+        const count = album.count == null ? "" : "（" + Number(album.count) + "）";
+        return '<option value="' + esc(String(album.name || "")) + '">' +
+          esc(String(album.name || "")) + esc(count) + "</option>";
+      }).join("");
+    sel.value = albums.some((album) => String(album.name || "") === keep) ? keep : "";
+  }
+  if (data.corrupt && lib.albumWarnings.length) setStatus(lib.albumWarnings[0]);
+}
+function libApplyAlbum() {
+  const name = libVal("libAlbumSel");
+  const album = libAlbumByName(name);
+  if (!album) { setStatus("先在相册下拉里选一个相册"); return; }
+  const f = album.filters || {};
+  lib.filters.kind = (f.kind === "image" || f.kind === "video") ? f.kind : "";
+  lib.filters.checkpoints = Array.isArray(f.checkpoints) ? f.checkpoints.map(String) : [];
+  lib.filters.loras = Array.isArray(f.loras) ? f.loras.map(String) : [];
+  lib.filters.tag_ids = Array.isArray(f.tag_ids) ? f.tag_ids.map(Number) : [];
+  lib.filters.collection_ids = Array.isArray(f.collection_ids) ? f.collection_ids.map(Number) : [];
+  lib.collectionLabel = "";
+  lib.filters.dirs = Array.isArray(f.dirs) ? f.dirs.map(String) : [];
+  lib.filters.starred = !!f.starred;
+  lib.filters.no_meta = !!f.no_meta;
+  lib.filters.q = String(f.q || "");
+  lib.filters.sort = String(f.sort || "time_desc");
+  lib.filters.group_by = String(f.group_by || "");
+  lib.filters.samplers = Array.isArray(f.samplers) ? f.samplers.map(String) : [];
+  lib.filters.schedulers = Array.isArray(f.schedulers) ? f.schedulers.map(String) : [];
+  lib.filters.sizes = Array.isArray(f.sizes) ? f.sizes.map(String) : [];
+  lib.filters.duration_min = f.duration_min == null ? null : Number(f.duration_min);
+  lib.filters.duration_max = f.duration_max == null ? null : Number(f.duration_max);
+  libSetSelectValue("libKindF", lib.filters.kind);
+  libSetSelectValue("libSort", lib.filters.sort);
+  libSetSelectValue("libGroup", lib.filters.group_by);
+  libSetSelectValue("libCkF", lib.filters.checkpoints[0] || "", true);
+  libSetSelectValue("libLoraF", lib.filters.loras[0] || "", true);
+  libSetSelectValue("libTagF", lib.filters.tag_ids.length ? String(lib.filters.tag_ids[0]) : "", true);
+  libSetSelectValue("libDirF", lib.filters.dirs.length === 1 ? lib.filters.dirs[0] : "");
+  lib._dirsFromPanel = lib.filters.dirs.slice();
+  const q = libEl("libQ"); if (q) q.value = lib.filters.q;
+  const star = libEl("libStarOnly"); if (star) star.checked = !!lib.filters.starred;
+  const noMeta = libEl("libNoMeta"); if (noMeta) noMeta.checked = !!lib.filters.no_meta;
+  const durMin = libEl("libDurMin"); if (durMin) durMin.value = lib.filters.duration_min == null ? "" : String(lib.filters.duration_min);
+  const durMax = libEl("libDurMax"); if (durMax) durMax.value = lib.filters.duration_max == null ? "" : String(lib.filters.duration_max);
+  libFillChipFacets();
+  if (lib.foldersOpen) libRenderFolders();
+  libHidePopovers();
+  libLoad(true, true);
+  setStatus("已套用相册「" + album.name + "」");
+}
+async function libSaveAlbum() {
+  if (typeof confirmBoxRaw !== "function") { setStatus("保存相册需要确认框，请刷新页面后重试"); return; }
+  libReadControls();
+  if (lib._durError) { setStatus(lib._durError); return; }
+  let answer = null;
+  try {
+    answer = await confirmBoxRaw(
+      '<label class="appst-check" style="display:block;margin-bottom:8px">相册名称 ' +
+      '<input class="input" id="libAlbumName" maxlength="40" placeholder="例如：512 竖图夜景" style="width:100%"/></label>' +
+      '<div class="appst-dim">只保存当前筛选条件（类型/底模/LoRA/文件夹/标签/搜索/排序等），' +
+      "不保存文件路径、选中状态或搜索结果，也不会复制或移动任何文件。</div>",
+      "保存当前筛选为相册");
+  } catch (_) { answer = null; }
+  if (!answer || !answer.ok) return;
+  const nameInput = answer.root.querySelector("#libAlbumName");
+  const name = String((nameInput || {}).value || "").trim();
+  try { answer.root.remove(); } catch (_) { }
+  if (!name) { setStatus("相册名不能为空"); return; }
+  const filters = libAlbumFilters();
+  let preview = null;
+  try { preview = libAlbumReply(await api.call("lib_smart_album_save", name, JSON.stringify(filters), false)); } catch (_) { preview = null; }
+  if (!preview || !preview.ok) { setStatus("相册预览失败：" + ((preview && preview.msg) || "后端没有返回结果")); return; }
+  let msg = (preview.action === "overwrite" ? "覆盖" : "新建") + "相册「" + name + "」？";
+  const warnings = Array.isArray(preview.warnings) ? preview.warnings : [];
+  if (warnings.length) msg += "\n" + warnings.slice(0, 4).join("\n");
+  if (!(await confirmBox(msg))) return;
+  let saved = null;
+  try { saved = libAlbumReply(await api.call("lib_smart_album_save", name, JSON.stringify(filters), true)); } catch (_) { saved = null; }
+  if (!saved || !saved.ok) { setStatus("保存相册失败：" + ((saved && saved.msg) || "后端没有返回结果")); return; }
+  setStatus(saved.msg || ("已保存相册「" + name + "」"));
+  libLoadAlbums(name);
+}
+async function libDeleteAlbum() {
+  const name = libVal("libAlbumSel");
+  if (!name) { setStatus("先在相册下拉里选一个相册"); return; }
+  if (typeof confirmBox !== "function") { setStatus("确认框不可用，已取消删除相册"); return; }
+  if (!(await confirmBox("删除相册「" + name + "」？只删除这条筛选配置，不碰媒体文件。"))) return;
+  let res = null;
+  try { res = libAlbumReply(await api.call("lib_smart_album_delete", name, true)); } catch (_) { res = null; }
+  if (!res || !res.ok) { setStatus("删除相册失败：" + ((res && res.msg) || "后端没有返回结果")); return; }
+  setStatus(res.msg || ("已删除相册「" + name + "」"));
+  libLoadAlbums("");
+}
+
 // 两种界面模式都可用），不新增任何后端写文件通路。
 const LIB_ANN_KIND = "cft-media-annotations";        // 后端 export_annotations() 里的 kind 字面量
 
@@ -7398,6 +7612,10 @@ function libAfterTagChange() {
   const pop = libEl("libTagPop");
   if (pop && !pop.hidden) libRenderTagPop(pop);
 }
+// 标签治理面板改动标签后，筛选下拉与浮层必须跟上；详情里的旧标签下次打开时自然更新
+window.libTagsChanged = function () {
+  return libEnsureTags().then(() => { libAfterTagChange(); });
+};
 
 // ---------- 目录面板（无独立 RPC，分面 dirs 已在 lib_list 里返回，按路径段拼树） ----------
 function libDirTree() {
@@ -7475,7 +7693,9 @@ function libRenderTagPop(pop) {
         '<button class="lib-chip-x" type="button" data-lib-tagdel="' + esc(String(t.id)) + '" data-lib-tagname="' + esc(t.name) + '" data-lib-tagcount="' + esc(String(t.count == null ? 0 : t.count)) + '" aria-label="删除标签 ' + esc(t.name) + '">×</button></span>';
     }).join("") : '<span class="dt-dim">还没有标签，先新建一个</span>') +
     '<div class="lib-chips" style="width:100%"><input class="input" data-lib-newtag placeholder="新标签名" style="flex:1;min-width:0"/>' +
-    '<button class="btn btn-tiny" data-lib-act="tag-add" type="button">新建</button></div>';
+    '<button class="btn btn-tiny" data-lib-act="tag-add" type="button">新建</button></div>' +
+    '<div class="lib-chips" style="width:100%"><button class="btn btn-tiny" data-lib-act="tag-govern" type="button" ' +
+    'title="查找同父级重复标签与未使用标签；只改标签表，不碰媒体文件">标签治理…</button></div>';
 }
 function libSaveTags(ids) {
   const d = lib.detail; if (!d) return Promise.resolve();
@@ -7670,6 +7890,7 @@ function libDetailHtml(d) {
     "</div>" +
     (paramRows ? '<div class="dt-sec"><div class="dt-sec-h">' + _icon("settings") + '生成参数' + paramsHint + '</div><div class="dt-mrs">' + paramRows + "</div></div>" : "") +
     (d.note ? '<div class="dt-sec"><div class="dt-sec-h">' + _icon("info") + '解析备注</div><div class="detail-desc">' + esc(d.note) + "</div></div>" : "") +
+    '<div class="dt-sec" id="libWorkflowMatch"></div>' +
     '<div class="dt-sec"><div class="dt-sec-h">' + _icon("file") + '正面提示词' + srcHint +
       (d.prompt ? '<button class="btn dt-copy" data-lib-act="copy-prompt" type="button">' + _icon("copy") + "复制</button>" : "") +
       '</div>' + libDetailDescHtml("prompt", d.prompt, '<span class="dt-dim">无提示词（文件未内嵌元数据，或同名 .json 侧车也没有）</span>') + "</div></div>" +
@@ -7690,8 +7911,10 @@ function libDetailHtml(d) {
       "</div></div>" +
       '<div class="dt-ag"><div class="dt-ag-h">分析</div><div class="dt-ag-b">' +
         '<button class="btn" data-lib-act="workflow" type="button"' + (d.has_meta ? "" : " disabled") + ' title="' + (d.has_meta ? "把内嵌工作流送去分析" : "该文件没有内嵌元数据，无工作流可分析") + '">' + _icon("workflow") + "送工作流分析</button>" +
+        '<button class="btn" data-lib-act="match-workflow" type="button"' + (d.has_meta ? "" : " disabled") + ' title="' + (d.has_meta ? "用内嵌工作流的节点类型匹配工作流库里的来源；只读，不执行工作流、不联网" : "该文件没有内嵌元数据，无法匹配来源工作流") + '">' + _icon("search") + "来源工作流</button>" +
         '<button class="btn" data-lib-act="deps" type="button"' + (dependencyRefs.length ? "" : " disabled") + ' title="核对这张资源引用的底模、LoRA 与模型；本地已有的直接定位，缺失的搜索候选后确认下载">' + _icon("layers") + "检查模型依赖</button>" +
         '<button class="btn" data-lib-act="recipe" type="button"' + (dependencyRefs.length ? "" : " disabled") + ' title="把这张资源的模型引用导出成 JSON / Markdown 配方；不含本机路径，不会下载">' + _icon("download") + "导出资源配方</button>" +
+        (d.kind === "image" ? '<button class="btn" data-lib-act="similar" type="button" title="按 dHash 感知哈希在资源库里找缩放/重编码/轻微调整过的图片；只读比较，不修改、移动或删除文件">' + _icon("search") + "找相似…</button>" : "") +
         (d.kind === "image" ? '<button class="btn" data-lib-act="reverse" type="button" title="按文件哈希加入反向解析列表；到反向解析页点「开始反查」才会联网查询">' + _icon("search") + "送逆向解析</button>" : "") +
       "</div></div>" +
       '<div class="dt-ag"><div class="dt-ag-h">删除</div><div class="dt-ag-b">' +
@@ -7812,6 +8035,84 @@ function libDeleteItem() {
     });
   }).catch(() => setStatus("删除失败"));
 }
+function libWmReason(r) {
+  if (r.reason === "no_metadata") return "这个产出没有可用的内嵌工作流（无元数据，或解析不出节点图），无法匹配来源。";
+  if (r.reason === "no_workflows") return "工作流库里还没有可比较的工作流。先在工作流页打开「工作流库」扫描目录，或检查工作流目录设置。";
+  if (r.reason === "below_threshold") return "已比较 " + Number(r.considered || 0) + " 个工作流，没有节点覆盖达到阈值的候选；不猜测来源。";
+  if (r.reason === "missing_file") return "文件已不在磁盘上，无法读取内嵌工作流。";
+  return "没有找到可展示的匹配。";
+}
+function libWmPct(v) { return Math.round(Number(v || 0) * 100) + "%"; }
+function libWmArr(v) { return Array.isArray(v) ? v : []; }
+function libWorkflowMatchHtml(r) {
+  const head = '<div class="dt-sec-h">' + _icon("workflow") + '来源工作流</div>';
+  if (!r || r.ok === false) return head + '<div class="dt-dim">' + esc((r && r.msg) || "来源匹配失败") + "</div>";
+  const media = r.media || {};
+  const bits = [head,
+    '<div class="dt-dim">本产出：' + Number(media.node_count || 0) + " 类节点 · " +
+      Number(media.graph_nodes || 0) + " 个节点" +
+      (media.models && media.models.length ? " · 模型引用 " + Number(media.models.length) : "") + "</div>"];
+  if (r.reason) {
+    bits.push('<div class="dt-dim">' + esc(libWmReason(r)) + "</div>");
+  } else {
+    if (r.uncertain) bits.push('<div class="dt-dim lib-wm-uncertain">最高分并列（' +
+      Number(r.tied_total || 0) + " 个），无法唯一确定来源；全部列出，请人工核对。</div>");
+    bits.push('<div class="lib-wm-list">' + libWmArr(r.matches).map((m) => '<div class="lib-wm-row">' +
+      '<div class="lib-wm-main"><strong>' + esc(m.title || "未命名工作流") + "</strong>" +
+        '<span class="dt-dim" title="' + esc(m.path || "") + '">' + esc(m.path || "") + "</span></div>" +
+      '<div class="lib-wm-meta"><span class="lib-wm-score">' + libWmPct(m.score) + "</span>" +
+        (m.uncertain ? '<span class="lib-wm-tag">不确定</span>' : "") +
+        '<span class="dt-dim">共享 ' + Number(m.shared_count || 0) + "/" + Number(m.workflow_nodes || 0) + " 节点</span>" +
+        (libWmArr(m.shared_models).length
+          ? '<span class="dt-dim">模型重合 ' + libWmArr(m.shared_models).map(esc).join("、") + "</span>" : "") +
+        (libWmArr(m.missing).length
+          ? '<span class="dt-dim" title="' + esc(libWmArr(m.missing).join("、")) + '">工作流另有 ' + libWmArr(m.missing).length + " 类节点</span>" : "") +
+      "</div>" +
+      '<div class="lib-wm-actions"><button class="btn" type="button" data-lib-wm="analyze" data-path="' + esc(m.path || "") + '">查看工作流</button>' +
+        '<button class="btn" type="button" data-lib-wm="library" data-title="' + esc(m.title || "") + '">在工作流库中定位</button></div>' +
+      "</div>").join("") + "</div>");
+  }
+  bits.push('<div class="dt-dim">只读匹配：节点覆盖 = 共享节点 / 工作流节点，阈值 ' + libWmPct(r.threshold || 0.6) +
+    "；模型名重合只作参考，不代表依赖关系；不会执行工作流。</div>");
+  if (libWmArr(r.warnings).length) {
+    bits.push('<div class="dt-dim">' + libWmArr(r.warnings).slice(0, 4).map(esc).join("<br/>") + "</div>");
+  }
+  return bits.join("");
+}
+async function libMatchWorkflow(d) {
+  const host = document.getElementById("libWorkflowMatch");
+  if (!host) return;
+  host.innerHTML = '<div class="dt-sec-h">' + _icon("workflow") + '来源工作流</div><div class="dt-dim">正在匹配工作流库（只读）…</div>';
+  try {
+    const raw = await api.call("media_workflow_match", Number(d.id), 5);
+    const r = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    if (!lib.detail || lib.detail.id !== d.id) return;
+    host.innerHTML = libWorkflowMatchHtml(r);
+  } catch (e) {
+    if (!lib.detail || lib.detail.id !== d.id) return;
+    host.innerHTML = '<div class="dt-sec-h">' + _icon("workflow") + '来源工作流</div><div class="dt-dim">来源匹配失败：' +
+      esc(String((e && e.message) || e)) + "</div>";
+  }
+  try { host.scrollIntoView({ block: "nearest" }); } catch (_) { }
+}
+function libWorkflowMatchAction(act, btn) {
+  if (!act) return;
+  if (act === "analyze") {
+    const path = String(btn && btn.dataset.path || "");
+    if (!path) return;
+    libCloseDetail(); libLeavePage();
+    switchPage("workflow");
+    if (typeof wfAnalyze === "function") wfAnalyze(path);
+    else api.call("analyze_workflow", path).catch(() => { });
+    return;
+  }
+  if (act === "library") {
+    if (!window.CftWorkflowLibrary) { setStatus("工作流库脚本未加载，请刷新页面"); return; }
+    libCloseDetail(); libLeavePage();
+    switchPage("workflow");
+    window.CftWorkflowLibrary.open({ query: String(btn.dataset.title || "").slice(0, 100) });
+  }
+}
 function libDetailAction(act, btn) {
   const d = lib.detail; if (!d) return;
   if (act === "close") { libCloseDetail(); return; }
@@ -7858,6 +8159,15 @@ function libDetailAction(act, btn) {
     libCloseDetail(); libLeavePage();
     switchPage("workflow");
     if (typeof wfAnalyze === "function") wfAnalyze(p); else api.call("analyze_workflow", p).catch(() => { });
+    return;
+  }
+  if (act === "match-workflow") { libMatchWorkflow(d); return; }
+  if (act === "similar") {
+    if (!window.CftSimilar || typeof window.CftSimilar.open !== "function") {
+      setStatus("相似图脚本未加载，请刷新页面");
+      return;
+    }
+    window.CftSimilar.open(Number(d.id));
     return;
   }
   if (act === "reverse") {
@@ -7956,15 +8266,52 @@ document.addEventListener("click", (e) => {
   // 标注导出／导入：按 closest 而不是 t.id——按钮里包着 <svg>/<use>，点在图标上时 target 自己没有 id
   if (t.closest("#libExportAnn")) { libExportAnnotations(); return; }
   if (t.closest("#libImportAnn")) { libPickImportFile(); return; }
+  if (t.closest("#libDupBtn")) {
+    if (window.CftMediaDuplicates && typeof window.CftMediaDuplicates.open === "function") window.CftMediaDuplicates.open();
+    else setStatus("近重复面板脚本未加载，请刷新页面");
+    return;
+  }
+  if (t.closest("#libCollectionsBtn")) {
+    if (window.CftCollections && typeof window.CftCollections.open === "function") window.CftCollections.open();
+    else setStatus("合集面板脚本未加载，请刷新页面");
+    return;
+  }
+  if (t.closest("#libCollectionClear")) {
+    libApplyCollection([], "");
+    return;
+  }
+  if (id === "libAlbumApply") { libApplyAlbum(); return; }
+  if (id === "libAlbumSave") { libSaveAlbum(); return; }
+  if (id === "libAlbumDel") { libDeleteAlbum(); return; }
   if (t.closest("#libDepsBtn")) { libOpenDependencyReport(); return; }
+  if (t.closest("#libIntegrityBtn")) {
+    if (!window.CftIntegrity) { setStatus("完整性脚本未加载，请刷新页面"); return; }
+    CftIntegrity.openIndex();
+    return;
+  }
   if (t.closest("#libUsageBtn")) {
     if (!window.CftUsage) { setStatus("使用画像脚本未加载，请刷新页面"); return; }
     CftUsage.openReport();
     return;
   }
+  if (t.closest("#libHistoryBtn")) {
+    if (window.CftComfyHistory && typeof window.CftComfyHistory.open === "function") window.CftComfyHistory.open();
+    else setStatus("生成历史脚本未加载，请刷新页面");
+    return;
+  }
+  if (t.closest("#libRunStatusBtn")) {
+    if (window.CftComfyStatus && typeof window.CftComfyStatus.open === "function") window.CftComfyStatus.open();
+    else setStatus("运行状态脚本未加载，请刷新页面");
+    return;
+  }
   if (t.closest("#libRecipeBtn")) {
     if (!window.CftRecipe) { setStatus("配方脚本未加载，请刷新页面"); return; }
     CftRecipe.openImport();
+    return;
+  }
+  if (t.closest("#libBundleBtn")) {
+    if (!window.CftBundle) { setStatus("迁移包脚本未加载，请刷新页面"); return; }
+    CftBundle.openImport();
     return;
   }
   if (id === "libMore") { libMaybeMore(); return; }
@@ -8027,8 +8374,16 @@ document.addEventListener("click", (e) => {
     libAddTag(name).then(libAfterTagChange);
     return;
   }
+  if (t.closest('[data-lib-act="tag-govern"]')) {
+    if (!window.CftTagHealth) { setStatus("标签治理脚本未加载，请刷新页面"); return; }
+    libHidePopovers();
+    window.CftTagHealth.open();
+    return;
+  }
   const model = t.closest("[data-lib-model]");
   if (model) { libGotoModel(model.dataset.libModel); return; }
+  const wm = t.closest("#detailPanel [data-lib-wm]");
+  if (wm) { libWorkflowMatchAction(wm.dataset.libWm, wm); return; }
   const act = t.closest("#detailPanel [data-lib-act]");
   if (act) { libDetailAction(act.dataset.libAct, act); return; }
   const card = t.closest("#libGrid .lib-card");

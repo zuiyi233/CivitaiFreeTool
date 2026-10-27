@@ -795,6 +795,55 @@ function popupWorld(opt = {}) {
   assert(/版本过旧/.test(oldSend.msg), '老桌面端要明确要求升级：' + oldSend.msg);
   ok('依赖交接：模型页零网络，引用去路径，解析/交接走本机桥并拒绝外来源，旧桥明确报升级');
 
+  // ============ 3.9 批量依赖：多页收集 → 跨页去重 → 一次交接；旧桌面端按两参数降级 ============
+  const depBatch = bgWorld({ tabs: [
+    { id: 31, url: 'https://civitai.com/models/101/a?modelVersionId=1001&token=SECRET', title: 'Alpha | Civitai' },
+    { id: 32, url: 'https://civitai.com/models/101/a?modelVersionId=1001', title: 'Alpha duplicate' },
+    { id: 33, url: 'https://civitai.red/images/9001?utm_source=x', title: 'Image' },
+    { id: 34, url: 'https://example.invalid/models/9', title: 'other' },
+  ], rpc: async (req) => {
+    if (req.method === 'parse_image_models') return { ok: true, result: { ok: true, resources: [
+      { name: 'base.safetensors', modelId: 11, versionId: 111, type: 'Checkpoint' }] } };
+    if (req.method === 'resolve_model_dependencies') return { ok: true, result: { ok: true,
+      library_ready: true, indexed: 2, items: [{ name: 'Alpha', local: false, match: 'candidate' }] } };
+    if (req.method === 'set_pending_dependency_request') return { ok: true, result: { ok: true, count: 2, rev: 8 } };
+    return { ok: false, error: '测试未配置的 RPC：' + req.method };
+  } });
+  const depBatchMsg = (type, payload) => depBatch.message({ __cft: true, to: 'bg', type, payload });
+  const depBatchData = await depBatchMsg('pageDependenciesBatch', {});
+  assert.equal(depBatchData.ok, true);
+  assert.equal(depBatchData.pages.length, 2, JSON.stringify(depBatchData.pages));
+  assert.equal(depBatchData.summary.skipped, 1);
+  assert.equal(depBatchData.summary.duplicates, 1);
+  same(depBatchData.refs.map((r) => [r.name || '', r.modelId || '', r.modelVersionId || '']),
+    [['Alpha', '101', '1001'], ['base.safetensors', '11', '111']]);
+  assert(!JSON.stringify(depBatch.requests).includes('SECRET'), '批量收集不得带 token');
+  assert(!JSON.stringify(depBatch.requests).includes('utm_source'), '批量收集不得带追踪参数');
+  const batchSend = await depBatchMsg('dependencySend', { refs: depBatchData.refs, pages: depBatchData.pages });
+  assert.equal(batchSend.ok, true);
+  assert.equal(batchSend.pages, 2);
+  const batchReq = depBatch.rpcCalls.filter((r) => r.method === 'set_pending_dependency_request').pop();
+  assert.equal(batchReq.args.length, 3);
+  same(batchReq.args[2].map((p) => p.title), ['Alpha', 'Image']);
+  assert(!JSON.stringify(batchReq.args[2]).includes('utm_source'), '来源页只留 URL/标题');
+  ok('批量依赖：多页去重、站外跳过、来源页随交接进入桌面端');
+
+  const oldBatchBg = bgWorld({ tabs: [], rpc: async (req) => {
+    if (req.method === 'set_pending_dependency_request' && req.args.length === 3) {
+      return { ok: false, error: 'set_pending_dependency_request() takes from 2 to 3 positional arguments but 4 were given' };
+    }
+    if (req.method === 'set_pending_dependency_request') {
+      return { ok: true, result: { ok: true, count: 1, rev: 4 } };
+    }
+    return { ok: false, error: '测试未配置的 RPC：' + req.method };
+  } });
+  const oldBatchSend = await oldBatchBg.message({ __cft: true, to: 'bg', type: 'dependencySend',
+    payload: { refs: [{ name: 'alpha.safetensors' }], pages: [{ url: 'https://civitai.com/models/101', title: 'Alpha' }] } });
+  assert.equal(oldBatchSend.ok, true, JSON.stringify(oldBatchSend));
+  assert(oldBatchSend.warnings.some((w) => /不支持页面来源/.test(w)), JSON.stringify(oldBatchSend.warnings));
+  same(oldBatchBg.rpcCalls.filter((r) => r.method === 'set_pending_dependency_request').map((r) => r.args.length), [3, 2]);
+  ok('旧桌面端不认第三个参数时明确降级为两参数交接，不伪装成带页面来源');
+
   const pub = bgWorld({ tabs: [], rpc: async () => ({ ok: false, error: 'CFT 未连接' }), imageApi: async () => ({
     items: [{ id: 555, meta: { meta: {
       resources: [{ name: 'pub.safetensors', type: 'LORA', hash: 'ABCDEF12' }],

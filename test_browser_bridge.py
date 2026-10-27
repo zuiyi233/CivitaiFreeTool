@@ -1341,6 +1341,25 @@ class BundleCapsTest(unittest.TestCase):
         self.assertIn("bundle 能力", (task.info or {}).get("route_reason", ""),
                       "不分流的原因要写进 route_reason，用户在下载列表看得见")
 
+    def setUp(self):
+        # 本类共用 setUpClass 的临时目录：每条用例开始前把「模型级共享名」那三份测试残留清掉，
+        # 否则先跑的用例往窝里写过 评论.txt，后面每条的落点都被推成「撞名后单独一层」。
+        self._fresh_nest()
+
+    def _fresh_nest(self):
+        """唯一性守卫这条要自己控制前提：只清「模型级共享名」那三份测试残留，别的文件段一概不碰。
+
+        本类共用 setUpClass 的临时目录，而 unittest 按方法名字典序跑：
+        `test_caps_present_routes_...` 先执行并用令牌往窝里写了一份不带主干的 `评论.txt`，
+        不清就等于把后面两条的落点也推成「撞名后单独一层」。
+        """
+        nest = os.path.join(self.comfy, "loras", "Test Model")
+        for name in self.app._nest_shared_names("Test Model"):
+            p = os.path.join(nest, name)
+            if os.path.isfile(p):
+                os.remove(p)
+        return nest
+
     def test_caps_present_without_dest_subdir_routes_but_acks_fast(self):
         """列表批量提交 + 新扩展（caps、无 dest_subdir）：分流照常，但这条链路没有令牌可消费
 
@@ -1356,19 +1375,19 @@ class BundleCapsTest(unittest.TestCase):
         self.assertNotIn("bundle", d, d)
         task = self._wait_task()
         self.assertEqual(os.path.normpath(task.info.get("routed_dir") or ""),
-                         os.path.normpath(os.path.join(self.comfy, "loras", "test")))
+                         os.path.normpath(os.path.join(self.comfy, "loras", "Test Model")))
         self.assertEqual(browser_bridge.bundle_count(), 1,
                          "分流出落点就登记令牌（扩展用不上，交给 TTL/容量回收）")
 
     def test_caps_present_routes_and_returns_bundle_token(self):
-        """声明 caps:["bundle"] → 分流到 <comfy>\\loras\\<文件名主干>，令牌随响应回给扩展"""
+        """声明 caps:["bundle"] → 分流到 <comfy>\\loras\\<模型窝>（权重与附属文件同窝），令牌随响应回给扩展"""
         st, d = req("/api/download", "POST", self._body(True), origin="chrome-extension://abc")
         self.assertEqual(st, 200, d)
         self.assertTrue(d["ok"], d)
         self.assertTrue(d.get("routed"), d)
         token = d.get("bundle") or ""
         self.assertTrue(token, "分流成功必须回 bundle 令牌：%s" % d)
-        expect = os.path.normpath(os.path.join(self.comfy, "loras", "test"))
+        expect = os.path.normpath(os.path.join(self.comfy, "loras", "Test Model"))
         self.assertEqual(os.path.normpath(d["dest_dir"]), expect)
         self.assertEqual(browser_bridge.resolve_bundle(token), expect)
         task = self._wait_task()
@@ -1387,6 +1406,21 @@ class BundleCapsTest(unittest.TestCase):
         # 令牌目录在 comfyui_models_root 里、归档根之外——允许根扩展就是为这一步
         self.assertIn(os.path.normpath(self.comfy),
                       [os.path.normpath(r) for r in self.app._archive_allowed_roots()])
+
+    def test_grouping_off_lands_in_legacy_flat_dir(self):
+        """关掉「按模型分组」：从真实桥请求进来的落点逐字退回 <loras>\\<文件名主干>，令牌也指着它。"""
+        cfg = self.app.cfg
+        cfg["route_model_group"] = False
+        try:
+            st, d = req("/api/download", "POST", self._body(True), origin="chrome-extension://abc")
+            self.assertEqual(st, 200, d)
+            expect = os.path.normpath(os.path.join(self.comfy, "loras", "test"))
+            self.assertEqual(os.path.normpath(d.get("dest_dir") or ""), expect, d)
+            token = d.get("bundle") or ""
+            self.assertTrue(token, "不分组合照样要成对发令牌：%s" % d)
+            self.assertEqual(browser_bridge.resolve_bundle(token), expect)
+        finally:
+            cfg["route_model_group"] = True
 
     def test_caps_present_but_unroutable_falls_back_to_dest_subdir(self):
         """分流判不成（类型判不出落点）时 dest_subdir 仍是落点，且不发令牌"""
@@ -1414,16 +1448,31 @@ class BundleCapsTest(unittest.TestCase):
         self.assertNotIn("bundle", d, "裸字符串是脏值：按「没声明」处理，宁可少分流")
 
     def test_desktop_own_ui_entries_still_route_without_caps(self):
-        """桌面自身的下载入口（dl_submit_url / dl_enqueue_url_sync）不受门限约束，照常分流"""
+        """桌面自身的下载入口（dl_submit_url / dl_enqueue_url_sync）不受门限约束，照常分流。
+
+        顺手在这一条里压一遍唯一性守卫：第一次的落点就是「模型窝」本身（权重与附属文件同窝
+        同级）；一旦窝里出现扩展归档写的那种**不带主干**的模型级附属文件（`评论.txt`），
+        第二次就只能拿到「撞名后单独一层」——同模型的第二个版本不许覆盖第一个版本那份
+        评论/提示词（docs/route-model-group-contract.md §2.1 最后一行）。
+        """
+        nest = self._fresh_nest()
         r = self.app.dl_submit_url("https://civitai.red/models/123/abc")
         self.assertTrue(r["ok"], r)
         task = self._wait_task()
         self.assertEqual(os.path.normpath(task.info.get("routed_dir") or ""),
-                         os.path.normpath(os.path.join(self.comfy, "loras", "test")))
+                         os.path.normpath(nest))
         self.app.dl.reset_mock()
+        with open(os.path.join(nest, "评论.txt"), "w", encoding="utf-8") as fh:
+            fh.write(u"上一个版本的评论")
         item = self.app.dl_enqueue_url_sync("https://civitai.red/models/123/abc")
         self.assertTrue(item["ok"], item)
         self.assertTrue(item.get("bundle"), item)
+        expect = os.path.normpath(os.path.join(nest, "test_v1"))
+        self.assertEqual(os.path.normpath(item["dest_dir"]), expect, item)
+        self.assertIn("别的版本", item.get("route_reason") or "", item)
+        self.assertTrue(os.path.isdir(expect), "撞名那一层要真的建出来，令牌才写得到东西")
+        with open(os.path.join(nest, "评论.txt"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), u"上一个版本的评论", "旧那份评论一个字节都没被碰")
 
     def test_archive_done_releases_token_and_rescans_with_empty_dir_name(self):
         """批量结束（dirName 恒空）：不再 400，令牌释放，重扫真的被触发"""

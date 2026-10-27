@@ -753,6 +753,35 @@ async function handlePageDependencies(payload) {
   return { ok: true, kind: 'image', page, refs, warnings };
 }
 
+async function handlePageDependenciesBatch(payload) {
+  const P = globalThis.CftPageDeps;
+  if (!P) return { ok: false, msg: '扩展缺少页面依赖模块，请重新加载扩展' };
+  let raw = payload && Array.isArray(payload.pages) ? payload.pages : null;
+  let fromTabs = false;
+  if (!raw || !raw.length) {
+    try {
+      raw = (await ext.tabs.query({})).map((tab) => ({ url: tab && tab.url, title: tab && tab.title }));
+    } catch (_) { raw = []; }
+    fromTabs = true;
+  }
+  const picked = P.batchPages(raw);
+  if (!picked.pages.length) {
+    return { ok: false, msg: '没有找到 C 站模型页或图片页',
+      warnings: ['只收集 civitai.com / civitai.red 的模型页与图片页'] };
+  }
+  const entries = await P.mapLimit(picked.pages, 4, async (page) => {
+    try {
+      const res = await handlePageDependencies({ url: page.url, title: page.title });
+      return { url: page.url, title: page.title, kind: res.kind || page.kind,
+        refs: res.refs || [], warnings: res.warnings || [] };
+    } catch (e) {
+      return { url: page.url, title: page.title, kind: page.kind, refs: [],
+        warnings: ['读取失败：' + String((e && e.message) || e).slice(0, 120)] };
+    }
+  });
+  return { ...P.mergeBatch(entries, picked), source: fromTabs ? 'tabs' : 'pages' };
+}
+
 async function handleDependencyResolve(payload) {
   const refs = dependencyRefs(payload);
   if (!refs.length) return { ok: false, msg: '当前页没有可解析的模型引用' };
@@ -765,9 +794,19 @@ async function handleDependencyResolve(payload) {
 }
 
 async function handleDependencySend(payload) {
+  const P = globalThis.CftPageDeps;
   const refs = dependencyRefs(payload);
   if (!refs.length) return { ok: false, msg: '没有勾选要交给桌面端的引用' };
-  const r = await bridgeRpc('set_pending_dependency_request', [refs, 'extension'], 10000);
+  const pages = P ? P.batchPages(payload && payload.pages).pages
+    .map((p) => ({ url: p.url, title: p.title })) : [];
+  const args = pages.length ? [refs, 'extension', pages] : [refs, 'extension'];
+  let r = await bridgeRpc('set_pending_dependency_request', args, 10000);
+  const warnings = [];
+  if (!r.ok && pages.length && /positional|argument|参数|takes|too many/i.test(String(r.msg || ''))) {
+    // 旧桌面端只认两个参数：明确降级并保留页面清单提示，不伪装成带页面来源。
+    r = await bridgeRpc('set_pending_dependency_request', [refs, 'extension'], 10000);
+    if (r.ok) warnings.push('当前桌面端不支持页面来源，已按单页依赖交接');
+  }
   if (!r.ok) {
     const msg = String(r.msg || '');
     if (/不存在|not found|不允许的方法/i.test(msg)) {
@@ -778,7 +817,7 @@ async function handleDependencySend(payload) {
   const data = asResult(r.result);
   if (!data.ok) return { ok: false, msg: data.msg || '交接失败' };
   return { ok: true, count: Number(data.count || refs.length), rev: Number(data.rev || 0),
-    warnings: Array.isArray(data.warnings) ? data.warnings : [] };
+    pages: pages.length, warnings: warnings.concat(Array.isArray(data.warnings) ? data.warnings : []) };
 }
 async function handleRevealPath(payload) {
   const path = String((payload && payload.path) || '').trim();
@@ -1537,6 +1576,11 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           respond(sender && sender.id === ext.runtime.id
             ? await handlePageDependencies(payload)
             : { ok: false, msg: '拒绝来源不明的依赖请求' });
+          break;
+        case 'pageDependenciesBatch':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handlePageDependenciesBatch(payload)
+            : { ok: false, msg: '拒绝来源不明的批量依赖请求' });
           break;
         case 'dependencyResolve':
           respond(sender && sender.id === ext.runtime.id

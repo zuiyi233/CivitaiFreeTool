@@ -20,7 +20,7 @@
 
 MCP 继续作为 Agent 的首选入口，不替代、不改协议。新增两条 **同一契约的旁路投影**：
 
-1. **OpenAPI 3.1**：把 29 个工具生成为可被 Dify、n8n、LangChain、Open WebUI、自研 Agent
+1. **OpenAPI 3.1**：把 33 个工具生成为可被 Dify、n8n、LangChain、Open WebUI、自研 Agent
    直接导入的 HTTP 操作。解决「支持函数调用、但不支持 MCP」的平台接入问题。
 2. **SSE 事件流**：新增 `GET /api/automation/events/stream`，在任务完成/失败、扫描结束、
    弹层出现、配置变化时主动推送。解决「AI 只能每秒轮询」的问题。
@@ -121,10 +121,10 @@ Content-Type: application/json
 
 | profile | 工具数 | 用途 |
 |---|---|---|
-| `text` | 19 | 默认；纯文本模型、工作流平台 |
-| `vision` | 24 | core + vision；多模态模型 |
-| `admin` | 24 | core + admin；文件/配置/删除 |
-| `all` | 29 | 全量 |
+| `text` | 22 | 默认；纯文本模型、工作流平台 |
+| `vision` | 27 | core + vision；多模态模型 |
+| `admin` | 28 | core + admin；文件/配置/删除 |
+| `all` | 33 | 全量 |
 
 每个 operation 附带扩展字段，供平台展示风险：
 
@@ -162,7 +162,7 @@ Content-Type: application/json
 ```
 
 OpenAPI 里用一个宽松的 `ToolResult` schema（`additionalProperties: true`）描述，
-不把 29 种返回结构硬编码进文档；否则契约一改文档就漂移。错误沿用统一结构：
+不把 33 种返回结构硬编码进文档；否则契约一改文档就漂移。错误沿用统一结构：
 
 ```json
 {
@@ -332,7 +332,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
   客户端不必去猜请求体上限。
 - `capabilities_payload()` 增加 `caps.openapi` / `caps.sse` / `caps.events` / `caps.transports`
   的具体 URL 模板。
-- 工具定义数量随契约更新（当前 29 个）。
+- 工具定义数量随契约更新（当前 33 个）。
 
 `automation_state()`：
 
@@ -376,7 +376,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
 
 `tests/test_ai_openapi.py`（13 条，全离线，直接走 `automation_api.dispatch`）：
 
-- 每个 profile 的 operation 数与契约一致（text 19 / vision 24 / admin 24 / all 29），
+- 每个 profile 的 operation 数与契约一致（text 22 / vision 27 / admin 28 / all 33），
   且每个 operation 的 `requestBody` schema 与契约的 `inputSchema` 逐字段相等。
 - `text` 与 `vision` 不含 admin 工具；`admin` / `all` 才出现；未知 profile 返回 400。
 - `servers` 只信任回环 `Host`：外部 Host 头不会写进文档；文档可 JSON 序列化且不含本机绝对路径。
@@ -413,7 +413,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
 
 | 验收项 | 结果 |
 |---|---|
-| `GET /api/automation/openapi.json?profile=text\|vision\|admin\|all` | 200；操作数 19 / 24 / 24 / 29；`servers` 只有 `http://127.0.0.1:47531` |
+| `GET /api/automation/openapi.json?profile=text\|vision\|admin\|all` | 200；操作数 22 / 27 / 28 / 33；`servers` 只有 `http://127.0.0.1:47531` |
 | OpenAPI 与契约同源 | 每个 operation 的 `requestBody` schema 与 `GET /tools?format=mcp` 逐字段相等 |
 | `POST /tool/cft_capabilities` | 200，`caps.openapi=true`、`caps.sse=true`、`caps.events=21` |
 | `GET /tool/cft_capabilities` | 405 |
@@ -426,7 +426,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
 | 请求体口径 | 1.2MB 打普通端点 → 413 + `limit_bytes=1048576` 且能读到完整错误信封；同样载荷打 `cft_inspect_image` 别名 → 过闸，错误来自工具本身（404 not_found） |
 | 订阅上限 | 8 个并发订阅正常，第 9 个 → 429 + `hint` |
 | 前端产物 | `GET /app.js`、`/ai-overlays.js`、`/commands.js`、`/download-files.js`、`/image-viewer.js` 与源文件 SHA-256 逐字节一致 |
-| MCP 未漂移 | `CivitaiFreeToolMCP.exe --selftest` 对同一打包实例列出 core 19 工具，`app: ok version=2.7.0` |
+| MCP 未漂移 | `CivitaiFreeToolMCP.exe --selftest` 对同一打包实例列出 core 22 工具，`app: ok version=2.7.0` |
 
 **未在打包级验证**：`task.*` / `file_choice.*` 的真机触发——需要真实下载或真实多文件待选，
 会动用户的磁盘与网络，不在验收里制造。这两类由 `tests/test_automation_sse.py` 的快照差分
@@ -440,7 +440,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
 
 | 阶段 | 内容 | 退出标准 |
 |---|---|---|
-| P0 | 契约事件目录、OpenAPI 生成器、`/openapi.json`、`/tool/{name}` | ✅ 文档 19/24/24/29；别名与 `/tool` 结果一致；测试全绿 |
+| P0 | 契约事件目录、OpenAPI 生成器、`/openapi.json`、`/tool/{name}` | ✅ 文档 22/27/28/33；别名与 `/tool` 结果一致；测试全绿 |
 | P1 | `automation_events.py`、快照差分、SSE 端点、重放/心跳/背压 | ✅ SSE 测试通过；无订阅者超过宽限期后停止采样 |
 | P2 | 打包真机验收、示例客户端、Dify/n8n/LangChain 接入文档、Skill recipes | ✅ 见本节下方实际验收；文档步骤可复现 |
 | P3 | CLI 子命令、出站 webhook | ✅ 已实现；契约见 [ai-cli-webhook.md](ai-cli-webhook.md) |
@@ -454,7 +454,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
 - 修改：`ai_contract.py`（事件目录/caps）、`automation_api.py`（路由/清单）、
   `browser_bridge.py`（SSE 传输/状态字段/8MB 路径）、`docs/ai-integration.md`、
   `docs/automation-api.md`、`docs/releases/*`、`skills/civitai-free-tool/references/recipes.md`。
-- 不改：`downloader.py` 的任务状态机、MCP 工具执行链、现有 29 个工具的定义。
+- 不改：`downloader.py` 的任务状态机、MCP 工具执行链、现有 33 个工具的定义。
 
 ## 11. 风险与取舍
 
@@ -471,7 +471,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
 ## 12. 默认决策（可调整）
 
 1. **不做 token**：本期沿用本机信任；如果要把自动化面给非本机 Agent 用，先暂停并单独设计鉴权。
-2. **默认 `profile=text`**：避免纯文本模型一导入就看到 29 个工具；vision/admin 显式选择。
+2. **默认 `profile=text`**：避免纯文本模型一导入就看到 33 个工具；vision/admin 显式选择。
 3. **默认发 `state.snapshot`**：AI 一连上就有基线，减少一次 `/state` 调用。
 4. **默认不推送 `api.call`**：避免客户端看到自己的调用回声；`types=all` 才包含。
 5. **事件源用 1 秒快照差分**：先保证不侵入下载器；延迟不够再升级为显式 publish。
@@ -485,7 +485,7 @@ Keep MCP as the primary agent transport. OpenAPI 3.1 is now generated at runtime
 and loopback-only security. No download state machine was modified.
 
 All three phases are landed. Acceptance ran against the freshly packaged build in an isolated
-directory: 19/24/24/29 operations per profile, request schemas byte-identical to the MCP tool
+directory: 22/27/28/33 operations per profile, request schemas byte-identical to the MCP tool
 list, `405` on `GET` alias routes, live `ui.overlays.changed` / `ui.dismissed` from a real
 in-app confirm dialog (dismissing resolves the promise as `false`, i.e. cancel), `Last-Event-ID`
 replay with a matching sequence, `config.changed` carrying key names only, masked proxy

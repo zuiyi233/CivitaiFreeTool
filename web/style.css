@@ -1623,6 +1623,20 @@ html[data-theme^="dark"] { color-scheme: dark; }
 .lib-chip:hover { border-color: var(--primary); }
 .lib-chip[aria-pressed="true"] { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 16%, var(--surface)); color: var(--primary); }
 .lib-chip:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+/* 来源工作流匹配：只读结果块（空状态不占位，否则详情里会多一条空缝） */
+#libWorkflowMatch:empty { display: none; }
+.lib-wm-list { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.lib-wm-row { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface2); }
+.lib-wm-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.lib-wm-main strong { font-size: calc(13px * var(--type-scale, 1)); overflow-wrap: anywhere; }
+.lib-wm-main .dt-dim { overflow-wrap: anywhere; }
+.lib-wm-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lib-wm-score { display: inline-flex; align-items: center; min-height: 20px; padding: 0 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--primary) 45%, var(--border)); color: var(--primary); font-size: calc(11px * var(--type-scale, 1)); font-weight: 600; }
+.lib-wm-tag { display: inline-flex; align-items: center; min-height: 20px; padding: 0 8px; border-radius: 999px; border: 1px solid #a1620755; background: #a1620710; color: #a16207; font-size: calc(10px * var(--type-scale, 1)); }
+.lib-wm-uncertain { color: #a16207; }
+.lib-wm-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.lib-wm-actions .btn { font-size: calc(11px * var(--type-scale, 1)); padding: 4px 8px; }
+[data-theme^="dark"] .lib-wm-tag, [data-theme^="dark"] .lib-wm-uncertain { color: #f2c94c; }
 
 /* 标签管理里的删除柄：嵌在 chip 内，点击不得冒泡成「切换归属」 */
 .lib-chip-x { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; margin-left: -2px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-dim); font: inherit; font-size: calc(13px * var(--type-scale, 1)); line-height: 1; cursor: pointer; }

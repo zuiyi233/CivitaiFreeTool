@@ -125,19 +125,19 @@ class AiHttpTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["version"], "2.7.0")
-        self.assertEqual(body["toolsets"]["core"]["count"], 19)
+        self.assertEqual(body["toolsets"]["core"]["count"], 22)
         self.assertIn("limits", body)
         self.assertIn("guide", body)
 
     def test_tools_projection(self):
         st, body = self.call("/api/automation/tools", query={"format": ["openai"], "profile": ["text"]})
         self.assertEqual(st, 200)
-        self.assertEqual(body["count"], 19)
+        self.assertEqual(body["count"], 22)
         self.assertEqual(body["tools"][0]["type"], "function")
         self.assertIn("name", body["tools"][0]["function"])
         st, body = self.call("/api/automation/tools", query={"format": ["anthropic"], "profile": ["vision"]})
         self.assertEqual(st, 200)
-        self.assertEqual(body["count"], 24)
+        self.assertEqual(body["count"], 27)
         self.assertIn("input_schema", body["tools"][0])
 
     def test_tools_rejects_bad_profile(self):

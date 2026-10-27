@@ -204,7 +204,8 @@
     if (!st) return;
     const s = summary(st.refs || []);
     const report = st.report;
-    const head = '<div class="rd-title dep-head"><span>' + escText(st.opts.title || "模型依赖") + '</span>' +
+    const head = '<div class="rd-title dep-head"><span>' + escText(st.opts.title || "模型依赖") +
+      (st.opts.subtitle ? '<small class="dep-sub">' + escText(st.opts.subtitle) + '</small>' : '') + '</span>' +
       '<button class="icon-btn dep-close" type="button" aria-label="关闭">' +
       '<svg class="ic" viewBox="0 0 24 24"><use href="#i-x"/></svg></button></div>' +
       '<div class="dep-summary">' +
@@ -218,14 +219,14 @@
       '<button class="btn dep-recipe" type="button">导出配方</button>' +
       '<button class="btn dep-exact-all" type="button">补齐可确定项</button>' +
       '</div>' +
-      (st.busy ? '<div class="dep-note">正在提交下载…</div>' : '') +
+      (st.busy ? '<div class="dep-note">正在预检或提交下载…</div>' : '') +
       (st.message ? '<div class="dep-status dep-message">' + escText(st.message) + '</div>' : '');
     const body = st.loading
       ? '<div class="dep-note">正在解析本地模型库…</div>'
       : (st.error ? '<div class="dep-error">' + escText(st.error) + '</div>' :
         ((st.refs || []).length ? st.refs.map((item, i) => cardHtml(item, i)).join("") :
           '<div class="dep-note">没有可解析的模型引用。</div>'));
-    st.dlg.innerHTML = head + '<div class="dep-body">' + body + '</div>' +
+    st.dlg.innerHTML = head + preflightHtml(st) + '<div class="dep-body">' + body + '</div>' +
       '<div class="rd-actions"><button class="btn dep-close" type="button">关闭</button></div>';
   }
 
@@ -300,10 +301,20 @@
     return r.msg || "提交失败";
   }
 
-  function downloadItems(items, label, context) {
-    const st = current;
-    if (!st) return Promise.resolve();
-    if (!items.length) { st.message = "没有可下载的确定项"; render(); return Promise.resolve(); }
+  function fmtBytes(n) {
+    const value = Number(n || 0);
+    if (!value) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0, v = value;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i ? v.toFixed(1) : Math.round(v)) + " " + units[i];
+  }
+
+  function preflightKey(modelId, versionId, fileId) {
+    return [String(modelId || ""), String(versionId || ""), String(fileId || "")].join("|");
+  }
+
+  function submitDownload(st, items, label, context) {
     st.busy = true;
     st.message = "正在提交 " + items.length + " 个下载…";
     render();
@@ -342,6 +353,132 @@
       st.message = String(e && e.message || e);
       render();
     });
+  }
+
+  function downloadItems(items, label, context) {
+    const st = current;
+    if (!st) return Promise.resolve();
+    if (!items.length) { st.message = "没有可下载的确定项"; render(); return Promise.resolve(); }
+    st.preflight = null;
+    st.busy = true;
+    st.message = "正在预检体积、落点与磁盘空间…";
+    render();
+    return Promise.resolve(api.call("download_preflight", items)).then((raw) => {
+      if (current !== st) return;
+      const preview = asJson(raw);
+      st.busy = false;
+      if (!preview.ok) {
+        st.message = preview.msg || "下载预检失败";
+        render();
+        return;
+      }
+      const usable = (preview.items || []).filter((item) => item.ok && !item.skip);
+      if (!usable.length) {
+        const failed = (preview.items || []).filter((item) => !item.ok);
+        st.message = failed.length
+          ? (failed[0].msg || "预检没有可提交的文件")
+          : "全部已存在或在下载队列中，无需重复下载";
+        render();
+        return;
+      }
+      st.preflight = { preview, items, label, context };
+      st.message = "";
+      render();
+    }).catch((e) => {
+      if (current !== st) return;
+      st.busy = false;
+      st.message = "下载预检失败：" + String((e && e.message) || e);
+      render();
+    });
+  }
+
+  function preflightItems(st) {
+    const p = st && st.preflight && st.preflight.preview;
+    const originals = (st && st.preflight && st.preflight.items) || [];
+    const rows = (p && p.items) || [];
+    const byKey = new Map();
+    for (const row of rows) {
+      byKey.set(preflightKey(row.model_id, row.version_id, row.file_id), row);
+    }
+    const out = [];
+    for (const original of originals) {
+      const ids = Array.isArray(original.file_ids) ? original.file_ids : [];
+      if (ids.length) {
+        const keep = ids.filter((fid) => {
+          const row = byKey.get(preflightKey(original.model_id, original.version_id, fid));
+          return !!row && row.ok && !row.skip;      // 预检没回报的文件不提交，保证一一对应
+        });
+        if (keep.length) out.push(Object.assign({}, original, { file_ids: keep }));
+        continue;
+      }
+      const row = rows.find((it) => it.ok && !it.skip &&
+        String(it.model_id) === String(original.model_id) &&
+        String(it.version_id) === String(original.version_id));
+      if (row) out.push(original);
+    }
+    return out;
+  }
+
+  function confirmPreflight() {
+    const st = current;
+    if (!st || !st.preflight) return;
+    const { preview, label, context } = st.preflight;
+    if ((preview.blockers || []).some((b) => b.code === "disk_space")) {
+      st.message = "磁盘空间不足，已阻止提交；请更换目标目录或清理空间";
+      render();
+      return;
+    }
+    const items = preflightItems(st);
+    st.preflight = null;
+    if (!items.length) {
+      st.message = "预检没有可提交的未跳过文件";
+      render();
+      return;
+    }
+    submitDownload(st, items, label, context);
+  }
+
+  function preflightHtml(st) {
+    const stp = st && st.preflight;
+    if (!stp) return "";
+    const p = stp.preview || {};
+    const totals = p.totals || {};
+    const rows = Array.isArray(p.items) ? p.items : [];
+    const errors = rows.filter((item) => !item.ok);
+    const diskBlocked = (p.blockers || []).some((b) => b.code === "disk_space");
+    const list = rows.filter((item) => item.ok).slice(0, 50).map((item) => {
+      const dest = item.dest_path || "";
+      return '<div class="dep-pf-item' + (item.skip ? " skip" : "") + '">' +
+        '<span class="dep-pf-name" title="' + escText(dest) + '">' + escText(item.name || "未命名文件") + "</span>" +
+        '<span class="dep-dim">' + (item.size_known ? fmtBytes(item.size) : "体积未知") + "</span>" +
+        (item.skip ? '<span class="dep-badge ok">' + escText(item.skip_reason || "跳过") + "</span>" : "") +
+        '<span class="dep-pf-dest" title="' + escText(dest) + '">' + escText(dest) + "</span>" +
+        "</div>";
+    }).join("");
+    const vols = (totals.volumes || []).map((v) => {
+      const known = Number(v.need || 0);
+      const free = v.free == null ? "未知" : fmtBytes(v.free);
+      const short = v.enough === false;
+      const unknown = v.enough == null;
+      return '<div class="dep-pf-vol' + (short ? " bad" : "") + '">' +
+        escText(v.volume || "?") + " · 需要 " + (known ? fmtBytes(known) : "未知") +
+        (Number(v.unknown || 0) ? " + " + Number(v.unknown) + " 个体积未知" : "") +
+        " · 剩余 " + free + (short ? " · 不足" : unknown ? " · 空间未知" : "") + "</div>";
+    }).join("");
+    return '<div class="dep-pf" role="alert">' +
+      '<div class="dep-pf-head"><strong>下载预检</strong><span class="dep-dim">' +
+        Number(totals.items || rows.length) + " 项 · 需下载 " + fmtBytes(totals.need_bytes || 0) +
+        (Number(totals.unknown_size || 0) ? " + " + Number(totals.unknown_size) + " 个体积未知" : "") +
+        (Number(totals.skip || 0) ? " · 跳过 " + Number(totals.skip) : "") + "</span></div>" +
+      '<div class="dep-pf-list">' + list + "</div>" + vols +
+      (errors.length ? '<div class="dep-error">' + errors.slice(0, 5).map((e) =>
+        escText(e.name || e.file_id || e.msg || "预检失败")).join("；") + "</div>" : "") +
+      ((p.warnings || []).length ? '<div class="dep-note">' + p.warnings.slice(0, 5).map(escText).join("<br/>") + "</div>" : "") +
+      '<div class="dep-pf-actions">' +
+        (diskBlocked
+          ? '<span class="dep-error">磁盘空间不足，已阻止提交</span>'
+          : '<button class="btn btn-primary dep-pf-yes" type="button">确认下载</button>') +
+        '<button class="btn dep-pf-cancel" type="button">取消</button></div></div>';
   }
 
   function downloadCandidate(itemIndex, modelIndex) {
@@ -422,6 +559,13 @@
     const st = current;
     if (!st) return;
     if (e.target.closest(".dep-close")) { close(); return; }
+    if (e.target.closest(".dep-pf-yes")) { confirmPreflight(); return; }
+    if (e.target.closest(".dep-pf-cancel")) {
+      st.preflight = null;
+      st.message = "已取消下载";
+      render();
+      return;
+    }
     if (e.target.closest(".dep-exact-all")) { downloadAllExact(); return; }
     if (e.target.closest(".dep-recipe")) { exportRecipe(); return; }
     if (e.target.closest(".dep-refresh")) { refreshReport(); return; }
@@ -507,7 +651,8 @@
     dlg.setAttribute("aria-label", options.title || "模型依赖");
     const st = {
       opts: options, mask, dlg, refs: [], report: options.report || null,
-      loading: false, error: "", busy: false, message: "", aiOff: null,
+      loading: false, error: "", busy: false, message: "", preflight: null,
+      aiOff: null,
     };
     current = st;
     document.body.appendChild(mask);

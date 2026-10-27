@@ -33,6 +33,7 @@ function ok(s) { console.log('OK ' + s); passed++; }
 
     await page.evaluate(() => {
       window.__depDownloads = [];
+      window.__depPreflights = [];
       window.__depSearches = [];
       window.__depReports = 0;
       const candidates = (query) => ({
@@ -82,6 +83,35 @@ function ok(s) { console.log('OK ' + s); passed++; }
           window.__depSearches.push(args);
           return JSON.stringify(candidates(args[0]));
         }
+        if (method === 'download_preflight') {
+          window.__depPreflights.push(args[0]);
+          const items = (args[0] || []).flatMap((it) => {
+            const ids = (it.file_ids && it.file_ids.length) ? it.file_ids : [null];
+            return ids.map((fid) => ({
+              model_id: it.model_id, version_id: it.version_id,
+              file_id: fid == null ? "" : String(fid), name: "fixture.safetensors",
+              size: 1024 * 1024, size_known: true, skip: false, skip_reason: "",
+              dest_dir: "D:/models/loras/watercolor",
+              dest_path: "D:/models/loras/watercolor/fixture.safetensors",
+              volume: "D:", free: 1024 * 1024 * 100, enough: true, ok: true,
+            }));
+          });
+          const mode = window.__preflightMode || "ok";
+          const skipped = mode === "skip" ? items.map((item) => Object.assign({}, item,
+            { skip: true, skip_reason: "目标文件已存在" })) : items;
+          const disk = mode === "disk";
+          const unknown = mode === "unknown";
+          const priced = unknown ? skipped.map((item) => Object.assign({}, item,
+            { free: null, enough: null })) : skipped;
+          return JSON.stringify({ ok: true, items: priced,
+            totals: { items: items.length, need_bytes: disk ? items.length * 1024 * 1024 : 0,
+              unknown_size: 0, skip: mode === "skip" ? items.length : 0,
+              volumes: [{ volume: "D:", free: unknown ? null : 1024 * 1024 * 100,
+                need: disk ? 1024 * 1024 * 200 : unknown ? 1024 * 1024 : 0,
+                unknown: 0, enough: disk ? false : unknown ? null : true }] },
+            blockers: disk ? [{ code: "disk_space", volume: "D:", need: 1024 * 1024 * 200,
+              free: 1024 * 1024 * 100 }] : [], warnings: [] });
+        }
         if (method === 'download_model_dependencies') {
           window.__depDownloads.push(args[0]);
           const items = (args[0] || []).map((it) => ({
@@ -109,6 +139,11 @@ function ok(s) { console.log('OK ' + s); passed++; }
     assert.equal(await page.locator('.dep-query').inputValue(), 'watercolor style');
     assert.equal(await page.locator('.dep-file').inputValue(), '3');   // 与引用同名，优先选中
     await page.locator('.dep-download').click();
+    await page.locator('.dep-pf-yes').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__depPreflights[0]),
+      [{ model_id: 1, version_id: 2, file_ids: [3] }]);
+    assert.equal(await page.evaluate(() => window.__depDownloads.length), 0);
+    await page.locator('.dep-pf-yes').click();
     await page.waitForFunction(() => window.__depDownloads.length === 1);
     assert.deepEqual(await page.evaluate(() => window.__depDownloads[0]),
       [{ model_id: 1, version_id: 2, file_ids: [3] }]);
@@ -128,12 +163,63 @@ function ok(s) { console.log('OK ' + s); passed++; }
     await page.locator('.dep-dialog').waitFor();
     await page.waitForFunction(() => document.querySelector('.dep-badge.exact'));
     await page.locator('.dep-exact').click();
+    await page.locator('.dep-pf-yes').waitFor();
+    await page.locator('.dep-pf-yes').click();
     await page.waitForFunction(() => window.__depDownloads.length === 2);
     assert.deepEqual(await page.evaluate(() => window.__depDownloads[1]),
       [{ model_id: 7, version_id: 99 }]);
     assert.equal(await page.evaluate(() => window.__depSearches.length), 1);  // 没有多搜一次
     await page.evaluate(() => CftModelDeps.close());
     ok('精确 modelVersionId 直接补齐，不搜索、不猜文件');
+
+    // 3b) 预检磁盘不足：阻止确认，不允许误提交
+    await page.evaluate(() => {
+      window.__preflightMode = "disk";
+      CftModelDeps.open({ refs: [{ name: 'exact_one.safetensors', modelVersionId: 99 }], title: '磁盘不足' });
+    });
+    await page.locator('.dep-dialog').waitFor();
+    await page.waitForFunction(() => document.querySelector('.dep-badge.exact'));
+    const downloadsBeforeDisk = await page.evaluate(() => window.__depDownloads.length);
+    await page.locator('.dep-exact').click();
+    await page.locator('.dep-pf').waitFor();
+    assert.equal(await page.locator('.dep-pf-yes').count(), 0);
+    assert((await page.locator('.dep-pf').innerText()).includes('磁盘空间不足'));
+    await page.locator('.dep-pf-cancel').click();
+    assert.equal(await page.evaluate(() => window.__depDownloads.length), downloadsBeforeDisk);
+    await page.evaluate(() => CftModelDeps.close());
+    ok('预检磁盘不足时阻止确认，取消后零下载');
+
+    // 3c) 预检全部跳过：不提交重复下载
+    await page.evaluate(() => {
+      window.__preflightMode = "skip";
+      CftModelDeps.open({ refs: [{ name: 'exact_one.safetensors', modelVersionId: 99 }], title: '已存在' });
+    });
+    await page.locator('.dep-dialog').waitFor();
+    await page.waitForFunction(() => document.querySelector('.dep-badge.exact'));
+    await page.locator('.dep-exact').click();
+    await page.waitForFunction(() => !document.querySelector('.dep-pf'));
+    assert((await page.locator('.dep-status').last().innerText()).includes('无需重复下载'));
+    assert.equal(await page.evaluate(() => window.__depDownloads.length), downloadsBeforeDisk);
+    await page.evaluate(() => { window.__preflightMode = "ok"; CftModelDeps.close(); });
+    ok('预检全部跳过时提示无需重复下载，不提交');
+
+    // 3d) 剩余空间未知：不伪装成“足够”，也不阻止确认
+    await page.evaluate(() => {
+      window.__preflightMode = "unknown";
+      CftModelDeps.open({ refs: [{ name: 'exact_one.safetensors', modelVersionId: 99 }], title: '空间未知' });
+    });
+    await page.locator('.dep-dialog').waitFor();
+    await page.waitForFunction(() => document.querySelector('.dep-badge.exact'));
+    await page.locator('.dep-exact').click();
+    await page.locator('.dep-pf').waitFor();
+    const unknownText = await page.locator('.dep-pf').innerText();
+    assert(unknownText.includes('空间未知'));
+    assert(!unknownText.includes('· 不足'));
+    assert.equal(await page.locator('.dep-pf-yes').count(), 1);
+    await page.locator('.dep-pf-cancel').click();
+    assert.equal(await page.evaluate(() => window.__depDownloads.length), downloadsBeforeDisk);
+    await page.evaluate(() => { window.__preflightMode = "ok"; CftModelDeps.close(); });
+    ok('剩余空间未知时如实显示，不阻止确认也不冒充足够');
 
     // 4) 同名多份：列出全部路径，不替用户选
     await page.evaluate(() => CftModelDeps.open({
@@ -196,6 +282,18 @@ function ok(s) { console.log('OK ' + s); passed++; }
     await page.waitForFunction(() => document.querySelector('.dep-badge.exact'));
     await page.evaluate(() => { CftModelDeps.close(); document.getElementById('fixtureDetailImg')?.remove(); });
     ok('示例图右键能打开同一依赖面板');
+
+    // 9) 扩展批量依赖：标题/副标题显示来源页数
+    await page.evaluate(() => CftModelDeps.open({
+      refs: [{ name: 'exact_one.safetensors', modelVersionId: 99 }],
+      title: '扩展依赖 · 2 个页面', subtitle: 'Alpha / Image 等 2 个页面',
+    }));
+    await page.locator('.dep-dialog').waitFor();
+    await page.waitForFunction(() => document.querySelector('.dep-sub'));
+    const depHeadText = await page.locator('.dep-dialog').innerText();
+    assert(depHeadText.includes('扩展依赖 · 2 个页面') && depHeadText.includes('Alpha / Image'));
+    await page.evaluate(() => CftModelDeps.close());
+    ok('桌面依赖面板显示扩展来源页数，不改变引用确认链');
 
     assert.equal(errors.length, 0, JSON.stringify(errors));
     ok('无前端异常');

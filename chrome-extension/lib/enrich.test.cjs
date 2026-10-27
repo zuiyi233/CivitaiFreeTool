@@ -269,6 +269,25 @@ function miniDoc(over) {
   assert.equal(E().projectVersionMeta({ files: [{ size: 2048 }] }, 256).totalMB, 2, 'size 小值按 KB 解释');
   ok('字段投影：类型映射 / sizeKB→MB / 缩略图重写 / 版本名录都稳定');
 
+  // ---------- 3b. 同模型其他版本（整模型全部版本的取数面） ----------
+  const sibDoc = E().projectModelDoc(modelDoc(9, { modelVersions: [
+    { id: 91, name: 'V1', baseModel: 'SDXL', files: [{ id: 1, name: 'v1.safetensors', sizeKB: 1024 }] },
+    { id: 92, name: 'V2', baseModel: 'Anima', files: [{ id: 2, name: 'v2.safetensors', sizeKB: 2048 }, { id: 3, name: 'v2.yaml', sizeKB: 4 }] },
+    { id: 93, name: 'V3', baseModel: 'Krea 2', files: [] },
+  ] }), 256);
+  const sibs = E().projectSiblings(sibDoc, '91');
+  same(sibs.map((s) => s.versionId), ['92', '93'], '展开清单不许把自己也列进去');
+  assert.equal(sibs[0].baseModel, 'Anima');
+  assert.equal(sibs[0].fileCount, 2);
+  assert.equal(sibs[0].totalMB, 2, '体积只算这一个版本自己的文件');
+  assert.equal(sibs[1].totalMB, null, '没有文件体积就是未知，绝不写成 0 冒充免费');
+  assert.equal(E().projectSiblings(sibDoc, '').length, 3, '行还没定版本时三个版本都算其他版本');
+  assert.equal(E().siblingHiddenCount(sibDoc), 0, '详情都缓存到了就不该报“未缓存”');
+  assert.equal(E().siblingHiddenCount({ versionCount: 40, versions: sibDoc.versions }), 37,
+    '模型挂 40 个版本只留 3 个详情：差额必须如实显示，不许悄悄少报 37 个');
+  assert.equal(E().siblingHiddenCount(null), 0, '没有文档就返回 0，不抛错');
+  ok('同模型其他版本：排除自身、体积不猜 0、未缓存数量如实报');
+
   // C 站 files[].hashes.SHA256 → meta.sha256s / files[].sha256（桌面端哈希回退的唯一来源）
   const SHA_A = 'a'.repeat(64), SHA_B = 'B'.repeat(64);
   const hp = E().projectVersionMeta({ files: [

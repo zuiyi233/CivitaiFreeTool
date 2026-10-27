@@ -9,7 +9,7 @@ import ai_contract
 class ContractTest(unittest.TestCase):
     def test_public_counts_are_pinned(self):
         # 传输层只能投影契约，不能顺手加工具/事件；数字变化必须显式改这里。
-        self.assertEqual(len(ai_contract.TOOLS), 29)
+        self.assertEqual(len(ai_contract.TOOLS), 33)
         self.assertEqual(len(ai_contract.EVENTS), 21)
         self.assertEqual(len(ai_contract.DOMAIN_EVENT_TYPES), 20)
 
@@ -47,10 +47,10 @@ class ContractTest(unittest.TestCase):
             json.dumps(tool["inputSchema"])
 
     def test_profiles_are_ordered_and_expected_sizes(self):
-        self.assertEqual(len(ai_contract.tools_for_profile("text")), 19)
-        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 24)
-        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 24)
-        self.assertEqual(len(ai_contract.tools_for_profile("all")), 29)
+        self.assertEqual(len(ai_contract.tools_for_profile("text")), 22)
+        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 27)
+        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 28)
+        self.assertEqual(len(ai_contract.tools_for_profile("all")), 33)
         self.assertEqual(ai_contract.tools_for_profile("nope")[0]["toolset"], "core")
 
     def test_destructive_tools_are_marked(self):
@@ -58,6 +58,38 @@ class ContractTest(unittest.TestCase):
                      "cft_manage_library"):
             self.assertTrue(ai_contract.TOOLS[name]["annotations"]["destructiveHint"], name)
         self.assertFalse(ai_contract.TOOLS["cft_get_state"]["annotations"]["destructiveHint"])
+
+    def test_local_capability_tools_are_pinned(self):
+        core = [name for name in ("cft_workflow_library", "cft_download_preflight",
+                                  "cft_global_search")
+                if ai_contract.TOOLS[name]["toolset"] == "core"]
+        self.assertEqual(len(core), 3)
+        self.assertEqual(ai_contract.TOOLS["cft_app_state"]["toolset"], "admin")
+        self.assertFalse(ai_contract.TOOLS["cft_app_state"]["annotations"]["readOnlyHint"])
+
+        preflight = ai_contract.TOOLS["cft_download_preflight"]["inputSchema"]
+        self.assertEqual(preflight["required"], ["items"])
+        self.assertEqual(preflight["properties"]["items"]["minItems"], 1)
+        self.assertEqual(preflight["properties"]["items"]["maxItems"], 50)
+        self.assertEqual(preflight["properties"]["items"]["items"]["required"], ["version_id"])
+
+        search = ai_contract.TOOLS["cft_global_search"]["inputSchema"]
+        self.assertEqual(search["required"], ["query"])
+        self.assertEqual(search["properties"]["query"]["maxLength"], 100)
+        self.assertEqual(search["properties"]["kinds"]["items"]["enum"],
+                         ["models", "media", "workflows", "downloads", "tags"])
+
+        state = ai_contract.TOOLS["cft_app_state"]["inputSchema"]
+        self.assertEqual(state["required"], ["action"])
+        self.assertEqual(state["properties"]["action"]["enum"],
+                         ["audit", "backup", "restore", "recovery-list",
+                          "storage-report", "health"])
+        self.assertTrue(state["properties"]["keep_current_secrets"]["default"])
+        self.assertFalse(state["properties"]["deep"]["default"])
+
+        library = ai_contract.TOOLS["cft_workflow_library"]["inputSchema"]
+        self.assertEqual(library["properties"]["status"]["enum"],
+                         ["ready", "blocked", "unknown", "error"])
 
     def test_public_projection_shapes(self):
         tool = ai_contract.TOOLS["cft_get_state"]

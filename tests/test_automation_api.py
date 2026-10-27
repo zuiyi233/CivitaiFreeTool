@@ -8,6 +8,7 @@ import os
 import unittest
 
 import automation_api
+import webui
 
 
 def make_tree(root, stem="demo", with_sidecars=True):
@@ -51,8 +52,24 @@ class FakeCiv:
 
 
 class FakeApi:
+    """落点只有一个真函数：借 webui.Api 的那几个，而不是在假对象里另写一套形状。
+
+    plan 以前自己调 resolve_dest_dir，「按模型分组」打开后预测和真实落盘就分家
+    （2026-10-27 实战调演）。本套件按旧的平铺形状断言，所以 __init__ 显式关掉分组开关；
+    开分组时两口的同源性由 tests/test_download_routing.py::test_plan_landing_matches_download_landing 守。
+    """
+
+    _route_dest_dir = webui.Api._route_dest_dir
+    _route_grouped_dest = webui.Api._route_grouped_dest
+    _own_model_segment = webui.Api._own_model_segment
+    _model_folder_owner = webui.Api._model_folder_owner
+    _meta_model_id = staticmethod(webui.Api._meta_model_id)
+    _ROUTE_BUDGETS = webui.Api._ROUTE_BUDGETS
+    _OWNER_PROBE_MAX = webui.Api._OWNER_PROBE_MAX
+
     def __init__(self, tmp):
         self.cfg = {"comfyui_models_root": str(tmp / "models"), "route_by_type": True,
+                    "route_model_group": False,
                     "site_domain": "civitai.red", "api_key": "secret"}
         self.api = FakeCiv()
         self.tasks = []
@@ -61,6 +78,9 @@ class FakeApi:
         self.moves = []
         self.renames = []
         self.repairs = []
+
+    def log_error(self, *a):
+        pass
 
     def get_tasks(self):
         return list(self.tasks)
@@ -132,6 +152,10 @@ class FakeApi:
     def mm_dedupe_delete(self, paths):
         self.mm_calls.append(("mm_dedupe_delete", paths))
         return {"started": True}
+
+    def library_cleanup_plan(self, paths=None, include_parts=True):
+        return {"ok": True, "duplicates": [], "conflicts": [], "orphans": [],
+                "coverage": {"models": 0, "indexed": 0}, "totals": {}, "warnings": []}
 
     def download_all_images(self, path):
         return json.dumps({"ok": True, "downloaded": 3, "existing": 0, "dir": path + ".images"})
@@ -635,6 +659,15 @@ class ExpandedSurfaceTest(unittest.TestCase):
         self.assertEqual(self.api.mm_calls[-1], ("mm_verify", None))
         self.assertFalse(body["progress"]["running"])
         self.assertFalse(body["timed_out"])
+
+    def test_library_op_cleanup_plan_is_read_only(self):
+        before = len(self.api.mm_calls)
+        status, body = self.call("/api/automation/library/op", "POST",
+                                 body={"op": "cleanup-plan"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(self.api.mm_calls), before)
+        self.assertEqual(body["progress"]["coverage"]["models"], 0)
+        self.assertEqual(body["progress"]["duplicates"], [])
 
     def test_library_op_rejects_unknown_and_unguarded_delete(self):
         status, body = self.call("/api/automation/library/op", "POST", body={"op": "nope"})

@@ -1,0 +1,15 @@
+/* 手动合集浮层：静态挑选、查看、加入已选、重命名与删除 */
+.cl-dialog { width: min(820px, 95vw); }
+.cl-create { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+.cl-create .input { flex: 1 1 260px; min-width: 0; }
+.cl-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.cl-item {
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface);
+}
+.cl-item.active { border-color: var(--primary); box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 35%, transparent); }
+.cl-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.cl-name { font-weight: 600; overflow-wrap: anywhere; }
+.cl-meta { color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); margin-top: 2px; }
+.cl-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.cl-actions .btn { font-size: calc(11px * var(--type-scale, 1)); padding: 4px 8px; }

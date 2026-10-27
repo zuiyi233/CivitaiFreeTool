@@ -13,7 +13,12 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
 (async()=>{
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const browser=await chromium.launch({headless:true});
  try{
-  const page=await browser.newPage({viewport:{width:1920,height:1080}}),errors=[];page.on('pageerror',e=>errors.push(e.message));await page.addInitScript(init);await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>window.__ready);
+  const page=await browser.newPage({viewport:{width:1920,height:1080}}),errors=[];page.on('pageerror',e=>errors.push(e.message));await page.addInitScript(init);
+  // 下载表每秒轮询会重建 tbody，把测试临时插入的悬浮行一起换掉；只停这一个定时器，
+  // 让「悬浮大图」用例测的是产品行为，而不是和轮询抢 DOM。
+  await page.addInitScript(()=>{const realSetInterval=window.setInterval;window.setInterval=function(fn,ms,...args){const id=realSetInterval.call(window,fn,ms,...args);if(fn&&fn.name==='dlRefresh')window.__dlRefreshTimer=id;return id;};});
+  await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>window.__ready);
+  await page.evaluate(()=>{if(window.__dlRefreshTimer)clearInterval(window.__dlRefreshTimer);});
   await page.evaluate(()=>{
    window.settingsHaveChanges=()=>false;switchPage('models');state.cfg.model_toolbar_locked=true;state.cfg.theme='dark_blue';document.documentElement.dataset.theme='dark_blue';applyUiAppearance();
    window.safetyModels=[{path:'D:/Demo/models/anima.pt',name:'Anima.pt',base:'Anima',type:'Checkpoint',type_filter:'Checkpoint'},{path:'D:/Demo/models/krea.pt',name:'Krea.pt',base:'Krea2',type:'Checkpoint',type_filter:'Checkpoint'},{path:'D:/Demo/models/lora.pt',name:'style.pt',base:'Anima',type:'LORA',type_filter:'LORA'}];state.models=window.safetyModels;window.fixtureScanRows=window.safetyModels;state.mmView='list';state.mmBaseF='';state.mmTypeF='';state.mmChecked.clear();state.mmSel.clear();$('#mmFilter').value='';applyMmFilter();

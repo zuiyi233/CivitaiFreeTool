@@ -2,9 +2,12 @@
 r"""分流决策层：输入「类型 / safetensors 头 / 目录现状」，输出模型本体的落点，不做下载、不写盘、不碰 UI。
 
 为什么要它：downloader.py 的 _resolve_dest 只看全局目标目录，模型本体全堆在同一处，ComfyUI 侧
-folder_paths 扫不到，用户下完还得手工搬。目标落点形状（用户决策，嵌套一层模型名目录）：
+folder_paths 扫不到，用户下完还得手工搬。目标落点形状（用户决策；契约见
+docs/route-model-group-contract.md）：
 
-    <ComfyUI>\models\<类型key>\<模型名>\<模型名>.safetensors
+    分组（默认）：<ComfyUI>\models\<类型key>\<模型名>\<文件名>.safetensors   ← 权重与侧车同窝同级
+    窝内撞名才多一层：<ComfyUI>\models\<类型key>\<模型名>\<文件名主干>\<文件名>.safetensors
+    关 于 分 组：<ComfyUI>\models\<类型key>\<文件名主干>\<文件名>.safetensors
 
 本模块与网络/磁盘完全解耦：嗅探头部靠调用方注入的 fetch(start, end) 闭包（Bearer、代理、重试都在调用方），
 落点校验只读 os.path.isdir / os.access，只有 create_missing=True 才可能 mkdir。
@@ -221,6 +224,14 @@ for _k in NON_WEIGHT_FILE_TYPES:
     _NON_FILE_INDEX.add(file_type_kind(_k))
 
 
+MAX_TOTAL_PATH_LEN = 259
+"""Windows ANSI 路径上限（260 含结尾 NUL）。超出时 os.makedirs 直接 OSError，分流会静默退化成
+「不分流」——与其让用户猜，不如在拼落点时就判死并给一句人可读原因。"""
+
+MODEL_FOLDER_MAX_BYTES = 80
+"""模型窝段的名字预算（文件段是 140）：它前面压着类型目录，后面直接套权重文件名（撞名才多一层文件段）。
+中文 3 字节/字，80 字节 ≈ 26 个汉字，超长会挂 FNV 哈希后缀——不同模型不会被截成同一个窝。"""
+
 # ---- safetensors 头 ---------------------------------------------------------------
 
 def _quant_companion(key):
@@ -426,38 +437,90 @@ def is_safe_segment(name):
     return len(s.encode("utf-8", "surrogatepass")) <= _MAX_NAME_BYTES
 
 
-def resolve_dest_dir(models_root, folder_key, bundle_name, create_missing=False):
-    r"""落点 = <models_root>\<folder_key>\<bundle_name>；不合法或目录不齐就返回 None。
+def _child_dir_under_type(models_root, folder_key, child, create_missing=False):
+    r"""`<models_root>\<类型key>\<child>` 的唯一校验口：返回 (绝对路径 or None, 失败原因)。
 
-    用户决策：folder_key 目录必须**已存在且可写**，create_missing=False（默认）时缺目录就返回 None，
-    绝不新建类型目录 —— 新建出来的 models/foo 没人注册，只会变成垃圾目录；调用方拿到 None 走旧行为。
-    bundle 目录本身允许还不存在（正要往里下载），由调用方创建。
+    用户决策：类型 key 目录必须**已存在且可写**，缺目录就失败，绝不新建类型目录 ——
+    新建出来的 models/foo 没人注册，只会变成垃圾目录；调用方拿到 None 走旧行为。
+    child 目录本身允许还不存在（正要往里下载），建目录是调用方的事（create_missing=True 才顺手建）。
+    失败原因是一句可以直接拼进界面文案的话，不夹带内部配置键名。
     """
     root = str(models_root if models_root is not None else "").strip()
     if not root or folder_key not in CORE_FOLDERS:
-        return None
-    if not is_safe_segment(bundle_name):
-        return None
+        return None, "类型 key 不在允许落点的核心目录里"
+    child = str(child if child is not None else "")
+    if not is_safe_segment(child):
+        return None, "目录名 %s 不合法（分隔符/盘符/设备名/首尾点空格都不许当目录名）" % child
     parent = os.path.join(root, folder_key)
     if not os.path.isdir(parent) or not os.access(parent, os.W_OK):
-        return None
-    dest = os.path.normpath(os.path.join(parent, str(bundle_name)))
+        return None, "%s\\%s 不存在或不可写（绝不新建类型目录）" % (folder_key, child)
+    dest = os.path.normpath(os.path.join(parent, child))
     if os.path.lexists(dest) and not os.path.isdir(dest):
-        return None  # 同名文件占位（有人把模型名当文件名用了），不动它
-    if not os.path.isdir(dest) and create_missing:
-        try:
-            os.makedirs(dest)
-        except OSError:
-            return None
-    # bundle 目录不存在也照常返回：正要往里下载，父目录可写即可，建目录是调用方的事。
+        return None, "有同名文件占用了 %s\\%s 的位置" % (folder_key, child)
     # 兜底 containment：清洗过输入，这里再确认一次没跳出 models_root（盘符/大小写/软链都算）
     try:
         ar, ad = os.path.abspath(root), os.path.abspath(dest)
         if os.path.commonpath([ar, ad]) != ar or os.path.dirname(ad) != os.path.abspath(parent):
-            return None
+            return None, "落点跳出模型根目录"
     except (ValueError, OSError):
-        return None
-    return dest
+        return None, "落点路径无法规范化"
+    if not os.path.isdir(dest) and create_missing:
+        try:
+            os.makedirs(dest)
+        except OSError:
+            return None, "落点目录创建失败"
+    return dest, ""
+
+
+def resolve_dest_dir(models_root, folder_key, bundle_name, create_missing=False):
+    r"""落点 = `<models_root>\<folder_key>\<bundle_name>`；不合法或目录不齐就返回 None。
+
+    这是「关分组」时的旧形状：类型目录下面直接一个「一文件一目录」的 bundle。
+    校验口径全部在 _child_dir_under_type（那里也回原因），本函数只保留 None 的老签名。
+    """
+    return _child_dir_under_type(models_root, folder_key, bundle_name, create_missing)[0]
+
+
+def resolve_nest_dir(models_root, folder_key, model_segment):
+    r"""分组落点 = `<models_root>\<类型key>\<模型窝>`，权重与它的侧车**直接躺在窝里**。
+
+    2.9.0 起分组只有两层：窝下面不再给每个文件套一层目录，`.civitai.info`/`.json`/封面/评论/
+    `<名>.images` 全和权重同级，资源库里点一下模型就能看到图。硬约束与 resolve_dest_dir 逐字
+    相同（同一套 _child_dir_under_type），只是把「为什么不行」一起带出来，窝不存在也照常返回。
+    返回 `(窝 or None, 原因)`。
+    """
+    return _child_dir_under_type(models_root, folder_key, model_segment)
+
+
+def resolve_grouped_dest_dir(models_root, folder_key, model_segment, bundle_name):
+    r"""窝内再开一层的位置：`<models_root>\<类型key>\<模型窝>\<文件段>`。
+
+    压平之后这条路只在**撞名**时走：窝里同名的文件或侧车登记的是别的版本，给它单独开一层，
+    绝不覆盖别人的东西（契约见 docs/route-model-group-contract.md）。
+    - 只有 `<类型key>` 必须已存在且可写；模型窝与文件段都允许还不存在（正要往里下载），建目录是调用方的事。
+    - 两段目录名各自过 is_safe_segment，绝不因为「拼起来看着没问题」就放行。
+    - 任何一层被**同名文件**占用就拒绝，不动别人的东西。
+    - 不做总长度守卫：预算收缩由调用方决定（它才知道最终文件名）。
+    返回 `(落点, 模型窝, 原因)`；失败时落点是 None，模型窝在「已经算得出来」时仍回给调用方
+    （归属守卫要拿它去查这个窝属于哪个模型），原因是一句可以直接拼进界面文案的话。
+    """
+    model_dir, reason = _child_dir_under_type(models_root, folder_key, model_segment)
+    if not model_dir:
+        return None, None, reason
+    bundle = str(bundle_name if bundle_name is not None else "")
+    if not is_safe_segment(bundle):
+        return None, model_dir, "模型子目录名不合法"
+    dest = os.path.join(model_dir, bundle)
+    if os.path.lexists(dest) and not os.path.isdir(dest):
+        return None, model_dir, "有同名文件占用了模型子目录的位置"
+    # 两段都清洗过了，这里照样兜一次跳出根目录的可能（盘符/大小写/软链/怪分隔符）
+    try:
+        ar, amodel, adest = (os.path.abspath(x) for x in (models_root, model_dir, dest))
+        if os.path.commonpath([ar, adest]) != ar or os.path.dirname(adest) != amodel:
+            return None, None, "落点跳出模型根目录"
+    except (ValueError, OSError):
+        return None, None, "落点路径无法规范化"
+    return os.path.normpath(dest), model_dir, ""
 
 
 # ---- 目录名清洗（与 chrome-extension/lib/util.js 的 safeFsName 对齐）------------------

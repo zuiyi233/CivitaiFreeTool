@@ -28,7 +28,8 @@ const WORKBENCH_SETTING_HELP = {
   window_appearance: "Mica / Mica Alt 扩展到整个窗口背景，面板不再盖住材质；Mica 取桌面壁纸色调，不是实时透视毛玻璃，窗口失焦/系统关闭透明时回退纯色；需要 Windows 11 22H2 或更新版本，不支持时回退不透明背景。选择外部控制可配合 Mica For Everyone，按进程名 CivitaiFreeToolWeb.exe 添加规则；需要另行安装并配置工具，不等于内置 Mica。外部模式使用系统窗口框，改动需重启。",
   proxy_enabled: "只有需要通过代理连接外网时才开启。代理软件需要保持运行。",
   ssl_verify: "建议开启。仅排查代理证书问题时暂时关闭，不要长期关闭。",
-  route_by_type: "开启后模型本体按 C 站类型直接落进 ComfyUI 对应目录（loras / checkpoints / diffusion_models / vae / controlnet / embeddings / upscale_models / clip_vision / text_encoders / hypernetworks），本体与 json/info/封面/配图/视频/提示词/评论都在同一个以模型文件名命名的目录里（形如 loras\\kurachi_mizuki\\kurachi_mizuki.safetensors），下载完成后不再弹「询问移动分类」。判定优先读 safetensors 文件头（只取头部几 KB，不重下、不重新哈希），Checkpoint 与纯 UNet 大模型靠它区分；读不到退回 C 站类型，再判不出就不分流，按原目录落盘并在下载列表写明原因。代价要说清：只往你机器上**已经存在**的 ComfyUI 目录里放，一个都不新建，所以 MotionModule 这类要自定义节点才生效的类型不会自动分流；工作流、触发词等非模型文件一律不分流，继续留在归档根目录。另外浏览器扩展要与软件同时更新——扩展没声明落点令牌能力时，为避免本体进了 ComfyUI 而图片评论还留在归档目录，这类提交不分流。",
+  route_by_type: "开启后模型本体按 C 站类型直接落进 ComfyUI 对应目录（loras / checkpoints / diffusion_models / vae / controlnet / embeddings / upscale_models / clip_vision / text_encoders / hypernetworks），本体与 json/info/封面/配图/视频/提示词/评论都在同一个以模型文件名命名的目录里（形如 loras\\kurachi_mizuki\\kurachi_mizuki.safetensors；再开「分流时按模型分组」就是 loras\\Kurachi Mizuki\\kurachi_mizuki\\kurachi_mizuki.safetensors），下载完成后不再弹「询问移动分类」。判定优先读 safetensors 文件头（只取头部几 KB，不重下、不重新哈希），Checkpoint 与纯 UNet 大模型靠它区分；读不到退回 C 站类型，再判不出就不分流，按原目录落盘并在下载列表写明原因。代价要说清：只往你机器上**已经存在**的 ComfyUI 目录里放，一个都不新建，所以 MotionModule 这类要自定义节点才生效的类型不会自动分流；工作流、触发词等非模型文件一律不分流，继续留在归档根目录。另外浏览器扩展要与软件同时更新——扩展没声明落点令牌能力时，为避免本体进了 ComfyUI 而图片评论还留在归档目录，这类提交不分流。",
+  route_model_group: "只在「按类型自动分流到 ComfyUI」开启时生效。开（默认）= 类型目录下再分一层模型窝，同一个 C 站模型的多个版本聚在 loras\\鲸鱼娘-DeepSeek Whalegirl\\ 下面，权重和它的 json/封面/评论/示例图目录直接躺在窝里同一层——点一次模型就能看到图，不用再多钻一层目录。只有窝里同名的文件或侧车登记的是别的版本（两个版本恰好用了同一个文件名）才给这一份单独开一层，谁也不会覆盖谁。关 = 退回旧形状 loras\\<文件名主干>\\，同模型的版本会散成互不相干的平行目录。同名但不同模型的 C 站资源不会共用一个窝：窝里的元数据登记的是别的模型 ID 时，自动另开一个带模型 ID 的窝。中文模型名会按字节预算截断并挂哈希后缀，路径实在塞不下就判不分流、按原目录落盘，绝不为凑长度改文件名。",
   comfyui_models_root: "填 ComfyUI 的 models 根目录（形如 D:\\ComfyUI_Mie_2026_V8.0\\ComfyUI\\models），不是 ComfyUI 根目录、也不是 loras 这类子目录——填错会得到 models\\models\\...。开启分流后软件按类型自动拼子目录，并把该根目录并入模型管理扫描范围，否则落到 vae/controlnet 的文件软件自己看不见、也就没有预览图。留空或目录不存在 = 不分流。",
   comfyui_root: "ComfyUI 主目录（含 custom_nodes、main.py）。留空时自动从「ComfyUI 模型根目录」的父目录推导；只读扫描，不执行自定义节点代码、不自动安装。",
   comfyui_url: "运行前体检优先读取这个地址的 /object_info，用来确认节点是否真的可用。默认 http://127.0.0.1:8188；连不上时退回 custom_nodes + ComfyUI-Manager 映射，并把无法证明的节点标成未知。",
@@ -56,7 +57,8 @@ const WORKBENCH_SETTING_HELP = {
   fetch_deadline_s: "5–3600 秒，默认 120，是「单帧」在线预算（连接＋重连＋落盘的墙钟上限）。后台补帧按待补帧数放大总预算，超时后剩余帧本轮不下载，下次打开详情继续（已存在即跳过）。",
   gallery_display_width: "256–4096 px，默认 1440，只影响查看器的显示档。实测：original 均值 3235KB，width=1440 为 609KB，width=460 为 102KB；图片本身不大于该值时按实际宽度取，不会上采样（实测一张 682KB 的窄图被顶成 1.2MB，所以必须按实际宽度收）。保存图片与复制图片走原图档；get_gallery_cached 按当前显示档读缓存，档位在设置里改动后按新档重新命中。",
   gallery_display_quality: "40–100，默认 80，与显示宽度组合后实测均值 461KB。代价要说清：C 站 width=/quality= 转码会剥掉 EXIF 与 UserComment，显示档读不到原图内嵌生成参数，查看器会标注“生成参数未从原图读取”，完整参数仍按原图档或 C 站接口取。",
-  images_dir_autofill: "开启后每次打开模型详情，后台把该模型同目录「模型名.images」缺的示例图补齐——这是往你的模型目录写文件，不是 bug。节奏：同时只 1 个任务、任务内串行 1 张、已存在即跳过；静帧按 image_max_mb、视频按 video_max_mb 计量，且自动补帧每个模型最多落 3 个 mp4（与下载完成时的自动落盘同口径，防止一次浏览拉爆带宽；要全量视频请用详情里的「下载全部图片」）。磁盘余量不足会跳过并在详情里写明原因。不想让软件动模型目录就在这里关闭，或点详情进度行里的取消；关闭只影响后续补帧，已落盘的帧保留。",
+  images_dir_autofill: "开启后每次打开模型详情，后台把该模型同目录「模型名.images」缺的示例图补齐——这是往你的模型目录写文件，不是 bug。下载完成后也走同一条链路补一次（以前只有打开详情才补，扩展发起的下载因此永远只剩一张封面）。节奏：同时只 1 个任务、任务内串行 1 张、后来的排进队尾、已存在即跳过；静帧按 image_max_mb、视频按 video_max_mb 计量，且自动补帧每个模型最多落 3 个 mp4、张数受「每个模型最多补齐示例图张数」限制（要全量视频与全量示例图请用详情里的「下载全部图片」，它不受这两个上限约束）。磁盘余量不足会跳过并在详情里写明原因。不想让软件动模型目录就在这里关闭，或点详情进度行里的取消；关闭只影响后续补帧，已落盘的帧保留。",
+  max_images_per_model: "0–200，默认 5：自动补齐时每个模型最多存几张示例图（静帧与视频首帧都算一张）。触发点是「下载完成」和「打开详情」两处，走同一条串行补帧链路。填 0 = 两处都不自动补，只留封面；详情里的「下载全部示例图」按钮不受此值限制，按字面意思下全部。这个开关以前只是个摆设（没有任何代码读它），2.9.0 起才真起作用。",
   pointer_effects: "仅在本软件内绘制波纹与几何拖尾，不安装全局鼠标钩子。静止、切后台或关闭时停止绘制。",
   pointer_effect_quality: "轻量档限制 30 FPS、粒子数和像素比例；软件渲染或较慢机器优先选择轻量档。",
 };
@@ -576,6 +578,10 @@ function initializeWorkbench() {
   });
   $("#dlHistorySearch").addEventListener("input", () => {historyPage = 1; renderDownloadHistory();});
   $("#dlHistoryRefresh").addEventListener("click", refreshDownloadHistory);
+  $("#dlFailureBtn").addEventListener("click", () => {
+    if (window.CftDlFailure && typeof window.CftDlFailure.open === "function") window.CftDlFailure.open();
+    else setStatus("失败诊断脚本未加载，请刷新页面");
+  });
   $(".download-tabs").addEventListener("keydown", e => {
     if (e.target.getAttribute("role") !== "tab" || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
     e.preventDefault();

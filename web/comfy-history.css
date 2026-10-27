@@ -1,0 +1,22 @@
+/* ComfyUI 生成历史浮层：运行卡片、模型 chip 与输出缩略图 */
+.ch-dialog { width: min(880px, 94vw); }
+.ch-run {
+  margin-top: 10px; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface);
+}
+.ch-run-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ch-models { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.ch-model {
+  padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px;
+  font-size: calc(11px * var(--type-scale, 1)); color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.ch-outputs { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; margin-top: 8px; }
+.ch-output { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.ch-thumb {
+  width: 48px; height: 48px; object-fit: cover; border-radius: 5px;
+  flex: 0 0 48px; background: var(--surface-2, #f2f4f7);
+}
+.ch-thumb-empty { display: inline-block; border: 1px dashed var(--border); }
+.ch-output-meta { display: flex; flex-direction: column; min-width: 0; }
+.ch-output-meta strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }

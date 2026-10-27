@@ -464,6 +464,118 @@ class ResolveDestDirTests(unittest.TestCase):
         self.assertEqual(dest, os.path.join(str(self.root), "checkpoints", name))
 
 
+class GroupedResolveDestDirTests(unittest.TestCase):
+    r"""`<root>\<类型key>\<模型窝>\<文件段>`：窝里**撞名**时才走这条路（契约 docs/route-model-group-contract.md）。"""
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        for key in routing.CORE_FOLDERS:
+            (self.root / key).mkdir(parents=True, exist_ok=True)
+
+    def test_shape_and_no_creation(self):
+        dest, model_dir, reason = routing.resolve_grouped_dest_dir(
+            str(self.root), "loras", "鲸鱼娘", "Anima-年轻鲸鱼娘")
+        self.assertEqual(reason, "")
+        self.assertEqual(dest, os.path.join(str(self.root), "loras", "鲸鱼娘", "Anima-年轻鲸鱼娘"))
+        self.assertEqual(model_dir, os.path.join(str(self.root), "loras", "鲸鱼娘"))
+        self.assertFalse(os.path.exists(dest), "只算路径，建目录是调用方的事")
+
+    def test_missing_type_dir_refused_but_nested_levels_allowed_absent(self):
+        with TemporaryDirectory() as d:
+            dest, model_dir, reason = routing.resolve_grouped_dest_dir(d, "checkpoints", "Demo", "demo")
+            self.assertIsNone(dest, "类型目录不存在绝不当落点")
+            self.assertIn("不存在", reason)
+        # 模型窝与文件段都可以还不存在（正要往里下载）
+        self.assertIsNotNone(routing.resolve_grouped_dest_dir(
+            str(self.root), "checkpoints", "全新模型窝", "全新文件段")[0])
+
+    def test_non_core_key_refused(self):
+        for key in ["ipadapter", "animatediff_models", "unet", "clip", "", None, "Checkpoints"]:
+            with self.subTest(key=key):
+                self.assertIsNone(routing.resolve_grouped_dest_dir(str(self.root), key, "Demo", "demo")[0])
+
+    def test_either_segment_rejects_unsafe_names(self):
+        bad = ["..", ".", "...", "C:", "C:\\models\\evil", r"\\server\share", "/etc/passwd",
+               "a/b", "a\\b", "nul", "CON", "x" * 300, " ", "", "name.", "name "]
+        for name in bad:
+            with self.subTest(segment=name):
+                self.assertIsNone(routing.resolve_grouped_dest_dir(str(self.root), "loras", name, "demo")[0])
+                self.assertIsNone(routing.resolve_grouped_dest_dir(str(self.root), "loras", "Demo", name)[0])
+                self.assertFalse(self.root.joinpath("loras", "evil").exists())
+
+    def test_nested_traversal_in_one_segment_refused(self):
+        for name in ["loras/../checkpoints", "Demo/../../x", "Demo\\..\\..\\x"]:
+            with self.subTest(segment=name):
+                self.assertIsNone(routing.resolve_grouped_dest_dir(str(self.root), "loras", name, "demo")[0])
+
+    def test_existing_file_occupying_either_level_is_left_alone(self):
+        (self.root / "loras" / "Demo").write_text("有人把模型名当文件名用了", encoding="utf-8")
+        dest, model_dir, reason = routing.resolve_grouped_dest_dir(str(self.root), "loras", "Demo", "demo")
+        self.assertIsNone(dest)
+        self.assertIn("同名文件占用", reason)
+        self.assertTrue((self.root / "loras" / "Demo").is_file(), "已有的同名文件一个字节都不许动")
+        # 模型窝合法、文件段位置被文件占用 → 落点 None，但仍把模型窝回给调用方（归属守卫要用）
+        (self.root / "loras" / "Ok").mkdir()
+        (self.root / "loras" / "Ok" / "demo").write_bytes(b"x")
+        dest, model_dir, reason = routing.resolve_grouped_dest_dir(str(self.root), "loras", "Ok", "demo")
+        self.assertIsNone(dest)
+        self.assertEqual(model_dir, os.path.join(str(self.root), "loras", "Ok"))
+        self.assertIn("模型子目录", reason)
+
+    def test_bad_models_root(self):
+        for root in ["", None, str(self.root / "nowhere")]:
+            with self.subTest(models_root=root):
+                dest, model_dir, reason = routing.resolve_grouped_dest_dir(root, "loras", "Demo", "demo")
+                self.assertIsNone(dest)
+                self.assertIsNone(model_dir)
+                self.assertTrue(reason)
+
+
+class NestResolveTests(unittest.TestCase):
+    r"""`<root>\<类型key>\<模型窝>`：压平后的分组落点就只有这一层，权重与侧车直接躺在窝里。"""
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        for key in routing.CORE_FOLDERS:
+            (self.root / key).mkdir(parents=True, exist_ok=True)
+
+    def test_nest_is_the_landing_dir_and_is_not_created(self):
+        nest, reason = routing.resolve_nest_dir(str(self.root), "loras", "鲸鱼娘")
+        self.assertEqual(reason, "")
+        self.assertEqual(nest, os.path.join(str(self.root), "loras", "鲸鱼娘"))
+        self.assertFalse(os.path.exists(nest), "只算路径，建目录是调用方的事")
+
+    def test_reason_names_the_failed_condition(self):
+        with TemporaryDirectory() as d:
+            nest, reason = routing.resolve_nest_dir(d, "checkpoints", "Demo")
+            self.assertIsNone(nest)
+            self.assertIn("不存在", reason)
+        (self.root / "loras" / "Demo").write_text("有人把模型名当文件名用了", encoding="utf-8")
+        nest, reason = routing.resolve_nest_dir(str(self.root), "loras", "Demo")
+        self.assertIsNone(nest)
+        self.assertIn("同名文件占用", reason)
+        self.assertTrue((self.root / "loras" / "Demo").is_file(), "已有的同名文件一个字节都不许动")
+        for bad in ("..", "a/b", "C:x", "CON", " ", "x" * 300):
+            with self.subTest(segment=bad):
+                nest, reason = routing.resolve_nest_dir(str(self.root), "loras", bad)
+                self.assertIsNone(nest)
+                self.assertTrue(reason, bad)
+
+    def test_non_core_key_and_bad_root(self):
+        for key in ["ipadapter", "unet", "", None, "Checkpoints"]:
+            with self.subTest(key=key):
+                self.assertIsNone(routing.resolve_nest_dir(str(self.root), key, "Demo")[0])
+        for root in ["", None, str(self.root / "nowhere")]:
+            with self.subTest(models_root=root):
+                nest, reason = routing.resolve_nest_dir(root, "loras", "Demo")
+                self.assertIsNone(nest)
+                self.assertTrue(reason)
+
+
 class BundleNameTests(unittest.TestCase):
     def test_illegal_characters_become_underscores(self):
         self.assertEqual(routing.bundle_name_for('a/b\\c:d*e"f?g<h>i|j'), "a_b_c_d_e_f_g_h_i_j")

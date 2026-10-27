@@ -1,0 +1,19 @@
+/* 近重复图片浮层：分组卡片、缩略图与勾选行 */
+.md-dialog { width: min(920px, 94vw); max-height: 88vh; display: flex; flex-direction: column; }
+.md-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
+.md-toolbar select { width: auto; min-width: 72px; }
+.md-group { border: 1px solid var(--line, #e3e6ea); border-radius: 8px; padding: 8px 10px; margin-top: 10px; }
+.md-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.md-group-head strong { margin-right: 4px; }
+.md-group-actions { display: flex; gap: 6px; }
+.md-member { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line, #eef0f2); min-width: 0; }
+.md-member:first-of-type { border-top: 0; }
+.md-keeper { background: color-mix(in srgb, var(--accent, #2f6feb) 6%, transparent); border-radius: 6px; padding-left: 4px; padding-right: 4px; }
+.md-check { flex: 0 0 auto; display: flex; align-items: center; }
+.md-thumb { width: 56px; height: 56px; object-fit: cover; border-radius: 5px; flex: 0 0 56px; background: var(--surface-2, #f2f4f7); }
+.md-thumb-empty { display: inline-block; border: 1px dashed var(--line, #ccd2d8); }
+.md-meta { flex: 1 1 260px; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.md-meta strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.md-path { color: var(--text-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.md-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.md-sel { margin-right: auto; }

@@ -8,6 +8,7 @@
 }
 .dep-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dep-head .rd-title { margin: 0; }
+.dep-sub { display: block; margin-top: 3px; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); font-weight: 400; overflow-wrap: anywhere; }
 .dep-summary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 12px; }
 .dep-spacer { flex: 1; }
 .dep-badge {
@@ -62,8 +63,32 @@
 .dep-cand-controls label { display: flex; flex-direction: column; gap: 3px; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); min-width: 180px; flex: 1; }
 .dep-cand-controls .input { width: 100%; }
 .dep-cand-controls .btn { white-space: nowrap; }
+.dep-pf {
+  margin: 10px 0 12px; padding: 10px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--primary) 42%, var(--border));
+  background: color-mix(in srgb, var(--primary) 6%, transparent);
+}
+.dep-pf-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.dep-pf-head strong { font-size: calc(12px * var(--type-scale, 1)); }
+.dep-pf-list { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.dep-pf-item {
+  display: grid; grid-template-columns: minmax(120px, 1.2fr) auto auto minmax(120px, 2fr);
+  gap: 8px; align-items: center; padding: 4px 0; border-bottom: 1px dashed var(--border);
+  font-size: calc(11px * var(--type-scale, 1));
+}
+.dep-pf-item:last-child { border-bottom: 0; }
+.dep-pf-item.skip { opacity: .72; }
+.dep-pf-name { font-weight: 600; overflow-wrap: anywhere; }
+.dep-pf-dest { color: var(--text-dim); overflow-wrap: anywhere; }
+.dep-pf-vol { color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); line-height: 1.6; }
+.dep-pf-vol.bad { color: #b42318; }
+.dep-pf-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+.dep-pf-actions .btn { font-size: calc(12px * var(--type-scale, 1)); padding: 6px 10px; }
+[data-theme^="dark"] .dep-pf-vol.bad { color: #ff8d8d; }
 @media (max-width: 640px) {
   .dep-dialog { width: 96vw; max-height: 92vh; padding: 12px; }
   .dep-cand-controls label { min-width: 100%; }
   .dep-summary .dep-dim { width: 100%; }
+  .dep-pf-item { grid-template-columns: 1fr auto; }
+  .dep-pf-dest { grid-column: 1 / -1; }
 }

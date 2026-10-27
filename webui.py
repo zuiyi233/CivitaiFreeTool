@@ -14,7 +14,7 @@ import urllib.parse
 
 import webview
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 
 from functools import wraps
 
@@ -36,6 +36,7 @@ def requires_civitai_key(kind="dict"):
 import civitai_api
 import config
 import downloader
+import model_integrity
 import model_manager
 import path_util
 import posix_compat
@@ -68,6 +69,7 @@ def _pick_cover_url(imgs):
 
 
 _VIDEO_LIMIT_PER_MODEL = 3  # 每模型自动/批量落盘的视频数上限（防止单模型拉爆带宽）
+_AUTOFILL_WAIT_MAX = 32     # 补帧闸门被占时的排队上限：批量下载要有兜底，但不许把队列长成无限清单
 # 评论/评价 sidecar：桌面端下载是「模型 + 一堆同名前缀的附属文件」，所以不能像扩展那样
 # 只叫 评论.txt（同目录多个模型会互相覆盖），前缀用模型文件名，内容口径与扩展一致。
 _COMMENTS_SIDECAR_SUFFIX = "_评论.txt"
@@ -156,9 +158,10 @@ def _frame_slot(fp):
 
 _VIDEO_FILE_EXTS = (".mp4", ".webm", ".mov", ".mkv", ".avi")
 
-_POST_STAGES = ("metadata", "comments", "cover", "video", "replace_old")
+_POST_STAGES = ("metadata", "comments", "cover", "examples", "video", "replace_old")
 """下载收尾可单独重跑的阶段名。与 _handle_dl_done 里的 _want(stage) 一一对应，
-也是任务行 postprocess_errors[].stage 的取值域（重跑接口按它过滤/清理）。"""
+也是任务行 postprocess_errors[].stage 的取值域（重跑接口按它过滤/清理）。
+examples = 把 <名>.images/ 的示例图补齐（张数按设置 max_images_per_model，0 就跳过）。"""
 
 
 def _video_ext_for(url):
@@ -253,6 +256,21 @@ def _is_reparse_path(path):
     恒为 False，而 `mklink /J` 不需要管理员权限），补帧与写封面两条链路必须同口径。"""
     import image_gallery
     return image_gallery.is_reparse_path(path)
+
+
+def _max_images_per_model(cfg):
+    """设置「每个模型最多保存的示例图数」→ int（0=自动路径一张都不补，上限 200 与设置面板一致）。
+
+    这个键以前只有默认值和暴露面、没有任何实现读它——「示例图只下了一张」的账就记在这儿。
+    手动「下载全部示例图」不走这里（它按用户点下的字面意思：全部）。"""
+    raw = (cfg or {}).get("max_images_per_model", 5)
+    if raw in (None, ""):
+        raw = 5
+    try:
+        v = int(str(raw).strip())
+    except (TypeError, ValueError):
+        v = 5
+    return max(0, min(v, 200))
 
 
 def _fill_dir_writable(out_dir, model_path=None):
@@ -366,13 +384,16 @@ def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_
         return False
 
 
-def _images_fill_targets(base, images, want_videos=True, video_limit=None, want_posters=None):
+def _images_fill_targets(base, images, want_videos=True, video_limit=None, want_posters=None,
+                         image_limit=None):
     """info images[] → <base>.images/ 落盘清单 [(kind, url, dest)]，kind 为 'image' / 'video' / 'poster'。
 
     命名与「已存在即跳过」的幂等语义完全沿用 download_all_images：静帧 image_%02d.<ext>；
     视频首帧 poster 落 image_%02d.jpg、原片落 video_%02d.mp4（同序号，本地优先取用靠这个约定）。
     判定一律走 _is_video_entry —— 老 info 没有 type 字段，只按 type 判会把 mp4 存成 image_XX.jpg。
     video_limit：本次最多落几个 mp4（None=不限）。自动补帧必须带上限，见调用处。
+    image_limit：本次最多落几张**图片**（静帧 + 视频首帧都算，落盘的都是 .images 里的图片文件；
+    None=不限）。自动路径按设置 max_images_per_model 限，手动「下载全部示例图」不限。
     kind='poster' 的"url"有两种：本地 mp4 路径（零网络直接取帧），或 C 站的
     `width=460` **小视频档直链**（本地还没有原片时，取一小条到临时目录出帧后即删）。
     真实库 107 个视频帧的 imageUrl 实测 100% 为空，CDN 又不肯直接给首帧 JPEG，
@@ -383,13 +404,25 @@ def _images_fill_targets(base, images, want_videos=True, video_limit=None, want_
     out_dir = base + ".images"
     targets = []
     videos_left = None if video_limit is None else max(0, int(video_limit))
+    images_left = None if image_limit is None else max(0, int(image_limit))
+
+    def take_still():
+        """占一张「图片」配额；用完了这一帧就不进清单（视频原片不受此限，另按 video_limit）。"""
+        nonlocal images_left
+        if images_left is None:
+            return True
+        if images_left <= 0:
+            return False
+        images_left -= 1
+        return True
+
     for i, im in enumerate(images or []):
         if not isinstance(im, dict):
             continue
         if _is_video_entry(im):
             poster = _still_poster_url(im)
             poster_dest = os.path.join(out_dir, "image_%02d.jpg" % (i + 1))
-            if poster:
+            if poster and take_still():
                 targets.append(("image", poster, poster_dest))
             local_video = _find_local_video(base, i + 1)   # 扩展名可能不是 mp4，取真实路径
             have_video = bool(local_video)
@@ -406,8 +439,9 @@ def _images_fill_targets(base, images, want_videos=True, video_limit=None, want_
             # 真实库 108 个模型里 19 个是「示例图全是视频」，界面因此长时间停在「正在补齐示例图 0/N」。
             if want_posters and not poster:
                 if have_video:
-                    targets.append(("poster", local_video, poster_dest))
-                elif mp4:
+                    if take_still():
+                        targets.append(("poster", local_video, poster_dest))
+                elif mp4 and take_still():
                     targets.append(("poster", _civitai_thumb_url(mp4, _POSTER_VIDEO_TIER_W), poster_dest))
             continue
         u = str(im.get("url") or "").strip()
@@ -415,6 +449,8 @@ def _images_fill_targets(base, images, want_videos=True, video_limit=None, want_
             continue
         head = u.lower().split("?")[0]
         ext = ".webp" if ".webp" in head else ".png" if ".png" in head else ".jpg"
+        if not take_still():
+            continue
         targets.append(("image", u, os.path.join(out_dir, "image_%02d%s" % (i + 1, ext))))
     return targets
 
@@ -857,6 +893,9 @@ class Api:
             mcp_autostart.maybe_start(config.INSTALL_DIR, self.cfg)
         except Exception:
             pass
+        # 恢复点定时：默认关；到间隔才在后台创建一次，绝不阻塞启动
+        if self.cfg.get("recovery_enabled") is True:
+            threading.Thread(target=self._recovery_startup_check, daemon=True).start()
 
     def _new_api(self):
         return civitai_api.CivitaiAPI(
@@ -933,6 +972,15 @@ class Api:
             dest = os.path.join(task.dest_dir, task.filename)
             if not os.path.exists(dest):
                 return
+            if task.verification_status == "verified" and task.actual_sha256:
+                try:
+                    self._hash_index_ingest(dest, task.actual_sha256)
+                except Exception as e:
+                    try:
+                        self.log_error("hash_index",
+                                       "下载完成后回填内容索引失败（已跳过）: %s" % e)
+                    except Exception:
+                        pass
             base = os.path.splitext(dest)[0]
             meta = (task.info or {}).get("meta") or {}
             # A later strict, verified re-download is not the formerly associated mismatched file.
@@ -1000,6 +1048,20 @@ class Api:
                         _fetch_videos()
                     else:
                         threading.Thread(target=_fetch_videos, daemon=True).start()
+            # 3) 示例图补齐（<名>.images/）：以前只有「打开详情」或手点「下载全部示例图」才会落盘，
+            #    而扩展/桥发起的下载从不打开详情 —— 于是 info 里 10 张示例图只留下 1 张封面。
+            #    张数按设置 max_images_per_model 限，走同一条有闸门、串行、已存在即跳过的补帧链路。
+            if _want("examples"):
+                try:
+                    # mp4 归上面 video 那段管（同一条视频不能被两条链路各拉一遍，
+                    # 单条实测 8.8~19MB，重复拉就是白烧带宽），这里只补静帧与首帧。
+                    videos_covered = _want("video") and bool(self.cfg.get("download_cover", True))
+                    if repair:
+                        self._fill_examples_now(dest, want_videos=not videos_covered)
+                    else:
+                        self._start_images_autofill(dest, "download", want_videos=not videos_covered)
+                except Exception as e:
+                    self._note_postprocess_error(task, "examples", e)
             # Completed files stay where the user classified them. Global target only affects
             # future downloads; relocation is exclusively an explicit move action.
             # 4) 「更新下载」完成：按设置处理旧版本（默认保留；删除走回收站，可还原）
@@ -1425,6 +1487,381 @@ class Api:
     def get_config(self):
         return self.cfg
 
+    def app_state_audit(self):
+        """状态文件只读自检：JSON 有效性、.bak 可恢复性与资源库完整性。"""
+        try:
+            import app_state
+            return json.dumps(app_state.audit(), ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "状态自检失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def app_state_backup(self, dest_path="", include_hash_index=False,
+                         include_posters=False, confirm_overwrite=False):
+        """导出脱敏状态备份 ZIP；默认不含哈希索引与海报缓存。"""
+        try:
+            import app_state
+            out = app_state.backup(dest_path, bool(include_hash_index),
+                                   bool(include_posters), bool(confirm_overwrite))
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "备份失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def app_state_restore_preview(self, zip_path):
+        try:
+            import app_state
+            return json.dumps(app_state.restore_preview(zip_path), ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "备份预览失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def app_state_restore(self, zip_path, confirm=False, keep_current_secrets=True):
+        """恢复状态：有扫描/下载活动时拒绝；成功后才重载配置与资源库连接。"""
+        try:
+            import app_state
+            if getattr(self, "mm_scan_state", {}).get("running") or \
+                    getattr(self, "_lib_scan_st", {}).get("running"):
+                return json.dumps({"ok": False, "msg": "模型或资源库正在扫描，结束后再恢复"},
+                                  ensure_ascii=False)
+            active = (downloader.ST_PENDING, downloader.ST_DOWNLOADING,
+                      downloader.ST_RETRYING, downloader.ST_PAUSED)
+            if any(getattr(task, "status", "") in active
+                   for task in list(getattr(self.dl, "tasks", []) or [])):
+                return json.dumps({"ok": False, "msg": "有下载任务正在进行，结束后再恢复"},
+                                  ensure_ascii=False)
+            out = app_state.restore(zip_path, bool(confirm), bool(keep_current_secrets))
+            if out.get("ok"):
+                self.cfg = config.load()
+                self.media_lib = None
+                self._media_lib_path = ""
+                self._model_index_cache = None
+                self._workflow_usage_cache = None
+                self._workflow_library_cache = None
+                self._updates = self._load_updates()
+                out["restart_required"] = ["download_tasks.json", "download_history.json"]
+                out["msg"] = "已恢复；下载队列与历史将在下次启动时生效"
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "恢复失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def _trash_paths_timed(self, paths, timeout=25):
+        """移入回收站；超时按失败处理（宁可保留），两条实现都失败时返回 False。"""
+        res = {"v": False}
+
+        def _do():
+            try:
+                from gui import _recycle_to_trash
+                res["v"] = bool(_recycle_to_trash(paths))
+            except Exception:
+                try:
+                    res["v"] = bool(posix_compat.trash(paths))
+                except Exception:
+                    res["v"] = False
+
+        th = threading.Thread(target=_do, daemon=True)
+        th.start()
+        th.join(timeout)
+        return bool(res["v"]) if not th.is_alive() else False
+
+    def _recovery_trash(self, paths):
+        """恢复点轮换只走回收站；25 秒未返回按失败处理（宁可保留），绝不直接删除。"""
+        return self._trash_paths_timed(paths)
+
+    def _recovery_state(self):
+        import app_state
+        points = app_state.recovery_points(self.cfg.get("recovery_dir"))
+        keep = app_state.clamp_keep(self.cfg.get("recovery_keep"))
+        return {
+            "ok": True,
+            "settings": {
+                "enabled": self.cfg.get("recovery_enabled") is True,
+                "dir": self.cfg.get("recovery_dir") or "",
+                "keep": keep,
+                "interval_days": app_state.clamp_interval(
+                    self.cfg.get("recovery_interval_days")),
+                "last_at": int(self.cfg.get("recovery_last_at") or 0),
+            },
+            "points": points,
+            "plan": app_state.recovery_plan(points.get("items") or [], keep),
+            "due": app_state.recovery_due(self.cfg),
+        }
+
+    def app_state_recovery_points(self):
+        """只读：恢复点设置、目录列表、轮换计划与到期状态。"""
+        try:
+            return json.dumps(self._recovery_state(), ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "读取恢复点失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def app_state_recovery_settings(self, recovery_enabled=None, recovery_dir=None,
+                                    recovery_keep=None, recovery_interval_days=None):
+        """保存恢复点设置；目录必须存在、非链接/junction、可写且不在源码目录内。"""
+        try:
+            import app_state
+            patch = {}
+            if recovery_enabled is not None:
+                patch["recovery_enabled"] = bool(recovery_enabled)
+            if recovery_dir is not None:
+                text = str(recovery_dir or "").strip()
+                if text:
+                    target, reason = app_state.recovery_dir_state(text, check_write=True)
+                    if reason:
+                        return json.dumps({"ok": False, "msg": reason}, ensure_ascii=False)
+                    text = target
+                patch["recovery_dir"] = text
+            if recovery_keep is not None:
+                patch["recovery_keep"] = app_state.clamp_keep(recovery_keep)
+            if recovery_interval_days is not None:
+                patch["recovery_interval_days"] = app_state.clamp_interval(
+                    recovery_interval_days)
+            if not patch:
+                return json.dumps(self._recovery_state(), ensure_ascii=False)
+            self.cfg.update(patch)
+            config.normalize_ui_preferences(self.cfg)
+            if not config.save(self.cfg):
+                return json.dumps({"ok": False, "msg": "恢复点设置写入失败"},
+                                  ensure_ascii=False)
+            return json.dumps(self._recovery_state(), ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "保存恢复点设置失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def app_state_recovery_create(self, confirm=False):
+        """创建脱敏恢复点（需确认）；成功后按保留数轮换旧恢复点并记录时间。"""
+        try:
+            import app_state
+            target, reason = app_state.recovery_dir_state(
+                self.cfg.get("recovery_dir"), check_write=True)
+            if reason:
+                return json.dumps({"ok": False, "msg": reason}, ensure_ascii=False)
+            if not confirm:
+                name = time.strftime("CFT-recovery-%Y%m%d-%H%M%S.zip", time.localtime())
+                return json.dumps({
+                    "ok": False, "need_confirm": True,
+                    "path": os.path.join(target, name),
+                    "msg": "创建恢复点会写入脱敏状态备份，并按保留数轮换旧恢复点；确认后才执行",
+                }, ensure_ascii=False)
+            out = app_state.create_recovery(
+                target, keep=app_state.clamp_keep(self.cfg.get("recovery_keep")),
+                trash_fn=self._recovery_trash)
+            if out.get("ok"):
+                self.cfg["recovery_last_at"] = int(time.time())
+                config.save(self.cfg)
+                out["points"] = app_state.recovery_points(target)
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "创建恢复点失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def backup_health(self, deep=False):
+        """备份与恢复点健康检查；默认只做结构校验，深度哈希需显式请求。只读。"""
+        try:
+            import backup_health
+            out = backup_health.health_report(
+                config.APP_DIR, self.cfg.get("recovery_dir") or "", deep=bool(deep))
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "备份健康检查失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def app_state_health(self, deep=False):
+        """契约名：备份/恢复点健康检查（与 backup_health 同实现）。"""
+        return self.backup_health(deep)
+
+    def _recovery_startup_check(self):
+        """启动后后台检查：到期才创建一次；失败只记日志，不阻断启动。"""
+        try:
+            import app_state
+            if not app_state.recovery_due(self.cfg).get("due"):
+                return
+            out = app_state.create_recovery(
+                self.cfg.get("recovery_dir"),
+                keep=app_state.clamp_keep(self.cfg.get("recovery_keep")),
+                trash_fn=self._recovery_trash)
+            if out.get("ok"):
+                self.cfg["recovery_last_at"] = int(time.time())
+                config.save(self.cfg)
+            else:
+                self.log_error("recovery", "自动恢复点未创建：%s" % out.get("msg", ""))
+        except Exception as e:
+            try:
+                self.log_error("recovery", "自动恢复点失败（已跳过）：%s" % e)
+            except Exception:
+                pass
+
+    def storage_locations(self):
+        """只读存储位置巡检：存在/可写/链接/剩余空间/重复配置；不建目录不写探针。"""
+        try:
+            import storage_locations as storage_locations_mod
+            return storage_locations_mod.inspect(self.cfg or {}, config.APP_DIR)
+        except Exception as e:
+            return {"ok": False, "msg": "存储位置巡检失败: %s" % e, "items": [], "groups": [],
+                    "duplicate_paths": [], "same_volume": [], "unconfigured": [], "warnings": []}
+
+    def storage_report(self, include_usage=True):
+        """只读存储占用报告：模型/媒体/缓存/状态/备份 + Top 文件 + 未使用估算。"""
+        try:
+            import collections
+            import app_state
+            import media_library
+            import storage_report as storage_mod
+
+            warnings = []
+            rows = [r for r in (getattr(self, "model_rows", []) or []) if isinstance(r, dict)]
+            by_type = collections.Counter()
+            by_root = collections.Counter()
+            model_bytes = 0
+            for row in rows:
+                try:
+                    size = int(row.get("size") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    size = 0
+                model_bytes += size
+                by_type[str(row.get("type_filter") or row.get("type") or "unknown")] += size
+                try:
+                    root = self._root_of(row.get("path") or "")
+                except Exception:
+                    root = ""
+                by_root[root or "未知目录"] += size
+            models = {
+                "scanned": bool(rows), "count": len(rows), "bytes": model_bytes,
+                "by_type": [{"type": key, "bytes": value} for key, value in by_type.most_common()],
+                "by_root": [{"root": key, "bytes": value} for key, value in by_root.most_common()],
+            }
+            if not rows:
+                warnings.append("模型库尚未扫描，模型占用未统计")
+            if getattr(self, "mm_scan_state", {}).get("running"):
+                warnings.append("模型库正在扫描，本次统计可能不完整")
+
+            media = {"available": False, "count": 0, "bytes": 0, "kinds": [], "roots": [],
+                     "missing": {"count": 0, "bytes": 0}, "db_bytes": 0}
+            media_largest = []
+            try:
+                if os.path.isfile(media_library.db_path()):
+                    lib = self._media_lib()
+                    summary = lib.storage_summary()
+                    if isinstance(summary, dict) and summary.get("ok"):
+                        for key in ("count", "bytes", "kinds", "missing", "db_bytes"):
+                            media[key] = summary.get(key, media[key])
+                        media["available"] = True
+                        root_map = {media_library.root_id(root): root for root in self._media_roots()}
+                        media["roots"] = [
+                            dict(item, root=root_map.get(item.get("root_id"), ""))
+                            for item in (summary.get("roots") or []) if isinstance(item, dict)]
+                        media_largest = lib.largest_items(15)
+                    else:
+                        warnings.append("资源库存储聚合失败")
+                else:
+                    warnings.append("资源库尚未建立，媒体占用未统计")
+            except Exception as e:
+                warnings.append("资源库存储读取失败：%s" % str(e)[:120])
+
+            cache_specs = [("媒体海报缓存", os.path.join(config.APP_DIR, "media_posters")),
+                           ("原图与生成数据缓存", os.path.join(config.APP_DIR, "gallery_cache"))]
+            try:
+                thumb = posix_compat.thumb_cache_dir()
+            except Exception:
+                thumb = ""
+            if thumb:
+                cache_specs.append(("缩略图缓存（模型封面+媒体）", thumb))
+            cache_items = []
+            for label, path in cache_specs:
+                usage = storage_mod.walk_usage(path, max_seconds=3.0)
+                usage["label"] = label
+                cache_items.append(usage)
+            caches = storage_mod.sum_section(cache_items)
+            caches["items"] = cache_items
+
+            state_names = [name for name, _label, _kind in app_state.STATE_FILES]
+            state_names += ["model_hash_index.json", "node_packs_baseline.json"]
+            state = {"bytes": 0, "files": 0, "items": []}
+            for name in dict.fromkeys(state_names):
+                path = os.path.join(config.APP_DIR, name)
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    size = int(os.path.getsize(path))
+                except OSError:
+                    continue
+                state["bytes"] += size
+                state["files"] += 1
+                state["items"].append({"name": name, "size": size})
+            if media.get("db_bytes"):
+                state["bytes"] += int(media["db_bytes"])
+                state["files"] += 1
+                state["items"].append({"name": "media_library.db", "size": int(media["db_bytes"])})
+
+            backups = {"bytes": 0, "count": 0, "items": []}
+            try:
+                for name in sorted(os.listdir(config.APP_DIR)):
+                    path = os.path.join(config.APP_DIR, name)
+                    if not (name.startswith("CFT-state-backup-") and name.endswith(".zip")):
+                        continue
+                    if not os.path.isfile(path) or app_state._is_reparse(path):
+                        continue
+                    try:
+                        size = int(os.path.getsize(path))
+                    except OSError:
+                        continue
+                    backups["bytes"] += size
+                    backups["count"] += 1
+                    backups["items"].append({"name": name, "size": size, "kind": "state"})
+            except OSError:
+                warnings.append("应用目录读取失败，备份统计不完整")
+            points = app_state.recovery_points(self.cfg.get("recovery_dir"))
+            for item in points.get("items") or []:
+                backups["bytes"] += int(item.get("size") or 0)
+                backups["count"] += 1
+                backups["items"].append({"name": item.get("name"), "size": int(item.get("size") or 0),
+                                         "kind": "recovery"})
+            if self.cfg.get("recovery_dir") and not points.get("valid"):
+                warnings.append("恢复点目录不可用：" + str(points.get("reason") or ""))
+            backups["items"].sort(key=lambda item: -int(item.get("size") or 0))
+            backups["items"] = backups["items"][:20]
+
+            largest_rows = [dict(row, kind="model", type=row.get("type_filter") or row.get("type") or "")
+                            for row in rows]
+            largest = storage_mod.top_items(largest_rows + media_largest, 20)
+
+            unused = {"available": False, "count": 0, "bytes": 0, "reliable": False, "notes": []}
+            if include_usage and rows:
+                try:
+                    usage = self._model_usage_data(False, 1)
+                    coverage = usage.get("coverage") or {}
+                    unused_items = usage.get("unused") or []
+                    unused.update({
+                        "available": True,
+                        "count": len(unused_items),
+                        "bytes": sum(int(item.get("size") or 0) for item in unused_items),
+                        "reliable": bool(coverage.get("unused_reliable")),
+                        "notes": [str(n)[:200] for n in (coverage.get("notes") or [])][:5],
+                    })
+                except Exception as e:
+                    unused["notes"].append("使用画像生成失败：%s" % str(e)[:120])
+            elif not rows:
+                unused["notes"].append("模型库尚未扫描")
+
+            sections = {"models": models, "media": media, "caches": caches,
+                        "state": state, "backups": backups}
+            total_bytes = sum(section.get("bytes", 0) for section in sections.values())
+            for source in (caches.get("warnings") or []):
+                warnings.append(str(source))
+            return json.dumps({
+                "ok": True, "generated_at": int(time.time()),
+                "totals": {"bytes": total_bytes,
+                           "models": model_bytes, "media": int(media.get("bytes") or 0),
+                           "caches": int(caches.get("bytes") or 0),
+                           "state": int(state["bytes"]), "backups": int(backups["bytes"])},
+                "sections": sections, "largest": largest, "unused": unused,
+                "warnings": list(dict.fromkeys(warnings)),
+            }, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "存储报告生成失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
     def set_window_appearance(self, options=None):
         handler = getattr(self, "_window_appearance_handler", None)
         if handler is None:
@@ -1530,6 +1967,7 @@ class Api:
             "download_target_dir": self.cfg.get("download_target_dir") or "",
             "multi_file_download": self.cfg.get("multi_file_download") or "ask",
             "route_by_type": bool(self.cfg.get("route_by_type")),
+            "route_model_group": bool(self.cfg.get("route_model_group", True)),
             "onboarding_done": self.cfg.get("onboarding_done") is True,
             "auto_guides": self.cfg.get("auto_guides", True) is not False,
             "api_key_present": bool(str(self.cfg.get("api_key") or "").strip()),
@@ -2149,6 +2587,17 @@ class Api:
             try:row["thumb_revision"]=os.stat(thumb).st_mtime_ns
             except OSError:row["thumb_revision"]=0
         return {"items": items, "error": self.dl.persistence_error}
+
+    def dl_failure_report(self, limit=100):
+        """只读下载失败诊断：归类历史错误并给出建议；不重试、不改任务、不联网。"""
+        try:
+            import download_diagnosis
+            rows = self.dl.get_history() if getattr(self, "dl", None) is not None else []
+            return download_diagnosis.analyze(rows, limit)
+        except Exception as e:
+            return {"ok": False, "msg": "下载失败诊断失败: %s" % str(e)[:200],
+                    "failures": [], "summary": {}, "totals": {},
+                    "truncated": False, "warnings": []}
 
     def remove_download_history(self, task_id=None, ids=None, all=False, preview=False):
         """清理下载历史记录（默认只删记录 + 缩略图/信息快照，**绝不删模型文件**）。
@@ -3185,25 +3634,60 @@ class Api:
         except Exception as e:
             return {"ok": False, "msg": "保存首帧失败：%s" % str(e)[:80]}
 
+    def _fill_examples_now(self, path, want_videos=True):
+        """同步补齐示例图（重跑收尾专用）：目标、张数上限、目录守卫与后台补帧同一套，只是不等闸门。
+
+        重跑接口要等「收尾真做完」才写完成标记，异步排队会让标记比图片先落，AI 据此误判成功
+        （视频那段也是同一条理由同步跑的，见 _handle_dl_done 里的 repair 分支）。
+        `want_videos=False`：mp4 已由 video 阶段负责，这里只补静帧与首帧，别把同一条视频拉两遍。"""
+        if not self.cfg.get("images_dir_autofill"):
+            return {"filled": False, "reason": "设置中已关闭自动补齐示例图"}
+        limit = _max_images_per_model(self.cfg)
+        if limit <= 0:
+            return {"filled": False, "reason": "设置里「每个模型最多保存的示例图数」是 0，自动补齐不做"}
+        if not path or not os.path.isfile(path):
+            return {"filled": False, "reason": "模型文件不存在"}
+        base = os.path.splitext(path)[0]
+        out_dir = base + ".images"
+        if not _fill_dir_writable(out_dir, path):
+            return {"filled": False, "reason": "图片目录不可写，或会写到模型目录之外，已拒绝"}
+        images = self._info_images(path)
+        if not images:
+            return {"filled": False, "reason": "模型信息里没有示例图"}
+        pending = _fill_pending_targets(_images_fill_targets(
+            base, images, want_videos=want_videos, video_limit=_VIDEO_LIMIT_PER_MODEL, image_limit=limit))
+        if not pending:
+            return {"filled": False, "reason": "本地帧已齐全", "total": len(images)}
+        job = {"total": len(pending), "done": 0, "downloaded": 0, "failed": 0, "skipped": 0, "msg": ""}
+        stats = _images_fill_run(path, pending, self.cfg, state=job,
+                                 deadline_s=_fetch_deadline_s(self.cfg) * max(1, len(pending)))
+        return {"filled": True, "dir": out_dir, "total": len(images), **stats}
+
     def _autofill_registry(self):
-        """补帧任务表：全局同时只允许 1 个任务（reg['current'] 是它的 key）。
+        """补帧任务表：全局同时只允许 1 个任务（reg['current'] 是它的 key），后来的排进 reg['wait']。
         last_reason 记「这次为什么没补」，供只轮询进度的前端如实解释。"""
         reg = getattr(self, "_images_autofill", None)
         if reg is None:
-            reg = {"lock": threading.Lock(), "current": "", "jobs": {}, "last_reason": ""}
+            reg = {"lock": threading.Lock(), "current": "", "jobs": {}, "last_reason": "", "wait": []}
             self._images_autofill = reg
         return reg
 
-    def _start_images_autofill(self, path, reason="detail"):
-        """后台补帧入口（详情打开时自动调用，也可由前端显式调用）。
+    def _start_images_autofill(self, path, reason="detail", want_videos=True):
+        """后台补帧入口（详情打开时自动调用，下载完成也走这里，也可由前端显式调用）。
 
-        硬约束都在这里落：受 config.images_dir_autofill 开关控制；进程内同时只 1 个任务、任务内串行 1 张；
+        硬约束都在这里落：受 config.images_dir_autofill 开关控制；进程内同时只 1 个任务、任务内串行 1 张、
+        后来的排进队尾；张数受 config.max_images_per_model 限（0 直接不补）；
         已存在的帧直接跳过（幂等，重复打开详情零成本）；目录必须是模型同层的 <名>.images 且不跟随符号链接；
-        磁盘余量不足则跳过并写明原因；写失败只进任务状态，绝不影响当前查看。"""
+        磁盘余量不足则跳过并写明原因；写失败只进任务状态，绝不影响当前查看。
+        `want_videos=False` 用于 mp4 已由下载收尾的 video 阶段负责的场合，避免同一条视频拉两遍。"""
         try:
             path = (path or "").strip()
             if not self.cfg.get("images_dir_autofill"):
                 return {"ok": True, "started": False, "reason": "设置中已关闭自动补齐示例图"}
+            limit = _max_images_per_model(self.cfg)
+            if limit <= 0:
+                return {"ok": True, "started": False,
+                        "reason": "设置里「每个模型最多保存的示例图数」是 0，自动补齐不做"}
             if not path or not os.path.isfile(path):
                 return {"ok": False, "started": False, "reason": "模型文件不存在"}
             if getattr(self, "_storage_migrating", False):
@@ -3216,14 +3700,27 @@ class Api:
             if not images:
                 return {"ok": True, "started": False, "reason": "模型信息里没有示例图"}
             pending = _fill_pending_targets(_images_fill_targets(
-                base, images, video_limit=_VIDEO_LIMIT_PER_MODEL))
+                base, images, want_videos=want_videos, video_limit=_VIDEO_LIMIT_PER_MODEL,
+                image_limit=limit))
             if not pending:
                 return {"ok": True, "started": False, "reason": "本地帧已齐全", "total": len(images)}
             key = os.path.normcase(os.path.abspath(path))
             reg = self._autofill_registry()
             with reg["lock"]:
                 if reg["current"]:
-                    return {"ok": True, "started": False, "reason": "已有补帧任务在跑（同时只做 1 个，不跟下载抢带宽）",
+                    # 闸门被占：排进队尾，等前一个跑完自动接手。批量下载时 5 个模型同时要求补帧，
+                    # 全部「稍后再说」就等于什么都没补——这正是示例图只剩封面的另一半原因。
+                    ap = os.path.abspath(path)
+                    same = (key == reg["current"])
+                    queued = False
+                    if not same and ap not in [w[0] for w in reg["wait"]] \
+                            and len(reg["wait"]) < _AUTOFILL_WAIT_MAX:
+                        reg["wait"].append((ap, want_videos))
+                        queued = True
+                    tail = ("，就是这个模型正在补") if same else (
+                        ("，已排到队尾" if queued else "，排队已满（%d 个）" % _AUTOFILL_WAIT_MAX))
+                    return {"ok": True, "started": False, "queued": queued,
+                            "reason": "已有补帧任务在跑（同时只做 1 个，不跟下载抢带宽）%s" % tail,
                             "current": reg["current"]}
                 running = reg["jobs"].get(key)
                 if running and not running.get("finished"):
@@ -3253,9 +3750,28 @@ class Api:
             job["msg"] = "补帧中断：%s" % str(e)[:80]
         finally:
             job["finished"] = True
+            nxt = ""
+            nxt_videos = True
             with reg["lock"]:
                 if reg["current"] == key:
                     reg["current"] = ""
+                while reg["wait"]:
+                    cand, cand_videos = reg["wait"].pop(0)
+                    ckey = os.path.normcase(os.path.abspath(cand))
+                    if ckey == key or (reg["jobs"].get(ckey) or {}).get("finished"):
+                        continue          # 这个模型本轮已经补过了
+                    if not os.path.isfile(cand):
+                        continue          # 排队期间被删/被移走，别为它起线程
+                    nxt, nxt_videos = cand, cand_videos
+                    break
+            if nxt:
+                try:
+                    self._start_images_autofill(nxt, "queue", want_videos=nxt_videos)
+                except Exception as e:
+                    try:
+                        self.log_error("images_autofill", "排队补帧启动失败（已跳过）: %s" % e)
+                    except Exception:
+                        pass
 
     def autofill_model_images(self, path):
         """RPC：把该模型 <名>.images/ 缺的示例图排进后台补帧（开关关闭时直接返回原因）。"""
@@ -3322,14 +3838,25 @@ class Api:
     """头部总读取上限（字节），并再被 model_routing.MAX_HEADER_SIZE 夹一次。
     实测 Pony SDXL 头 365KB、kohya LoRA 头 80KB，16MB 足够宽；上限只是「别被离谱的长度字段拖垮」。"""
 
-    def _route_dest_dir(self, model_obj, version, f, base_name):
-        """算「模型本体该落进哪个嵌套类型目录」：`<comfyui_models_root>\\<类型key>\\<模型名>\\`。
+    def _route_dest_dir(self, model_obj, version, f, base_name, create=True,
+                        decision=None, allow_sniff=True):
+        """算「模型本体该落进哪个嵌套类型目录」。
+
+        开了 `route_model_group`（默认）是「一个模型一个窝」：
+        `<comfyui_models_root>\\<类型key>\\<模型名>\\<文件名>`，权重与它的附属文件同窝同级；
+        关掉逐字退回旧形状 `<comfyui_models_root>\\<类型key>\\<文件名主干>\\`。
+        契约见 docs/route-model-group-contract.md。
 
         返回 (绝对落点 or None, 人类可读原因（含为什么没分流）, 判定来源）。硬约束：
         - 任何一步失败只降级成「不分流」：绝不抛异常、绝不阻塞入队、绝不让下载失败。
         - resolve_dest_dir 返回 None **不是错误**（类型目录不存在/不可写/同名占用）→ 保持现有落盘，
           并且绝不新建 `<类型key>` 目录（没被 folder_paths 注册的新目录只会变成垃圾目录）。
         - 建目录只在「分流成功」时做：`<类型key>` 已存在，建它下面的模型名目录是允许的。
+
+        `decision` + `allow_sniff=False` 是给只读预测口用的（automation_api._plan_payload）：
+        判定已算好就别再发 Range 请求。但落点必须走这一个函数——预测口另算一遍就和真实落盘
+        分家了（2026-10-27 实战调演：plan 仍报旧平铺路径，同一文件既 in_library=true 又
+        exists=false，等于让 AI 重复下载）。
         """
         try:
             if not self.cfg.get("route_by_type"):
@@ -3345,12 +3872,13 @@ class Api:
             file_type = f.get("type")
             base_model = version.get("baseModel")
             fname = str(f.get("name") or base_name or "")
-            decision = model_routing.classify(model_type, file_type, base_model)
-            # Checkpoint / Model 这一类 checkpoints 与 diffusion_models 分不清，才值得读文件头
-            if self._needs_header_probe(fname, file_type, decision):
-                header = self._sniff_safetensors_header(version, f)
-                if header:
-                    decision = model_routing.classify(model_type, file_type, base_model, header)
+            if decision is None:
+                decision = model_routing.classify(model_type, file_type, base_model)
+                # Checkpoint / Model 这一类 checkpoints 与 diffusion_models 分不清，才值得读文件头
+                if allow_sniff and self._needs_header_probe(fname, file_type, decision):
+                    header = self._sniff_safetensors_header(version, f)
+                    if header:
+                        decision = model_routing.classify(model_type, file_type, base_model, header)
             if not decision.folder:
                 # 原因文案直接给人看：说清处理方式，不暴露内部配置键名
                 return None, "未分流：%s（保持现有落盘，不猜目录）" % decision.reason, decision.source
@@ -3359,27 +3887,245 @@ class Api:
             # ——后者会得到 "Kurachi Mizuki - style [Anima Base] (Commission)_Anima Base v1.0" 这种
             # 带括号的长名，在 ComfyUI 下拉框里几乎读不了。没有文件名时才退回模型名+版本。
             stem = str(base_name or "").strip()
-            bundle = (model_routing.bundle_name_for(stem, "") if stem
-                      else model_routing.bundle_name_for(model_obj.get("name") or "",
-                                                         version.get("name") or ""))
-            dest = model_routing.resolve_dest_dir(models_root, decision.folder, bundle)
-            if not dest:
+            # 长度守卫要按「真正会写出来的文件名」算：主干用 base_name，扩展名跟 C 站文件名
+            ext = os.path.splitext(str(f.get("name") or base_name or ""))[1]
+            final_name = (stem or os.path.splitext(str(f.get("name") or ""))[0]) + ext
+            if self.cfg.get("route_model_group") is not False:
+                dest, blocked, note = self._route_grouped_dest(
+                    models_root, decision.folder, model_obj, version, stem, final_name,
+                    f.get("sizeKB"))
+            else:
+                bundle = (model_routing.bundle_name_for(stem, "") if stem
+                          else model_routing.bundle_name_for(model_obj.get("name") or "",
+                                                             version.get("name") or ""))
+                dest = model_routing.resolve_dest_dir(models_root, decision.folder, bundle)
+                note = ""
                 # 落点原因要先落成变量：写成 `return None, (原因, 来源)` 会变成 2 元组，调用方解包直接炸
                 blocked = ("未分流：%s，但 %s\\%s 不存在、不可写或被同名文件占用，"
                            "保持现有落盘（不新建类型目录）"
                            % (decision.reason, decision.folder, bundle))
+            if not dest:
                 return None, blocked, decision.source
-            try:
-                os.makedirs(dest, exist_ok=True)
-            except OSError as e:
-                return None, "未分流：落点目录创建失败（%s）" % str(e)[:80], decision.source
-            return dest, "%s → %s" % (decision.reason, dest), decision.source
+            if create:
+                try:
+                    os.makedirs(dest, exist_ok=True)
+                except OSError as e:
+                    return None, "未分流：落点目录创建失败（%s）" % str(e)[:80], decision.source
+            return (dest, "%s → %s%s" % (decision.reason, dest,
+                                         ("（" + note + "）" if note else "")), decision.source)
         except Exception as e:
             try:
                 self.log_error("route", "分流判定异常（已保持现有落盘）: %s" % e)
             except Exception:
                 pass
             return None, "未分流：判定异常（%s）" % str(e)[:80], "none"
+
+    _ROUTE_BUDGETS = ((80, 140), (80, 96), (48, 64), (24, 24))
+    """超长时的收缩档位（模型窝段, 文件段）：先让窝内的目录名，再让窝名本身。
+    第一个数与 model_routing.MODEL_FOLDER_MAX_BYTES 同值——那边是常量，这里要用它就得在
+    类定义期 import，而 webui 对 model_routing 一律是函数内惰性 import，所以写死并留这句注解。
+    第二个数只在「撞名退回窝内一文件一目录」时用得上（平铺时那层目录根本不存在）。
+    宁可最后判「不分流」，也绝不为了塞进路径上限去改**文件名**——那是 model_naming 的事。"""
+
+    def _route_grouped_dest(self, models_root, folder_key, model_obj, version, stem,
+                            final_name, size_kb=None):
+        """按模型分组的落点：`<类型key>\\<模型窝>`，权重与它的附属文件直接躺在窝里。
+
+        窝名 = 清洗过的 C 站模型名；窝内文件名照原样（`.civitai.info`/`.json`/封面/评论/
+        `<名>.images` 全部与权重同级），所以资源库里点一次模型就能看到图，不用再多钻一层。
+        唯一性守卫见 _nest_slot_free：窝里同名的文件或侧车登记的是**别的版本**，才退回
+        `<窝>\\<文件段_版本名>` 那一层，两个版本撞同一个文件名时谁也不会覆盖谁。
+
+        返回 (落点 or None, 一句完整的「未分流：…」原因 or None, 撞名说明)。
+        只收缩目录名预算，绝不动文件名；拿不到模型名就不猜。
+        """
+        import model_routing
+        model_name = str(model_obj.get("name") or "").strip()
+        if not model_name:
+            return None, ("未分流：拿不到 C 站模型名，不猜模型目录名，"
+                          "保持现有落盘（关闭「按模型分组」可退回一文件一目录）"), ""
+        model_id = str(model_obj.get("id") or version.get("modelId") or "").strip()
+        if not model_id.isdigit():
+            model_id = ""
+        version_id = str(version.get("id") or "").strip()
+        if not version_id.isdigit():
+            version_id = ""
+        too_long = ""
+        for model_bytes, bundle_bytes in self._ROUTE_BUDGETS:
+            segment = self._own_model_segment(
+                models_root, folder_key,
+                model_routing.bundle_name_for(model_name, "", max_bytes=model_bytes), model_id)
+            nest, reason = model_routing.resolve_nest_dir(models_root, folder_key, segment)
+            if not nest:
+                return None, "未分流：%s，保持现有落盘" % (reason or segment), ""
+            dest = nest
+            note = ""
+            if not self._nest_slot_free(nest, final_name, version_id, size_kb,
+                                        self._nest_shared_names(model_name)):
+                # 撞名：窝里那一层同名东西属于别的版本，给它单独开一层（目录名带版本名，
+                # 两个同名版本不会互相顶掉），绝不覆盖别人的文件或侧车。
+                bundle = (model_routing.bundle_name_for(stem, version.get("name") or "",
+                                                        max_bytes=bundle_bytes) if stem
+                          else model_routing.bundle_name_for(model_name, version.get("name") or "",
+                                                             max_bytes=bundle_bytes))
+                dest, _model_dir, reason = model_routing.resolve_grouped_dest_dir(
+                    models_root, folder_key, segment, bundle)
+                if not dest:
+                    return None, "未分流：%s，保持现有落盘" % (reason or bundle), ""
+                note = "窝内已有别的版本的权重或模型级附属文件，这一份单独放 %s\\%s" % (
+                    folder_key, os.path.relpath(dest, nest))
+            if final_name and len(os.path.join(dest, final_name)) > model_routing.MAX_TOTAL_PATH_LEN:
+                too_long = ("未分流：落点路径过长（模型根目录太深或模型名过长，超过 %d 字符），"
+                            "保持现有落盘" % model_routing.MAX_TOTAL_PATH_LEN)
+                continue
+            return dest, None, note
+        return None, too_long, ""
+
+    _NEST_GUARD_SUFFIXES = (".civitai.info", ".json", ".preview.png", ".preview.jpg",
+                            ".preview.webp", _COMMENTS_SIDECAR_SUFFIX, ".images")
+    """唯一性守卫要翻的附属名：窝里的侧车与 `<名>.images` 都按 `<权重主干>+后缀` 命名，
+    权重文件名本身也一起算。少认一个就等于把别人的一份图或一份元数据直接覆盖掉。"""
+
+    _EXT_SHARED_SIDECARS = (u"评论.txt", "example.json")
+    """扩展归档通道写进「令牌目录」的通用名附属文件：名字不带权重主干，所以同一个模型的
+    第二个版本平铺进窝就会覆盖第一个版本那份（评论/提示词都是**按版本**抓的）。
+    桌面端自己写的对应物是 `<主干>_评论.txt`，天生带主干，不参与这条判定。"""
+
+    def _nest_shared_names(self, model_name):
+        """窝里「整个模型共用一个名字」的附属文件清单（扩展通道写的三个）。
+        模型信息 txt 用模型名命名，清洗口径与扩展的 safeFsName 对齐（bundle_name_for 同一个口）。"""
+        import model_routing
+        out = list(self._EXT_SHARED_SIDECARS)
+        cleaned = model_routing.bundle_name_for(model_name, "") if model_name else ""
+        if cleaned and cleaned != "model":
+            out.append(cleaned + ".txt")
+        return out
+
+    def _nest_slot_free(self, nest, final_name, version_id, size_kb=None, shared_names=()):
+        """这个文件名能不能直接平铺进窝：没被占，或占着的东西登记的就是**同一个版本**。
+
+        只读窝内一层、只翻 `<主干>` 相关的那几个名字，绝不递归扫盘。
+        `shared_names` 是「整个模型共用一个名字」的附属文件（扩展通道写的 评论.txt/example.json/
+        模型信息 txt）：主干名字一个都没被占、但这些在，说明窝里已经有别的版本归档过的痕迹，
+        平铺下去会把它们覆盖掉，所以也算占。反过来，只要主干侧车登记的就是**本次这个版本**，
+        就照旧平铺——不然同版本重下会多出第二份权重。
+        侧车**登记了别的版本**就直接算占位，绝不再往下看字节数：同架构的两个版本大小经常
+        一模一样，让字节数翻案就等于把守卫自己关掉（真机踩过，见下面的注释）。
+        只有在「一个版本都读不出来」时（用户关了「生成元数据」或自己拷进来的文件）才用字节数
+        兜一次：大小与 C 站这份一致就沿用老行为「原地跳过」，不一致就是同名不同货，另开一层。
+        """
+        name = str(final_name or "")
+        stem = os.path.splitext(name)[0]
+        if not stem:
+            return True
+        occupied = [os.path.join(nest, name)]
+        occupied += [os.path.join(nest, stem + s) for s in self._NEST_GUARD_SUFFIXES]
+        weight = occupied[0]
+        if not any(os.path.lexists(p) for p in occupied):
+            # 主干级全空 → 这一版从来没平铺进过窝；再看模型级通用名（别的版本归档留下的）
+            return not any(os.path.isfile(os.path.join(nest, n)) for n in shared_names)
+        if version_id:
+            for suffix in (".civitai.info", ".json"):
+                try:
+                    with open(os.path.join(nest, stem + suffix), "r", encoding="utf-8") as fh:
+                        meta = json.load(fh)
+                except Exception:
+                    continue
+                got = self._meta_version_id(meta)
+                if not got:
+                    continue        # 这份侧车没登记版本（别的软件写的）：不算证据，继续找下一份
+                if got == version_id:
+                    return True
+                # 侧车明说这份名字是**别的版本**的：这就是守卫要拦的那一件事。
+                # 绝不许再往下走字节数兜底——同架构的两个版本大小经常一模一样
+                # （2026-10-28 真机踩到：Add Detail - Slider 的 SDXL 与 Pony 两份都 5.20MB，
+                #  走了兜底就变成「已存在，跳过」，用户以为下的是 Pony，实际手里是 SDXL）。
+                return False
+        if not os.path.isfile(weight):
+            return False        # 占位的只有附属文件（图/封面/评论）而权重不在：不敢平铺
+        try:
+            want = int(float(size_kb) * 1024)
+        except (TypeError, ValueError):
+            return False
+        if want <= 0:
+            return False
+        try:
+            return os.path.getsize(weight) == want
+        except OSError:
+            return False
+
+    def _own_model_segment(self, models_root, folder_key, segment, model_id):
+        """同名模型窝的归属守卫：窝里登记的 C 站模型不是本次这个 → 追加模型 ID 另开一窝。
+
+        只有「窝已存在 + 侧车读得出别人的 modelId」才改名；空窝、用户手建的目录、侧车读不出来
+        一律按本模型的窝复用。绝不写标记文件，绝不递归深扫。
+        """
+        if not model_id:
+            return segment
+        owner = self._model_folder_owner(os.path.join(models_root, folder_key, segment))
+        if owner and owner != model_id:
+            return segment + "_" + model_id
+        return segment
+
+    _OWNER_PROBE_MAX = 16
+    """归属守卫最多翻几个侧车文件：一个窝里的版本数量有限，超出去就当读不到，不为归属做全目录扫描。"""
+
+    def _model_folder_owner(self, model_dir):
+        """已存在模型窝 → 窝内一层侧车登记的 C 站 modelId；读不到返回空字符串。"""
+        if not os.path.isdir(model_dir):
+            return ""
+        try:
+            entries = sorted(os.listdir(model_dir))
+        except OSError:
+            return ""
+        checked = 0
+        for fn in entries:
+            low = fn.lower()
+            if not (low.endswith(".civitai.info") or low.endswith(".json")):
+                continue
+            checked += 1
+            if checked > self._OWNER_PROBE_MAX:
+                break
+            try:
+                with open(os.path.join(model_dir, fn), "r", encoding="utf-8") as fh:
+                    meta = json.load(fh)
+            except Exception:
+                continue
+            owner = self._meta_model_id(meta)
+            if owner:
+                return owner
+        return ""
+
+    @staticmethod
+    def _meta_version_id(meta):
+        """侧车元数据里登记的 C 站 versionId；读不出来返回 ""。
+
+        与 `_meta_model_id` 同一套兼容口径，只是 `_match_version_id` 回答「是不是这一个版本」，
+        这里要回答「这份侧车登记的是**哪一个**版本」——窝内唯一性守卫必须能分清
+        「和我同版本」「和我是两个版本」「没登记」三种情况，把第二种误判成第一种就等于没守卫。
+        """
+        if not isinstance(meta, dict):
+            return ""
+        for key in ("version_id", "versionId"):
+            if meta.get(key) is not None and str(meta[key]).strip().isdigit():
+                return str(meta[key]).strip()
+        inner = meta.get("version")
+        if isinstance(inner, dict) and inner.get("id") is not None and str(inner["id"]).strip().isdigit():
+            return str(inner["id"]).strip()
+        return Api._meta_version_id(meta.get("info")) if isinstance(meta.get("info"), dict) else ""
+
+    @staticmethod
+    def _meta_model_id(meta):
+        """侧车元数据里的 C 站 modelId（`.civitai.info` 写 modelId，`.json` 写 model_id，兼容嵌套）。"""
+        if not isinstance(meta, dict):
+            return ""
+        for key in ("model_id", "modelId"):
+            if meta.get(key) is not None and str(meta[key]).strip().isdigit():
+                return str(meta[key]).strip()
+        inner = meta.get("model")
+        if isinstance(inner, dict) and inner.get("id") is not None and str(inner["id"]).strip().isdigit():
+            return str(inner["id"]).strip()
+        return Api._meta_model_id(meta.get("info")) if isinstance(meta.get("info"), dict) else ""
 
     def _needs_header_probe(self, fname, file_type, decision):
         """值不值得花两次 Range 请求去读 safetensors 头：
@@ -3464,6 +4210,24 @@ class Api:
                 return None
         return fetch
 
+    def _download_filename(self, version, f, model_obj=None):
+        """入队与预检共用的文件名决策；返回 (filename, base_name, src_ext)。"""
+        model_name = (model_obj or {}).get("name") or ""
+        filename = model_naming.download_name(
+            self.cfg, f, model_name, version.get("name", ""),
+            multi=len(self.api.model_files(version)) > 1)
+        base_name, src_ext = os.path.splitext(filename)
+        if (self.cfg.get("download_name_mode", "original") == "original"
+                and self._variant_suffix(version, f)):
+            suffix = model_manager.sanitize_filename(version.get("name", "")) if version.get("name") else ""
+            if (self.cfg.get("filename_include_version") and suffix
+                    and base_name.endswith("-" + suffix)):
+                base_name = base_name[:-(len(suffix) + 1)]
+            base_name = model_naming.append_version(
+                base_name + self._variant_suffix(version, f), suffix,
+                self.cfg.get("filename_include_version"))
+        return base_name + src_ext, base_name, src_ext
+
     @requires_civitai_key("dict")
     def _enqueue_one(self, url, dest_dir=None, skip_if_exists=False, _version=None, _file=None, _model_id=None, dest_subdir="", allow_route=True):
         """同步解析单条 URL 并入队（忽略付费状态）。返回 item dict：{url, ok, msg, task_id?}
@@ -3535,13 +4299,8 @@ class Api:
                     model_name = model_obj.get("name") or ""
                 except civitai_api.CivitaiError:
                     pass
-            filename = model_naming.download_name(self.cfg, f, model_name, version.get("name", ""), multi=len(api.model_files(version)) > 1)
-            base_name, src_ext = os.path.splitext(filename)
+            filename, base_name, src_ext = self._download_filename(version, f, model_obj)
             selected_version = dict(version, files=[dict(f, primary=True)] + [dict(other, primary=False) for other in version.get("files", []) if other is not f])
-            if self.cfg.get("download_name_mode", "original") == "original" and self._variant_suffix(version,f):
-                suffix=model_manager.sanitize_filename(version.get("name", "")) if version.get("name") else ""
-                if self.cfg.get("filename_include_version") and suffix and base_name.endswith("-"+suffix):base_name=base_name[:-(len(suffix)+1)]
-                base_name=model_naming.append_version(base_name+self._variant_suffix(version,f),suffix,self.cfg.get("filename_include_version"))
             info = {"fileId": f.get("id"), "source": "civitai", "model_name": model_name or base_name,
                     "modelName": model_name, "versionName": version.get("name", "")}
             if model_id:
@@ -4685,15 +5444,20 @@ class Api:
             return {"ok": False, "msg": "删除失败"}
         d = os.path.dirname(path)
         base = os.path.splitext(os.path.basename(path))[0]
-        try:
+        # .part 是下载临时文件：它的 splitext 基名正好是成品模型名，按同名清侧车会误删
+        # 成品模型的 .civitai.info/.json。临时文件只回收自己。
+        sidecars = []
+        if not path.lower().endswith(".part"):
             sidecars = [os.path.join(d, base + s) for s in
                         (".preview.png", ".preview.jpg", ".preview.webp",
                          ".txt", ".json", ".civitai.info", _COMMENTS_SIDECAR_SUFFIX)
                         if os.path.exists(os.path.join(d, base + s))]
-            if posix_compat.IS_WINDOWS:
-                _recycle_to_trash(sidecars)
-            else:
-                posix_compat.trash(sidecars)
+        try:
+            if sidecars:
+                if posix_compat.IS_WINDOWS:
+                    _recycle_to_trash(sidecars)
+                else:
+                    posix_compat.trash(sidecars)
         except Exception:
             pass
         return {"ok": True, "msg": "已移入回收站"}
@@ -4898,6 +5662,49 @@ class Api:
         except Exception as e:
             return json.dumps({"ok": False, "msg": "运行体检失败: %s" % str(e)[:200]}, ensure_ascii=False)
 
+    def comfy_history(self, max_items=10):
+        """最近运行历史：只读 GET /history，把输出映射回资源库；不提交任务、不执行节点。"""
+        try:
+            import comfy_history
+            url = (self.cfg or {}).get("comfyui_url") or "http://127.0.0.1:8188"
+            fetched = comfy_history.fetch(url, max_items, timeout=3.0)
+            output_dir = comfy_history.output_dir_for(self.cfg or {})
+            if not fetched.get("ok"):
+                return {"ok": False, "reachable": False, "url": fetched.get("url") or "",
+                        "output_dir": output_dir, "runs": [], "totals": {},
+                        "msg": "ComfyUI 未连接：%s" % (fetched.get("error") or "未知原因"),
+                        "warnings": []}
+            try:
+                media_rows = self._media_lib().media_path_rows()
+            except Exception:
+                media_rows = []
+            result = comfy_history.parse(fetched.get("data"), output_dir, media_rows, max_items)
+            result["reachable"] = True
+            result["url"] = fetched.get("url") or ""
+            result["output_dir"] = output_dir
+            return result
+        except Exception as e:
+            return {"ok": False, "reachable": False, "url": "", "output_dir": "",
+                    "runs": [], "totals": {}, "warnings": [],
+                    "msg": "读取 ComfyUI 历史失败: %s" % str(e)[:200]}
+
+    def comfy_status(self):
+        """队列与设备状态：只读 GET /queue + /system_stats；不取消、不清队列、不重试。"""
+        try:
+            import comfy_status
+            url = (self.cfg or {}).get("comfyui_url") or "http://127.0.0.1:8188"
+            result = comfy_status.fetch(url, timeout=3.0)
+            if not result.get("reachable"):
+                errors = result.get("errors") or {}
+                reason = errors.get("queue") or errors.get("stats") or errors.get("url") or "未知原因"
+                result["msg"] = "ComfyUI 未连接：%s" % reason
+            else:
+                result["msg"] = ""
+            return result
+        except Exception as e:
+            return {"ok": False, "reachable": False, "url": "", "msg": "读取 ComfyUI 状态失败: %s"
+                    % str(e)[:200], "queue": {}, "stats": {}, "errors": {}, "warnings": []}
+
     def workflow_runtime_check(self, path, refresh=False):
         """工作流运行前体检：模型 + 自定义节点 + 路径；不执行工作流/节点代码。"""
         import time
@@ -4909,6 +5716,8 @@ class Api:
                 return json.dumps(raw, ensure_ascii=False)
             status = self._comfy_runtime_status(bool(refresh))
             node_check = comfy_runtime.check_workflow(raw.get("nodes") or [], status)
+            environment = comfy_runtime.node_environment(
+                self.cfg, raw.get("nodes") or [], status=status)
             refs = raw.get("models") or []
             matches = model_deps.match_refs(self._model_index(False), refs)
             counts = {"total": len(matches), "local": 0, "exact": 0, "candidate": 0, "ambiguous": 0}
@@ -4928,6 +5737,8 @@ class Api:
                              "node_count": raw.get("node_count") or 0},
                 "comfyui": self._public_comfy_status(status),
                 "nodes": node_check,
+                "environment": environment,
+                "baseline": self._public_node_baseline(environment),
                 "models": {**counts, "items": matches},
                 "paths": {
                     "models_root": status.get("models_root") or "",
@@ -4942,6 +5753,101 @@ class Api:
             return json.dumps(out, ensure_ascii=False)
         except Exception as e:
             return json.dumps({"ok": False, "msg": "运行体检失败: %s" % str(e)[:200]}, ensure_ascii=False)
+
+    def node_environment(self, path="", refresh=False):
+        """节点包环境诊断：版本/依赖声明/禁用/冲突/日志加载失败；只读，不安装。"""
+        try:
+            import comfy_runtime
+            status = self._comfy_runtime_status(bool(refresh))
+            nodes, workflow = [], None
+            if str(path or "").strip():
+                raw = json.loads(self.analyze_workflow(path))
+                if not raw.get("ok"):
+                    return json.dumps(raw, ensure_ascii=False)
+                nodes = raw.get("nodes") or []
+                workflow = {"file": raw.get("file") or os.path.basename(str(path)),
+                            "path": raw.get("source_path") or str(path),
+                            "node_count": raw.get("node_count") or 0}
+            env = comfy_runtime.node_environment(self.cfg, nodes, status=status)
+            baseline = self._public_node_baseline(env)
+            return json.dumps({"ok": True, "workflow": workflow, "baseline": baseline,
+                               "comfyui": self._public_comfy_status(status), **env},
+                              ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "节点环境诊断失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def _node_baseline_path(self):
+        return os.path.join(config.APP_DIR, "node_packs_baseline.json")
+
+    def _load_node_baseline(self):
+        path = self._node_baseline_path()
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            return None, ""
+        except Exception as e:
+            return None, "节点基线读取失败：%s" % str(e)[:160]
+        if not isinstance(raw, dict) or not isinstance(raw.get("packs"), list):
+            return None, "节点基线格式无效"
+        return raw, ""
+
+    def _public_node_baseline(self, env):
+        import comfy_runtime
+        baseline, warning = self._load_node_baseline()
+        if not baseline:
+            return {"configured": False, "saved_at": 0, "drift": None,
+                    "warnings": [warning] if warning else []}
+        packs = [p for p in (baseline.get("packs") or []) if isinstance(p, dict)]
+        drift = comfy_runtime.pack_drift(env.get("packs") or [], packs,
+                                         baseline.get("saved_at") or 0)
+        return {"configured": True, "saved_at": int(baseline.get("saved_at") or 0),
+                "comfy_root": str(baseline.get("comfy_root") or ""),
+                "drift": drift, "warnings": [warning] if warning else []}
+
+    def node_environment_baseline(self, action="diff", refresh=False):
+        """节点包基线：save/clear 显式写/删基线文件；diff 只读。"""
+        import comfy_runtime
+        action = str(action or "diff").strip().lower()
+        if action not in ("save", "clear", "diff"):
+            return {"ok": False, "msg": "action 必须是 save|clear|diff"}
+        path = self._node_baseline_path()
+        if action == "clear":
+            if not os.path.isfile(path):
+                return {"ok": True, "cleared": False, "msg": "还没有节点基线"}
+            try:
+                os.remove(path)
+            except OSError as e:
+                return {"ok": False, "msg": "清除节点基线失败：%s" % str(e)[:160]}
+            return {"ok": True, "cleared": True, "msg": "节点基线已清除"}
+        try:
+            status = self._comfy_runtime_status(bool(refresh))
+            env = comfy_runtime.node_environment(self.cfg, [], status=status)
+        except Exception as e:
+            return {"ok": False, "msg": "读取节点环境失败：%s" % str(e)[:200]}
+        if action == "save":
+            packs = [p for p in (env.get("packs") or []) if isinstance(p, dict)]
+            if not packs:
+                return {"ok": False, "msg": "没有读到已安装节点包，未保存基线"}
+            fields = ("name", "title", "repo", "version", "commit", "disabled",
+                      "requirements_status")
+            payload = {
+                "version": 1, "saved_at": int(time.time()),
+                "comfy_root": str((env.get("coverage") or {}).get("root") or ""),
+                "packs": [{k: p.get(k) for k in fields} for p in packs],
+            }
+            try:
+                saved = config._save_json_atomic(path, payload)
+            except Exception as e:
+                return {"ok": False, "msg": "保存节点基线失败：%s" % str(e)[:160]}
+            if not saved:
+                return {"ok": False, "msg": "保存节点基线失败"}
+            return {"ok": True, "saved_at": payload["saved_at"], "count": len(packs),
+                    "msg": "节点基线已保存"}
+        return {"ok": True, "baseline": self._public_node_baseline(env),
+                "comfyui": self._public_comfy_status(status),
+                "summary": env.get("summary") or {}, "coverage": env.get("coverage") or {}}
 
     # ---------------- 模型使用画像（只读） ----------------
     def _analyzed_workflows_path(self):
@@ -4987,6 +5893,7 @@ class Api:
         history = history[:200]
         self._analyzed_workflows = history
         self._workflow_usage_cache = None
+        self._workflow_library_cache = None
         try:
             config._save_json_atomic(self._analyzed_workflows_path(), history)
         except Exception:
@@ -5111,6 +6018,7 @@ class Api:
         """重新扫描标准工作流目录与分析历史；只更新缓存，不删除任何文件。"""
         try:
             scan = self._workflow_usage_scan(True)
+            self._workflow_library_cache = None
             errors = list(scan.get("errors") or [])
             return json.dumps({
                 "ok": True,
@@ -5126,6 +6034,521 @@ class Api:
         except Exception as e:
             return json.dumps({"ok": False, "msg": "工作流扫描失败: %s" % str(e)[:200]},
                               ensure_ascii=False)
+
+    def _workflow_library_data(self, refresh=False):
+        """工作流库的只读底表：一次节点检查覆盖全部工作流，缓存 5 分钟。"""
+        import time
+        import collections
+        import comfy_runtime
+        import model_deps
+
+        rows_obj = getattr(self, "model_rows", None)
+        rows_now = rows_obj if isinstance(rows_obj, list) else []
+        model_key = (id(rows_obj), len(rows_now),
+                     tuple(os.path.normcase(os.path.abspath(r)) for r in self._models_roots()))
+        cache = getattr(self, "_workflow_library_cache", None)
+        now = time.time()
+        if (not refresh and isinstance(cache, dict)
+                and now - float(cache.get("at") or 0) < 300
+                and cache.get("model_key") == model_key):
+            return cache.get("data") or {}
+
+        scan = self._workflow_usage_scan(bool(refresh))
+        status = self._comfy_runtime_status(bool(refresh))
+        rows = [row for row in (scan.get("items") or []) if isinstance(row, dict)]
+        all_classes = sorted({str(cls) for row in rows
+                              for cls in (row.get("node_types") or []) if cls})
+        all_nodes = [{"type": cls} for cls in all_classes[:5000]]
+        node_check = comfy_runtime.check_workflow(all_nodes, status)
+        missing_by_class = {str(entry.get("class_type") or ""): entry
+                            for entry in node_check.get("missing") or []}
+        unknown_by_class = {str(entry.get("class_type") or ""): entry
+                            for entry in node_check.get("unknown") or []}
+        index = self._model_index(False)
+        reachable = bool(status.get("reachable"))
+        root_exists = bool(status.get("models_root_exists"))
+        root_writable = bool(status.get("models_root_writable"))
+        warnings = list(scan.get("warnings") or []) + list(status.get("warnings") or [])
+        items = []
+
+        for row in rows:
+            error = str(row.get("error") or "")
+            node_types = [str(cls) for cls in (row.get("node_types") or []) if cls]
+            counts = collections.Counter(node_types)
+            missing_nodes, unknown_nodes = [], []
+            for cls, count in counts.items():
+                entry = missing_by_class.get(cls)
+                if entry:
+                    missing_nodes.append({**entry, "count": count})
+                entry = unknown_by_class.get(cls)
+                if entry:
+                    unknown_nodes.append({**entry, "count": count})
+            matches = model_deps.match_refs(index, row.get("models") or [])
+            model_counts = {"total": len(matches), "local": 0, "exact": 0,
+                            "candidate": 0, "ambiguous": 0}
+            missing_models = []
+            for match in matches:
+                if match.get("ambiguous"):
+                    model_counts["ambiguous"] += 1
+                elif match.get("local"):
+                    model_counts["local"] += 1
+                elif match.get("match") == "exact":
+                    model_counts["exact"] += 1
+                    missing_models.append({"name": match.get("name") or match.get("ref") or "",
+                                           "match": "exact",
+                                           "model_id": str(match.get("model_id") or ""),
+                                           "version_id": str(match.get("version_id") or "")})
+                else:
+                    model_counts["candidate"] += 1
+                    missing_models.append({"name": match.get("name") or match.get("ref") or "",
+                                           "match": "candidate",
+                                           "model_id": str(match.get("model_id") or ""),
+                                           "version_id": str(match.get("version_id") or "")})
+            blockers = []
+            if model_counts["exact"]:
+                blockers.append({"code": "exact_models", "count": model_counts["exact"],
+                                 "label": "有 %d 个模型可按版本精确补齐" % model_counts["exact"]})
+            if model_counts["candidate"]:
+                blockers.append({"code": "missing_models", "count": model_counts["candidate"],
+                                 "label": "有 %d 个模型需要选择版本或候选" % model_counts["candidate"]})
+            if missing_nodes:
+                blockers.append({"code": "missing_nodes", "count": len(missing_nodes),
+                                 "label": "有 %d 类节点缺失" % len(missing_nodes)})
+            if not reachable:
+                blockers.append({"code": "comfyui_offline", "count": 1,
+                                 "label": "ComfyUI 未连接，无法确认节点是否齐全"})
+            if not root_exists:
+                blockers.append({"code": "models_root_missing", "count": 1,
+                                 "label": "没有找到可写的 models 根目录"})
+            elif not root_writable:
+                blockers.append({"code": "models_root_unwritable", "count": 1,
+                                 "label": "models 根目录不可写"})
+            if error:
+                state = "error"
+            elif blockers:
+                state = "blocked"
+            elif unknown_nodes:
+                state = "unknown"
+            else:
+                state = "ready"
+            search_text = " ".join([str(row.get("title") or ""), str(row.get("path") or "")]
+                                   + [str(name) for name in (row.get("models") or [])]).casefold()
+            items.append({
+                "path": row.get("path") or "",
+                "title": row.get("title") or os.path.basename(str(row.get("path") or "")),
+                "source": row.get("source") or "",
+                "mtime": int(row.get("mtime") or 0),
+                "node_count": int(row.get("node_count") or 0),
+                "models": {**model_counts, "missing": missing_models[:50],
+                           "refs": [{"name": match.get("name") or match.get("ref") or "",
+                                     "match": match.get("match") or "",
+                                     "local": bool(match.get("local")),
+                                     "model_id": str(match.get("model_id") or ""),
+                                     "version_id": str(match.get("version_id") or "")}
+                                    for match in matches[:50]]},
+                "nodes": {"missing": missing_nodes[:20], "unknown": unknown_nodes[:20],
+                          "unknown_total": len(unknown_nodes)},
+                "status": state,
+                "blockers": blockers,
+                "error": error,
+                "_search": search_text,
+            })
+
+        order = {"blocked": 0, "error": 1, "unknown": 2, "ready": 3}
+        items.sort(key=lambda item: (order.get(item["status"], 9), -item["mtime"],
+                                     item["title"].casefold()))
+        summary = {
+            "files": len(items),
+            "ready": sum(1 for item in items if item["status"] == "ready"),
+            "blocked": sum(1 for item in items if item["status"] == "blocked"),
+            "unknown": sum(1 for item in items if item["status"] == "unknown"),
+            "error": sum(1 for item in items if item["status"] == "error"),
+            "truncated": bool(scan.get("truncated")),
+            "dirs": list(scan.get("dirs") or []),
+            "warnings": list(dict.fromkeys(warnings)),
+            "errors": list(scan.get("errors") or []),
+            "scanned_at": int(scan.get("scanned_at") or 0),
+            "checked_at": int(now),
+        }
+        data = {
+            "ok": True,
+            "items": items,
+            "summary": summary,
+            "comfyui": {key: status.get(key) for key in ("root", "url", "reachable", "mode")},
+            "warnings": list(dict.fromkeys(warnings)),
+        }
+        self._workflow_library_cache = {"at": now, "model_key": model_key, "data": data}
+        return data
+
+    def workflow_library(self, refresh=False, query="", status="", source="",
+                         offset=0, limit=200):
+        """工作流库：只读发现/筛选/就绪度；不执行、不下载、不写盘。"""
+        try:
+            data = self._workflow_library_data(bool(refresh))
+            text = str(query or "").strip()[:100].casefold()
+            want_status = str(status or "").strip().lower()
+            want_source = str(source or "").strip().lower()
+            try:
+                start = max(0, int(offset or 0))
+            except (TypeError, ValueError):
+                start = 0
+            try:
+                page_size = max(1, min(500, int(limit or 200)))
+            except (TypeError, ValueError):
+                page_size = 200
+            picked = []
+            for item in data.get("items") or []:
+                if want_status and item.get("status") != want_status:
+                    continue
+                if want_source and str(item.get("source") or "").lower() != want_source:
+                    continue
+                if text and text not in str(item.get("_search") or ""):
+                    continue
+                picked.append({key: value for key, value in item.items() if key != "_search"})
+            return json.dumps({
+                "ok": True,
+                "items": picked[start:start + page_size],
+                "total": len(picked),
+                "summary": data.get("summary") or {},
+                "comfyui": data.get("comfyui") or {},
+                "warnings": data.get("warnings") or [],
+            }, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "工作流库扫描失败: %s" % str(e)[:200],
+                               "items": [], "total": 0, "summary": {},
+                               "comfyui": {}, "warnings": []}, ensure_ascii=False)
+
+    def workflow_variants(self, refresh=False):
+        """只读结构变体：按忽略坐标/标题/参数值的节点图签名分组工作流。"""
+        try:
+            import workflow_variants
+            scan = self._workflow_usage_scan(bool(refresh))
+            rows = [row for row in (scan.get("items") or [])
+                    if isinstance(row, dict) and not row.get("error")]
+            cache = getattr(self, "_wf_variant_cache", None)
+            if bool(refresh) or not isinstance(cache, dict):
+                cache = {}
+            result = workflow_variants.analyze(rows, cache)
+            self._wf_variant_cache = result.pop("cache", {}) or {}
+            warnings = list(result.get("warnings") or [])
+            warnings.extend(scan.get("warnings") or [])
+            if scan.get("truncated"):
+                warnings.append("工作流库扫描已达上限，结构变体只覆盖已扫描的文件")
+            result["warnings"] = warnings
+            result["ok"] = True
+            return result
+        except Exception as e:
+            return {"ok": False, "msg": "结构变体分析失败: %s" % str(e)[:200],
+                    "groups": [], "totals": {}, "truncated": {}, "warnings": []}
+
+    def workflow_lint(self, refresh=False):
+        """只读工作流静态体检：重复 id、悬空连线、非法 slot、绝对路径、空提示词与孤立节点。"""
+        try:
+            import workflow_lint
+            scan = self._workflow_usage_scan(bool(refresh))
+            rows = [row for row in (scan.get("items") or []) if isinstance(row, dict)]
+            cache = getattr(self, "_wf_lint_cache", None)
+            if bool(refresh) or not isinstance(cache, dict):
+                cache = {}
+            result = workflow_lint.analyze(rows, cache)
+            self._wf_lint_cache = result.pop("cache", {}) or {}
+            warnings = list(result.get("warnings") or [])
+            warnings.extend(scan.get("warnings") or [])
+            if scan.get("truncated"):
+                warnings.append("工作流库扫描已达上限，静态体检只覆盖已扫描的文件")
+            result["warnings"] = warnings
+            result["ok"] = True
+            return result
+        except Exception as e:
+            return {"ok": False, "msg": "工作流静态体检失败: %s" % str(e)[:200],
+                    "files": [], "errors": [], "totals": {}, "truncated": False,
+                    "warnings": []}
+
+    def _workflow_scan_row(self, path):
+        target = os.path.normcase(os.path.abspath(str(path or ""))) if path else ""
+        if not target:
+            return None
+        for row in self._workflow_usage_scan(False).get("items") or []:
+            if not isinstance(row, dict) or row.get("error"):
+                continue
+            if os.path.normcase(os.path.abspath(str(row.get("path") or ""))) == target:
+                return row
+        return None
+
+    def workflow_environment_lock(self, workflow_path):
+        """导出工作流环境锁（只读）：模型名/节点 class/节点包 repo+commit；不含本机路径。"""
+        try:
+            import model_deps
+            import workflow_env_lock
+            row = self._workflow_scan_row(workflow_path)
+            if not row:
+                return json.dumps({"ok": False,
+                                   "msg": "工作流不在当前扫描结果中，请刷新工作流库后重试"},
+                                  ensure_ascii=False)
+            status = self._comfy_runtime_status(False)
+            index = self._model_index(False)
+            matches = model_deps.match_refs(index, row.get("models") or [])
+            lock = workflow_env_lock.build_lock(row, status, matches)
+            return json.dumps({"ok": True, "lock": lock}, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "环境锁导出失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def workflow_environment_diff(self, lock_json):
+        """环境锁对比（只读）：只给节点包/模型/节点差异，不安装、不下载、不执行。"""
+        try:
+            import model_deps
+            import workflow_env_lock
+            checked = workflow_env_lock.validate_lock(lock_json)
+            if not checked.get("ok"):
+                return json.dumps(checked, ensure_ascii=False)
+            status = self._comfy_runtime_status(False)
+            index = self._model_index(False)
+            out = workflow_env_lock.diff_lock(checked["lock"], status, index)
+            out["warnings"] = list(dict.fromkeys(
+                list(out.get("warnings") or []) + list(checked.get("warnings") or [])))
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "环境锁对比失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    @staticmethod
+    def _search_tokens(text):
+        return [token for token in str(text or "").casefold().split() if token]
+
+    @staticmethod
+    def _search_hit(haystack, tokens):
+        return bool(tokens) and all(token in haystack for token in tokens)
+
+    @staticmethod
+    def _search_match(tokens, name="", path="", extra="", tag=""):
+        """匹配来源只作展示标记；所有比较都是子串，不参与查询拼接。"""
+        if Api._search_hit(str(name or "").casefold(), tokens):
+            return "name"
+        if Api._search_hit(str(path or "").casefold(), tokens):
+            return "path"
+        if Api._search_hit(str(tag or "").casefold(), tokens):
+            return "tag"
+        return "model"
+
+    @staticmethod
+    def _add_search_group(payload, kind, items, matched_total=None):
+        total = len(items) if matched_total is None else int(matched_total or 0)
+        if total or items:
+            payload["groups"].append({"kind": kind, "items": list(items), "total": total})
+
+    def global_search(self, query="", kinds=None, limit=20):
+        """跨模型/资源库/工作流/下载/标签的只读检索；不打开文件、不联网。"""
+        default_kinds = ("models", "media", "workflows", "downloads", "tags")
+        text = str(query or "").replace("\x00", " ")
+        text = text.strip()[:100]
+        tokens = self._search_tokens(text)
+        if kinds in (None, ""):
+            wanted = list(default_kinds)
+        else:
+            raw = (kinds.replace("，", ",").split(",") if isinstance(kinds, str)
+                   else list(kinds) if isinstance(kinds, (list, tuple, set)) else [])
+            chosen = {str(kind).strip().lower() for kind in raw}
+            wanted = [kind for kind in default_kinds if kind in chosen]
+        try:
+            group_limit = max(1, min(100, int(limit or 20)))
+        except (TypeError, ValueError):
+            group_limit = 20
+        payload = {"ok": True, "query": text, "groups": [], "total": 0,
+                   "truncated": False, "warnings": [], "checked_at": int(time.time())}
+        if not text:
+            payload["hint"] = "输入关键词，搜索模型、资源、工作流、下载记录与标签"
+            return json.dumps(payload, ensure_ascii=False)
+        if not wanted:
+            payload["hint"] = "没有可搜索的类型"
+            return json.dumps(payload, ensure_ascii=False)
+
+        if "models" in wanted:
+            try:
+                found = []
+                for row in list(getattr(self, "model_rows", None) or []):
+                    name = str(row.get("name") or "")
+                    civitai_name = str(row.get("civitai_name") or "")
+                    path = str(row.get("path") or "")
+                    meta = " ".join(str(row.get(key) or "")
+                                    for key in ("type", "base", "ver", "author"))
+                    words = row.get("trainedWords") or []
+                    if isinstance(words, (list, tuple)):
+                        meta += " " + " ".join(str(word) for word in words)
+                    haystack = " ".join((name, civitai_name, path, meta)).casefold()
+                    if not self._search_hit(haystack, tokens):
+                        continue
+                    bits = [str(row.get("type") or ""), str(row.get("base") or "")]
+                    if row.get("ver"):
+                        bits.append("v%s" % row.get("ver"))
+                    bits.append(str(row.get("author") or ""))
+                    found.append({
+                        "id": path,
+                        "title": name or civitai_name or os.path.basename(path),
+                        "subtitle": " · ".join(bit for bit in bits if bit)[:200],
+                        "path": path,
+                        "match": self._search_match(tokens, name + " " + civitai_name, path, meta),
+                        "action": "model",
+                    })
+                self._add_search_group(payload, "models", found[:group_limit], len(found))
+            except Exception as e:
+                payload["warnings"].append("模型库检索失败：%s" % str(e)[:120])
+
+        media_ok = False
+        try:
+            import media_library
+            media_ok = bool(media_library.db_path()) and os.path.isfile(media_library.db_path())
+        except Exception:
+            media_ok = False
+        if not media_ok and ({"media", "tags"} & set(wanted)):
+            payload["warnings"].append("资源库还没有索引；扫描一次资源库后即可参与检索")
+
+        if "media" in wanted and media_ok:
+            try:
+                flt = {"q": text, "limit": group_limit, "sort": "time_desc",
+                       "root_ids": self._media_root_ids()}
+                data = self._media_lib().list_items(flt) or {}
+                found = []
+                for item in data.get("items") or []:
+                    filename = str(item.get("filename") or "")
+                    path = str(item.get("path") or "")
+                    tags_text = " ".join(str(tag.get("name") or "")
+                                         for tag in (item.get("tags") or []))
+                    meta = " ".join(str(item.get(key) or "")
+                                    for key in ("checkpoint", "snippet", "sampler", "scheduler"))
+                    kind_label = "视频" if item.get("kind") == "video" else "图片"
+                    dims = ""
+                    if item.get("width") and item.get("height"):
+                        dims = "%s×%s" % (item.get("width"), item.get("height"))
+                    found.append({
+                        "id": item.get("id"),
+                        "title": filename or os.path.basename(path),
+                        "subtitle": " · ".join(bit for bit in (
+                            "%s %s" % (kind_label, item.get("ext") or ""),
+                            str(item.get("checkpoint") or ""), dims) if bit.strip())[:200],
+                        "path": path,
+                        "match": self._search_match(tokens, filename, path, meta, tags_text),
+                        "action": "media",
+                    })
+                self._add_search_group(payload, "media", found, data.get("total"))
+            except Exception as e:
+                payload["warnings"].append("资源库检索失败：%s" % str(e)[:120])
+
+        if "workflows" in wanted:
+            try:
+                scan = self._workflow_usage_scan(False)
+                for warning in scan.get("warnings") or []:
+                    if warning not in payload["warnings"]:
+                        payload["warnings"].append(str(warning)[:200])
+                found = []
+                for row in scan.get("items") or []:
+                    path = str(row.get("path") or "")
+                    title = str(row.get("title") or os.path.basename(path))
+                    model_names = []
+                    for ref in row.get("models") or []:
+                        if isinstance(ref, dict) and ref.get("name"):
+                            model_names.append(str(ref["name"]))
+                        elif isinstance(ref, str):
+                            model_names.append(ref)
+                    meta = " ".join(model_names)
+                    haystack = " ".join((title, path, meta)).casefold()
+                    if not self._search_hit(haystack, tokens):
+                        continue
+                    bits = ["分析历史" if row.get("source") == "history" else "工作流目录",
+                            "%s 个节点" % int(row.get("node_count") or 0)]
+                    if model_names:
+                        bits.append("%d 个模型引用" % len(model_names))
+                    if row.get("error"):
+                        bits.append("解析失败")
+                    found.append({
+                        "id": path, "title": title,
+                        "subtitle": " · ".join(bits),
+                        "path": path,
+                        "match": self._search_match(tokens, title, path, meta),
+                        "action": "workflow",
+                    })
+                self._add_search_group(payload, "workflows", found[:group_limit], len(found))
+            except Exception as e:
+                payload["warnings"].append("工作流检索失败：%s" % str(e)[:120])
+
+        if "downloads" in wanted:
+            try:
+                labels = {"pending": "等待中", "downloading": "下载中", "retrying": "重试中",
+                          "paused": "已暂停", "done": "已完成", "error": "失败",
+                          "canceled": "已取消"}
+                dl = getattr(self, "dl", None)
+                tasks = list(self.get_tasks() or []) if dl is not None else []
+                task_ids = {str(task.get("id")) for task in tasks}
+                rows = []
+                for task in tasks:
+                    rows.append(("队列", task))
+                if dl is not None:
+                    for row in dl.get_history() or []:
+                        if str(row.get("id")) not in task_ids:
+                            rows.append(("历史", row))
+                found = []
+                for scope, row in rows:
+                    filename = str(row.get("filename") or "")
+                    model_name = str(row.get("modelName") or "")
+                    version_name = str(row.get("versionName") or "")
+                    dest_dir = str(row.get("dest_dir") or "")
+                    file_path = str(row.get("file_path") or "")
+                    if not file_path and dest_dir and filename:
+                        file_path = os.path.join(dest_dir, filename)
+                    meta = " ".join((model_name, version_name, str(row.get("error") or ""),
+                                     str(row.get("url") or "")))
+                    haystack = " ".join((filename, meta, dest_dir, file_path)).casefold()
+                    if not self._search_hit(haystack, tokens):
+                        continue
+                    status = str(row.get("status") or "")
+                    bits = [scope, labels.get(status, status)]
+                    if model_name:
+                        bits.append(model_name)
+                    if version_name:
+                        bits.append(version_name)
+                    found.append({
+                        "id": row.get("id"), "title": filename or "(未命名)",
+                        "subtitle": " · ".join(bit for bit in bits if bit)[:200],
+                        "path": file_path or dest_dir,
+                        "dest_dir": dest_dir, "scope": "task" if scope == "队列" else "history",
+                        "status": status,
+                        "match": self._search_match(tokens, filename, dest_dir, meta),
+                        "action": "download",
+                    })
+                self._add_search_group(payload, "downloads", found[:group_limit], len(found))
+            except Exception as e:
+                payload["warnings"].append("下载记录检索失败：%s" % str(e)[:120])
+
+        if "tags" in wanted and media_ok:
+            try:
+                found = []
+                for tag in self._media_lib().list_tags() or []:
+                    name = str(tag.get("name") or "")
+                    if not self._search_hit(name.casefold(), tokens):
+                        continue
+                    found.append({
+                        "id": tag.get("id"), "title": "#" + name,
+                        "subtitle": "%s 项资源" % int(tag.get("count") or 0),
+                        "path": "", "match": "tag", "action": "tag",
+                    })
+                self._add_search_group(payload, "tags", found[:group_limit], len(found))
+            except Exception as e:
+                payload["warnings"].append("标签检索失败：%s" % str(e)[:120])
+
+        budget = 100
+        groups = []
+        for group in payload["groups"]:
+            items = group.get("items") or []
+            take = items[:max(0, budget)]
+            if len(take) < len(items) or len(take) < int(group.get("total") or 0):
+                payload["truncated"] = True
+            group["items"] = take
+            budget -= len(take)
+            if take:
+                groups.append(group)
+        payload["groups"] = groups
+        payload["total"] = sum(len(group["items"]) for group in groups)
+        return json.dumps(payload, ensure_ascii=False)
 
     def resolve_model_dependencies(self, refs, refresh=False):
         """工作流/示例图/资源库里的模型引用 → 本地命中、精确 ID 或候选。
@@ -5212,24 +6635,358 @@ class Api:
             return json.dumps({"ok": False, "msg": "导出工作流配方失败: %s" % str(e)[:200]},
                               ensure_ascii=False)
 
-    def save_recipe_file(self, content, filename="", fmt="json"):
-        """把配方文本写到用户选定位置；只接受 .json / .md，先写临时文件再替换。"""
+    def _bundle_plan(self, bundle, refresh=False):
+        """迁移包 → 本机可执行计划：只匹配/检查，不下载、不写盘。"""
+        import comfy_runtime
+        import model_deps
+        import recipe as recipe_mod
+        status = self._comfy_runtime_status(bool(refresh))
+        recipe = (bundle or {}).get("recipe") or {}
+        refs = recipe_mod.to_refs(recipe)
+        matches = model_deps.match_refs(self._model_index(False), refs)
+        for model, match in zip(recipe.get("models") or [], matches):
+            if model.get("file_ids"):
+                match["file_ids"] = list(model["file_ids"])
+            if model.get("sha256"):
+                match["sha256"] = model["sha256"]
+            if model.get("type") and not match.get("type"):
+                match["type"] = model["type"]
+            if model.get("base_model") and not match.get("base"):
+                match["base"] = model["base_model"]
+        counts = {"total": len(matches), "local": 0, "exact": 0,
+                  "candidate": 0, "ambiguous": 0}
+        for match in matches:
+            if match.get("ambiguous"):
+                counts["ambiguous"] += 1
+            elif match.get("local"):
+                counts["local"] += 1
+            elif match.get("match") == "exact":
+                counts["exact"] += 1
+            else:
+                counts["candidate"] += 1
+            if (not match.get("local") and not match.get("ambiguous")
+                    and match.get("match") == "exact" and match.get("version_id")):
+                match["can_download"] = True
+                match["download"] = {
+                    "model_id": str(match.get("model_id") or ""),
+                    "version_id": str(match.get("version_id") or ""),
+                    "file_ids": [str(x) for x in (match.get("file_ids") or [])],
+                    "name": match.get("name") or "",
+                }
+        classes = [n.get("class_type") for n in (recipe.get("nodes") or [])
+                   if isinstance(n, dict) and n.get("class_type")]
+        workflow_nodes = [{"type": cls} for cls in classes]
+        node_check = comfy_runtime.check_workflow(workflow_nodes, status)
+        environment = comfy_runtime.node_environment(self.cfg, workflow_nodes, status=status)
+        reachable = bool(status.get("reachable"))
+        models_root = status.get("models_root") or ""
+        root_exists = bool(status.get("models_root_exists"))
+        root_writable = bool(status.get("models_root_writable"))
+        blockers, actions = [], []
+        if counts["exact"]:
+            blockers.append({"code": "exact_models", "count": counts["exact"],
+                             "action": "download_exact",
+                             "label": "有 %d 个模型可按版本精确补齐" % counts["exact"]})
+            actions.append({"id": "download_exact", "label": "补齐可确定模型",
+                            "api": "download_model_dependencies"})
+        if counts["candidate"]:
+            blockers.append({"code": "missing_models", "count": counts["candidate"],
+                             "action": "open_dependency_panel",
+                             "label": "有 %d 个模型需要选择版本或候选" % counts["candidate"]})
+        if counts["candidate"] or counts["ambiguous"]:
+            actions.append({"id": "open_deps", "label": "检查候选/多份模型",
+                            "api": "resolve_model_dependencies"})
+        missing_nodes = node_check.get("missing") or []
+        if missing_nodes:
+            blockers.append({"code": "missing_nodes", "count": len(missing_nodes),
+                             "action": "open_node_environment",
+                             "label": "有 %d 类节点缺失" % len(missing_nodes)})
+        if not reachable:
+            blockers.append({"code": "comfyui_offline", "count": 1,
+                             "action": "refresh_runtime",
+                             "label": "ComfyUI 未连接，无法确认节点是否齐全"})
+        if not root_exists:
+            blockers.append({"code": "models_root_missing", "count": 1,
+                             "action": "check_paths",
+                             "label": "没有找到可写的 models 根目录"})
+        elif not root_writable:
+            blockers.append({"code": "models_root_unwritable", "count": 1,
+                             "action": "check_paths",
+                             "label": "models 根目录不可写"})
+        if missing_nodes or not reachable or (environment.get("missing_packs") or []):
+            actions.append({"id": "open_nodes", "label": "查看节点安装计划",
+                            "api": "node_environment"})
+        workflow_file = (bundle or {}).get("workflow_file")
+        workflow_meta = {"file": ((bundle or {}).get("workflow") or {}).get("file") or "",
+                         "node_count": int(((bundle or {}).get("workflow") or {}).get("node_count") or 0),
+                         "has_file": bool(workflow_file)}
+        if workflow_file:
+            import workflow_bundle
+            data = workflow_bundle.workflow_bytes(bundle)
+            workflow_meta["encoding"] = workflow_file.get("encoding") or "text"
+            workflow_meta["bytes"] = len(data or b"")
+            actions.append({"id": "save_workflow", "label": "保存工作流文件",
+                            "api": "restore_workflow_bundle"})
+        return {
+            "ready": not blockers,
+            "models": {**counts, "items": matches},
+            "nodes": {"mode": node_check.get("mode") or status.get("mode") or "unknown",
+                      "required": len(classes),
+                      "missing": missing_nodes,
+                      "unknown": node_check.get("unknown") or [],
+                      "unknown_total": int(node_check.get("unknown_total") or 0),
+                      "ignored": node_check.get("ignored") or []},
+            "environment": {
+                "summary": environment.get("summary") or {},
+                "coverage": environment.get("coverage") or {},
+                "missing_packs": environment.get("missing_packs") or [],
+                "conflicts": environment.get("conflicts") or [],
+                "load_errors": environment.get("load_errors") or [],
+            },
+            "paths": {
+                "comfy_root": status.get("root") or "",
+                "models_root": models_root,
+                "exists": root_exists,
+                "writable": root_writable,
+                "type_dirs": status.get("type_dirs") or [],
+                "type_dirs_missing": status.get("type_dirs_missing") or [],
+            },
+            "comfyui": {"root": status.get("root") or "", "url": status.get("url") or "",
+                        "reachable": reachable, "mode": status.get("mode") or "unknown"},
+            "workflow": workflow_meta,
+            "blockers": blockers,
+            "actions": actions,
+            "warnings": list(environment.get("warnings") or []),
+        }
+
+    def export_workflow_bundle(self, path, refresh=False):
+        """工作流 → 迁移包（工作流本体 + 配方 + 节点计划）；不写盘、不联网、不含模型权重。"""
+        import comfy_runtime
+        import recipe as recipe_mod
+        import workflow_bundle
         try:
-            ext = "md" if str(fmt or "").strip().lower() in ("md", "markdown") else "json"
+            raw = json.loads(self.analyze_workflow(path))
+            if not raw.get("ok"):
+                return json.dumps(raw, ensure_ascii=False)
+            status = self._comfy_runtime_status(bool(refresh))
+            environment = comfy_runtime.node_environment(
+                self.cfg, raw.get("nodes") or [], status=status)
+            pack_by_class = {}
+            for pack in environment.get("missing_packs") or []:
+                for cls in pack.get("classes") or []:
+                    pack_by_class.setdefault(cls, {"title": pack.get("title") or "",
+                                                   "url": pack.get("repo") or ""})
+            nodes = []
+            for node in raw.get("nodes") or []:
+                cls = node.get("type") if isinstance(node, dict) else ""
+                if cls:
+                    nodes.append({"class_type": cls, "pack": pack_by_class.get(cls)})
+            file_name = os.path.basename(str(path)) or raw.get("file") or "workflow"
+            title = os.path.splitext(file_name)[0] + " 迁移包"
+            rec, warnings = recipe_mod.build_recipe(
+                raw.get("models") or [], title=title,
+                source={"file": file_name}, kind="workflow", nodes=nodes)
+            payload, payload_warning = workflow_bundle.read_workflow_file(path)
+            if payload_warning:
+                warnings.append(payload_warning)
+            bundle, more = workflow_bundle.build_bundle(
+                {**raw, "file": file_name}, rec,
+                workflow_bundle.node_plan_from_environment(environment),
+                workflow_file=payload, title=title, warnings=warnings)
+            warnings = list(more) + list(environment.get("warnings") or [])
+            text = workflow_bundle.to_json(bundle)
+            return json.dumps({
+                "ok": True, "bundle": bundle, "json": text,
+                "filename": workflow_bundle.filename_for(bundle),
+                "warnings": warnings,
+            }, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "导出迁移包失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def workflow_prepare(self, path, refresh=False):
+        """一键准备计划（只读）：分析 + 模型匹配 + 节点/环境/路径 + 配方。
+
+        计划阶段不下载、不写盘、不执行；页面只按 actions 打开既有面板与确认链。
+        """
+        try:
+            exported = json.loads(self.export_workflow_bundle(path, refresh))
+            if not exported.get("ok"):
+                return json.dumps(exported, ensure_ascii=False)
+            bundle = exported.get("bundle") or {}
+            plan = self._bundle_plan(bundle, refresh=refresh)
+            paths = dict(plan.get("paths") or {})
+            path_warnings = []
+            if not paths.get("exists"):
+                path_warnings.append("没有找到 models 根目录")
+            elif not paths.get("writable"):
+                path_warnings.append("models 根目录不可写，下载会失败")
+            missing_dirs = list(paths.get("type_dirs_missing") or [])
+            if missing_dirs:
+                path_warnings.append("缺少类型目录：%s" % ", ".join(str(x) for x in missing_dirs[:8]))
+            paths["ok"] = bool(paths.get("exists") and paths.get("writable"))
+            paths["warnings"] = path_warnings
+            actions = [a for a in (plan.get("actions") or [])
+                       if isinstance(a, dict) and a.get("id") != "save_workflow"]
+            actions.append({"id": "export_bundle", "label": "导出迁移包",
+                            "api": "export_workflow_bundle"})
+            actions.append({"id": "open_runtime", "label": "查看运行体检",
+                            "api": "workflow_runtime_check"})
+            warnings = list(dict.fromkeys(
+                list(exported.get("warnings") or []) + list(plan.get("warnings") or []) +
+                path_warnings))
+            out = {
+                "ok": True,
+                "ready": bool(plan.get("ready")),
+                "workflow": plan.get("workflow") or {},
+                "models": plan.get("models") or {},
+                "nodes": plan.get("nodes") or {},
+                "environment": plan.get("environment") or {},
+                "paths": paths,
+                "recipe": bundle.get("recipe") or {},
+                "blockers": plan.get("blockers") or [],
+                "actions": actions,
+                "comfyui": plan.get("comfyui") or {},
+                "warnings": warnings,
+                "checked_at": int(time.time()),
+            }
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "准备计划生成失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def inspect_workflow_bundle(self, text):
+        """迁移包预览：只读解析 + 本机匹配；不下载、不写盘。"""
+        import workflow_bundle
+        try:
+            parsed = workflow_bundle.parse_bundle(text)
+            if not parsed.get("ok"):
+                return json.dumps(parsed, ensure_ascii=False)
+            plan = self._bundle_plan(parsed["bundle"])
+            warnings = list(dict.fromkeys(list(parsed.get("warnings") or []) +
+                                          list(plan.get("warnings") or [])))
+            return json.dumps({"ok": True, "bundle": parsed["bundle"],
+                               "plan": plan, "warnings": warnings}, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "迁移包预览失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def restore_workflow_bundle(self, text, dest_dir="", confirm=False,
+                                download_models=True, save_workflow=True):
+        """确认后复原迁移包：只下载精确可补模型；工作流只写入已存在的目录且不覆盖。"""
+        import workflow_bundle
+        try:
+            parsed = workflow_bundle.parse_bundle(text)
+            if not parsed.get("ok"):
+                return json.dumps(parsed, ensure_ascii=False)
+            bundle = parsed["bundle"]
+            plan = self._bundle_plan(bundle)
+            confirmed = (confirm is True
+                         or (isinstance(confirm, str) and confirm.strip().lower() in ("true", "1", "yes"))
+                         or (isinstance(confirm, int) and not isinstance(confirm, bool) and confirm == 1))
+            if not confirmed:
+                return json.dumps({"ok": True, "need_confirm": True, "plan": plan,
+                                   "msg": "确认后才会下载精确模型或写入工作流文件"}, ensure_ascii=False)
+            errors = []
+            downloads = {"ok": True, "skipped": True,
+                         "msg": "未选择下载模型", "items": [], "task_ids": []}
+            if download_models:
+                items = [m["download"] for m in plan["models"]["items"]
+                         if m.get("can_download") and m.get("download")]
+                if items:
+                    raw = self.download_model_dependencies(items)
+                    downloads = json.loads(raw) if isinstance(raw, str) else raw
+                    if not isinstance(downloads, dict):
+                        downloads = {"ok": False, "msg": "下载链返回无效结果", "items": []}
+                    if not downloads.get("ok"):
+                        errors.append(downloads.get("msg") or "部分模型未能加入下载队列")
+                else:
+                    downloads = {"ok": True, "skipped": True,
+                                 "msg": "没有可按版本精确补齐的模型", "items": [], "task_ids": []}
+            workflow_result = {"ok": True, "saved": False, "skipped": True,
+                               "msg": "未选择保存工作流文件"}
+            workflow_file = bundle.get("workflow_file")
+            if save_workflow and workflow_file:
+                if not str(dest_dir or "").strip():
+                    workflow_result = {"ok": True, "saved": False, "skipped": True,
+                                       "msg": "未指定目标目录，工作流文件未写入"}
+                else:
+                    dest = os.path.abspath(str(dest_dir))
+                    name = workflow_file.get("name") or "workflow.json"
+                    if not os.path.isdir(dest):
+                        workflow_result = {"ok": False, "saved": False,
+                                           "msg": "目标目录不存在，未写入"}
+                        errors.append(workflow_result["msg"])
+                    else:
+                        target = os.path.join(dest, name)
+                        try:
+                            if os.path.normcase(os.path.dirname(os.path.abspath(target))) != \
+                                    os.path.normcase(dest):
+                                raise ValueError("文件名越出目标目录")
+                            data = workflow_bundle.workflow_bytes(bundle)
+                            if data is None:
+                                raise ValueError("工作流内容无效")
+                            if os.path.exists(target):
+                                workflow_result = {"ok": True, "saved": False,
+                                                   "skipped": True, "path": target,
+                                                   "msg": "同名文件已存在，未覆盖"}
+                            else:
+                                created = False
+                                try:
+                                    with open(target, "xb") as f:
+                                        created = True
+                                        f.write(data)
+                                except FileExistsError:
+                                    workflow_result = {"ok": True, "saved": False,
+                                                       "skipped": True, "path": target,
+                                                       "msg": "同名文件已存在，未覆盖"}
+                                except Exception:
+                                    if created and os.path.exists(target):
+                                        try:
+                                            os.unlink(target)
+                                        except OSError:
+                                            pass
+                                    raise
+                                else:
+                                    workflow_result = {"ok": True, "saved": True, "path": target,
+                                                       "msg": "工作流文件已保存"}
+                        except Exception as e:
+                            workflow_result = {"ok": False, "saved": False,
+                                               "msg": "工作流保存失败: %s" % str(e)[:160]}
+                            errors.append(workflow_result["msg"])
+            return json.dumps({
+                "ok": not errors, "need_confirm": False, "plan": plan,
+                "downloads": downloads, "workflow_file": workflow_result,
+                "errors": errors,
+                "warnings": list(dict.fromkeys(list(parsed.get("warnings") or []) +
+                                               list(plan.get("warnings") or []))),
+            }, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "复原迁移包失败: %s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def save_recipe_file(self, content, filename="", fmt="json"):
+        """把配方/迁移包文本写到用户选定位置；先写临时文件再替换。"""
+        try:
+            kind = str(fmt or "").strip().lower()
+            ext = "md" if kind in ("md", "markdown") else ("cftbundle" if kind in ("bundle", "cftbundle") else "json")
             text = str(content or "")
             if not text.strip():
-                return {"ok": False, "msg": "配方内容为空"}
-            if len(text.encode("utf-8")) > 8 * 1024 * 1024:
-                return {"ok": False, "msg": "配方超过 8MB，已拒绝保存"}
+                return {"ok": False, "msg": "内容为空"}
+            limit = 32 * 1024 * 1024 if ext == "cftbundle" else 8 * 1024 * 1024
+            if len(text.encode("utf-8")) > limit:
+                return {"ok": False, "msg": "文件超过 %dMB，已拒绝保存" % (limit // (1024 * 1024))}
             if not webview.windows:
                 return {"ok": False, "browser": True, "msg": "浏览器模式请使用下载按钮"}
-            base = os.path.basename(str(filename or "").replace("\\", "/")) or ("cft-recipe." + ext)
-            base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", base).strip(" .") or ("cft-recipe." + ext)
+            default = "cft-recipe." + ext if ext != "cftbundle" else "cft-workflow.cftbundle"
+            base = os.path.basename(str(filename or "").replace("\\", "/")) or default
+            base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", base).strip(" .") or default
             if not base.lower().endswith("." + ext):
                 base = os.path.splitext(base)[0] + "." + ext
+            label = ("Markdown (*.md)" if ext == "md" else
+                     "CFT 迁移包 (*.cftbundle)" if ext == "cftbundle" else "JSON (*.json)")
             result = webview.windows[0].create_file_dialog(
-                webview.SAVE_DIALOG, save_filename=base,
-                file_types=("Markdown (*.md)" if ext == "md" else "JSON (*.json)",))
+                webview.SAVE_DIALOG, save_filename=base, file_types=(label,))
             if not result:
                 return {"ok": False, "canceled": True, "msg": "已取消保存"}
             target = result[0] if isinstance(result, (list, tuple)) else result
@@ -5248,12 +7005,70 @@ class Api:
             finally:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
-            return {"ok": True, "path": target, "msg": "配方已保存"}
+            return {"ok": True, "path": target,
+                    "msg": "迁移包已保存" if ext == "cftbundle" else "配方已保存"}
         except Exception as e:
-            return {"ok": False, "msg": "保存配方失败: %s" % str(e)[:200]}
+            return {"ok": False, "msg": "保存文件失败: %s" % str(e)[:200]}
 
-    def set_pending_dependency_request(self, refs, source="extension"):
-        """扩展页依赖 → 待处理请求；只登记，不解析、不下载。"""
+    @staticmethod
+    def _dependency_pages(raw):
+        """扩展来源页 → 只保留 C 站 URL 与标题；去掉 query 里的 token/追踪参数。"""
+        import re
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (TypeError, ValueError):
+                return [], ["页面来源格式无效，已忽略"]
+        if raw is None:
+            return [], []
+        if not isinstance(raw, list):
+            return [], ["页面来源必须是数组，已忽略"]
+        out, seen, warnings = [], set(), []
+        allowed = {"civitai.com", "www.civitai.com", "civitai.red", "www.civitai.red"}
+        for item in raw:
+            if len(out) >= 50:
+                warnings.append("来源页面超过 50 个，已截断")
+                break
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            try:
+                parsed = urllib.parse.urlsplit(url)
+            except ValueError:
+                continue
+            if (parsed.scheme not in ("http", "https") or parsed.hostname not in allowed
+                    or parsed.username or parsed.password):
+                continue
+            try:
+                if parsed.port not in (None, 80, 443):
+                    continue
+            except ValueError:
+                continue
+            if not (re.match(r"^/(?:api/download/)?models/\d+(?:/|$)", parsed.path)
+                    or re.match(r"^/images/\d+/?$", parsed.path)):
+                continue
+            query = urllib.parse.parse_qs(parsed.query)
+            keep = []
+            for key in ("modelVersionId", "fileId"):
+                values = query.get(key) or []
+                if len(values) == 1 and str(values[0]).isdigit() and int(values[0]) > 0:
+                    keep.append(key + "=" + str(values[0]))
+            clean = urllib.parse.urlunsplit((
+                "https", parsed.netloc.lower(), parsed.path,
+                "&".join(keep), ""))[:2000]
+            key = clean.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            title = re.sub(r"\s*\|\s*Civitai\s*$", "",
+                           re.sub(r"^Civitai\s*\|\s*", "",
+                                  str(item.get("title") or "").strip(), flags=re.I),
+                           flags=re.I)[:200]
+            out.append({"url": clean, "title": title})
+        return out, warnings
+
+    def set_pending_dependency_request(self, refs, source="extension", pages=None):
+        """扩展页依赖 → 待处理请求；只登记模型引用与来源页，不解析、不下载。"""
         import recipe as recipe_mod
         data = refs
         if isinstance(data, str):
@@ -5268,6 +7083,8 @@ class Api:
                 data, title="扩展页依赖", source={"kind": str(source or "extension")[:80]}, kind="refs")
         except Exception as e:
             return {"ok": False, "msg": "请求格式无效: %s" % str(e)[:160]}
+        clean_pages, page_warnings = self._dependency_pages(pages)
+        warnings = list(warnings) + list(page_warnings)
         picked = []
         for item in rec.get("models") or []:
             ref = {"name": item.get("name") or ""}
@@ -5291,13 +7108,14 @@ class Api:
         now = time.time()
         self._pending_dep_request = {
             "refs": picked, "source": str(source or "extension")[:80],
-            "received_at": int(now),
+            "pages": clean_pages, "received_at": int(now),
         }
         self._dep_req_rev = int(getattr(self, "_dep_req_rev", 0) or 0) + 1
         self._dep_req_at = now
         return {
             "ok": True, "count": len(picked), "refs": picked,
             "source": self._pending_dep_request["source"],
+            "pages": clean_pages, "page_count": len(clean_pages),
             "rev": self._dep_req_rev, "warnings": warnings,
         }
 
@@ -5305,11 +7123,13 @@ class Api:
         """最后一次扩展依赖请求；只读，不执行解析或下载。"""
         req = getattr(self, "_pending_dep_request", None)
         if not isinstance(req, dict) or not req.get("refs"):
-            return {"ok": True, "refs": [], "source": "", "received_at": 0,
-                    "rev": int(getattr(self, "_dep_req_rev", 0) or 0)}
+            return {"ok": True, "refs": [], "source": "", "pages": [],
+                    "received_at": 0, "rev": int(getattr(self, "_dep_req_rev", 0) or 0)}
         return {
             "ok": True, "refs": list(req.get("refs") or []),
-            "source": req.get("source") or "", "received_at": int(req.get("received_at") or 0),
+            "source": req.get("source") or "",
+            "pages": list(req.get("pages") or []),
+            "received_at": int(req.get("received_at") or 0),
             "rev": int(getattr(self, "_dep_req_rev", 0) or 0),
         }
 
@@ -5394,6 +7214,250 @@ class Api:
         meta = data.get("metadata") if isinstance(data, dict) and isinstance(data.get("metadata"), dict) else {}
         return json.dumps({"ok": True, "query": q, "total": meta.get("totalItems"),
                            "items": items}, ensure_ascii=False)
+
+    @staticmethod
+    def _preflight_file_size(f):
+        """Civitai 文件体积 → (bytes, known)；只认 size/sizeKB，缺失不猜。"""
+        for key, factor in (("size", 1), ("sizeKB", 1024), ("size_kb", 1024)):
+            raw = (f or {}).get(key)
+            if raw in (None, ""):
+                continue
+            try:
+                return max(0, int(float(raw) * factor)), True
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return 0, False
+
+    @staticmethod
+    def _preflight_volume(path):
+        """目标路径最近存在祖先所在卷与剩余空间；不创建目录。"""
+        probe = os.path.abspath(str(path or ""))
+        while probe and not os.path.exists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        if not probe or not os.path.exists(probe):
+            return "", None, "找不到目标目录或可用祖先"
+        try:
+            free = int(shutil.disk_usage(probe).free)
+        except OSError as e:
+            return "", None, "无法读取剩余空间：%s" % str(e)[:120]
+        volume = os.path.splitdrive(probe)[0] or os.path.abspath(os.sep)
+        return volume, free, ""
+
+    def _preflight_dest(self, model_obj, version, f, base_name, dest_subdir):
+        """预检落点：与 _enqueue_one 同口径，但不创建目录、不登记令牌。"""
+        routed, reason, source = self._route_dest_dir(
+            model_obj, version, f, base_name, create=False)
+        if routed:
+            return routed, reason, source, "routed", ""
+        subdir = str(dest_subdir or "").strip()
+        if subdir:
+            try:
+                return (self._safe_archive_path(self._archive_root(), subdir),
+                        "归档子目录", "subdir", "subdir", "")
+            except Exception as e:
+                return "", "", "", "", "归档子目录非法：%s" % str(e)[:160]
+        target = str(self.cfg.get("download_target_dir") or "").strip()
+        base = target if (target and os.path.isdir(target)) else ""
+        if not base:
+            base = str(self.cfg.get("download_dir") or "").strip()
+        if not base:
+            return "", "", "", "", "没有配置下载目录"
+        return base, "全局下载目录", "global", "global", ""
+
+    @staticmethod
+    def _preflight_dest_error(path):
+        """只证明「最近存在的祖先可写」；不创建任何目录。"""
+        if not path:
+            return "没有可用落点目录"
+        probe = os.path.abspath(str(path))
+        while probe and not os.path.exists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        if not probe or not os.path.exists(probe):
+            return "找不到目标目录或其父目录"
+        if not os.path.isdir(probe):
+            return "目标路径的上级不是目录"
+        if not os.access(probe, os.W_OK):
+            return "目标目录不可写"
+        return ""
+
+    def download_preflight(self, items, dest_subdir=""):
+        """依赖下载前的只读账本：体积、落点、跳过与按卷空间；不建任务/目录。"""
+        data = items
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (TypeError, ValueError):
+                return json.dumps({"ok": False, "msg": "items 必须是 JSON 数组",
+                                   "items": [], "totals": {}, "blockers": [],
+                                   "warnings": []}, ensure_ascii=False)
+        if not isinstance(data, list) or not data:
+            return json.dumps({"ok": False, "msg": "items 必须是非空数组",
+                               "items": [], "totals": {}, "blockers": [],
+                               "warnings": []}, ensure_ascii=False)
+        if len(data) > 50:
+            return json.dumps({"ok": False, "msg": "单次最多预检 50 项依赖",
+                               "items": [], "totals": {}, "blockers": [],
+                               "warnings": []}, ensure_ascii=False)
+
+        results, rejected, warnings = [], [], []
+        volumes = {}
+        seen = set()
+        for raw in data:
+            if not isinstance(raw, dict):
+                if len(rejected) < 20:
+                    rejected.append({"item": raw, "reason": "不是对象"})
+                continue
+            mid = str(raw.get("model_id") or raw.get("modelId") or "").strip()
+            vid = str(raw.get("version_id") or raw.get("versionId") or "").strip()
+            raw_ids = raw.get("file_ids") or raw.get("fileIds") or []
+            if not isinstance(raw_ids, list):
+                raw_ids = [raw_ids]
+            file_ids = []
+            for fid in raw_ids:
+                text = str(fid).strip()
+                if text.isdigit() and text not in file_ids:
+                    file_ids.append(text)
+            key = (mid, vid, tuple(file_ids))
+            if key in seen:
+                continue
+            seen.add(key)
+            if not vid:
+                results.append({"model_id": mid, "version_id": "", "file_id": "",
+                                "ok": False, "msg": "缺少 version_id；预检不猜版本"})
+                continue
+            try:
+                version = self.api.get_model_version(vid)
+                vid = str(version.get("id") or vid)
+                mid = str(version.get("modelId") or mid)
+                if not mid:
+                    raise ValueError("版本没有 modelId，无法确定下载地址")
+                files = [f for f in (version.get("files") or []) if isinstance(f, dict)]
+                by_id = {str(f.get("id")): f for f in files if f.get("id") is not None}
+                chosen = []
+                for fid in file_ids:
+                    f = by_id.get(fid)
+                    if f is None:
+                        results.append({"model_id": mid, "version_id": vid, "file_id": fid,
+                                        "ok": False, "msg": "该文件不属于这个版本"})
+                    else:
+                        chosen.append(f)
+                if file_ids and not chosen:
+                    continue
+                if not file_ids:
+                    try:
+                        chosen = [self.api.pick_file(version)[0]]
+                        warnings.append("某项未指定 file_ids，预检按主文件估算；实际入队可能按设置选择多个文件")
+                    except Exception as e:
+                        results.append({"model_id": mid, "version_id": vid, "file_id": "",
+                                        "ok": False, "msg": "无法确定默认文件：%s" % str(e)[:160]})
+                        continue
+                model_obj = None
+                try:
+                    model_obj = self.api.get_model(mid)
+                except Exception:
+                    pass
+                for f in chosen:
+                    try:
+                        filename, base_name, _ext = self._download_filename(version, f, model_obj)
+                    except Exception as e:
+                        results.append({"model_id": mid, "version_id": vid,
+                                        "file_id": str(f.get("id") or ""),
+                                        "ok": False, "msg": "文件名决策失败：%s" % str(e)[:160]})
+                        continue
+                    dest_dir, dest_reason, route_source, dest_kind, dest_error = \
+                        self._preflight_dest(model_obj, version, f, base_name, dest_subdir)
+                    if not dest_error:
+                        dest_error = self._preflight_dest_error(dest_dir)
+                    if dest_error:
+                        results.append({"model_id": mid, "version_id": vid,
+                                        "file_id": str(f.get("id") or ""),
+                                        "name": filename, "ok": False, "msg": dest_error})
+                        continue
+                    dest_path = os.path.join(dest_dir, filename)
+                    hashes = f.get("hashes") or {}
+                    sha = str(hashes.get("SHA256") or hashes.get("sha256") or "")
+                    skip, skip_reason = False, ""
+                    try:
+                        if dest_dir and os.path.exists(dest_path):
+                            skip, skip_reason = True, "目标文件已存在"
+                        else:
+                            dup = self._dup_in_queue(vid, sha, filename, dest_dir)
+                            if dup:
+                                skip = True
+                                skip_reason = "已在下载队列（%s）" % getattr(dup, "status", "")
+                    except Exception:
+                        pass
+                    size, size_known = self._preflight_file_size(f)
+                    volume, free, free_error = self._preflight_volume(dest_dir)
+                    enough = None
+                    if not skip and size_known and free is not None:
+                        enough = free >= size
+                    item = {
+                        "model_id": mid, "version_id": vid, "file_id": str(f.get("id") or ""),
+                        "name": filename, "size": size, "size_known": size_known,
+                        "dest_dir": dest_dir, "dest_path": dest_path,
+                        "skip": skip, "skip_reason": skip_reason,
+                        "volume": volume, "free": free, "enough": enough,
+                        "route_source": route_source, "dest_kind": dest_kind,
+                        "reason": dest_reason, "ok": True,
+                    }
+                    if free_error:
+                        item["free_error"] = free_error
+                        warnings.append(free_error)
+                    results.append(item)
+                    if not skip:
+                        bucket = volumes.setdefault(volume or "?", {
+                            "volume": volume or "?", "free": free, "need": 0,
+                            "unknown": 0, "enough": True})
+                        if free is not None and (bucket.get("free") is None
+                                                 or free < bucket["free"]):
+                            bucket["free"] = free
+                        if size_known:
+                            bucket["need"] += size
+                        else:
+                            bucket["unknown"] += 1
+            except Exception as e:
+                results.append({"model_id": mid, "version_id": vid, "file_id": "",
+                                "ok": False, "msg": str(e)[:200]})
+
+        volume_rows = []
+        blockers = []
+        for bucket in volumes.values():
+            if bucket.get("free") is None:
+                bucket["enough"] = None          # 读不到空间不等于够用；界面必须显示未知
+            else:
+                bucket["enough"] = bucket["need"] <= bucket["free"]
+            volume_rows.append(bucket)
+            if bucket["enough"] is False:
+                blockers.append({"code": "disk_space", "volume": bucket["volume"],
+                                 "need": bucket["need"], "free": bucket["free"]})
+        for item in results:
+            if item.get("ok") and not item.get("size_known") and not item.get("skip"):
+                warnings.append("有文件体积未知，磁盘预算只是已知部分的合计")
+                break
+        ok_items = [item for item in results if item.get("ok")]
+        totals = {
+            "items": len(results),
+            "known_size": sum(int(item.get("size") or 0) for item in ok_items
+                              if item.get("size_known") and not item.get("skip")),
+            "unknown_size": sum(1 for item in ok_items
+                                if not item.get("size_known") and not item.get("skip")),
+            "skip": sum(1 for item in ok_items if item.get("skip")),
+            "need_bytes": sum(int(item.get("size") or 0) for item in ok_items
+                              if item.get("size_known") and not item.get("skip")),
+            "volumes": sorted(volume_rows, key=lambda row: row.get("volume") or ""),
+        }
+        return json.dumps({
+            "ok": True, "items": results, "totals": totals,
+            "blockers": blockers, "warnings": list(dict.fromkeys(warnings)),
+            "rejected": rejected, "checked_at": int(time.time()),
+        }, ensure_ascii=False)
 
     @requires_civitai_key("json")
     def download_model_dependencies(self, items, dest_subdir=""):
@@ -5982,6 +8046,21 @@ class Api:
         except Exception:
             return ""
 
+    def pick_state_backup(self):
+        """选择 CFT 状态备份 ZIP；取消返回空串。"""
+        try:
+            import webview as _wv
+            w = _wv.windows[0] if _wv.windows else None
+            if w is None:
+                return ""
+            result = w.create_file_dialog(
+                _wv.OPEN_DIALOG, file_types=("CFT 状态备份 (*.zip)",))
+            if isinstance(result, (list, tuple)) and result:
+                return str(result[0])
+            return str(result) if result else ""
+        except Exception:
+            return ""
+
     def pick_file(self):
         """弹出文件选择对话框（工作流分析用），返回路径或空"""
         try:
@@ -6210,6 +8289,395 @@ class Api:
 
     def get_mm_progress(self):
         return self.mm_progress
+
+    # ---------------- 内容索引与完整性 ----------------
+    _HASH_ACTIVE = (downloader.ST_PENDING, downloader.ST_DOWNLOADING,
+                    downloader.ST_RETRYING, downloader.ST_PAUSED)
+
+    def _hash_index_path(self):
+        return os.path.join(config.APP_DIR, "model_hash_index.json")
+
+    def _hash_index_ingest(self, path, sha256):
+        """下载校验通过后回填索引；索引正在跑时不抢写，返回 False 由下次索引补齐。"""
+        sha = str(sha256 or "").strip().lower()
+        if not model_integrity._SHA_RE.fullmatch(sha):
+            return False
+        roots = model_integrity.norm_roots(self._models_roots())
+        real = model_integrity.norm_path(path)
+        if (not roots or not model_integrity.within_roots(real, roots)
+                or not model_integrity.is_weight_file(real)
+                or not os.path.isfile(real)):
+            return False
+        try:
+            st = os.stat(real)
+        except OSError:
+            return False
+        index_path = self._hash_index_path()
+        state = self._hash_state()
+        with self._hash_index_lock:
+            if state.get("running"):
+                return False
+            data, _warnings = model_integrity.load_index(index_path)
+            data["entries"][real] = {
+                "path": os.path.abspath(str(path)), "size": int(st.st_size),
+                "mtime": int(st.st_mtime_ns), "sha256": sha, "at": int(time.time()),
+            }
+            data["updated_at"] = int(time.time())
+            model_integrity.save_index(index_path, data)
+        return True
+
+    @staticmethod
+    def _hash_new_state():
+        return {"running": False, "paused": False, "total": 0, "done": 0,
+                "hashed": 0, "skipped": 0, "reused": 0, "errors": [],
+                "current": "", "msg": "", "started_at": 0.0, "finished_at": 0.0,
+                "at": 0.0, "roots": [], "truncated": False, "rejected": [],
+                "warnings": []}
+
+    def _hash_state(self):
+        st = getattr(self, "_hash_index_state", None)
+        if not isinstance(st, dict):
+            st = self._hash_new_state()
+            self._hash_index_state = st
+        if getattr(self, "_hash_index_lock", None) is None:
+            self._hash_index_lock = threading.Lock()
+        if getattr(self, "_hash_stop", None) is None:
+            self._hash_stop = threading.Event()
+        return st
+
+    def _hash_active_paths(self):
+        """在途/暂停下载会写的最终路径与 .part；索引跳过它们，避免把半成品当成品。"""
+        finals, parts = set(), set()
+        for task in list(getattr(self.dl, "tasks", []) or []):
+            if getattr(task, "status", "") not in self._HASH_ACTIVE:
+                continue
+            dest = str(getattr(task, "dest_dir", "") or "")
+            name = str(getattr(task, "filename", "") or "")
+            if dest and name:
+                final = os.path.join(dest, name)
+                finals.add(model_integrity.norm_path(final))
+                parts.add(model_integrity.norm_path(os.path.abspath(final) + ".part"))
+            partial = getattr(task, "_partial_path", None)
+            if partial:
+                parts.add(model_integrity.norm_path(partial))
+        return finals, parts
+
+    def _hash_coverage(self, entries):
+        rows = list(getattr(self, "model_rows", None) or [])
+        total = indexed = stale = 0
+        for row in rows:
+            path = str(row.get("path") or "")
+            if not path or not model_integrity.is_weight_file(path):
+                continue
+            total += 1
+            entry = entries.get(model_integrity.norm_path(path))
+            if not entry:
+                continue
+            indexed += 1
+            size = int(row.get("size") or 0)
+            if size and int(entry.get("size") or 0) != size:
+                stale += 1
+        percent = round(indexed * 100.0 / total, 1) if total else None
+        return {"models": total, "indexed": indexed, "stale": stale,
+                "missing": max(0, total - indexed), "percent": percent,
+                "entries": len(entries)}
+
+    def hash_index_status(self):
+        """内容索引状态（只读）。契约字段：running/paused/done/total/hashed/skipped/errors/coverage/at。"""
+        st = self._hash_state()
+        path = self._hash_index_path()
+        data, warnings = model_integrity.load_index(path)
+        with self._hash_index_lock:
+            snap = dict(st)
+            for key in ("errors", "rejected", "roots", "warnings"):
+                snap[key] = list(st.get(key) or [])
+        entries = data.get("entries") or {}
+        snap["index"] = {"path": path, "exists": os.path.isfile(path),
+                         "entries": len(entries),
+                         "updated_at": int(data.get("updated_at") or 0),
+                         "roots": list(data.get("roots") or [])}
+        snap["coverage"] = self._hash_coverage(entries)
+        snap["at"] = int(snap.get("finished_at") or data.get("updated_at") or 0)
+        snap["warnings"] = list(dict.fromkeys(warnings + snap.get("warnings", [])))
+        return snap
+
+    def model_conflicts(self):
+        """只读同名冲突检测：吃 model_rows + 内容索引，不重新 walk、不重算哈希。"""
+        try:
+            import model_conflicts as conflicts_mod
+            index_path = self._hash_index_path()
+            data, index_warnings = model_integrity.load_index(index_path)
+            entries = data.get("entries") or {}
+            rows = []
+            for row in list(getattr(self, "model_rows", None) or []):
+                if not isinstance(row, dict):
+                    continue
+                path = str(row.get("path") or "").strip()
+                if not path:
+                    continue
+                root = self._root_of(path)
+                if root and path_util.is_within(root, path):
+                    try:
+                        rel = os.path.relpath(path, root)
+                    except ValueError:
+                        rel = os.path.basename(path)
+                else:
+                    rel = os.path.basename(path)
+                try:
+                    st = os.stat(path)
+                    exists, size, mtime_ns = True, int(st.st_size), int(st.st_mtime_ns)
+                except (OSError, ValueError):
+                    try:
+                        fallback_size = int(row.get("size") or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        fallback_size = 0
+                    exists, size, mtime_ns = False, fallback_size, 0
+                entry = entries.get(model_integrity.norm_path(path))
+                sha = ""
+                if (entry and exists and int(entry.get("size") or 0) == size
+                        and int(entry.get("mtime") or 0) == mtime_ns):
+                    sha = str(entry.get("sha256") or "")
+                rows.append({
+                    "path": path, "name": str(row.get("name") or os.path.basename(path)),
+                    "size": size, "root": root, "rel": rel, "exists": exists,
+                    "sha256": sha,
+                    "model_id": row.get("modelId") or row.get("model_id") or "",
+                    "version_id": row.get("verId") or row.get("version_id") or "",
+                })
+            result = conflicts_mod.analyze(rows, index_warnings)
+            result["library_ready"] = bool(rows)
+            if not rows:
+                result.setdefault("warnings", []).append("模型库尚未扫描，无法检测同名冲突")
+            return result
+        except Exception as e:
+            return {"ok": False, "msg": "同名冲突检测失败: %s" % e, "groups": [],
+                    "totals": {}, "truncated": {}, "warnings": [], "library_ready": False}
+
+    def hash_index_start(self, paths=None, refresh=False):
+        """启动内容索引（后台单线程只读）。paths 为空时扫配置的模型根。"""
+        st = self._hash_state()
+        if st.get("running"):
+            return {"ok": True, "started": False, "running": True,
+                    "msg": "内容索引已在运行"}
+        roots = self._models_roots()
+        if not roots:
+            return {"ok": False, "started": False,
+                    "msg": "还没有可用的模型目录，请先在设置中配置模型管理目录"}
+        files, rejected, truncated = model_integrity.collect_files(paths, roots)
+        if not files:
+            return {"ok": False, "started": False, "msg": "没有可索引的模型文件",
+                    "rejected": rejected[:50], "truncated": bool(truncated)}
+        stop = threading.Event()
+        self._hash_stop = stop
+        with self._hash_index_lock:
+            st.clear()
+            st.update(self._hash_new_state())
+            st.update({"running": True, "total": len(files), "roots": list(roots),
+                       "started_at": time.time(), "at": time.time(),
+                       "truncated": bool(truncated), "rejected": rejected[:50],
+                       "msg": "准备中…"})
+        threading.Thread(target=self._hash_index_worker,
+                         args=(list(files), list(roots), bool(refresh), stop),
+                         daemon=True).start()
+        return {"ok": True, "started": True, "running": True, "total": len(files),
+                "rejected": rejected[:50], "truncated": bool(truncated)}
+
+    def hash_index_pause(self):
+        st = self._hash_state()
+        if not st.get("running"):
+            return {"ok": False, "paused": False, "msg": "没有正在运行的内容索引"}
+        self._hash_stop.set()
+        with self._hash_index_lock:
+            st["msg"] = "正在暂停…"
+        return {"ok": True, "paused": True, "msg": "已请求暂停"}
+
+    def _hash_index_error(self, st, path, msg):
+        with self._hash_index_lock:
+            errors = st.get("errors")
+            if len(errors) < 200:
+                errors.append({"path": path, "msg": str(msg)[:240]})
+            elif len(errors) == 200:
+                errors.append({"path": "", "msg": "错误过多，后续同类记录已省略"})
+
+    def _hash_index_worker(self, files, roots, refresh, stop):
+        st = self._hash_state()
+        path = self._hash_index_path()
+        try:
+            data, warnings = model_integrity.load_index(path)
+            if warnings:
+                with self._hash_index_lock:
+                    st["warnings"] = warnings
+            _, roots_changed = model_integrity.ensure_roots_unchanged(data, roots)
+            entries = data["entries"]
+            dirty = bool(roots_changed)
+            last_save = time.time()
+            for target in files:
+                if stop.is_set():
+                    break
+                real = model_integrity.norm_path(target)
+                try:
+                    pre = os.stat(target)
+                except OSError as e:
+                    self._hash_index_error(st, target, "无法读取文件属性：%s" % e)
+                    with self._hash_index_lock:
+                        st["done"] += 1
+                    continue
+                entry = entries.get(real)
+                if (not refresh and entry
+                        and int(entry.get("size") or 0) == int(pre.st_size)
+                        and int(entry.get("mtime") or 0) == int(pre.st_mtime_ns)):
+                    with self._hash_index_lock:
+                        st["reused"] += 1
+                        st["done"] += 1
+                    continue
+                finals, _parts = self._hash_active_paths()
+                if real in finals:
+                    with self._hash_index_lock:
+                        st["skipped"] += 1
+                        st["done"] += 1
+                    continue
+                with self._hash_index_lock:
+                    st["current"] = os.path.basename(target)
+                    st["msg"] = "正在计算：%s" % os.path.basename(target)
+                try:
+                    sha, _read = model_integrity.file_sha256(target, should_cancel=stop.is_set)
+                except OSError as e:
+                    self._hash_index_error(st, target, "哈希读取失败：%s" % e)
+                    with self._hash_index_lock:
+                        st["done"] += 1
+                    continue
+                if sha is None:          # paused mid-file
+                    break
+                try:
+                    post = os.stat(target)
+                except OSError as e:
+                    self._hash_index_error(st, target, "计算后文件已消失：%s" % e)
+                    with self._hash_index_lock:
+                        st["done"] += 1
+                    continue
+                if (post.st_size != pre.st_size
+                        or post.st_mtime_ns != pre.st_mtime_ns):
+                    self._hash_index_error(st, target, "文件在计算期间发生变化，已跳过")
+                    with self._hash_index_lock:
+                        st["done"] += 1
+                    continue
+                entries[real] = {"path": os.path.abspath(target),
+                                 "size": int(post.st_size),
+                                 "mtime": int(post.st_mtime_ns),
+                                 "sha256": sha, "at": int(time.time())}
+                dirty = True
+                with self._hash_index_lock:
+                    st["hashed"] += 1
+                    st["done"] += 1
+                    st["current"] = ""
+                if dirty and time.time() - last_save >= 2:
+                    data["updated_at"] = int(time.time())
+                    try:
+                        model_integrity.save_index(path, data)
+                        dirty = False
+                        last_save = time.time()
+                    except OSError as e:
+                        self._hash_index_error(st, path, "索引写入失败：%s" % e)
+            if dirty:
+                data["updated_at"] = int(time.time())
+                try:
+                    model_integrity.save_index(path, data)
+                except OSError as e:
+                    self._hash_index_error(st, path, "索引写入失败：%s" % e)
+            paused = bool(stop.is_set())
+            with self._hash_index_lock:
+                st["paused"] = paused
+                st["running"] = False
+                st["current"] = ""
+                st["finished_at"] = time.time()
+                st["at"] = int(st["finished_at"])
+                st["msg"] = (("已暂停：已处理 %d/%d" % (st["done"], st["total"]))
+                             if paused else
+                             ("索引完成：%d 个文件，复用 %d，跳过 %d，错误 %d"
+                              % (st["hashed"], st["reused"], st["skipped"], len(st["errors"]))))
+        except Exception as e:
+            self._hash_index_error(st, "", "内容索引异常退出：%s" % str(e)[:240])
+            with self._hash_index_lock:
+                st["running"] = False
+                st["current"] = ""
+                st["finished_at"] = time.time()
+                st["at"] = int(st["finished_at"])
+                st["msg"] = "内容索引异常退出：%s" % str(e)[:160]
+
+    def model_integrity_report(self, paths=None):
+        """只读完整性体检：不联网、不执行代码、不写/删模型文件，最多 200 个文件。"""
+        roots = self._models_roots()
+        if not roots:
+            return {"ok": False, "msg": "还没有可用的模型目录", "items": [],
+                    "summary": {"total": 0, "ok": 0, "warn": 0, "bad": 0, "unknown": 0},
+                    "orphan_parts": [], "rejected": [], "warnings": []}
+        warnings = []
+        if not paths:
+            candidates = [row.get("path") for row in (getattr(self, "model_rows", None) or [])
+                          if model_integrity.is_weight_file(row.get("path"))]
+            files, rejected, truncated = model_integrity.collect_files(
+                candidates, roots, max_files=model_integrity.MAX_REPORT_FILES)
+            if not files:
+                files, rejected, truncated = model_integrity.collect_files(
+                    [], roots, max_files=model_integrity.MAX_REPORT_FILES)
+            part_roots = roots
+        else:
+            files, rejected, truncated = model_integrity.collect_files(
+                paths, roots, max_files=model_integrity.MAX_REPORT_FILES)
+            # 单文件/局部体检只扫这些文件所在目录：详情页每次打开都全库 walk 会拖慢界面
+            part_roots = sorted({os.path.dirname(p) for p in files})
+        data, index_warnings = model_integrity.load_index(self._hash_index_path())
+        warnings.extend(index_warnings)
+        model_integrity.prune_index(data, roots)
+        entries = data.get("entries") or {}
+        _finals, parts = self._hash_active_paths()
+        items = [model_integrity.inspect_file(path, entries) for path in files]
+        summary = {"total": len(items), "ok": 0, "warn": 0, "bad": 0, "unknown": 0}
+        for item in items:
+            verdict = str(item.get("verdict") or "unknown")
+            summary[verdict if verdict in summary else "unknown"] += 1
+        orphan_parts = model_integrity.find_part_files(part_roots, active_paths=parts)
+        if truncated:
+            warnings.append("一次最多体检 %d 个文件，其余未包含" % model_integrity.MAX_REPORT_FILES)
+        if rejected:
+            warnings.append("%d 个路径不在模型目录内或不是权重文件，已忽略" % len(rejected))
+        return {"ok": True, "checked_at": int(time.time()), "roots": roots,
+                "index": {"path": self._hash_index_path(), "entries": len(entries),
+                          "updated_at": int(data.get("updated_at") or 0)},
+                "items": items, "summary": summary, "orphan_parts": orphan_parts,
+                "rejected": rejected[:50], "truncated": bool(truncated),
+                "warnings": warnings}
+
+    def library_cleanup_plan(self, paths=None, include_parts=True):
+        """只读清理计划：新鲜哈希查重 + 同名冲突 + 孤儿附属/`.part`；不计算哈希、不写盘。"""
+        roots = self._models_roots()
+        if not roots:
+            return {"ok": False, "msg": "还没有可用的模型目录", "coverage": {},
+                    "duplicates": [], "conflicts": [], "orphans": [], "totals": {},
+                    "warnings": []}
+        rows = [row for row in (getattr(self, "model_rows", None) or [])
+                if isinstance(row, dict) and row.get("path")]
+        wanted = {model_integrity.norm_path(p) for p in (paths or []) if str(p or "").strip()}
+        if wanted:
+            rows = [row for row in rows
+                    if model_integrity.norm_path(row.get("path")) in wanted]
+        data, warnings = model_integrity.load_index(self._hash_index_path())
+        entries = data.get("entries") or {}
+        part_files = []
+        if include_parts:
+            if wanted:
+                part_roots = sorted({os.path.dirname(str(row.get("path") or ""))
+                                     for row in rows if row.get("path")})
+            else:
+                part_roots = roots
+            _finals, active_parts = self._hash_active_paths()
+            part_files = model_integrity.find_part_files(part_roots, active_paths=active_parts)
+        plan = model_integrity.cleanup_plan(rows, entries, roots, part_files)
+        plan["checked_at"] = int(time.time())
+        plan["roots"] = list(roots)
+        plan["warnings"] = list(dict.fromkeys(
+            list(warnings) + list(plan.get("warnings") or [])))
+        return plan
 
     def mm_dedupe(self, paths=None):
         """SHA256 查重（后台线程）：同哈希且多于 1 个文件的为一组。
@@ -6528,6 +8996,65 @@ class Api:
                                     ver.get("size"))
         return {"ok": True, "msg": "已加入下载队列：%s" % (item.get("msg") or "")}
 
+    def _cleanup_path_reason(self, path, roots):
+        """清理只允许模型根内的权重、已知附属、`.part` 与 `.images` 目录。"""
+        text = str(path or "").strip()
+        if not text:
+            return "路径为空"
+        roots = model_integrity.norm_roots(roots)
+        try:
+            real = model_integrity.norm_path(text)
+        except (OSError, ValueError):
+            return "路径无效"
+        if not model_integrity.within_roots(real, roots):
+            return "不在已配置的模型目录内"
+        if model_integrity._is_reparse(real):
+            return "路径是符号链接或 junction"
+        if not os.path.exists(real):
+            return "文件不存在"
+        if os.path.isdir(real):
+            return "" if real.casefold().endswith(".images") else "目录不是 .images"
+        if model_integrity.is_weight_file(real):
+            return ""
+        if real.casefold().endswith(".part"):
+            return ""
+        if any(real.casefold().endswith(suffix.casefold())
+               for suffix in model_integrity.SIDECAR_SUFFIXES):
+            return ""
+        return "文件类型不允许清理"
+
+    def recycle_orphan_parts(self, paths):
+        """只回收模型根内、当前不在途的 `.part`；任一非法路径整批拒绝。"""
+        ps = list(dict.fromkeys(str(p).strip() for p in (paths or [])
+                                if str(p or "").strip()))
+        if not ps:
+            return {"ok": False, "msg": "没有要清理的临时文件"}
+        roots = model_integrity.norm_roots(self._models_roots())
+        if not roots:
+            return {"ok": False, "msg": "还没有可用的模型目录，拒绝清理"}
+        _finals, active_parts = self._hash_active_paths()
+        active = {model_integrity.norm_path(p) for p in active_parts}
+        rejected = []
+        for text in ps:
+            real = model_integrity.norm_path(text)
+            reason = ""
+            if not text.lower().endswith(".part"):
+                reason = "只允许清理 .part 临时文件"
+            elif not model_integrity.within_roots(real, roots):
+                reason = "不在已配置的模型目录内"
+            elif model_integrity._is_reparse(real):
+                reason = "路径是符号链接或 junction"
+            elif not os.path.isfile(real):
+                reason = "文件不存在"
+            elif real in active:
+                reason = "文件仍在下载/索引中"
+            if reason:
+                rejected.append({"path": text, "reason": reason})
+        if rejected:
+            return {"ok": False, "rejected": rejected[:50],
+                    "msg": "有 %d 个临时文件不能清理；未执行任何操作" % len(rejected)}
+        return self.mm_dedupe_delete(ps)
+
     def mm_dedupe_delete(self, paths):
         """把勾选的文件移入回收站（后台执行 + 逐个进度 + 单文件超时保护）。
 
@@ -6535,9 +9062,22 @@ class Api:
         删到最后一个卡死，CPU 却空闲），前端的 await 永远不回 → 整个弹窗"卡住"。
         这里改成后台线程 + 每文件 join(25s)：卡住的那个只算失败，流程照常走完并报告。
         """
-        ps = [p for p in (paths or []) if p]
+        ps = list(dict.fromkeys(str(p).strip() for p in (paths or [])
+                                if str(p or "").strip()))
         if not ps:
             return {"ok": False, "msg": "没有要清理的文件"}
+        roots = model_integrity.norm_roots(self._models_roots())
+        if not roots:
+            return {"ok": False, "msg": "还没有可用的模型目录，拒绝清理"}
+        rejected = []
+        for p in ps:
+            reason = self._cleanup_path_reason(p, roots)
+            if reason:
+                rejected.append({"path": p, "reason": reason})
+        if rejected:
+            return {"ok": False, "rejected": rejected[:50],
+                    "msg": "有 %d 个路径不在模型目录或类型不允许；未执行任何清理"
+                           % len(rejected)}
         if self.mm_progress.get("running"):
             return {"ok": False, "msg": "有其它任务在执行中（扫描/查重/更新），稍后再试"}
         self.mm_progress = {"running": True, "total": len(ps), "done": 0,
@@ -6570,14 +9110,15 @@ class Api:
                 if not os.path.exists(p):          # 已被删掉（重复点击/手动删过）→ 主文件视为成功，顺手清孤儿附属文件
                     okn += 1
                     try:
-                        d = os.path.dirname(p)
-                        b = os.path.splitext(os.path.basename(p))[0]
-                        orphan = [os.path.join(d, b + s) for s in
-                                  (".preview.png", ".preview.jpg", ".preview.webp", ".txt", ".json",
-                                   ".civitai.info", _COMMENTS_SIDECAR_SUFFIX)
-                                  if os.path.exists(os.path.join(d, b + s))]
-                        if orphan:
-                            _trash_paths(orphan, 15)
+                        if not p.lower().endswith(".part"):
+                            d = os.path.dirname(p)
+                            b = os.path.splitext(os.path.basename(p))[0]
+                            orphan = [os.path.join(d, b + s) for s in
+                                      (".preview.png", ".preview.jpg", ".preview.webp", ".txt", ".json",
+                                       ".civitai.info", _COMMENTS_SIDECAR_SUFFIX)
+                                      if os.path.exists(os.path.join(d, b + s))]
+                            if orphan:
+                                _trash_paths(orphan, 15)
                     except Exception:
                         pass
                     st["done"] = i + 1
@@ -6591,16 +9132,17 @@ class Api:
                                   "msg": "系统回收操作超时被跳过（文件可能被占用，或被网盘等外壳扩展挂住；可在资源管理器里手动删除）"})
                 elif good:
                     okn += 1
-                    # 附属文件（预览图/元数据）一并回收
+                    # 附属文件（预览图/元数据）一并回收；.part 的基名是成品模型名，不能顺带清侧车
                     try:
-                        d = os.path.dirname(p)
-                        b = os.path.splitext(os.path.basename(p))[0]
-                        side = [os.path.join(d, b + s) for s in
-                                (".preview.png", ".preview.jpg", ".preview.webp", ".txt", ".json",
-                                 ".civitai.info", _COMMENTS_SIDECAR_SUFFIX)
-                                if os.path.exists(os.path.join(d, b + s))]
-                        if side:
-                            _trash_paths(side, 15)
+                        if not p.lower().endswith(".part"):
+                            d = os.path.dirname(p)
+                            b = os.path.splitext(os.path.basename(p))[0]
+                            side = [os.path.join(d, b + s) for s in
+                                    (".preview.png", ".preview.jpg", ".preview.webp", ".txt", ".json",
+                                     ".civitai.info", _COMMENTS_SIDECAR_SUFFIX)
+                                    if os.path.exists(os.path.join(d, b + s))]
+                            if side:
+                                _trash_paths(side, 15)
                     except Exception:
                         pass
                 else:
@@ -8711,6 +11253,374 @@ class Api:
         out["ok"] = True
         return json.dumps(out, ensure_ascii=False)
 
+    def media_workflow_match(self, item_id, limit=5):
+        """单条产出 → 工作流库来源匹配（只读；不执行、不联网、不写媒体库）。"""
+        try:
+            import media_library
+            if not os.path.isfile(media_library.db_path()):
+                return json.dumps({"ok": False, "msg": "资源库尚未建立，请先扫描媒体目录"},
+                                  ensure_ascii=False)
+            row = self._media_lib().detail(item_id)
+            if not isinstance(row, dict):
+                return json.dumps({"ok": False, "msg": "媒体条目不存在"}, ensure_ascii=False)
+            path = str(row.get("path") or "")
+            ext = str(row.get("ext") or os.path.splitext(path)[1] or "")
+            if not path or not os.path.isfile(path):
+                return json.dumps({
+                    "ok": True, "reason": "missing_file", "matches": [],
+                    "warnings": ["文件已不在磁盘上，无法读取内嵌工作流"],
+                }, ensure_ascii=False)
+            import media_meta
+            import workflow_match
+            meta = media_meta.extract(path, ext)
+            extra = meta.get("extra") if isinstance(meta.get("extra"), dict) else {}
+            classes = [str(x) for x in (extra.get("node_types") or [])
+                       if str(x or "").strip()]
+            models = [str(x) for x in (meta.get("models") or []) if str(x or "").strip()]
+            scan = self._workflow_usage_scan(False)
+            rows = [r for r in (scan.get("items") or []) if isinstance(r, dict)]
+            out = workflow_match.match(classes, models, rows, limit=limit)
+            out["media"] = {
+                "id": row.get("id"),
+                "path": path,
+                "filename": str(row.get("filename") or os.path.basename(path)),
+                "has_meta": bool(meta.get("has_meta")),
+                "meta_source": str(meta.get("meta_source") or ""),
+                "graph_nodes": int(extra.get("graph_nodes") or 0),
+                "node_count": len(classes),
+                "models": models[:20],
+            }
+            warnings = [str(w)[:200] for w in (scan.get("warnings") or []) if str(w).strip()]
+            if scan.get("truncated"):
+                warnings.append("工作流扫描已达上限，匹配只覆盖已扫描的文件")
+            note = str(meta.get("note") or "").splitlines()
+            if classes and note and note[0]:
+                warnings.append("元数据解析备注：" + note[0][:160])
+            out["warnings"] = list(dict.fromkeys(warnings))
+            out["workflows_scanned"] = len(rows)
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "来源匹配失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def media_cache_plan(self):
+        """只读媒体缓存计划：孤儿海报与无主 .images；不建目录、不删文件。"""
+        try:
+            import media_cache
+            import media_library
+            warnings = []
+            valid_paths, missing_paths = [], []
+            has_db = os.path.isfile(media_library.db_path())
+            if has_db:
+                data = self._media_lib().paths_for_cache()
+                valid_paths = list(data.get("valid") or [])
+                missing_paths = list(data.get("missing") or [])
+            if has_db and (valid_paths or missing_paths):
+                posters = media_cache.orphan_posters(
+                    os.path.join(config.APP_DIR, "media_posters"), valid_paths, missing_paths)
+            else:
+                posters = {"posters": [], "retained_missing": [], "scanned": 0,
+                           "truncated": False,
+                           "warnings": ["资源库没有可用的媒体行，暂不判定海报孤儿"]}
+                if not has_db:
+                    warnings.append("资源库尚未建立")
+            img_exts, vid_exts = self._lib_exts()
+            images = media_cache.orphan_images_dirs(
+                self._media_roots(), tuple(img_exts) + tuple(vid_exts))
+            poster_bytes = sum(int(item.get("size") or 0) for item in posters["posters"])
+            image_bytes = sum(int(item.get("size") or 0) for item in images["dirs"])
+            warnings.extend(posters["warnings"])
+            warnings.extend(images["warnings"])
+            return json.dumps({
+                "ok": True, "checked_at": int(time.time()),
+                "poster_dir": os.path.join(config.APP_DIR, "media_posters"),
+                "roots": self._media_roots(),
+                "orphans": {"posters": posters["posters"], "images": images["dirs"]},
+                "retained_missing": posters["retained_missing"],
+                "totals": {"posters": len(posters["posters"]), "poster_bytes": poster_bytes,
+                           "images": len(images["dirs"]), "image_bytes": image_bytes,
+                           "bytes": poster_bytes + image_bytes,
+                           "count": len(posters["posters"]) + len(images["dirs"])},
+                "coverage": {"poster_scanned": posters["scanned"],
+                             "dirs_scanned": images["scanned"],
+                             "truncated": bool(posters["truncated"] or images["truncated"])},
+                "warnings": list(dict.fromkeys(warnings)),
+            }, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "媒体缓存计划生成失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def media_cache_recycle(self, paths, confirm=False):
+        """只回收当前计划中的孤儿海报/无主 .images；整批校验，移入回收站。"""
+        try:
+            import media_cache
+            ps = list(dict.fromkeys(str(p).strip() for p in (paths or [])
+                                    if str(p or "").strip()))
+            if not ps:
+                return json.dumps({"ok": False, "msg": "没有要回收的缓存项"},
+                                  ensure_ascii=False)
+            if len(ps) > media_cache.MAX_PLAN_ITEMS:
+                return json.dumps({"ok": False,
+                                   "msg": "一次最多回收 %d 项" % media_cache.MAX_PLAN_ITEMS},
+                                  ensure_ascii=False)
+            plan = json.loads(self.media_cache_plan())
+            if not plan.get("ok"):
+                return json.dumps(plan, ensure_ascii=False)
+            allowed = media_cache.allowed_items(plan)
+            display = media_cache.plan_paths(plan)
+            poster_dir = os.path.normcase(os.path.abspath(plan.get("poster_dir") or ""))
+            roots = [os.path.normcase(os.path.abspath(root))
+                     for root in (plan.get("roots") or []) if str(root or "").strip()]
+            img_exts, vid_exts = self._lib_exts()
+            exts = tuple(img_exts) + tuple(vid_exts)
+            rejected, resolved = [], []
+            for text in ps:
+                real = os.path.normcase(os.path.abspath(text))
+                kind = allowed.get(real)
+                reason = ""
+                if not kind:
+                    reason = "不在当前回收计划中"
+                elif kind == "poster":
+                    if os.path.dirname(real) != poster_dir:
+                        reason = "海报路径不在缓存目录内"
+                    elif media_cache._is_reparse(real) or not os.path.isfile(real):
+                        reason = "文件不存在或为链接"
+                else:
+                    if not any(real == root or real.startswith(root + os.sep)
+                               for root in roots):
+                        reason = "目录不在媒体根内"
+                    elif media_cache._is_reparse(real) or not os.path.isdir(real):
+                        reason = "目录不存在或为链接"
+                    else:
+                        base = real[:-len(".images")]
+                        if any(os.path.isfile(base + ext) for ext in exts):
+                            reason = "同名媒体已出现，目录不再是无主"
+                if reason:
+                    rejected.append({"path": text, "reason": reason})
+                else:
+                    resolved.append(display.get(real) or os.path.abspath(text))
+            if rejected:
+                return json.dumps({"ok": False, "rejected": rejected[:50],
+                                   "msg": "有 %d 个缓存项不再符合回收条件；未执行任何操作"
+                                          % len(rejected)}, ensure_ascii=False)
+            if not confirm:
+                return json.dumps({"ok": False, "need_confirm": True, "paths": resolved,
+                                   "msg": "回收会把缓存移入回收站，确认后才执行"},
+                                  ensure_ascii=False)
+            self._trash_paths_timed(resolved)
+            removed = [path for path in resolved if not os.path.exists(path)]
+            failed = [path for path in resolved if os.path.exists(path)]
+            msg = ("已移入回收站 %d 项" % len(removed)) if removed else "没有缓存项被移除"
+            if failed:
+                msg += "，%d 项失败（已保留）" % len(failed)
+            return json.dumps({"ok": True, "removed": removed, "failed": failed,
+                               "msg": msg}, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "媒体缓存回收失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    # ---------------- 模型归档与恢复 ----------------
+
+    def _archive_manifest_file(self):
+        return os.path.join(config.APP_DIR, "model_archive.json")
+
+    def _archive_forbidden(self):
+        out = [str(getattr(config, "APP_DIR", "") or "")]
+        install = str(getattr(config, "INSTALL_DIR", "") or "")
+        if install and not getattr(sys, "frozen", False):
+            out.append(install)
+        return [item for item in out if item]
+
+    def _archive_state(self):
+        import model_archive
+        data = model_archive.load_manifest(self._archive_manifest_file())
+        listing = model_archive.manifest_listing(data)
+        return {
+            "ok": True,
+            "archive_dir": str(self.cfg.get("archive_dir") or ""),
+            "archive": model_archive.dir_state(
+                self.cfg.get("archive_dir"), self._models_roots(), self._archive_forbidden()),
+            "manifest_path": self._archive_manifest_file(),
+            "items": listing,
+            "totals": {
+                "count": len(listing),
+                "bytes": sum(int(item["size"]) for item in listing),
+                "restorable": sum(1 for item in listing if item["restorable"]),
+            },
+            "unsupported": bool(data.get("unsupported")),
+            "warnings": list(data.get("warnings") or []),
+        }
+
+    def model_archive_state(self):
+        """只读：归档目录状态 + 已归档清单（含是否可恢复）。"""
+        try:
+            return json.dumps(self._archive_state(), ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "读取模型归档失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def model_archive_settings(self, archive_dir=None):
+        """保存归档根；目录必须存在、非链接、不在模型根/源码/应用数据目录内。"""
+        try:
+            import model_archive
+            if archive_dir is None:
+                return json.dumps(self._archive_state(), ensure_ascii=False)
+            text = str(archive_dir or "").strip()
+            if text:
+                state = model_archive.dir_state(text, self._models_roots(),
+                                                self._archive_forbidden(), check_write=True)
+                if not state["valid"]:
+                    return json.dumps({"ok": False, "msg": state["reason"]},
+                                      ensure_ascii=False)
+                text = state["dir"]
+            self.cfg["archive_dir"] = text
+            config.normalize_ui_preferences(self.cfg)
+            if not config.save(self.cfg):
+                return json.dumps({"ok": False, "msg": "归档目录设置写入失败"},
+                                  ensure_ascii=False)
+            out = self._archive_state()
+            out["msg"] = "归档目录已保存" if text else "已关闭模型归档"
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "保存归档目录失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def model_archive_plan(self, paths=None):
+        """只读归档计划；不传路径时只在使用画像可靠时列出未使用模型。"""
+        try:
+            import model_archive
+            explicit = []
+            if isinstance(paths, (list, tuple)):
+                explicit = list(dict.fromkeys(str(p).strip() for p in paths
+                                              if str(p or "").strip()))
+            usage = self._model_usage_data(False, 0)
+            coverage = usage.get("coverage") or {}
+            reliable = bool(coverage.get("unused_reliable"))
+            unused = [str(item.get("path") or "") for item in (usage.get("unused") or [])
+                      if str(item.get("path") or "").strip()]
+            notes = [str(n) for n in (coverage.get("notes") or []) if str(n).strip()]
+            if explicit:
+                candidates = explicit
+            elif reliable:
+                candidates = unused
+            else:
+                candidates = []
+                notes.append("引用覆盖不完整，未自动列出未使用模型；请勾选后手动归档。")
+            data = model_archive.load_manifest(self._archive_manifest_file())
+            index, index_warnings = model_integrity.load_index(self._hash_index_path())
+            finals, parts = self._hash_active_paths()
+            out = model_archive.plan(
+                candidates, getattr(self, "model_rows", []) or [], self._models_roots(),
+                self.cfg.get("archive_dir"), active_paths=finals | parts,
+                manifest=data, hashes=index.get("entries") or {},
+                forbidden=self._archive_forbidden())
+            out.update({
+                "ok": True, "explicit": bool(explicit), "reliable": reliable,
+                "unused": {"count": len(unused), "reliable": reliable},
+                "notes": notes,
+                "warnings": list(dict.fromkeys(
+                    list(out.get("warnings") or []) + index_warnings
+                    + list(data.get("warnings") or []))),
+            })
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "归档计划生成失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def _archive_invalidate(self, paths):
+        keys = {os.path.normcase(os.path.abspath(str(p))) for p in paths or []}
+        rows = getattr(self, "model_rows", None) or []
+        kept = [row for row in rows
+                if os.path.normcase(os.path.abspath(str(row.get("path") or ""))) not in keys]
+        self.model_rows = kept
+        if isinstance(getattr(self, "mm_scan_state", None), dict):
+            self.mm_scan_state["rows"] = kept
+        self._model_index_cache = None
+        self._model_index_key = None
+        self._model_index_rows = None
+        self._workflow_usage_cache = None
+
+    def model_archive_apply(self, paths, confirm=False):
+        """归档勾选的模型（主文件 + 已知侧车）；需确认，整批校验，失败回滚。"""
+        try:
+            import model_archive
+            explicit = list(dict.fromkeys(str(p).strip() for p in (paths or [])
+                                          if str(p or "").strip()))
+            if not explicit:
+                return json.dumps({"ok": False, "msg": "没有选择要归档的模型"},
+                                  ensure_ascii=False)
+            plan = json.loads(self.model_archive_plan(explicit))
+            if not plan.get("ok"):
+                return json.dumps(plan, ensure_ascii=False)
+            if not (plan.get("archive") or {}).get("valid"):
+                return json.dumps({"ok": False,
+                                   "msg": (plan.get("archive") or {}).get("reason")
+                                          or "归档目录不可用"}, ensure_ascii=False)
+            if plan.get("rejected"):
+                return json.dumps({"ok": False, "rejected": plan["rejected"][:50],
+                                   "msg": "有 %d 个模型不符合归档条件；未执行任何操作"
+                                          % len(plan["rejected"])}, ensure_ascii=False)
+            items = plan.get("items") or []
+            if not items:
+                return json.dumps({"ok": False, "msg": "没有可归档的模型"},
+                                  ensure_ascii=False)
+            if not confirm:
+                return json.dumps({
+                    "ok": False, "need_confirm": True,
+                    "paths": [item["path"] for item in items],
+                    "targets": [item["target"] for item in items],
+                    "totals": plan.get("totals") or {},
+                    "msg": "归档会把模型与已知侧车移到归档目录；确认后才执行",
+                }, ensure_ascii=False)
+            out = model_archive.apply(items, self._archive_manifest_file())
+            if out.get("ok"):
+                self._archive_invalidate(out.get("archived") or [])
+                out["state"] = self._archive_state()
+                out["msg"] = "已归档 %d 个模型（可随时恢复）" % int(out.get("count") or 0)
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "模型归档失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def model_archive_restore(self, paths, confirm=False):
+        """从归档清单恢复勾选的模型；需确认，原位置冲突整批拒绝。"""
+        try:
+            import model_archive
+            keys = list(dict.fromkeys(str(p).strip() for p in (paths or [])
+                                      if str(p or "").strip()))
+            if not keys:
+                return json.dumps({"ok": False, "msg": "没有选择要恢复的模型"},
+                                  ensure_ascii=False)
+            data = model_archive.load_manifest(self._archive_manifest_file())
+            if data.get("unsupported"):
+                return json.dumps({"ok": False, "msg": "归档清单版本不支持，未执行任何操作"},
+                                  ensure_ascii=False)
+            plan = model_archive.restore_candidates(data, keys)
+            if plan["rejected"]:
+                return json.dumps({"ok": False, "rejected": plan["rejected"][:50],
+                                   "msg": "有 %d 个模型不再符合恢复条件；未执行任何操作"
+                                          % len(plan["rejected"])}, ensure_ascii=False)
+            items = plan["items"]
+            if not items:
+                return json.dumps({"ok": False, "msg": "没有可恢复的模型"},
+                                  ensure_ascii=False)
+            if not confirm:
+                return json.dumps({
+                    "ok": False, "need_confirm": True,
+                    "paths": [item["path"] for item in items],
+                    "totals": plan.get("totals") or {},
+                    "msg": "恢复会把归档文件移回原位置；确认后才执行",
+                }, ensure_ascii=False)
+            out = model_archive.apply_restore(items, self._archive_manifest_file())
+            if out.get("ok"):
+                self._archive_invalidate([])
+                out["state"] = self._archive_state()
+                out["msg"] = "已恢复 %d 个模型；重新扫描模型库后可见" % int(out.get("count") or 0)
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "模型恢复失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
     def lib_get_thumbs(self, paths_json, size=320):
         """批量缩略图 JSON 字符串 {path: dataURL|""}；单次 40 路径上限（§7），超出截断。
         图片复用 _cover_thumb(媒体文件同时作命名空间键与源)——缓存键 sha1(abspath)+mtime+size
@@ -8911,8 +11821,247 @@ class Api:
                 pass                             # 文件已进回收站，行标记失败不回滚删除
         return {"ok": True, "deleted": len(hit), "missing": missing}
 
+    def _lib_image_dup_rows(self):
+        """在册图片行，且只保留仍在当前资源根内的真实路径。"""
+        rows = self._media_lib().image_rows_for_duplicates()
+        allowed = []
+        outside = 0
+        for row in rows:
+            path = str(row.get("path") or "")
+            try:
+                real = os.path.normcase(os.path.realpath(path))
+            except Exception:
+                outside += 1
+                continue
+            if self._lib_within_roots(real):
+                allowed.append(row)
+            else:
+                outside += 1
+        return allowed, outside
+
+    def lib_dup_plan(self, threshold=8, refresh=False):
+        """近重复图片只读计划：dHash 指纹缓存 + 分组；不写库、不删文件。
+
+        唯一写盘是 APP_DIR 下的指纹缓存（原子替换）；媒体、海报与资源库数据库都不动。
+        """
+        try:
+            import media_duplicates
+            allowed, outside = self._lib_image_dup_rows()
+            cache_path = os.path.join(config.APP_DIR, "media_dup_index.json")
+            cache, warnings = media_duplicates.load_cache(cache_path)
+            result = media_duplicates.plan(
+                allowed, cache.get("entries") or {},
+                threshold=threshold, refresh=bool(refresh))
+            updates = result.pop("cache_updates", {}) or {}
+            entries = dict(cache.get("entries") or {})
+            entries.update(updates)
+            active = {media_duplicates.norm_path(row.get("path")) for row in allowed}
+            warnings.extend(result.get("warnings") or [])
+            if (updates or len(entries) > media_duplicates.MAX_INDEX_FILES
+                    or any(key not in active for key in entries)):
+                warnings.extend(media_duplicates.save_cache(cache_path, entries, active))
+            if outside:
+                warnings.insert(0, "有 %d 张图片不在当前资源目录内，未参与检测" % outside)
+            result["warnings"] = warnings
+            result["ok"] = True
+            return result
+        except Exception as e:
+            return {"ok": False, "msg": "近重复检测失败: %s" % str(e)[:200],
+                    "groups": [], "totals": {}, "truncated": {}, "warnings": []}
+
+    def lib_similar(self, item_id, limit=20, refresh=False):
+        """以图找相似：只读比较 dHash，唯一写盘是 APP_DIR 下的指纹缓存。"""
+        try:
+            import media_duplicates
+            try:
+                wanted = int(item_id)
+            except (TypeError, ValueError):
+                wanted = 0
+            item = self._media_lib().get_item(wanted) if wanted > 0 else None
+            if not isinstance(item, dict) or str(item.get("kind") or "") != "image":
+                return {"ok": False, "msg": "只能对资源库里的图片找相似",
+                        "target": None, "matches": [], "totals": {},
+                        "truncated": {}, "warnings": []}
+            allowed, outside = self._lib_image_dup_rows()
+            cache_path = os.path.join(config.APP_DIR, "media_dup_index.json")
+            cache, warnings = media_duplicates.load_cache(cache_path)
+            result = media_duplicates.similar(
+                allowed, cache.get("entries") or {}, wanted,
+                limit=limit, refresh=bool(refresh))
+            updates = result.pop("cache_updates", {}) or {}
+            entries = dict(cache.get("entries") or {})
+            entries.update(updates)
+            active = {media_duplicates.norm_path(row.get("path")) for row in allowed}
+            warnings.extend(result.get("warnings") or [])
+            if (updates or len(entries) > media_duplicates.MAX_INDEX_FILES
+                    or any(key not in active for key in entries)):
+                warnings.extend(media_duplicates.save_cache(cache_path, entries, active))
+            if outside:
+                warnings.insert(0, "有 %d 张图片不在当前资源目录内，未参与比较" % outside)
+            result["warnings"] = warnings
+            return result
+        except Exception as e:
+            return {"ok": False, "msg": "相似图片检测失败: %s" % str(e)[:200],
+                    "target": None, "matches": [], "totals": {},
+                    "truncated": {}, "warnings": []}
+
+    def lib_smart_albums(self):
+        """只读相册列表：每个相册用现有 lib_list 计数，不复制/移动任何文件。"""
+        try:
+            import smart_albums
+            path = os.path.join(config.APP_DIR, "smart_albums.json")
+            lib = self._media_lib()
+
+            def count(filters):
+                return int(lib.list_items(dict(filters, limit=1)).get("total") or 0)
+
+            return smart_albums.list_albums(path, count)
+        except Exception as e:
+            return {"ok": False, "albums": [], "total": 0, "truncated": False,
+                    "warnings": ["读取相册失败: %s" % str(e)[:200]]}
+
+    def lib_smart_album_save(self, name, flt_json, confirm=False):
+        """保存当前筛选为相册；confirm=False 只返回预览，确认后才写 JSON。"""
+        try:
+            filters = json.loads(flt_json or "{}")
+        except Exception:
+            return {"ok": False, "msg": "筛选条件格式错误（不是 JSON）", "action": "", "album": None}
+        try:
+            import smart_albums
+            path = os.path.join(config.APP_DIR, "smart_albums.json")
+            return smart_albums.save_album(path, name, filters, dry_run=not bool(confirm))
+        except Exception as e:
+            return {"ok": False, "msg": "保存相册失败: %s" % str(e)[:200],
+                    "action": "", "album": None}
+
+    def lib_smart_album_delete(self, name, confirm=False):
+        """删除相册配置；confirm=False 只返回预览，不碰媒体文件。"""
+        try:
+            import smart_albums
+            path = os.path.join(config.APP_DIR, "smart_albums.json")
+            return smart_albums.delete_album(path, name, dry_run=not bool(confirm))
+        except Exception as e:
+            return {"ok": False, "msg": "删除相册失败: %s" % str(e)[:200], "deleted": 0}
+
+    def lib_collections(self):
+        """只读手动合集列表；计数只统计在场条目。"""
+        try:
+            result = self._media_lib().collections()
+            result["ok"] = True
+            return result
+        except Exception as e:
+            return {"ok": False, "items": [], "truncated": False,
+                    "warnings": ["读取合集失败: %s" % str(e)[:200]]}
+
+    def lib_collection_save(self, name, collection_id=0):
+        """新建或重命名合集；只写索引，不碰媒体文件。"""
+        try:
+            return self._media_lib().collection_save(name, collection_id)
+        except Exception as e:
+            return {"ok": False, "msg": "保存合集失败: %s" % str(e)[:200]}
+
+    def lib_collection_delete(self, collection_id, confirm=False):
+        """删除合集；confirm=False 只返回预览。"""
+        try:
+            lib = self._media_lib()
+            if not bool(confirm):
+                listing = lib.collections().get("items") or []
+                item = next((row for row in listing
+                             if str(row.get("id")) == str(collection_id)), None)
+                if item is None:
+                    return {"ok": False, "msg": "合集不存在"}
+                return {"ok": True, "need_confirm": True, "collection": item,
+                        "msg": "将删除合集「%s」（只删配置关联，不删除任何媒体文件）" % item["name"]}
+            return lib.collection_delete(collection_id)
+        except Exception as e:
+            return {"ok": False, "msg": "删除合集失败: %s" % str(e)[:200]}
+
+    def lib_collection_add(self, collection_id, ids_json, confirm=False):
+        """把勾选条目加入合集；confirm=False 只返回预览。"""
+        ids, msg = self._lib_batch_ids(ids_json)
+        if ids is None:
+            return {"ok": False, "msg": msg, "added": 0, "rejected": []}
+        try:
+            lib = self._media_lib()
+            if not bool(confirm):
+                listing = lib.collections().get("items") or []
+                item = next((row for row in listing
+                             if str(row.get("id")) == str(collection_id)), None)
+                if item is None:
+                    return {"ok": False, "msg": "合集不存在", "added": 0, "rejected": []}
+                return {"ok": True, "need_confirm": True, "collection": item, "count": len(ids),
+                        "msg": "将把已选的 %d 项加入合集「%s」" % (len(ids), item["name"])}
+            return lib.collection_add(collection_id, ids)
+        except Exception as e:
+            return {"ok": False, "msg": "加入合集失败: %s" % str(e)[:200],
+                    "added": 0, "rejected": []}
+
+    def lib_collection_remove(self, collection_id, ids_json, confirm=False):
+        """从合集中移出勾选条目；confirm=False 只返回预览。"""
+        ids, msg = self._lib_batch_ids(ids_json)
+        if ids is None:
+            return {"ok": False, "msg": msg, "removed": 0}
+        try:
+            lib = self._media_lib()
+            if not bool(confirm):
+                listing = lib.collections().get("items") or []
+                item = next((row for row in listing
+                             if str(row.get("id")) == str(collection_id)), None)
+                if item is None:
+                    return {"ok": False, "msg": "合集不存在", "removed": 0}
+                return {"ok": True, "need_confirm": True, "collection": item, "count": len(ids),
+                        "msg": "将从合集「%s」移出 %d 项（不删除媒体文件）" % (item["name"], len(ids))}
+            return lib.collection_remove(collection_id, ids)
+        except Exception as e:
+            return {"ok": False, "msg": "移出合集失败: %s" % str(e)[:200], "removed": 0}
+
+    def lib_missing_plan(self):
+        """缺失行只读清单；不扫盘、不改库。"""
+        try:
+            return self._media_lib().missing_plan()
+        except Exception as e:
+            return {"ok": False, "msg": "生成缺失清单失败: %s" % e, "items": [],
+                    "total": 0, "shown": 0, "truncated": False, "stats": {}, "warnings": []}
+
+    def lib_missing_relink(self, ids_json, confirm=False):
+        """把缺失行的收藏/标签重连到 1:1 新行；confirm=False 只返回预览。"""
+        ids, msg = self._lib_batch_ids(ids_json)
+        if ids is None:
+            return {"ok": False, "msg": msg, "relinked": 0, "items": [], "rejected": []}
+        try:
+            result = self._media_lib().missing_relink(ids, dry_run=not bool(confirm))
+        except Exception as e:
+            return {"ok": False, "msg": "重连失败: %s" % e, "relinked": 0, "items": [], "rejected": []}
+        if result.get("ok") and not confirm:
+            result["need_confirm"] = True
+            result["msg"] = "预览：将重连 %d 条缺失行；确认后才写入" % int(result.get("relinked") or 0)
+        return result
+
+    def lib_missing_purge(self, ids_json, confirm=False):
+        """删除缺失索引行；confirm=False 只返回预览，文件与海报不受影响。"""
+        ids, msg = self._lib_batch_ids(ids_json)
+        if ids is None:
+            return {"ok": False, "msg": msg, "purged": 0, "items": [], "rejected": []}
+        try:
+            result = self._media_lib().missing_purge(ids, dry_run=not bool(confirm))
+        except Exception as e:
+            return {"ok": False, "msg": "清理缺失行失败: %s" % e, "purged": 0,
+                    "items": [], "rejected": []}
+        if result.get("ok") and not confirm:
+            result["need_confirm"] = True
+            result["msg"] = "预览：将删除 %d 条缺失索引行（不删除文件）；确认后才写入" % int(
+                result.get("purged") or 0)
+        return result
+
     def lib_tags(self):
         return json.dumps(self._media_lib().list_tags() or [], ensure_ascii=False)
+
+    def lib_tag_edit_preview(self, tag_id, name, color, parent_id=-1):
+        """只读预览标签改名/改色/换父级的影响；不写标签表、不碰媒体。"""
+        try:
+            return self._media_lib().tag_edit_preview(tag_id, name, color, parent_id)
+        except Exception as e:
+            return {"ok": False, "msg": "预览标签变更失败: %s" % str(e)[:200]}
 
     def lib_tag_save(self, tag_id, name, color, parent_id=-1):
         # tag_id=0 新建 / parent_id=-1 无父：RPC 哨兵值原样透传给 A2 解释（§5.2）
@@ -8927,6 +12076,86 @@ class Api:
 
     def lib_tag_delete(self, tag_id):
         return {"ok": True, "removed": 1 if self._media_lib().delete_tag(tag_id) else 0}
+
+    def lib_tag_health(self):
+        """标签治理只读报告；不改标签表、不碰媒体。"""
+        try:
+            return self._media_lib().tag_health()
+        except Exception as e:
+            return {"ok": False, "msg": "标签治理检查失败: %s" % e, "groups": [], "unused": [],
+                    "broken": [], "cycles": [], "totals": {}, "truncated": {}, "warnings": []}
+
+    def lib_tag_merge(self, from_id, to_id, confirm=False):
+        """把来源标签并入目标；confirm=False 只返回预览。"""
+        try:
+            from_id, to_id = int(from_id), int(to_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "msg": "标签 id 无效", "merged": 0, "affected": 0}
+        try:
+            result = self._media_lib().tag_merge(from_id, to_id, dry_run=not bool(confirm))
+        except Exception as e:
+            return {"ok": False, "msg": "合并标签失败: %s" % e, "merged": 0, "affected": 0}
+        if result.get("ok") and not confirm:
+            result["need_confirm"] = True
+            result["msg"] = "预览：%s；确认后才写入" % result.get("msg", "")
+        return result
+
+    def lib_tag_cleanup(self, ids_json, confirm=False):
+        """删除未使用标签；confirm=False 只返回预览。"""
+        ids, msg = self._lib_batch_ids(ids_json)
+        if ids is None:
+            return {"ok": False, "msg": msg, "purged": 0, "items": [], "rejected": []}
+        try:
+            result = self._media_lib().tag_cleanup(ids, dry_run=not bool(confirm))
+        except Exception as e:
+            return {"ok": False, "msg": "清理标签失败: %s" % e, "purged": 0,
+                    "items": [], "rejected": []}
+        if result.get("ok") and not confirm:
+            result["need_confirm"] = True
+            result["msg"] = "预览：将删除 %d 个未使用标签；确认后才写入" % int(result.get("purged") or 0)
+        return result
+
+    def _lib_db_busy_reason(self):
+        """压缩前互斥：资源库或模型扫描都在全量读写磁盘/索引，不能让 VACUUM 插队。"""
+        if getattr(self, "_lib_scan_st", {}).get("running"):
+            return "资源库扫描进行中，拒绝压缩"
+        if getattr(self, "mm_scan_state", {}).get("running"):
+            return "模型扫描进行中，拒绝压缩"
+        return ""
+
+    def lib_db_health(self, deep=False):
+        """资源库 SQLite 只读体检；不建库、不压缩。"""
+        try:
+            import library_db
+            import media_library
+            return library_db.health(media_library.db_path(), bool(deep))
+        except Exception as e:
+            return {"ok": False, "msg": "数据库体检失败: %s" % e, "exists": False,
+                    "integrity": "unknown", "snapshot": None}
+
+    def lib_db_vacuum(self, confirm=False):
+        """快照优先的 VACUUM；confirm=False 只返回预览。"""
+        try:
+            import library_db
+            import media_library
+            path = media_library.db_path()
+            busy = self._lib_db_busy_reason()
+            if not confirm:
+                preview = library_db.vacuum(path, confirm=False)
+                try:
+                    info = library_db.health(path)
+                    preview["reclaimable_bytes"] = info.get("reclaimable_bytes", 0)
+                    preview["snapshot_dir"] = os.path.dirname(path)
+                    preview["latest_snapshot"] = info.get("snapshot")
+                except Exception:
+                    pass
+                if busy:
+                    preview["busy"] = busy
+                return preview
+            return library_db.vacuum(path, True, snapshot=True, busy_reason=busy)
+        except Exception as e:
+            return {"ok": False, "vacuumed": False, "msg": "压缩数据库失败: %s" % e,
+                    "snapshot": None}
 
     def lib_delete(self, item_id):
         """删除只回收媒体文件本体、绝不连带 sidecar：ComfyUI 的同名 .json 被生成的图片和

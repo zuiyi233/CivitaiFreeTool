@@ -15,6 +15,7 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
  try{
   const page=await browser.newPage({viewport:{width:1920,height:1080}}),errors=[];page.on('pageerror',e=>errors.push(e.message));await page.addInitScript(init);
   await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>window.__ready);
+  await page.evaluate(()=>{window.__origCall=api.call.bind(api);});
 
   await page.evaluate(()=>{
    window.settingsHaveChanges=()=>false;state.cfg.theme='dark_blue';state.cfg.ui_text_size='standard';document.documentElement.dataset.theme='dark_blue';applyUiAppearance();switchPage('dlmanager');
@@ -57,7 +58,7 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
 
   await page.evaluate(async()=>{
    document.querySelectorAll('.hover-fixture').forEach(e=>e.remove());
-   api.call=async(method,...args)=>method==='workflow_model_matches'?JSON.stringify(args[0].map((ref,i)=>({ref,local:true,path:'D:/Demo/'+ref,sha256:'fixture'}))):method==='get_covers'?JSON.stringify(Object.fromEntries(args[0].map(p=>[p,window.extraCover]))):{};
+   api.call=async(method,...args)=>method==='workflow_model_matches'?JSON.stringify(args[0].map((ref,i)=>({ref,local:true,path:'D:/Demo/'+ref,sha256:'fixture'}))):method==='get_covers'?JSON.stringify(Object.fromEntries(args[0].map(p=>[p,window.extraCover]))):window.__origCall(method,...args);
    const nodes=[
     {id:1,type:'CheckpointLoaderSimple',title:'加载基础模型',position:[0,150],widgets:['landscape.safetensors']},
     {id:2,type:'CLIPTextEncode',title:'正向提示词',position:[300,0],parameters:[{name:'text',value:'watercolor landscape'}]},

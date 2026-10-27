@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import automation_api
 import civitai_api
 import config
 import downloader
@@ -118,6 +119,29 @@ def copy_files(files):
     return json.loads(json.dumps(files))
 
 
+def gnest(root, folder, model_name):
+    """分组模式（route_model_group 默认开）的落点：<类型key>\\<模型窝>，文件直接躺在窝里。
+
+    模型窝名走的是产品同一套清洗（bundle_name_for），不在测试里手抄规则——
+    规则变了要由实现去改断言，而不是让测试跟着猜。
+    """
+    return os.path.join(root, folder, model_routing.bundle_name_for(model_name, ""))
+
+
+def gconflict(root, folder, model_name, stem, version=""):
+    """窝里撞名（同名的文件或侧车登记的是别的版本）才退回的形状：<模型窝>\\<文件段_版本>。"""
+    return os.path.join(gnest(root, folder, model_name),
+                        model_routing.bundle_name_for(stem, version))
+
+
+def sidecar(nest_dir, stem, meta):
+    """往窝里放一份「上一个版本已经落过」的侧车（唯一性守卫只认这几个名字）。"""
+    p = os.path.join(str(nest_dir), stem + ".civitai.info")
+    with open(p, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False)
+    return p
+
+
 def make_app(tmp_path, **over):
     """最小 Api 实例（照抄相邻用例的 __new__ 造法）：只装分流链路用到的属性。"""
     a = webui.Api.__new__(webui.Api)
@@ -172,6 +196,7 @@ def _no_persistence(monkeypatch):
 
 def test_config_defaults_are_conservative():
     assert config.DEFAULTS["route_by_type"] is False
+    assert config.DEFAULTS["route_model_group"] is True   # 分组只在分流开着时才有意义，本身默认开
     assert config.DEFAULTS["comfyui_models_root"] == ""
 
 
@@ -180,6 +205,17 @@ def test_normalize_rejects_dirty_route_values():
     config.normalize_ui_preferences(cfg)
     assert cfg["route_by_type"] is False            # 只有显式 true 才开：脏值一律当关
     assert cfg["comfyui_models_root"] == "D:\\ComfyUI\\models"
+
+
+def test_normalize_keeps_model_group_on_unless_explicitly_off():
+    for given, want in (({}, True), ({"route_model_group": True}, True),
+                        ({"route_model_group": False}, False),
+                        ({"route_model_group": "false"}, True),   # 脏字符串不当关（默认开）
+                        ({"route_model_group": 0}, True)):
+        cfg = {"route_by_type": True}
+        cfg.update(given)
+        config.normalize_ui_preferences(cfg)
+        assert cfg["route_model_group"] is want, given
 
 
 # ---------------------------------------------------------------- 关闭态＝回归护栏
@@ -219,9 +255,10 @@ def test_absent_type_folder_is_not_created_and_explains_why(tmp_path):
     assert not os.path.isdir(os.path.join(root, "loras"))      # 绝不 mkdir 类型目录（用户明确要求）
 
 
-def test_same_name_file_blocking_type_dir_is_left_alone(tmp_path):
+def test_same_name_file_blocking_model_nest_is_left_alone(tmp_path):
+    """有人把模型名当**文件名**用了：窝的位置被文件占着 → 不分流，那个文件一个字节都不许动。"""
     root = comfy_root(tmp_path, "loras")
-    blocker = Path(root) / "loras" / "demo"
+    blocker = Path(root) / "loras" / "Demo Model"
     blocker.write_text("有人把模型名当文件名用了", encoding="utf-8")
     a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
     dest, reason, _ = a._route_dest_dir({"type": "LORA", "name": "Demo Model"},
@@ -230,9 +267,23 @@ def test_same_name_file_blocking_type_dir_is_left_alone(tmp_path):
     assert blocker.read_text(encoding="utf-8") == "有人把模型名当文件名用了"   # 原文件一个字节都没动
 
 
+def test_same_name_file_inside_nest_forces_its_own_level(tmp_path):
+    """窝里已经躺着一个同名文件（读不出版本，可能是用户自己放的）：不覆盖它，给它单独开一层。"""
+    root = comfy_root(tmp_path, "loras")
+    nest = Path(root) / "loras" / model_routing.bundle_name_for("Demo Model", "")
+    nest.mkdir(parents=True)
+    stray = nest / "demo.safetensors"
+    stray.write_bytes(b"someone-elses-weights")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    dest, reason, _ = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                        version_for([LORA_FILE]), CKPT_FILE, "demo")
+    assert dest == str(nest / "demo_v1"), reason                 # 文件段目录名带版本名
+    assert stray.read_bytes() == b"someone-elses-weights", "别人那份权重没被顶掉"
+
+
 # ---------------------------------------------------------------- 正常分流
 
-def test_lora_routes_into_nested_bundle_dir(tmp_path):
+def test_lora_routes_into_model_nest(tmp_path):
     root = comfy_root(tmp_path, "loras")
     (tmp_path / "global").mkdir(parents=True, exist_ok=True)
     a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
@@ -240,10 +291,11 @@ def test_lora_routes_into_nested_bundle_dir(tmp_path):
     a.api.get_model_version = Mock(return_value=version_for([LORA_FILE]))
     item, task = enqueue(a)
     assert item["ok"] and task is not None
-    # 目录名 = 模型文件名主干（kurachi_mizuki\kurachi_mizuki.safetensors），不是「模型名_版本名」：
-    # 后者会得到 "Kurachi Mizuki - style [Anima Base] (Commission)_Anima Base v1.0" 这种带括号长名。
-    expect = os.path.join(root, "loras", os.path.splitext(task.filename)[0])
+    # 落点只到「模型窝」这一层：文件名照原样躺在窝里（窝名来自 C 站模型名，文件名来自下载命名）。
+    # 绝不给每个文件再套一层目录 —— 那样示例图就比模型多钻一层，资源库里点两下才看得到图。
+    expect = gnest(root, "loras", "Demo Model")
     assert task.info["routed_dir"] == expect
+    assert task.filename == "demo_lora.safetensors"
     assert task.info["route_source"] == "type"
     assert os.path.isdir(expect)                     # 只有分流成功才建模型名目录
     assert item["dest_dir"] == expect                # 下载列表能直接显示落点
@@ -281,11 +333,11 @@ def test_checkpoint_header_splits_checkpoints_and_diffusion_models(tmp_path):
     for blob, folder in ((FULL_FT, "checkpoints"), (DIT, "diffusion_models")):
         with patch.object(civitai_api, "build_opener", return_value=range_opener(blob)):
             dest, reason, source = a._route_dest_dir(model_obj, version, CKPT_FILE, "demo")
-        assert dest == os.path.join(root, folder, "demo"), "%s -> %s" % (folder, reason)
+        assert dest == gnest(root, folder, "Demo Model"), "%s -> %s" % (folder, reason)
         assert source == "header" and "头" in reason      # 原因要说清是「按文件头」判的
         assert os.path.isdir(dest)
-    assert os.path.isdir(os.path.join(root, "checkpoints", "demo"))
-    assert os.path.isdir(os.path.join(root, "diffusion_models", "demo"))
+    assert os.path.isdir(gnest(root, "checkpoints", "Demo Model"))
+    assert os.path.isdir(gnest(root, "diffusion_models", "Demo Model"))
 
 
 def test_probe_only_for_ambiguous_safetensors(tmp_path):
@@ -304,7 +356,7 @@ def test_probe_only_for_ambiguous_safetensors(tmp_path):
                    downloadUrl="https://civitai.com/api/download/models/123?fileId=9")
         dest, _, source = a._route_dest_dir({"type": "Checkpoint", "name": "Demo Model"},
                                             version_for([gguf]), gguf, "demo")
-        assert dest == os.path.join(root, "checkpoints", "demo") and source == "type"
+        assert dest == gnest(root, "checkpoints", "Demo Model") and source == "type"
     assert seen == []                                   # 一条请求都没发
 
 
@@ -348,7 +400,7 @@ def test_sniff_failures_never_break_and_still_route_by_type(tmp_path, label):
     with patch.object(civitai_api, "build_opener", return_value=SNIFF_FAILURES[label]):
         dest, reason, source = a._route_dest_dir({"type": "Checkpoint", "name": "Demo Model"},
                                                  version, CKPT_FILE, "demo")
-    assert dest == os.path.join(root, "checkpoints", "demo"), "%s -> %s" % (label, reason)
+    assert dest == gnest(root, "checkpoints", "Demo Model"), "%s -> %s" % (label, reason)
     assert source == "type", label               # 降级为「只按类型映射」，不是报错
     assert "按 C 站模型类型 Checkpoint 落 checkpoints" in reason, label
 
@@ -361,7 +413,7 @@ def test_download_url_unavailable_degrades_to_type_only(tmp_path):
                       side_effect=civitai_api.CivitaiError("无下载链接")):
         dest, reason, source = a._route_dest_dir({"type": "Checkpoint", "name": "Demo Model"},
                                                  version_for([CKPT_FILE]), CKPT_FILE, "demo")
-    assert dest == os.path.join(root, "checkpoints", "demo") and source == "type"
+    assert dest == gnest(root, "checkpoints", "Demo Model") and source == "type"
     assert "checkpoints" in reason
 
 
@@ -374,7 +426,7 @@ def test_probe_budget_exhausted_degrades_without_network(tmp_path):
     with patch.object(civitai_api, "build_opener", return_value=range_opener(FULL_FT, seen=seen)):
         dest, reason, source = a._route_dest_dir({"type": "Checkpoint", "name": "Demo Model"},
                                                  version_for([CKPT_FILE]), CKPT_FILE, "demo")
-    assert dest == os.path.join(root, "checkpoints", "demo") and source == "type"
+    assert dest == gnest(root, "checkpoints", "Demo Model") and source == "type"
     assert seen == []
 
 
@@ -576,16 +628,29 @@ def test_hostile_model_names_cannot_escape_models_root(tmp_path, name):
                                         version_for([LORA_FILE]), LORA_FILE, "demo")
     ar = os.path.abspath(root)
     if dest is None:
-        # 允许的不分流原因只有这三种（都保持现有落盘）；超短名/路径过长在 Windows 上会创建失败
-        assert any(k in reason for k in ("不存在", "同名文件占用", "创建失败")), (name, reason)
+        # 允许的不分流原因（都保持现有落盘）：类型目录缺失 / 段名不合法 / 同名文件占用 /
+        # 路径过长 / 拿不到模型名；超短名在 Windows 上会以创建失败收场
+        assert any(k in reason for k in ("不存在", "同名文件占用", "创建失败", "不合法",
+                                         "过长", "拿不到 C 站模型名")), (name, reason)
         assert not (Path(root) / "loras" / "evil").exists()
         return
+    # 分组形状 <类型key>\<模型窝>：窝名要过安全判据，父链必须落在根里（文件直接躺窝里，没有第三层）
     seg = os.path.basename(dest)
     assert os.path.dirname(os.path.abspath(dest)) == os.path.join(ar, "loras"), (name, dest)
     assert os.path.commonpath([ar, os.path.abspath(dest)]) == ar, (name, dest)
-    assert os.sep not in seg and "/" not in seg and "\x00" not in seg, (name, dest)
-    assert len(seg.encode("utf-8")) <= 140 + 9 + 8, (name, dest)
+    assert os.sep not in seg and "/" not in seg and "\x00" not in seg, (name, seg)
+    assert len(seg.encode("utf-8")) <= 80 + 9 + 8, (name, seg)
     assert model_routing.is_safe_segment(seg), (name, seg)
+
+
+@pytest.mark.parametrize("name", HOSTILE)
+def test_model_name_is_not_used_when_grouping_is_off(tmp_path, name):
+    """关掉分组 = 旧形状逐字不变：模型名（再脏）都不参与落点，只认文件名主干。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root, route_model_group=False)
+    dest, reason, _ = a._route_dest_dir({"type": "LORA", "name": name},
+                                        version_for([LORA_FILE]), LORA_FILE, "demo")
+    assert dest == os.path.join(root, "loras", "demo"), (name, reason)
 
 
 def test_resolve_dest_dir_rejects_raw_traversal_bundles(tmp_path):
@@ -593,6 +658,226 @@ def test_resolve_dest_dir_rejects_raw_traversal_bundles(tmp_path):
     for bad in ("..", "../evil", "a\\b", "a/b", "C:x", "\\\\server\\share", "."):
         assert model_routing.resolve_dest_dir(root, "loras", bad) is None, bad
     assert sorted(p.name for p in (Path(root) / "loras").iterdir()) == []
+
+
+# ---------------------------------------------------------------- 按模型分组（route_model_group）
+
+def test_versions_of_one_model_share_one_model_folder(tmp_path):
+    """实战调演形状：一个 C 站模型的多个版本聚在同一个模型窝里，**权重与附属文件都躺在窝里**。
+
+    照抄 2026-10-27 在模型 2947136（鲸鱼娘-DeepSeek Whalegirl，4 个底座 7 个版本）上看到的样子，
+    只是那会儿窝内还按文件套了一层目录——用户要的正是把那一层压平。
+    """
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    model = {"id": 456, "name": "鲸鱼娘-DeepSeek Whalegirl", "type": "LORA"}
+    stems = ("Moss-年轻鲸鱼娘", "Anima-年轻鲸鱼娘", "Krea2-鲸鱼娘")
+    nest = Path(root) / "loras" / model_routing.bundle_name_for(model["name"], "")
+    for i, stem in enumerate(stems):
+        f = dict(LORA_FILE, id=200 + i, name=stem + ".safetensors")
+        dest, reason, source = a._route_dest_dir(model, version_for([f]), f, stem)
+        assert dest == str(nest), (stem, reason)
+        assert source == "type" and os.path.isdir(dest)
+        # 把这一版真的「落」进窝：下一个版本进来时看到的就是一个已经有同名侧车的窝
+        (nest / (stem + ".safetensors")).write_bytes(b"w" * 8)
+        sidecar(nest, stem, {"modelId": 456, "versionId": 123})
+    assert sorted(p.name for p in nest.iterdir()) == sorted(
+        [s + ".safetensors" for s in stems] + [s + ".civitai.info" for s in stems])
+
+
+def test_same_stem_other_version_does_not_overwrite(tmp_path):
+    """唯一性守卫：窝里那份同名文件登记的是**别的版本** → 新这份进窝里自己的一层，旧的不动。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    nest = Path(root) / "loras" / model_routing.bundle_name_for("Demo Model", "")
+    nest.mkdir(parents=True)
+    sidecar(nest, "demo", {"modelId": 456, "versionId": 999})   # 老版本 v999 已经占了这个名字
+    old_file = nest / "demo.safetensors"
+    old_file.write_bytes(b"v999")
+    old_images = nest / "demo.images"
+    old_images.mkdir()
+    dest, reason, _ = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                        version_for([LORA_FILE]), CKPT_FILE, "demo")
+    assert dest == str(nest / "demo_v1"), reason
+    assert old_file.read_bytes() == b"v999" and old_images.is_dir(), "老版本的权重和图都还在原处"
+
+
+def test_same_stem_same_version_lands_flat_again(tmp_path):
+    """同版本重下：守卫认得那份侧车登记的就是本次这个版本 → 继续平铺，让「已存在就跳过」生效。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    nest = Path(root) / "loras" / model_routing.bundle_name_for("Demo Model", "")
+    nest.mkdir(parents=True)
+    sidecar(nest, "demo", {"modelId": 456, "version_id": "123"})
+    dest, reason, _ = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                        version_for([LORA_FILE]), CKPT_FILE, "demo")
+    assert dest == str(nest), reason
+
+
+def test_same_stem_same_size_other_version_never_shortcuts_to_flat(tmp_path):
+    """真机踩过的洞（模型 1333749「Add Detail - Slider」）：SDXL 与 Pony 两个版本
+    **同名且同大小**（各 5.20MB）。侧车已经写明窝里那份是 1506027，本次是 1506035 ——
+    字节数兜底不许翻侧车的判决。放行的话响应就是 `skipped=exists`，用户以为下的是 Pony，
+    手里拿到的其实是 SDXL，而且永远不会知道自己少了什么。
+    """
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    nest = Path(root) / "loras" / model_routing.bundle_name_for("Add Detail", "")
+    nest.mkdir(parents=True)
+    stem = "Add_Details_v1.2"
+    sidecar(nest, stem, {"modelId": 1333749, "versionId": 1506027})
+    flat = nest / (stem + ".safetensors")
+    flat.write_bytes(b"SDXL" * 256)                       # 正好 1024 字节 = sizeKB 1.0
+    f = dict(CKPT_FILE, id=9, name=stem + ".safetensors", sizeKB=1.0)
+    model = {"id": 1333749, "name": "Add Detail", "type": "LORA"}
+
+    pony = dict(version_for([f], base_model="PonyXL"), id=1506035, name="Pony")
+    dest, reason, _src = a._route_dest_dir(model, pony, f, stem)
+    assert dest == str(nest / "Add_Details_v1.2_Pony"), reason
+    assert flat.read_bytes() == b"SDXL" * 256, "先到那份一个字节都没动"
+    assert os.path.isfile(os.path.join(nest, stem + ".civitai.info")), "先到那份的侧车也不许被覆盖"
+
+    # 同版本重下：字节数与侧车都指向本次这个版本 → 照旧平铺，让「已存在就跳过」生效
+    same = dict(version_for([f], base_model="SDXL 1.0"), id=1506027, name="SDXL")
+    dest2, _r2, _s2 = a._route_dest_dir(model, same, f, stem)
+    assert dest2 == str(nest)
+
+
+def test_same_stem_unversioned_sidecar_falls_back_to_size(tmp_path):
+    """侧车是别的软件写的、压根没登记版本：这时才允许用字节数兜底（关了元数据的用户靠它跳过重下）。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    nest = Path(root) / "loras" / model_routing.bundle_name_for("Demo Model", "")
+    nest.mkdir(parents=True)
+    sidecar(nest, "demo", {"name": "Demo Model", "activation text": "x"})
+    (nest / "demo.safetensors").write_bytes(b"\0" * 1024)      # sizeKB=1.0 → 字节数对得上
+    f = dict(CKPT_FILE, name="demo.safetensors", sizeKB=1.0)
+    dest, reason, _ = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                        version_for([f]), f, "demo")
+    assert dest == str(nest), reason
+    # 大小对不上就是同名不同货：不许平铺覆盖别人那份
+    (nest / "demo.safetensors").write_bytes(b"\0" * 999)
+    dest2, reason2, _ = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                          version_for([f]), f, "demo")
+    assert dest2 == str(nest / "demo_v1"), reason2
+
+
+def test_other_versions_images_dir_also_counts_as_taken(tmp_path):
+    """只有 `<名>.images/` 被别的版本占了（权重已被删掉）也一样不许平铺——否则别人的图目录会被写花。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    nest = Path(root) / "loras" / model_routing.bundle_name_for("Demo Model", "")
+    (nest / "demo.images").mkdir(parents=True)
+    sidecar(nest, "demo", {"modelId": 456, "version": {"id": 999, "name": "v999"}})
+    dest, reason, _ = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                        version_for([LORA_FILE]), CKPT_FILE, "demo")
+    assert dest == str(nest / "demo_v1"), reason
+
+
+def test_same_name_different_model_does_not_share_folder(tmp_path):
+    """归属守卫：窝里登记的 modelId 是别人的 → 另开一个带模型 ID 的窝，绝不合流。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    nest = Path(root) / "loras" / "Same Name"
+    nest.mkdir(parents=True)
+    (nest / "old.civitai.info").write_text(json.dumps({"modelId": 111}), encoding="utf-8")
+    dest, reason, _ = a._route_dest_dir({"id": 222, "name": "Same Name", "type": "LORA"},
+                                        version_for([LORA_FILE]), LORA_FILE, "demo")
+    assert dest == str(nest.parent / ("Same Name_222")), reason
+    assert os.path.isdir(dest) and nest.is_dir()          # 老窝一个字节都没动
+
+
+def test_empty_or_sidecar_less_folder_is_reused(tmp_path):
+    """空窝 / 用户手建的目录 / 侧车读不出 modelId → 当作本模型的窝复用，不为归属另开一份。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    nest = Path(root) / "loras" / "Demo Model"
+    nest.mkdir(parents=True)
+    (nest / "readme.txt").write_text("不是侧车", encoding="utf-8")
+    (nest / "broken.civitai.info").write_text("{不是合法 json", encoding="utf-8")
+    dest, reason, _ = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                        version_for([LORA_FILE]), LORA_FILE, "demo")
+    assert dest == str(nest), reason
+
+
+def test_missing_model_name_declines_instead_of_guessing(tmp_path):
+    """拿不到 C 站模型名就不猜窝名：判不分流，落回现有目录。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    for blank in ({}, {"name": ""}, {"name": "   "}):
+        dest, reason, source = a._route_dest_dir(dict(blank, type="LORA"),
+                                                 version_for([LORA_FILE]), LORA_FILE, "demo")
+        assert dest is None and source == "type", (blank, reason)
+        assert "拿不到 C 站模型名" in reason, (blank, reason)
+    assert sorted(p.name for p in (Path(root) / "loras").iterdir()) == []
+
+
+def test_grouped_route_shortens_folders_before_giving_up_on_long_paths(tmp_path):
+    """路径塞不下时先收缩目录名预算（绝不动文件名），收到下限还不行才判不分流。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    long_stem = "长" * 60
+    model = {"id": 456, "name": "模" * 60, "type": "LORA"}
+    f = dict(LORA_FILE, name=long_stem + ".safetensors")
+    dest, reason, _ = a._route_dest_dir(model, version_for([f]), f, long_stem)
+    assert dest, reason
+    assert len(os.path.join(dest, long_stem + ".safetensors")) <= model_routing.MAX_TOTAL_PATH_LEN
+    seg = os.path.basename(dest)
+    assert len(seg.encode("utf-8")) <= 80 + 9 + 8, seg         # 窝名被字节预算夹过
+    assert dest != gnest(root, "loras", model["name"]), "该收缩的是目录名，不是把 60 个汉字照抄进路径"
+
+
+def test_grouped_route_refuses_when_root_is_too_deep(tmp_path):
+    """收缩到下限仍然超长：判不分流、什么都不建，落回现有目录（不留下半个空窝）。"""
+    deep = Path(tmp_path) / ("d" * 40) / ("e" * 40) / ("f" * 40) / "models"
+    (deep / "loras").mkdir(parents=True)
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=str(deep))
+    long_stem = "长" * 60
+    model = {"id": 456, "name": "模" * 60, "type": "LORA"}
+    f = dict(LORA_FILE, name=long_stem + ".safetensors")
+    dest, reason, _ = a._route_dest_dir(model, version_for([f]), f, long_stem)
+    assert dest is None and "过长" in reason, reason
+    assert sorted(p.name for p in (deep / "loras").iterdir()) == []
+
+
+def test_extension_generic_sidecars_are_not_clobbered(tmp_path):
+    """扩展归档往窝里写的是**不带主干**的 `评论.txt` / `example.json` / `<模型名>.txt`：
+    同一模型的第二个版本必须另开一层，否则第一版按版本抓的评论与提示词就被覆盖掉。
+    桌面端自己写的 `<主干>_评论.txt` 带主干，不参与这条判定。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    nest = Path(root) / "loras" / model_routing.bundle_name_for("Demo Model", "")
+    nest.mkdir(parents=True)
+    (nest / "评论.txt").write_text("v999 的评论", encoding="utf-8")
+    (nest / "example.json").write_text('{"triggerWord":"old"}', encoding="utf-8")
+    (nest / "Demo Model.txt").write_text("v999 的模型信息", encoding="utf-8")
+    f = dict(LORA_FILE, id=7, name="other_stem.safetensors")
+    dest, reason, _src = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                           version_for([f]), f, "other_stem")
+    assert dest == str(nest / "other_stem_v1"), reason
+    assert "别的版本" in reason
+    assert (nest / "评论.txt").read_text(encoding="utf-8") == "v999 的评论"
+    assert (nest / "Demo Model.txt").read_text(encoding="utf-8") == "v999 的模型信息"
+    # 换个主干也躲不开：那三份是「整个模型共用一个名字」的，所以照样得开一层
+    (nest / "first_stem_评论.txt").write_text("a", encoding="utf-8")
+    f2 = dict(LORA_FILE, id=8, name="third_stem.safetensors")
+    dest2, reason2, _s2 = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                            version_for([f2]), f2, "third_stem")
+    assert dest2 == str(nest / "third_stem_v1"), reason2
+
+
+def test_same_version_rearchive_stays_flat(tmp_path):
+    """同版本重归档：主干侧车能证明窝里那份就是本次这个版本 → 照旧平铺，不多开一层、不重下一份。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    nest = Path(root) / "loras" / model_routing.bundle_name_for("Demo Model", "")
+    nest.mkdir(parents=True)
+    sidecar(nest, "demo", {"modelId": 456, "versionId": 123})
+    (nest / "demo.safetensors").write_bytes(b"v1")
+    (nest / "评论.txt").write_text("本版本自己的评论", encoding="utf-8")
+    dest, reason, _ = a._route_dest_dir({"id": 456, "name": "Demo Model", "type": "LORA"},
+                                        version_for([CKPT_FILE]), CKPT_FILE, "demo")
+    assert dest == str(nest), reason
 
 
 # ---------------------------------------------------------------- 附属文件跟着进嵌套目录
@@ -737,7 +1022,7 @@ def test_batch_download_routes_then_skips_when_already_routed(tmp_path):
     first = _image_result(a, res)
     assert first["added"] == 1 and first["skipped"] == 0
     task = a.dl.add_task.call_args_list[-1].args[0]
-    expect = os.path.join(root, "loras", os.path.splitext(task.filename)[0])
+    expect = gnest(root, "loras", "Demo LoRA")
     assert task.info["routed_dir"] == expect
     assert first["detail"][0]["dest_dir"] == expect          # 弹窗能显示落点
     assert "loras" in first["detail"][0]["route_reason"]
@@ -760,4 +1045,66 @@ def test_parse_urls_records_routed_dir(tmp_path):
             break
         time.sleep(0.01)
     task = a.dl.add_task.call_args_list[-1].args[0]
-    assert task.info["routed_dir"] == os.path.join(root, "loras", os.path.splitext(task.filename)[0])
+    assert task.info["routed_dir"] == gnest(root, "loras", "Demo LoRA")
+
+
+# -------------------------------------------------- 预测口与落盘口必须同源
+
+def test_plan_landing_matches_download_landing(tmp_path):
+    """AI 预测口（plan/resolve）的落点必须和真实下载同一个函数算出来。
+
+    2026-10-27 实战调演踩到的洞：下载已按「一个模型一个窝」落盘，plan 却自己调
+    resolve_dest_dir 报旧平铺路径，于是同一文件 in_library=true 而 exists=false，
+    AI 照这个答案会再下一次。
+    """
+    root = comfy_root(tmp_path, "checkpoints")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    model = {"id": 456, "name": "鲸鱼娘-DeepSeek Whalegirl", "type": "Checkpoint"}
+    version = version_for([CKPT_FILE])
+    a._sniff_safetensors_header = Mock(return_value=None)   # 干跑不许发 Range
+
+    first = automation_api._plan_payload(a, {}, 456, 123, version, model, [CKPT_FILE])["files"][0]
+    assert a._sniff_safetensors_header.call_count == 0, "没开 probe 就不许嗅文件头"
+    expect, reason, _ = a._route_dest_dir(model, version, CKPT_FILE, "demo", create=False)
+    assert expect == gnest(root, "checkpoints", model["name"]), reason
+    assert first["routed_dir"] == expect, (first["routed_dir"], expect)
+    assert first["folder"] == "checkpoints" and first["would_route"] is True
+    assert first["placement"]["status"] == "routed", first["placement"]
+    assert first["exists"] is False
+    nest = Path(root) / "checkpoints" / model_routing.bundle_name_for(model["name"], "")
+    assert not nest.exists(), "plan 是干跑，绝不能把模型窝建出来"
+
+    # 把文件真放进「窝」里（连侧车一起，照一次完成的下载该有的样子），第二次 plan 必须认得出它已在那儿
+    Path(expect).mkdir(parents=True)
+    (Path(expect) / first["name"]).write_bytes(b"x")
+    sidecar(expect, os.path.splitext(first["name"])[0], {"modelId": 456, "versionId": 123})
+    sniffs = a._sniff_safetensors_header.call_count
+    again = automation_api._plan_payload(a, {}, 456, 123, version, model, [CKPT_FILE])["files"][0]
+    assert again["exists"] is True, again
+    assert again["existing_path"] == os.path.join(expect, first["name"]), again
+    assert a._sniff_safetensors_header.call_count == sniffs, "plan 两次都没嗅过文件头"
+
+
+def test_plan_with_probe_sniffs_once_not_twice(tmp_path):
+    """probe=true 时只嗅一次：plan 已把判定算好，落点函数不许再发一遍两次 Range。"""
+    root = comfy_root(tmp_path, "checkpoints")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    model = {"id": 456, "name": "Demo Model", "type": "Checkpoint"}
+    a._needs_header_probe = Mock(return_value=True)
+    a._sniff_safetensors_header = Mock(return_value={"double_blocks.0.img_attn.qkv.weight": {}})
+    automation_api._plan_payload(a, {"probe": True}, 456, 123,
+                                 version_for([CKPT_FILE]), model, [CKPT_FILE])
+    assert a._sniff_safetensors_header.call_count == 1
+
+
+def test_preflight_landing_matches_download_landing(tmp_path):
+    """下载前预算口（cft_download_preflight）报的落点也要是窝形状，不许另算。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
+    model = {"id": 456, "name": "Demo LoRA", "type": "LORA"}
+    version = version_for([LORA_FILE])
+    dest, _reason, _src, _status, _hint = a._preflight_dest(model, version, LORA_FILE,
+                                                             "demo_lora", "")
+    expect, _r, _s = a._route_dest_dir(model, version, LORA_FILE, "demo_lora", create=False)
+    assert dest == expect == gnest(root, "loras", model["name"])
+    assert not os.path.isdir(dest), "预检只算不建"

@@ -1,0 +1,111 @@
+/* 数据与备份：状态自检、脱敏导出与恢复预览。 */
+.appst-dialog {
+  width: min(820px, 94vw);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  padding: 18px;
+}
+.appst-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.appst-head .rd-title { margin: 0; }
+.appst-lead {
+  margin: 6px 0 10px; color: var(--text-dim);
+  font-size: calc(11px * var(--type-scale, 1)); line-height: 1.6;
+}
+.appst-body { overflow: auto; padding-right: 4px; min-height: 100px; }
+.appst-sec {
+  margin: 10px 0; padding: 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface2);
+}
+.appst-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.appst-sec-head h3 { margin: 0; font-size: calc(13px * var(--type-scale, 1)); }
+.appst-summary { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.appst-stat {
+  display: inline-flex; align-items: center; min-height: 22px; padding: 1px 8px;
+  border-radius: 999px; border: 1px solid var(--border);
+  color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1));
+}
+.appst-stat b { margin-left: 4px; color: var(--text); }
+.appst-stat.ok { color: #18864b; border-color: #18864b55; background: #18864b10; }
+.appst-stat.bad { color: #b42318; border-color: #b4231855; background: #b4231810; }
+.appst-stat.warn { color: #a16207; border-color: #a1620755; background: #a1620710; }
+[data-theme^="dark"] .appst-stat.ok { color: #5ee0a0; }
+[data-theme^="dark"] .appst-stat.bad { color: #ff8d8d; }
+[data-theme^="dark"] .appst-stat.warn { color: #f2c94c; }
+.appst-db, .appst-note, .appst-dim {
+  color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); line-height: 1.6;
+}
+.appst-db { margin-top: 5px; }
+.appst-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.appst-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 4px 0; border-bottom: 1px dashed var(--border);
+  font-size: calc(11px * var(--type-scale, 1));
+}
+.appst-row:last-child { border-bottom: 0; }
+.appst-name { flex: 1 1 220px; display: flex; flex-direction: column; min-width: 0; font-weight: 600; }
+.appst-name small { color: var(--text-dim); font-family: ui-monospace, Consolas, monospace; font-weight: 400; overflow-wrap: anywhere; }
+.appst-badge {
+  display: inline-flex; align-items: center; min-height: 20px; padding: 0 7px;
+  border-radius: 999px; border: 1px solid var(--border);
+  font-size: calc(10px * var(--type-scale, 1));
+}
+.appst-badge.ok { color: #18864b; border-color: #18864b55; background: #18864b10; }
+.appst-badge.bad { color: #b42318; border-color: #b4231855; background: #b4231810; }
+.appst-badge.warn { color: #a16207; border-color: #a1620755; background: #a1620710; }
+.appst-badge.dim { color: var(--text-dim); }
+[data-theme^="dark"] .appst-badge.ok { color: #5ee0a0; }
+[data-theme^="dark"] .appst-badge.bad { color: #ff8d8d; }
+[data-theme^="dark"] .appst-badge.warn { color: #f2c94c; }
+.appst-options { display: flex; gap: 12px; flex-wrap: wrap; margin: 8px 0; }
+.appst-check {
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1));
+}
+.appst-num {
+  width: 62px; padding: 2px 6px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface); color: var(--text);
+  font-size: calc(11px * var(--type-scale, 1));
+}
+.appst-storage-grid { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.appst-storage-card {
+  flex: 1 1 150px; display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 7px;
+  background: var(--surface);
+  font-size: calc(11px * var(--type-scale, 1)); color: var(--text-dim);
+}
+.appst-storage-card b { color: var(--text); font-size: calc(15px * var(--type-scale, 1)); }
+.appst-storage-card .appst-dim { overflow-wrap: anywhere; }
+.appst-dir {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 4px 0;
+  color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1));
+}
+.appst-dir span { flex: 1 1 260px; overflow-wrap: anywhere; }
+.appst-row .btn { font-size: calc(11px * var(--type-scale, 1)); padding: 3px 8px; }
+.appst-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.appst-actions .btn { font-size: calc(12px * var(--type-scale, 1)); padding: 6px 10px; }
+.appst-preview {
+  margin-top: 10px; padding: 9px; border: 1px solid var(--border);
+  border-radius: 7px; background: var(--surface);
+}
+.appst-preview strong { font-size: calc(12px * var(--type-scale, 1)); }
+.appst-confirm {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;
+  padding: 8px 9px; border-radius: 7px;
+  border: 1px solid color-mix(in srgb, #b42318 40%, var(--border));
+  background: color-mix(in srgb, #b42318 7%, transparent);
+  font-size: calc(12px * var(--type-scale, 1));
+}
+.appst-message, .appst-result, .appst-error, .appst-warn {
+  margin-top: 8px; font-size: calc(12px * var(--type-scale, 1)); line-height: 1.6; overflow-wrap: anywhere;
+}
+.appst-message { padding: 7px 9px; border-radius: 6px; background: var(--surface); }
+.appst-result { color: #18864b; }
+.appst-error { color: #b42318; }
+.appst-warn { color: #a16207; }
+[data-theme^="dark"] .appst-result { color: #5ee0a0; }
+[data-theme^="dark"] .appst-error { color: #ff8d8d; }
+[data-theme^="dark"] .appst-warn { color: #f2c94c; }
+@media (max-width: 640px) {
+  .appst-dialog { width: 96vw; max-height: 92vh; padding: 12px; }
+}

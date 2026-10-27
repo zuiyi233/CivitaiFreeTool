@@ -13,6 +13,8 @@ model_updates.json
 model_updates.json.bak
 update_journal.json
 update_journal.json.bak
+model_hash_index.json
+model_hash_index.json.bak
 
 # ===== 构建产物 =====
 build/

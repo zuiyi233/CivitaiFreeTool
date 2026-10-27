@@ -8,7 +8,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 - Contract API: `1.0`
 - MCP server: `civitai-free-tool` `1.0.0`
 - Minimum app version: `2.7.0`
-- Tools: **29** (core 19, vision 5, admin 5)
+- Tools: **33** (core 22, vision 5, admin 6)
 - Toolsets are opt-in: `core` is the default; multimodal hosts add `vision`; `admin` is explicit only.
 - Profiles: text=core, vision=core+vision, admin=core+admin, all=core+vision+admin.
 - `additionalProperties: false` on every schema: unknown arguments are rejected.
@@ -41,6 +41,9 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_browse_gallery` | core | read · idem · local | text |
 | `cft_annotate_gallery` | core | write · local | text |
 | `cft_analyze_workflow` | core | read · idem · local | text |
+| `cft_workflow_library` | core | read · idem · local | text |
+| `cft_download_preflight` | core | read · idem · local | text |
+| `cft_global_search` | core | read · idem · local | text |
 | `cft_diagnostics` | core | read · idem · local | text |
 | `cft_browser_tabs` | core | read · idem · local | text |
 | `cft_describe_model` | core | read · idem · local | text |
@@ -52,10 +55,11 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_manage_files` | admin | write · local | text |
 | `cft_configure` | admin | write · local | text |
 | `cft_history` | admin | write · local | text |
+| `cft_app_state` | admin | write · local | text |
 | `cft_migrate_storage` | admin | write · destructive · local | text |
 | `cft_delete_gallery` | admin | write · destructive · local | text |
 
-## core (19 tools)
+## core (22 tools)
 
 Text-only tools (no image bytes). A text-only host can complete the download, verify, repair, library and gallery-metadata workflows with these.
 
@@ -236,14 +240,14 @@ List scanned local model rows with path/name/type/version/model ids. Use fields 
 
 ### `cft_manage_library`
 
-Run a model-library maintenance operation. Destructive ops (dedupe-delete, cleanup) require confirm=true and explicit paths; run the read-only preview first.
+Run a model-library maintenance operation. cleanup-plan is read-only (fresh hash index, same-name conflicts, orphan sidecars/.part). Destructive ops (dedupe-delete, cleanup) require confirm=true and explicit paths; run the read-only preview first.
 
 - Safety: write · destructive · local
 - Returns: text
 
 | Parameter | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `op` | string | yes | Operation; enum: "verify", "dedupe", "dedupe-delete", "localize", "gen-json", "download-covers", "check-updates", "update", "sync-local", "organize", "rename-c", "rename-preview", "translate-descs", "cleanup" |
+| `op` | string | yes | Operation; enum: "verify", "dedupe", "cleanup-plan", "dedupe-delete", "localize", "gen-json", "download-covers", "check-updates", "update", "sync-local", "organize", "rename-c", "rename-preview", "translate-descs", "cleanup" |
 | `paths` | array<string> | no | Absolute model file paths |
 | `wait` | boolean | no | Wait for completion; default: true |
 | `timeout_s` | integer | no | Wait budget in seconds; default: 300; min: 1; max: 1800 |
@@ -293,7 +297,7 @@ Star/unstar items, add/remove tags, or save/delete a tag definition. Does not de
 
 ### `cft_analyze_workflow`
 
-Parse a ComfyUI workflow (.json or embedded PNG/WebP) or Forge/A1111 parameters. Returns prompts, models, generation params and local model matches. Set include_image=true to also return a capped JPEG preview.
+Parse a ComfyUI workflow (.json or embedded PNG/WebP) or Forge/A1111 parameters. Returns prompts, models, generation params and local model matches (match=local|exact|candidate|ambiguous, plus search_query and ids when known). For candidate rows call cft_search_models and let the user choose; never download by filename alone. Set include_image=true to also return a capped JPEG preview.
 
 - Safety: read · idem · local
 - Returns: text
@@ -304,6 +308,47 @@ Parse a ComfyUI workflow (.json or embedded PNG/WebP) or Forge/A1111 parameters.
 | `full` | boolean | no | Include edges and full node table; default: false |
 | `include_image` | boolean | no | Include a resized preview image; default: false |
 | `max_side` | integer | no | Preview longest side; default: 1024; min: 256; max: 1536 |
+
+### `cft_workflow_library`
+
+Read-only workflow library: discover JSON workflows from ComfyUI directories and analysis history, then report readiness (ready/blocked/unknown/error), missing models and missing custom nodes. unknown never means ready. Results are cached for five minutes and the scan reuses the same workflow/model indexes as cft_analyze_workflow.
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `refresh` | boolean | no | Rescan directories instead of using the five-minute cache; default: false |
+| `query` | string | no | Filter by title, path or model name; maxLength: 100 |
+| `status` | string | no | Status filter; enum: "ready", "blocked", "unknown", "error" |
+| `source` | string | no | Source filter; enum: "directory", "history" |
+| `offset` | integer | no | Pagination offset; default: 0; min: 0; max: 1000000 |
+| `limit` | integer | no | Rows per page; default: 50; min: 1; max: 200 |
+
+### `cft_download_preflight`
+
+Read-only download budget: per-file size, destination, existing-file skip, per-volume free space and whether the batch fits. Creates no task, directory or file; sizes come only from version metadata, and an unknown size is never treated as zero. Follow with cft_download_model only for the non-skipped items the user approves.
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `items` | array<object> | yes | Same shape as cft_download_model: one entry per version |
+| `dest_subdir` | string | no | Optional subdirectory under the configured destination |
+
+### `cft_global_search`
+
+Read-only search across local models, media library, workflows, download tasks/history and tags. Each group is capped by limit and the whole result by 100. Never opens file bodies, reads page content or uses the network.
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `query` | string | yes | Search text; trimmed and capped at 100 characters; minLength: 1; maxLength: 100 |
+| `kinds` | array<string> | no | Groups to search; omit for all; enum: "models", "media", "workflows", "downloads", "tags" |
+| `limit` | integer | no | Rows per group; default: 20; min: 1; max: 100 |
 
 ### `cft_diagnostics`
 
@@ -426,7 +471,7 @@ Inspect a local image path or base64 image upload: dimensions, format, embedded 
 | `delivery` | string | no | inline or paths; enum: "inline", "paths"; default: "inline" |
 | `include_image` | boolean | no | Include a preview image; default: true |
 
-## admin (5 tools)
+## admin (6 tools)
 
 Administrative tools. Enable explicitly; never default to `admin`.
 
@@ -476,6 +521,25 @@ List, remove or clear download history records. This never deletes model files; 
 | `status` | string | no | Status filter |
 | `detail` | boolean | no | Return raw history rows; default: false |
 | `preview` | boolean | no | Only report what would be removed; default: false |
+
+### `cft_app_state`
+
+Audit JSON/SQLite app state, export a secret-redacted ZIP backup, or restore one. audit, recovery-list, storage-report and health are read-only. backup excludes API keys and webhook secrets by default and refuses the source install directory. restore requires confirm=true, keeps current local secrets unless keep_current_secrets=false, writes a pre-restore backup first, and never touches model or media files. Responses never echo secret values.
+
+- Safety: write · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `action` | string | yes | Action; enum: "audit", "backup", "restore", "recovery-list", "storage-report", "health" |
+| `dest_path` | string | no | Absolute ZIP path for action=backup; maxLength: 4096 |
+| `zip_path` | string | no | Existing backup ZIP for action=restore; maxLength: 4096 |
+| `include_hash_index` | boolean | no | Include model_hash_index.json (large); default: false |
+| `include_posters` | boolean | no | Include media_posters cache (large); default: false |
+| `confirm_overwrite` | boolean | no | Overwrite an existing backup ZIP; default: false |
+| `confirm` | boolean | no | Explicit confirmation for action=restore; default: false |
+| `keep_current_secrets` | boolean | no | Keep this machine's current secret values; default: true |
+| `deep` | boolean | no | action=health: also recompute manifest hashes (bounded); default: false |
 
 ### `cft_migrate_storage`
 
@@ -535,5 +599,6 @@ Move gallery media files to the system recycle bin. Requires confirm=true. Sidec
 | `verification_failed` | 200 | no |
 | `task_failed` | 200 | no |
 | `network_error` | 502 | yes |
+| `webhook_failed` | 502 | no |
 | `invalid_media` | 400 | no |
 | `internal_error` | 500 | yes |

@@ -23,7 +23,7 @@ class AiToolsTest(unittest.TestCase):
         st, out = ai_tools.execute_tool("cft_capabilities", {}, None, {"version": "2.7.0"}, FakeDispatch())
         self.assertEqual(st, 200)
         self.assertTrue(out["data"]["mcp"]["stdio"])
-        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 19)
+        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 22)
 
     def test_capabilities_reports_extension_and_mcp_http(self):
         def ext():
@@ -241,6 +241,267 @@ class AiToolsTest(unittest.TestCase):
         st, out = ai_tools.execute_tool("cft_delete_gallery", {"ids": [1]}, None, {}, FakeDispatch())
         self.assertEqual(st, 400)
         self.assertEqual(out["code"], "destructive_requires_confirm")
+
+    def test_workflow_library_forwards_filters_and_suggests_analyze(self):
+        calls = []
+
+        class Api:
+            def workflow_library(self, *args):
+                calls.append(args)
+                return json.dumps({
+                    "ok": True,
+                    "items": [{"path": "D:/wf/b.json", "status": "blocked",
+                               "models": {"exact": 1}, "nodes": {"missing": []}}],
+                    "total": 1, "summary": {"files": 1, "blocked": 1},
+                })
+
+        st, out = ai_tools.execute_tool(
+            "cft_workflow_library",
+            {"refresh": True, "query": "beta", "status": "blocked", "source": "directory",
+             "offset": 5, "limit": 10}, Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(calls, [(True, "beta", "blocked", "directory", 5, 10)])
+        self.assertEqual(out["data"]["summary"]["blocked"], 1)
+        self.assertEqual(out["next_actions"][0]["tool"], "cft_analyze_workflow")
+        self.assertEqual(out["next_actions"][0]["arguments"]["path"], "D:/wf/b.json")
+
+    def test_workflow_library_error_passthrough(self):
+        class Api:
+            def workflow_library(self, *args):
+                return json.dumps({"ok": False, "msg": "扫描失败"})
+
+        st, out = ai_tools.execute_tool("cft_workflow_library", {}, Api(), {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertIn("扫描失败", out["msg"])
+
+    def test_download_preflight_forwards_items_and_blocks_on_disk(self):
+        calls = []
+
+        class Api:
+            def download_preflight(self, items, dest_subdir=""):
+                calls.append((items, dest_subdir))
+                return json.dumps({
+                    "ok": True,
+                    "items": [{"model_id": "1", "version_id": "2", "file_id": "3",
+                               "skip": False, "size": 10, "size_known": True}],
+                    "totals": {"need_bytes": 10},
+                    "blockers": [{"code": "disk_space", "volume": "D:", "need": 10, "free": 1}],
+                })
+
+        st, out = ai_tools.execute_tool(
+            "cft_download_preflight",
+            {"items": [{"model_id": 1, "version_id": 2, "file_ids": [3]}],
+             "dest_subdir": "loras"}, Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(calls[0], ([{"model_id": 1, "version_id": 2, "file_ids": [3]}], "loras"))
+        self.assertEqual(out["next_actions"][0]["tool"], "cft_diagnostics")
+        self.assertEqual(out["next_actions"][0]["arguments"]["source"], "storage")
+
+        ok_api = type("Api", (), {"download_preflight": lambda self, items, dest="":
+                      json.dumps({"ok": True, "items": [{"model_id": "1", "version_id": "2",
+                                                          "file_id": "3", "skip": False}],
+                                  "blockers": [], "totals": {}})})
+        st, out = ai_tools.execute_tool(
+            "cft_download_preflight", {"items": [{"version_id": 2}]}, ok_api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(out["next_actions"][0]["tool"], "cft_download_model")
+        self.assertEqual(out["next_actions"][0]["arguments"],
+                         {"model_id": 1, "version_id": 2, "file_ids": [3]})
+
+    def test_download_preflight_rejects_empty_and_oversized_batches(self):
+        st, out = ai_tools.execute_tool("cft_download_preflight", {"items": []},
+                                        None, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertEqual(out["code"], "invalid_argument")
+        st, out = ai_tools.execute_tool(
+            "cft_download_preflight",
+            {"items": [{"version_id": 1}] * 51}, None, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertIn("50", out["msg"])
+
+    def test_global_search_forwards_groups_and_maps_first_hit(self):
+        calls = []
+
+        class Api:
+            def global_search(self, query, kinds=None, limit=20):
+                calls.append((query, kinds, limit))
+                return json.dumps({
+                    "ok": True, "query": query,
+                    "groups": [{"kind": "models", "total": 1, "items": [{
+                        "id": "D:/models/a.safetensors", "title": "a.safetensors",
+                        "path": "D:/models/a.safetensors", "match": "name", "action": "model"}]}],
+                    "total": 1, "truncated": False, "warnings": [],
+                })
+
+        st, out = ai_tools.execute_tool("cft_global_search",
+                                        {"query": " alpha ", "kinds": ["models"], "limit": 5},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(calls, [("alpha", ["models"], 5)])
+        self.assertEqual(out["next_actions"][0]["tool"], "cft_describe_model")
+        self.assertEqual(out["next_actions"][0]["arguments"]["path"], "D:/models/a.safetensors")
+
+    def test_global_search_rejects_empty_query(self):
+        st, out = ai_tools.execute_tool("cft_global_search", {"query": "  "},
+                                        None, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertEqual(out["code"], "invalid_argument")
+
+    def test_app_state_audit_and_backup_confirmation(self):
+        calls = []
+
+        class Api:
+            def app_state_audit(self):
+                return json.dumps({"ok": True, "summary": {"ok": 3, "errors": 0},
+                                   "files": [], "sqlite": {"integrity": "ok"}})
+
+            def app_state_backup(self, dest, include_hash=False, include_posters=False,
+                                 overwrite=False):
+                calls.append((dest, include_hash, include_posters, overwrite))
+                if not overwrite:
+                    return json.dumps({"ok": False, "need_confirm": True,
+                                       "path": dest, "msg": "已存在"})
+                return json.dumps({"ok": True, "path": dest, "size": 10,
+                                   "redacted_keys": ["api_key"]})
+
+        api = Api()
+        st, out = ai_tools.execute_tool("cft_app_state", {"action": "audit"},
+                                        api, {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(out["data"]["summary"]["ok"], 3)
+
+        st, out = ai_tools.execute_tool(
+            "cft_app_state", {"action": "backup", "dest_path": "D:/out/state.zip"}, api, {}, FakeDispatch())
+        self.assertEqual(st, 409)
+        self.assertEqual(out["code"], "conflict")
+        self.assertTrue(out["need_confirm"])
+        self.assertEqual(len(calls), 1)
+
+        st, out = ai_tools.execute_tool(
+            "cft_app_state", {"action": "backup", "dest_path": "D:/out/state.zip",
+                              "confirm_overwrite": True}, api, {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(calls[-1], ("D:/out/state.zip", False, False, True))
+        self.assertNotIn("SECRET", json.dumps(out))
+        self.assertNotIn("HOOK", json.dumps(out))
+
+    def test_app_state_recovery_list_is_read_only(self):
+        calls = []
+
+        class Api:
+            def app_state_recovery_points(self):
+                calls.append("list")
+                return json.dumps({
+                    "ok": True,
+                    "settings": {"enabled": True, "dir": "D:/rec", "keep": 3,
+                                 "interval_days": 7, "last_at": 0},
+                    "points": {"valid": True, "count": 1, "items": [
+                        {"name": "CFT-recovery-20260101-010101.zip", "size": 10}]},
+                    "plan": {"keep": 3, "remove_count": 0},
+                    "due": {"due": False, "reason": "未到创建间隔"},
+                })
+
+        st, out = ai_tools.execute_tool("cft_app_state", {"action": "recovery-list"},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(out["data"]["settings"]["keep"], 3)
+        self.assertEqual(out["data"]["points"]["count"], 1)
+        self.assertEqual(calls, ["list"])
+
+    def test_app_state_storage_report_and_health_are_read_only(self):
+        calls = []
+
+        class Api:
+            def storage_report(self, include_usage=True):
+                calls.append(("storage", include_usage))
+                return json.dumps({"ok": True, "totals": {"bytes": 100},
+                                   "sections": {"models": {"bytes": 100}}})
+
+            def app_state_health(self, deep=False):
+                calls.append(("health", bool(deep)))
+                return json.dumps({"ok": True, "deep": bool(deep),
+                                   "summary": {"total": 1, "restorable": 1},
+                                   "items": [{"name": "CFT-recovery-20260101-010101.zip",
+                                              "restorable": True}]})
+
+        st, out = ai_tools.execute_tool("cft_app_state", {"action": "storage-report"},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(out["data"]["totals"]["bytes"], 100)
+
+        st, out = ai_tools.execute_tool("cft_app_state", {"action": "health", "deep": True},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertTrue(out["data"]["deep"])
+        self.assertEqual(out["data"]["summary"]["restorable"], 1)
+        self.assertEqual(calls, [("storage", True), ("health", True)])
+
+    def test_app_state_restore_requires_confirm_and_previews(self):
+        calls = []
+        secret_value = "sk-never-echo"
+
+        class Api:
+            def app_state_restore_preview(self, path):
+                calls.append(("preview", path))
+                return json.dumps({"ok": True, "need_confirm": True, "preview": {
+                    "zip": path, "redacted_keys": ["api_key"],
+                    "files": [{"name": "user_config.json"}]}})
+
+            def app_state_restore(self, path, confirm=False, keep_current_secrets=True):
+                calls.append(("restore", path, confirm, keep_current_secrets))
+                return json.dumps({"ok": True, "restored": ["user_config.json"],
+                                   "pre_backup": "D:/data/pre.zip"})
+
+        api = Api()
+        st, out = ai_tools.execute_tool("cft_app_state",
+                                        {"action": "restore", "zip_path": "D:/b/state.zip"},
+                                        api, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertEqual(out["code"], "destructive_requires_confirm")
+        self.assertEqual(out["preview"]["redacted_keys"], ["api_key"])
+        self.assertNotIn(secret_value, json.dumps(out))
+        self.assertEqual(calls, [("preview", "D:/b/state.zip")])
+
+        st, out = ai_tools.execute_tool(
+            "cft_app_state",
+            {"action": "restore", "zip_path": "D:/b/state.zip", "confirm": True},
+            api, {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(calls[-1], ("restore", "D:/b/state.zip", True, True))
+        self.assertNotIn("sk-never-echo", json.dumps(out))
+
+    def test_app_state_restore_preview_error_precedes_confirm(self):
+        calls = []
+
+        class Api:
+            def app_state_restore_preview(self, path):
+                calls.append(path)
+                return json.dumps({"ok": False, "msg": "备份文件不存在"})
+
+            def app_state_restore(self, path, confirm=False, keep_current_secrets=True):
+                calls.append(("restore", path))
+                return json.dumps({"ok": True})
+
+        st, out = ai_tools.execute_tool(
+            "cft_app_state", {"action": "restore", "zip_path": "D:/missing.zip"},
+            Api(), {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertIn("备份文件不存在", out["msg"])
+        self.assertEqual(calls, ["D:/missing.zip"])
+
+    def test_app_state_rejects_unknown_action_and_missing_paths(self):
+        st, out = ai_tools.execute_tool("cft_app_state", {"action": "wipe"},
+                                        None, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertEqual(out["code"], "invalid_argument")
+        st, out = ai_tools.execute_tool("cft_app_state", {"action": "backup"},
+                                        None, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertIn("dest_path", out["msg"])
+        st, out = ai_tools.execute_tool("cft_app_state", {"action": "restore"},
+                                        None, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertIn("zip_path", out["msg"])
 
 
 if __name__ == "__main__":

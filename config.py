@@ -30,7 +30,7 @@ DEFAULTS = {
     "auto_translate": True,
     "save_raw_json": True,
     "save_translated_json": True,
-    "max_images_per_model": 5,
+    "max_images_per_model": 5,          # 自动补齐示例图时每个模型最多存几张（0=不自动补；手动「下载全部示例图」不受限）
     "proxy_enabled": False,
     "ssl_verify": True,  # TLS 证书验证（代理 MITM 时取消勾选可跳过）
     "proxy_address": "127.0.0.1:7897",
@@ -40,16 +40,26 @@ DEFAULTS = {
     "window_style": "mica",             # mica / acrylic / none
     "ask_move_after_download": True,    # 下载完成后询问移动位置
     "download_target_dir": "",          # 下载落地文件夹（下载页/设置里选；空 = 用 download_dir）
-    # —— 按类型分流（model_routing 决策层 + webui._route_dest_dir 接入，落点形状 <root>\<类型key>\<文件名主干>\）——
+    # —— 按类型分流（model_routing 决策层 + webui._route_dest_dir 接入，
+    #     落点形状 <root>\<类型key>\<文件名主干>\；开分组时 <root>\<类型key>\<模型名>\（权重与附属文件同窝同级））——
     "comfyui_models_root": "",           # ComfyUI 的 models 根目录绝对路径；空/不存在 = 不分流
     "comfyui_root": "",                  # ComfyUI 根目录（含 custom_nodes）；空则从 models 根推导
     "comfyui_url": "http://127.0.0.1:8188",  # 运行前体检读取 /object_info；不连接时退回离线清单
     "route_by_type": False,              # 默认关：保守发布。开=模型本体与全部附属文件落进嵌套类型目录
+    "route_model_group": True,           # 开=类型目录下再分一层「模型窝」，权重与附属文件同窝同级；关=一文件一目录
     "gen_metadata": True,               # 下载完成后自动生成 json/info
     "download_cover": True,             # 下载完成后自动下载封面
     "update_keep_old": "keep",           # 更新下载完成后旧版处理：keep=保留（默认）/ delete=移入回收站（可还原）
     "window_wait_seconds": 30,           # 窗口启动至少等待 30 秒，检测到进展可继续宽限
     "mcp_http_autostart": True,          # 冻结版随桌面端启动 MCP HTTP 侧车（47532，Bearer）；源码运行不启动
+    # 恢复点：手动或按间隔创建脱敏状态备份；默认关闭，轮换只处理本应用命名的 ZIP
+    "recovery_enabled": False,
+    "recovery_dir": "",
+    "recovery_keep": 5,
+    "recovery_interval_days": 7,
+    "recovery_last_at": 0,
+    # 模型归档根：空=未启用；归档只移动模型与已知侧车，清单在 model_archive.json
+    "archive_dir": "",
     # 出站 webhook（AI 事件推送）：默认关；secret 本机保存但所有接口回显打码
     "webhook_enabled": False,
     "webhook_url": "",
@@ -230,7 +240,7 @@ def normalize_ui_preferences(cfg):
     if cfg.get("download_name_mode", "original") not in ("original", "civitai", "chinese"): cfg["download_name_mode"] = "original"
     cfg["filename_include_version"] = cfg.get("filename_include_version") is True
     if cfg.get("multi_file_download", "ask") not in ("ask", "first", "all"): cfg["multi_file_download"] = "ask"
-    for key,default,lo,hi in [("max_concurrent_downloads",3,1,32),("effects_fps_limit",60,15,360),("gallery_cache_mb",8192,64,65536),("image_max_mb",20,1,2000),("video_max_mb",100,1,4096),("fetch_deadline_s",120,5,3600),("gallery_display_width",1440,256,4096),("gallery_display_quality",80,40,100),("model_list_size",3,1,3),("name_scroll_speed",70,10,240),("name_scroll_start_pause",350,0,5000),("name_scroll_end_pause",250,0,5000),("media_page_size",200,20,500)]:
+    for key,default,lo,hi in [("max_concurrent_downloads",3,1,32),("effects_fps_limit",60,15,360),("gallery_cache_mb",8192,64,65536),("image_max_mb",20,1,2000),("video_max_mb",100,1,4096),("fetch_deadline_s",120,5,3600),("gallery_display_width",1440,256,4096),("gallery_display_quality",80,40,100),("model_list_size",3,1,3),("name_scroll_speed",70,10,240),("name_scroll_start_pause",350,0,5000),("name_scroll_end_pause",250,0,5000),("media_page_size",200,20,500),("max_images_per_model",5,0,200)]:
         try:value=int(cfg.get(key,default));cfg[key]=0 if key=="effects_fps_limit" and value==0 else max(lo,min(hi,value))
         except (TypeError,ValueError,OverflowError):cfg[key]=default
     cfg['images_dir_autofill']=cfg.get('images_dir_autofill',True) is not False   # 默认开；只有显式 false 才关
@@ -238,6 +248,8 @@ def normalize_ui_preferences(cfg):
     cfg['onboarding_done']=cfg.get('onboarding_done') is True
     # —— 分流：默认关，只有显式 true 才开（脏值 "true"/1 一律当关，避免半开状态）——
     cfg['route_by_type']=cfg.get('route_by_type') is True
+    # 分组只在分流开着时才有意义：默认开（一个模型一个窝），只有显式 false 才退回一文件一目录
+    cfg['route_model_group']=cfg.get('route_model_group',True) is not False
     cfg['comfyui_models_root']=str(cfg.get('comfyui_models_root') or '').strip()
     cfg['comfyui_root']=str(cfg.get('comfyui_root') or '').strip()
     cfg['comfyui_url']=str(cfg.get('comfyui_url') or 'http://127.0.0.1:8188').strip()[:500]
@@ -252,6 +264,15 @@ def normalize_ui_preferences(cfg):
         for command,key in zip(("model:previous","model:next"),legacy_navigation):cfg['shortcuts_bindings'].setdefault(command,key)
     values=cfg.get("model_favorites")
     cfg["model_favorites"]=list(dict.fromkeys(p for p in values if isinstance(p,str) and p.strip()))[:10000] if isinstance(values,list) else []
+    # 恢复点：保留数与间隔钳制在 1–30；路径只做去空白，合法性由 app_state 在读写时校验
+    cfg["recovery_enabled"]=cfg.get("recovery_enabled") is True
+    cfg["recovery_dir"]=str(cfg.get("recovery_dir") or "").strip()[:1000]
+    for key,default,lo,hi in [("recovery_keep",5,1,30),("recovery_interval_days",7,1,30)]:
+        try:cfg[key]=max(lo,min(hi,int(cfg.get(key,default))))
+        except (TypeError,ValueError,OverflowError):cfg[key]=default
+    try:cfg["recovery_last_at"]=max(0,int(cfg.get("recovery_last_at") or 0))
+    except (TypeError,ValueError,OverflowError):cfg["recovery_last_at"]=0
+    cfg["archive_dir"]=str(cfg.get("archive_dir") or "").strip()[:1000]
 
 
 def _save_json_atomic(path, value):

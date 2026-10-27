@@ -28,10 +28,12 @@ const ok = (s) => { console.log('OK ' + s); passed++; };
         const stored = {};
         const tab = { id: 11, windowId: 1, title: 'Alpha Model | Civitai', url: 'https://civitai.com/models/101/alpha?modelVersionId=1001' };
         window.__pageResp = null;
+        window.__batchResp = null;
         window.__resolveResp = null;
         window.__sendResp = { ok: true, count: 2, rev: 1 };
         window.__resolveRefs = [];
         window.__sentRefs = [];
+        window.__sentPayload = null;
         const fake = {
           id: 'test-id',
           storage: { local: {
@@ -50,8 +52,13 @@ const ok = (s) => { console.log('OK ' + s); passed++; };
             sendMessage: async (m) => {
               if (m && m.__cft) {
                 if (m.type === 'pageDependencies') return window.__pageResp;
+                if (m.type === 'pageDependenciesBatch') return window.__batchResp;
                 if (m.type === 'dependencyResolve') { window.__resolveRefs = m.payload.refs; return window.__resolveResp; }
-                if (m.type === 'dependencySend') { window.__sentRefs = m.payload.refs; return window.__sendResp; }
+                if (m.type === 'dependencySend') {
+                  window.__sentRefs = m.payload.refs;
+                  window.__sentPayload = m.payload;
+                  return window.__sendResp;
+                }
                 if (m.type === 'getArchiveConfig') return { channel: 'software', archiveRoot: 'D:/archive', softwareOnline: true };
                 return { ok: true };
               }
@@ -124,6 +131,51 @@ const ok = (s) => { console.log('OK ' + s); passed++; };
       assert((await page.locator('#depStatus').innerText()).includes('升级'));
       assert.equal(await page.locator('#depSend').isDisabled(), false);
       ok(target.name + ' 桌面端过旧时明确要求升级，不伪装成交接成功');
+      await page.evaluate(() => {
+        window.__batchResp = {
+          ok: true,
+          pages: [
+            { url: 'https://civitai.com/models/101/a?modelVersionId=1001', title: 'Alpha', kind: 'model',
+              refs: [{ name: 'alpha.safetensors', modelId: '101', modelVersionId: '1001' }], warnings: [] },
+            { url: 'https://civitai.red/images/9001', title: 'Image', kind: 'image',
+              refs: [{ name: 'maybe.safetensors' }], warnings: ['公开接口已降级'] },
+          ],
+          refs: [
+            { name: 'alpha.safetensors', modelId: '101', modelVersionId: '1001' },
+            { name: 'local.safetensors', modelId: '102', modelVersionId: '1002' },
+            { name: 'maybe.safetensors' },
+          ],
+          warnings: ['公开接口已降级'],
+          summary: { pages: 2, refs: 3, skipped: 1, duplicates: 1, dropped: 0, truncated: false },
+        };
+        window.__sendResp = { ok: true, count: 2, rev: 2, warnings: [] };
+        window.__resolveResp = { ok: true, library_ready: true, items: [
+          { ref: 'alpha', name: 'alpha.safetensors', local: false, match: 'exact' },
+          { ref: 'local', name: 'local.safetensors', local: true, match: 'local' },
+          { ref: 'maybe', name: 'maybe.safetensors', local: false, match: 'candidate' },
+        ] };
+        document.querySelector('#modeBatch').click();
+      });
+      await page.locator('#depBatchCollect').click();
+      await page.waitForFunction(() => !document.querySelector('#depBatchPanel').hidden
+        && document.querySelectorAll('#depBatchList .dep-row').length === 3);
+      const batchText = await page.locator('#depBatchPanel').innerText();
+      assert(batchText.includes('来自 2 个页面') && batchText.includes('去重后 3 个引用'));
+      assert(batchText.includes('公开接口已降级'));
+      assert.equal(await page.locator('#depBatchPages .dep-batch-page').count(), 2);
+      const batchRows = await page.locator('#depBatchList .dep-row').evaluateAll((nodes) => nodes.map((n) => ({
+        checked: n.querySelector('input').checked, disabled: n.querySelector('input').disabled,
+      })));
+      assert(batchRows[0].checked && batchRows[2].checked && !batchRows[1].checked && batchRows[1].disabled);
+      assert((await page.locator('#depBatchSend').innerText()).includes('（2）'));
+      await page.locator('#depBatchSend').click();
+      await page.waitForFunction(() => window.__sentPayload && window.__sentPayload.pages
+        && window.__sentPayload.pages.length === 2);
+      const sent = await page.evaluate(() => window.__sentPayload);
+      assert.deepEqual(sent.refs.map((r) => r.name), ['alpha.safetensors', 'maybe.safetensors']);
+      assert.deepEqual(sent.pages.map((p) => p.title), ['Alpha', 'Image']);
+      assert((await page.locator('#depBatchStatus').innerText()).includes('来自 2 个页面'));
+      ok(target.name + ' 批量收集按页面分组、跨页去重、默认只勾待处理项并一次交接');
       assert.equal(errors.length, 0, target.name + ' 前端异常: ' + JSON.stringify(errors));
       ok(target.name + ' 无前端异常');
       await context.close();

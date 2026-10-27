@@ -65,9 +65,9 @@ AI 不必猜配置值形状、也不必读源码：
 - `GET /api/automation/ai`：版本、toolsets、限额、guide、MCP 提示；`caps` 里同时给出
   `openapi` / `sse` 与事件名，客户端不必猜。
 - `GET /api/automation/tools?format=openai|anthropic|mcp&profile=text|vision|admin|all`：
-  从契约生成工具 schema；`text` 19 个、`vision` 24 个、`admin` 24 个、`all` 29 个。
+  从契约生成工具 schema；`text` 22 个、`vision` 27 个、`admin` 28 个、`all` 33 个。
 - `GET /api/automation/openapi.json?profile=text|vision|admin|all`：由契约运行时生成的
-  OpenAPI 3.1 文档；默认 `text`（19 个操作），每个工具对应
+  OpenAPI 3.1 文档；默认 `text`（22 个操作），每个工具对应
   `POST /api/automation/tool/{name}`。可直接导入 Dify / n8n / LangChain / Open WebUI 等
   本地 Agent 平台；`servers` 只接受回环 Host，不生成指向任意主机的地址。
 - `POST /api/automation/tool/{name}`：OpenAPI 导入器使用的每工具入口，body 直接是
@@ -561,9 +561,9 @@ verification_status`），`verification_status=verified` 时 `sha256_ok` 直接�
 {"config": {"route_by_type": true, "ask_move_after_download": false}}
 ```
 
-允许键：`route_by_type`、`comfyui_models_root`、`ask_move_after_download`、`multi_file_download`、
+允许键：`route_by_type`、`route_model_group`、`comfyui_models_root`、`ask_move_after_download`、`multi_file_download`、
 `download_target_dir`、`download_dir`、`models_dirs`、`site_domain`、`max_images_per_model`、
-`download_cover`、`proxy_enabled`、`proxy_address`、`ssl_verify`、
+`download_cover`、`images_dir_autofill`、`proxy_enabled`、`proxy_address`、`ssl_verify`、
 `download_name_mode`、`filename_include_version`、`rename_clean_rules`、
 `max_concurrent_downloads`、`download_timeout`、`download_retry`、
 `gen_metadata`、`save_raw_json`、`save_translated_json`、`auto_translate`、
@@ -571,6 +571,13 @@ verification_status`），`verification_status=verified` 时 `sha256_ok` 直接�
 
 出现白名单外的键 → 整条 400，**不做部分生效**。写入走 `Api.save_config`（与设置页同一条路径，
 含多目录规范化与下载器重绑）。
+
+`max_images_per_model`（0–200，默认 5）限的是**自动**补齐示例图的张数：下载完成与打开详情两处走
+同一条串行补帧链路（同时只 1 个任务、任务内 1 张、已存在即跳过；闸门被占则排进队尾，最多 32 个模型）。
+填 0 = 两处都不补，只留封面。详情里的「下载全部示例图」（`POST /api/automation/images`）按字面意思
+下全部，不受这个值约束。`cft_repair_model` 的 `stages` 取值是
+`metadata|comments|cover|examples|video|replace_old`，其中 `examples` 同步落完才写完成标记
+（异步排队会让等待方误判「已补完」，与 `video` 那段同理）。
 
 ## 6. 长尾方法
 

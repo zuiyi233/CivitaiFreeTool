@@ -390,20 +390,28 @@ class AutofillGateTests(unittest.TestCase):
                 r1=api._start_images_autofill(m1);r2=api._start_images_autofill(m2);r3=api._start_images_autofill(m1)
                 self.assertTrue(r1['started']);self.assertEqual(thread.start.call_count,1)
                 self.assertFalse(r2['started']);self.assertIn('已有补帧任务在跑',r2['reason'])   # 全局同时只 1 个
+                self.assertTrue(r2['queued'],'闸门被占时后面的模型要排进队尾，不能一句「稍后再说」就丢掉')
                 self.assertFalse(r3['started'])
                 reg=api._autofill_registry();key=os.path.normcase(os.path.abspath(m1))
                 self.assertEqual(reg['current'],key)
+                self.assertEqual(reg['wait'],[(os.path.abspath(m2), True)])   # 同模型重复请求不占两个坑
                 # current 释放但同模型任务未结束 → 拒绝重复起
                 reg['current']=''
                 r4=api._start_images_autofill(m1);self.assertFalse(r4['started']);self.assertIn('已在进行',r4['reason'])
-                # worker 收尾：finished + current 释放；随后允许新任务（帧未落盘则重新排队）
+                # worker 收尾：finished + 闸门自动交给排队里的下一个模型（批量下载不能只补第一个）
                 job=reg['jobs'][key]
                 api._images_autofill_worker(key,job,[('image',U0,os.path.join(d,'a.images','image_01.png'))])
-                self.assertTrue(job['finished']);self.assertEqual(reg['current'],'')
+                self.assertTrue(job['finished'])
+                key2=os.path.normcase(os.path.abspath(m2))
+                self.assertEqual(reg['current'],key2,'前一个跑完必须接手队尾那个')
+                self.assertEqual(reg['wait'],[])
+                self.assertEqual(thread.start.call_count,2)
                 st=json.loads(api.get_images_autofill_state(m1))
                 self.assertFalse(st['running']);self.assertEqual(st['msg'],'补帧完成')   # 状态可查、任务已收尾
+                # 队尾也收尾后，闸门才允许第三次起
+                api._images_autofill_worker(key2,reg['jobs'][key2],[('image',U1,os.path.join(d,'b.images','image_01.png'))])
                 r5=api._start_images_autofill(m1)
-                self.assertTrue(r5['started']);self.assertEqual(thread.start.call_count,2)     # 任务结束后闸门释放
+                self.assertTrue(r5['started']);self.assertEqual(thread.start.call_count,3)     # 任务结束后闸门释放
 
     def test_state_and_cancel_rpc(self):
         api=make_api()
@@ -1146,6 +1154,151 @@ class FlatFrameTests(unittest.TestCase):
         with TemporaryDirectory() as d:
             p=Path(d)/'x.jpg';p.write_bytes(b'garbage')
             self.assertFalse(image_gallery.is_flat_image_file(str(p)))
+
+
+class MaxImagesPerModelTests(unittest.TestCase):
+    """max_images_per_model 以前是个全仓没人读的死开关（2026-10-27 实战调演：模型 2947136 每个版本
+    info 里有 10 张示例图，盘上只有 1 张 .preview.png，连 <名>.images 目录都没有）。
+    现在它管住两条自动路径（下载完成、打开详情），手动的「下载全部示例图」按字面意思不受限。"""
+
+    def ten_images(self):
+        return [{'url': 'https://image.civitai.com/a/h%d/original=true/f%d.png' % (i, i)} for i in range(10)]
+
+    def test_autofill_stops_at_the_cap(self):
+        api = make_api({'images_dir_autofill': True, 'max_images_per_model': 3})
+        with TemporaryDirectory() as d:
+            model = write_model(d, images=self.ten_images())
+            with patch.object(webui, '_images_fill_run',
+                              return_value={'downloaded': 0, 'failed': 0, 'skipped': 0, 'msg': ''}), \
+                 patch.object(webui.threading, 'Thread', return_value=Mock()):
+                r = api._start_images_autofill(model)
+            self.assertTrue(r['started'], r)
+            self.assertEqual(r['total'], 3, '自动补齐只下设置的那几张')
+
+    def test_zero_cap_declines_and_names_the_setting(self):
+        api = make_api({'images_dir_autofill': True, 'max_images_per_model': 0})
+        with TemporaryDirectory() as d:
+            model = write_model(d, images=self.ten_images())
+            r = api._start_images_autofill(model)
+            self.assertFalse(r['started'])
+            self.assertIn('示例图数', r['reason'])
+            self.assertFalse(os.path.isdir(os.path.splitext(model)[0] + '.images'), '判不补就不该建目录')
+
+    def test_dirty_value_falls_back_to_default(self):
+        self.assertEqual(webui._max_images_per_model({'max_images_per_model': 'abc'}), 5)
+        self.assertEqual(webui._max_images_per_model({'max_images_per_model': None}), 5)
+        self.assertEqual(webui._max_images_per_model({}), 5)
+        self.assertEqual(webui._max_images_per_model({'max_images_per_model': -9}), 0)
+        self.assertEqual(webui._max_images_per_model({'max_images_per_model': 9999}), 200)
+        self.assertEqual(webui._max_images_per_model({'max_images_per_model': '7'}), 7)
+
+    def test_manual_download_all_ignores_the_cap(self):
+        api = make_api({'images_dir_autofill': True, 'max_images_per_model': 2})
+        with TemporaryDirectory() as d:
+            model = write_model(d, images=self.ten_images())
+
+            def fake_img(url, dest, **kw):
+                Path(dest).write_bytes(b'img')
+                return True
+            with patch.object(webui, '_download_image_limited', side_effect=fake_img), \
+                 patch.object(webui.shutil, 'disk_usage', return_value=Mock(free=10 ** 12)):
+                r = json.loads(api.download_all_images(model))
+            self.assertTrue(r['ok'])
+            self.assertEqual(r['downloaded'], 10, '手点「下载全部示例图」就是全部，设置里的张数不管这条')
+
+    def test_image_limit_counts_stills_not_videos(self):
+        with TemporaryDirectory() as d:
+            base = os.path.join(d, 'm')
+            images = [{'url': U0}, {'url': V1, 'type': 'video'}, {'url': U2}]
+            t = webui._images_fill_targets(base, images, image_limit=1, want_posters=False)
+            self.assertEqual([k for k, _, _ in t], ['image', 'video'],
+                             '张数只管图片，视频原片另按 video_limit')
+            self.assertTrue(t[0][2].endswith('image_01.png'))
+            self.assertTrue(t[1][2].endswith('video_02.mp4'))
+
+    def _bare_task(self, model):
+        class T(object):
+            pass
+        task = T()
+        task.info = {}
+        task.dest_dir = os.path.dirname(model)
+        task.filename = os.path.basename(model)
+        task.verification_status = ''
+        task.actual_sha256 = ''
+        return task
+
+    def test_download_done_queues_example_fill(self):
+        """下载完成就是要把示例图排进补帧队列 —— 扩展/桥发起的下载永远不会打开详情。"""
+        api = make_api({'images_dir_autofill': True, 'max_images_per_model': 5,
+                        'gen_metadata': False, 'archive_comments': False, 'download_cover': False})
+        api.log_error = Mock()
+        api.dl = Mock()
+        api._cache_history_task = Mock()
+        api._journal_update_status = Mock()
+        with TemporaryDirectory() as d:
+            model = write_model(d, images=self.ten_images())
+            task = self._bare_task(model)
+            api._start_images_autofill = Mock(return_value={'started': True, 'total': 5})
+            api._handle_dl_done(task)
+            api._start_images_autofill.assert_called_once_with(model, 'download', want_videos=True)
+            self.assertIn('examples', task.info['postprocess']['stages'])
+            self.assertTrue(task.info['postprocess']['done'])
+
+    def test_example_fill_does_not_rerun_the_video_stage(self):
+        """mp4 由 video 阶段负责时，示例图补齐只补静帧与首帧，不能把同一条视频再拉一遍。"""
+        def build(cover_cfg):
+            api = make_api({'images_dir_autofill': True, 'max_images_per_model': 5,
+                            'gen_metadata': False, 'archive_comments': False,
+                            'download_cover': cover_cfg})
+            api.log_error = Mock()
+            api.dl = Mock()
+            api._cache_history_task = Mock()
+            api._journal_update_status = Mock()
+            api._start_images_autofill = Mock(return_value={'started': True})
+            return api
+        with TemporaryDirectory() as d:
+            model = write_model(d, images=[{'url': U0}, {'url': V1, 'type': 'video'}])
+            api = build(True)
+            api._handle_dl_done(self._bare_task(model))
+            self.assertFalse(api._start_images_autofill.call_args.kwargs['want_videos'],
+                             'video 阶段在跑，补齐链路就不该再要 mp4')
+            api2 = build(False)
+            api2._handle_dl_done(self._bare_task(model))
+            self.assertTrue(api2._start_images_autofill.call_args.kwargs['want_videos'],
+                            '关掉的确实是 download_cover，此时视频要由补齐链路负责')
+
+    def test_repair_fills_examples_synchronously(self):
+        """重跑收尾要等图片真落完才写完成标记，异步排队会让 AI 误判「已补完」。"""
+        api = make_api({'images_dir_autofill': True, 'max_images_per_model': 5,
+                        'gen_metadata': False, 'archive_comments': False, 'download_cover': False})
+        api.log_error = Mock()
+        api.dl = Mock()
+        api._cache_history_task = Mock()
+        api._journal_update_status = Mock()
+        with TemporaryDirectory() as d:
+            model = write_model(d, images=self.ten_images())
+            task = self._bare_task(model)
+            api._start_images_autofill = Mock()
+            api._fill_examples_now = Mock(return_value={'filled': True, 'downloaded': 5})
+            api._handle_dl_done(task, ['examples'], repair=True)
+            # stages=['examples'] 里没有 video，所以视频归补齐链路自己管
+            api._fill_examples_now.assert_called_once_with(model, want_videos=True)
+            api._start_images_autofill.assert_not_called()
+
+    def test_fill_examples_now_respects_cap_and_guards(self):
+        api = make_api({'images_dir_autofill': True, 'max_images_per_model': 4})
+        with TemporaryDirectory() as d:
+            model = write_model(d, images=self.ten_images())
+            with patch.object(webui, '_images_fill_run',
+                              return_value={'total': 4, 'downloaded': 4, 'failed': 0, 'skipped': 0, 'msg': ''}) as run:
+                r = api._fill_examples_now(model)
+            self.assertTrue(r['filled'])
+            self.assertEqual(len(run.call_args.args[1]), 4, '同步补齐走同一个张数上限')
+            # 第二次：盘上没有（假 _images_fill_run 没写文件），依然按上限排
+            self.assertTrue(api._fill_examples_now(model)['filled'])
+            missing = api._fill_examples_now(os.path.join(d, 'ghost.safetensors'))
+            self.assertFalse(missing['filled'])
+            self.assertIn('不存在', missing['reason'])
 
 
 if __name__=='__main__':unittest.main()

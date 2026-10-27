@@ -1,0 +1,24 @@
+/* 下载失败诊断浮层：分类汇总、脱敏错误与处理建议 */
+.df-dialog { width: min(820px, 95vw); }
+.df-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.df-chip {
+  padding: 2px 9px; border: 1px solid var(--border); border-radius: 999px;
+  font-size: calc(12px * var(--type-scale, 1)); color: var(--text-dim);
+}
+.df-chip b { color: var(--text); }
+.df-card {
+  margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface);
+}
+.df-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.df-name { font-weight: 600; overflow-wrap: anywhere; }
+.df-error {
+  margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: var(--surface-2, #f2f4f7);
+  font-family: var(--mono, monospace); font-size: calc(12px * var(--type-scale, 1));
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8em; overflow: auto;
+}
+.df-line { margin-top: 4px; }
+.df-line b { font-weight: 600; }
+.df-retry { margin-top: 5px; font-size: calc(12px * var(--type-scale, 1)); color: var(--text-dim); }
+.df-retry.yes { color: var(--warn, #d29922); }
+.df-retry.no { color: var(--danger, #d9534f); }

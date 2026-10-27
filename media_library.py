@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """资源库索引层：sqlite 索引 + 增量扫描对账 + 分面/分组/搜索/标签查询。
 
-契约出处：docs/media-library-contract.md §3（表结构与类 API，schema v2 见 §15.2）、§4（扫描管线）、
+契约出处：docs/media-library-contract.md §3（表结构与类 API，schema v3 加手动合集）、§4（扫描管线）、
 §5.1/§5.3（返回形状，参数分面见 §15.2.5）。
 本文件只管「数据」：缩略图生成、RPC 封装在 webui.py，元数据解析在 media_meta.py。
 """
@@ -35,7 +35,18 @@ THUMB_BATCH_MAX = 40                           # §7 缩略图批
 FACET_LIMIT = 300                              # §7 facet 下拉上限
 ERRORS_MAX = 200                               # §7 errors 明细上限
 MISSING_PURGE_DAYS = 30                        # §7 缺失确认期
-SCHEMA_VERSION = 2                             # §15.2.1：v1 → v2 加参数列，PRAGMA user_version 即此值
+MISSING_PLAN_LIMIT = 500                       # 缺失清单默认条数
+MISSING_PLAN_MAX = 2000                        # 缺失清单硬上限
+MISSING_CANDIDATE_CAP = 20                     # 单个缺失行最多展示的候选数（>1 即歧义）
+MISSING_BATCH_MAX = 1000                       # 重连/清理单次上限
+TAG_GROUP_LIMIT = 200                          # 治理报告里重复组上限
+TAG_UNUSED_LIMIT = 500                         # 治理报告里未使用标签上限
+TAG_BATCH_MAX = 500                            # 清理标签单次上限
+TAG_TREE_LIMIT = 2000                          # 标签树一次返回的标签行上限
+MAX_COLLECTIONS = 100                          # 手动合集数量上限
+COLLECTION_NAME_MAX = 40
+COLLECTION_BATCH_MAX = 500                     # 单次加入/移出条目上限
+SCHEMA_VERSION = 3                             # v2 → v3 加手动合集表；user_version 即此值
 
 _EXT_KIND = {}
 for _kind, _exts in KINDS.items():
@@ -108,6 +119,11 @@ _SCHEMA_SQL = (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, color TEXT NOT NULL DEFAULT '', parent_id INTEGER)""",
     "CREATE TABLE IF NOT EXISTS item_tags(item_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY(item_id, tag_id))",
     "CREATE INDEX IF NOT EXISTS ix_item_tags_tag ON item_tags(tag_id)",
+    """CREATE TABLE IF NOT EXISTS collections(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  created_at REAL NOT NULL, updated_at REAL NOT NULL)""",
+    "CREATE TABLE IF NOT EXISTS collection_items(collection_id INTEGER NOT NULL, item_id INTEGER NOT NULL, added_at REAL NOT NULL, PRIMARY KEY(collection_id, item_id))",
+    "CREATE INDEX IF NOT EXISTS ix_collection_items_item ON collection_items(item_id)",
     "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)",
 )
 
@@ -382,14 +398,14 @@ class MediaLibrary(object):
         """v1 → v2：加参数列 + 从 extra_json 回填（§15.2.2）。**禁止**要求用户删库重扫。
 
         幂等：ALTER 撞已存在的列（上次崩在中间）只吞掉；回填只按 extra_json 计算，重跑结果相同。
-        user_version 由后面的建表脚本统一置 2，所以中途崩溃的库下次打开还会再走一遍这里。
+        user_version 由后面的建表脚本统一置 3，所以中途崩溃的库下次打开还会再走一遍这里。
         """
         try:
             version = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
         except (sqlite3.Error, TypeError, ValueError):
             version = 0
-        if version >= SCHEMA_VERSION:
-            return
+        if version >= 2:
+            return                               # v2 及以上：合集表由 CREATE IF NOT EXISTS 建好
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items'").fetchone() is None:
             return                               # 空库/新库：建表脚本自带新列，无需迁移
         for name, ddl_type in _V2_NEW_COLUMNS:
@@ -884,6 +900,11 @@ class MediaLibrary(object):
         if tag_ids:
             where.append("id IN (SELECT item_id FROM item_tags WHERE tag_id IN (%s))" % _placeholders(tag_ids))
             params.extend(tag_ids)
+        collection_ids = _as_int_list(flt.get("collection_ids"))
+        if collection_ids:
+            where.append("id IN (SELECT item_id FROM collection_items WHERE collection_id IN (%s))"
+                         % _placeholders(collection_ids))
+            params.extend(collection_ids)
         if flt.get("starred"):
             where.append("starred = 1")
         if flt.get("no_meta"):
@@ -1059,6 +1080,60 @@ class MediaLibrary(object):
             data["db_bytes"] = 0
         return data
 
+    def storage_summary(self):
+        """只读存储聚合：按类型/根统计有效行体积，另报缺失行；不修改数据库。"""
+        with self._db() as conn:
+            kinds = [{"kind": str(row["kind"] or ""), "count": int(row["n"] or 0),
+                      "bytes": int(row["b"] or 0)}
+                     for row in conn.execute(
+                         "SELECT kind, COUNT(*) n, COALESCE(SUM(size), 0) b FROM items "
+                         "WHERE missing_since IS NULL GROUP BY kind ORDER BY b DESC, kind")]
+            roots = [{"root_id": str(row["root_id"] or ""), "count": int(row["n"] or 0),
+                      "bytes": int(row["b"] or 0)}
+                     for row in conn.execute(
+                         "SELECT root_id, COUNT(*) n, COALESCE(SUM(size), 0) b FROM items "
+                         "WHERE missing_since IS NULL GROUP BY root_id ORDER BY b DESC")]
+            missing = conn.execute(
+                "SELECT COUNT(*) n, COALESCE(SUM(size), 0) b FROM items "
+                "WHERE missing_since IS NOT NULL").fetchone()
+        total_bytes = sum(item["bytes"] for item in kinds)
+        total_count = sum(item["count"] for item in kinds)
+        try:
+            db_bytes = int(os.path.getsize(self.path))
+        except OSError:
+            db_bytes = 0
+        return {"ok": True, "kinds": kinds, "roots": roots, "count": total_count,
+                "bytes": total_bytes, "db_bytes": db_bytes,
+                "missing": {"count": int(missing["n"] or 0),
+                            "bytes": int(missing["b"] or 0)}}
+
+    def paths_for_cache(self):
+        """只读返回全部媒体路径（有效/缺失分开），供海报孤儿判定。"""
+        with self._db() as conn:
+            rows = conn.execute("SELECT path, missing_since FROM items").fetchall()
+        valid, missing = [], []
+        for row in rows:
+            path = str(row["path"] or "")
+            if not path:
+                continue
+            (missing if row["missing_since"] is not None else valid).append(path)
+        return {"valid": valid, "missing": missing}
+
+    def largest_items(self, limit=15):
+        """只读列出体积最大的有效媒体行（不检查磁盘存在性）。"""
+        try:
+            limit = max(1, min(100, int(limit or 15)))
+        except (TypeError, ValueError, OverflowError):
+            limit = 15
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT path, filename, kind, size FROM items "
+                "WHERE missing_since IS NULL AND size > 0 ORDER BY size DESC LIMIT ?",
+                (limit,)).fetchall()
+        return [{"path": str(row["path"] or ""), "name": str(row["filename"] or ""),
+                 "kind": str(row["kind"] or ""), "size": int(row["size"] or 0),
+                 "source": "media"} for row in rows]
+
     def meta_value(self, key):
         """读 meta 表（db_version / last_scan_at / scan_stats / fts）。"""
         with self._db() as conn:
@@ -1094,6 +1169,21 @@ class MediaLibrary(object):
                     tags = self._tags_for(conn, [row["id"]]).get(row["id"], [])
                     return self._item_dict(row, tags)
         return None
+
+    def image_rows_for_duplicates(self):
+        """近重复检测的只读行集：只取在场图片，不碰 tags/海报/媒体文件。"""
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT id, path, relpath, filename, size, mtime, width, height, starred "
+                "FROM items WHERE kind = 'image' AND missing_since IS NULL ORDER BY id").fetchall()
+        return [dict(row) for row in rows]
+
+    def media_path_rows(self):
+        """图片/视频的 id→path 只读行集：运行历史映射输出文件用。"""
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT id, path FROM items WHERE missing_since IS NULL ORDER BY id").fetchall()
+        return [dict(row) for row in rows]
 
     def detail(self, item_id):
         """详情：§5.1 items 行 + negative/models/seed/steps/cfg/sampler/scheduler/note/extra/exists。"""
@@ -1147,6 +1237,75 @@ class MediaLibrary(object):
                 "WHERE item_tags.item_id IN (%s) ORDER BY tags.name ASC" % _placeholders(ids), ids):
             out.setdefault(r["item_id"], []).append({"id": r["id"], "name": r["name"], "color": r["color"]})
         return out
+
+    def missing_plan(self, limit=MISSING_PLAN_LIMIT):
+        """缺失行只读清单：按 relpath+size+ext 全等找在场候选，严格 1:1 才判可重连。
+
+        只读当前索引，不扫盘、不校验文件是否真的不在；候选交叉竞争（多个缺失行指向同一新行）
+        与一对多都标 ambiguous，绝不由调用方猜。
+        """
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = MISSING_PLAN_LIMIT
+        limit = MISSING_PLAN_LIMIT if limit <= 0 else min(MISSING_PLAN_MAX, limit)
+        with self._db() as conn:
+            total = int(conn.execute(
+                "SELECT COUNT(*) FROM items WHERE missing_since IS NOT NULL").fetchone()[0])
+            rows = conn.execute(
+                "SELECT id, path, relpath, kind, size, missing_since, starred FROM items "
+                "WHERE missing_since IS NOT NULL ORDER BY missing_since DESC, id DESC LIMIT ?",
+                (limit,)).fetchall()
+            ids = [r["id"] for r in rows]
+            tags = self._tags_for(conn, ids)
+            candidates = {}
+            if ids:
+                # 只取展示行的候选；单个旧行的候选超过展示上限时已足以判歧义
+                for r in conn.execute(
+                        "SELECT o.id AS old_id, n.id AS new_id, n.path AS new_path "
+                        "FROM items o JOIN items n "
+                        "ON n.relpath = o.relpath AND n.size = o.size AND n.ext = o.ext "
+                        "WHERE o.id IN (%s) AND o.missing_since IS NOT NULL "
+                        "AND n.missing_since IS NULL AND o.path <> n.path "
+                        "ORDER BY n.path ASC" % _placeholders(ids), ids):
+                    bucket = candidates.setdefault(r["old_id"], [])
+                    if len(bucket) < MISSING_CANDIDATE_CAP:
+                        bucket.append({"id": r["new_id"], "path": r["new_path"]})
+            # 唯一候选还要确认没有别的缺失行也指向它；这一步必须查全库缺失行，
+            # 否则被 limit 截断的旧行会悄悄参与竞争。
+            solo = [bucket[0]["id"] for bucket in candidates.values() if len(bucket) == 1]
+            competitors = {}
+            if solo:
+                for r in conn.execute(
+                        "SELECT n.id AS new_id, COUNT(*) AS n FROM items o "
+                        "JOIN items n ON n.relpath = o.relpath AND n.size = o.size AND n.ext = o.ext "
+                        "WHERE o.missing_since IS NOT NULL AND n.missing_since IS NULL "
+                        "AND o.path <> n.path AND n.id IN (%s) GROUP BY n.id" % _placeholders(solo), solo):
+                    competitors[r["new_id"]] = int(r["n"])
+        out = []
+        stats = {"relinkable": 0, "ambiguous": 0, "none": 0}
+        for row in rows:
+            bucket = candidates.get(row["id"], [])
+            status = "none"
+            candidate = None
+            if len(bucket) == 1 and competitors.get(bucket[0]["id"], 1) == 1:
+                status = "relinkable"
+                candidate = bucket[0]
+            elif bucket:
+                status = "ambiguous"
+            stats[status] += 1
+            out.append({
+                "id": row["id"], "path": row["path"], "relpath": row["relpath"],
+                "kind": row["kind"], "size": int(row["size"] or 0),
+                "missing_since": row["missing_since"], "starred": bool(row["starred"]),
+                "tags": tags.get(row["id"], []), "status": status,
+                "candidate": candidate, "candidates": list(bucket),
+            })
+        warnings = []
+        if len(out) < total:
+            warnings.append("缺失行共 %d 条，本次只列出最近 %d 条" % (total, len(out)))
+        return {"ok": True, "items": out, "total": total, "shown": len(out), "limit": limit,
+                "truncated": len(out) < total, "stats": stats, "warnings": warnings}
 
     # ------------------------------------------------------------------ 写
     def set_star(self, item_id, on):
@@ -1232,6 +1391,101 @@ class MediaLibrary(object):
                 " AND item_tags.item_id IN (SELECT id FROM items WHERE missing_since IS NULL)) AS count "
                 "FROM tags ORDER BY tags.name ASC")]
 
+    def tag_health(self):
+        """标签治理只读报告：重复组、未使用标签、父级缺失/环与孤立关联。
+
+        usage 统计全部 item_tags（含缺失行），清理判定必须保守；visible_count 只统计在场条目。
+        """
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT id, name, color, parent_id FROM tags ORDER BY name ASC, id ASC").fetchall()
+            usage = {}
+            for r in conn.execute(
+                    "SELECT item_tags.tag_id AS tag_id, COUNT(*) AS n, "
+                    "SUM(CASE WHEN items.id IS NOT NULL AND items.missing_since IS NULL "
+                    "THEN 1 ELSE 0 END) AS visible FROM item_tags "
+                    "LEFT JOIN items ON items.id = item_tags.item_id GROUP BY item_tags.tag_id"):
+                usage[r["tag_id"]] = (int(r["n"]), int(r["visible"] or 0))
+            orphan_links = int(conn.execute(
+                "SELECT COUNT(*) FROM item_tags WHERE item_id NOT IN (SELECT id FROM items)"
+            ).fetchone()[0])
+        by_id = {r["id"]: r for r in rows}
+        children = {}
+        for r in rows:
+            if r["parent_id"] is not None:
+                children[r["parent_id"]] = children.get(r["parent_id"], 0) + 1
+
+        def tag_row(r):
+            total, visible = usage.get(r["id"], (0, 0))
+            return {"id": r["id"], "name": r["name"], "color": r["color"],
+                    "parent_id": r["parent_id"], "count": total, "visible_count": visible,
+                    "children": children.get(r["id"], 0)}
+
+        grouped = {}
+        for r in rows:
+            key = (r["parent_id"], str(r["name"] or "").strip().casefold())
+            grouped.setdefault(key, []).append(tag_row(r))
+        all_groups = []
+        for (parent_id, key), tags in grouped.items():
+            if len(tags) < 2:
+                continue
+            tags.sort(key=lambda t: (-t["count"], t["id"]))
+            all_groups.append({"parent_id": parent_id, "name": key, "tags": tags,
+                               "suggested": tags[0]["id"],
+                               "affected": sum(t["count"] for t in tags[1:])})
+        all_groups.sort(key=lambda g: (g["parent_id"] is not None, g["parent_id"] or 0, g["name"]))
+
+        broken = [{"id": r["id"], "name": r["name"], "parent_id": r["parent_id"]}
+                  for r in rows if r["parent_id"] is not None and r["parent_id"] not in by_id]
+        cycles = []
+        seen_cycle_keys = set()
+        for r in rows:
+            chain, local = [], set()
+            node = r["id"]
+            while node is not None and node in by_id:
+                if node in local:
+                    cycle = chain[chain.index(node):]
+                    key = tuple(sorted(cycle))
+                    if key not in seen_cycle_keys:
+                        seen_cycle_keys.add(key)
+                        cycles.append({"ids": cycle,
+                                       "names": [by_id[i]["name"] for i in cycle]})
+                    break
+                local.add(node)
+                chain.append(node)
+                node = by_id[node]["parent_id"]
+
+        unused_all = [tag_row(r) for r in rows if usage.get(r["id"], (0, 0))[0] == 0]
+        unused_all.sort(key=lambda t: (str(t["name"] or "").casefold(), t["id"]))
+        cleanable = [t for t in unused_all if not t["children"]]
+        groups = all_groups[:TAG_GROUP_LIMIT]
+        unused = unused_all[:TAG_UNUSED_LIMIT]
+        all_tags = [tag_row(r) for r in rows]
+        tags = all_tags[:TAG_TREE_LIMIT]
+        warnings = []
+        if len(groups) < len(all_groups):
+            warnings.append("重复标签组共 %d 组，本次只显示前 %d 组" % (len(all_groups), len(groups)))
+        if len(unused) < len(unused_all):
+            warnings.append("未使用标签共 %d 个，本次只显示前 %d 个" % (len(unused_all), len(unused)))
+        if len(tags) < len(all_tags):
+            warnings.append("标签共 %d 个，标签树只显示前 %d 个" % (len(all_tags), len(tags)))
+        if broken or cycles:
+            warnings.append("标签层级存在 %d 个父级缺失、%d 个环；治理合并前请先修正层级"
+                            % (len(broken), len(cycles)))
+        if orphan_links:
+            warnings.append("有 %d 条标签关联指向已不存在的条目，统计中已计入 usage" % orphan_links)
+        return {"ok": True, "groups": groups, "unused": unused, "broken": broken, "cycles": cycles,
+                "tags": tags,
+                "totals": {"tags": len(rows), "duplicate_groups": len(all_groups),
+                           "duplicate_tags": sum(len(g["tags"]) for g in all_groups),
+                           "unused": len(unused_all), "unused_cleanable": len(cleanable),
+                           "broken_parents": len(broken), "cycles": len(cycles),
+                           "orphan_links": orphan_links},
+                "truncated": {"groups": len(groups) < len(all_groups),
+                              "unused": len(unused) < len(unused_all),
+                              "tags": len(tags) < len(all_tags)},
+                "warnings": warnings}
+
     def save_tag(self, tag_id, name, color, parent_id):
         """tag_id=0 新建；重名视为同一标签（返回既有 id，避免 UNIQUE 抛给 RPC 层）。"""
         name = str(name or "").strip()
@@ -1273,6 +1527,101 @@ class MediaLibrary(object):
             node = row["parent_id"] if row is not None else None
         return False
 
+    def tag_edit_preview(self, tag_id, name, color, parent_id=-1):
+        """只读预览改名/改色/换父级的影响：同名合并、环回落、用量与子标签。
+
+        不写标签表、不碰 item_tags 与媒体文件；保存仍走 save_tag 的既有语义。
+        """
+        tag_id = self._maybe_int(tag_id) or 0
+        name = str(name or "").strip()
+        if tag_id <= 0:
+            return {"ok": False, "msg": "标签 id 无效"}
+        if not name:
+            return {"ok": False, "msg": "标签名不能为空"}
+        color = str(color or "").strip()
+        parent = self._maybe_int(parent_id)
+        if parent is None or parent <= 0:
+            parent = None
+        with self._db() as conn:
+            row = conn.execute("SELECT id, name, color, parent_id FROM tags WHERE id = ?",
+                               (tag_id,)).fetchone()
+            if row is None:
+                return {"ok": False, "msg": "标签不存在"}
+            if parent is not None:
+                if conn.execute("SELECT 1 FROM tags WHERE id = ?", (parent,)).fetchone() is None:
+                    return {"ok": False, "msg": "父级标签不存在"}
+            cycle_reset = bool(parent is not None and (
+                parent == tag_id or self._is_descendant(conn, parent, tag_id)))
+            effective_parent = None if cycle_reset else parent
+
+            def stats(target_id):
+                use = conn.execute(
+                    "SELECT COUNT(*) AS n, "
+                    "SUM(CASE WHEN items.id IS NOT NULL AND items.missing_since IS NULL "
+                    "THEN 1 ELSE 0 END) AS visible FROM item_tags "
+                    "LEFT JOIN items ON items.id = item_tags.item_id "
+                    "WHERE item_tags.tag_id = ?", (target_id,)).fetchone()
+                kids = conn.execute("SELECT COUNT(*) FROM tags WHERE parent_id = ?",
+                                    (target_id,)).fetchone()[0]
+                return int(use["n"] or 0), int(use["visible"] or 0), int(kids or 0)
+
+            usage, visible, children = stats(tag_id)
+            clash = conn.execute(
+                "SELECT id, name, color, parent_id FROM tags WHERE name = ? AND id <> ?",
+                (name, tag_id)).fetchone()
+            merge_target = None
+            links_moved = deduped = 0
+            if clash is not None:
+                target_usage, target_visible, target_children = stats(clash["id"])
+                links_moved = int(conn.execute(
+                    "SELECT COUNT(*) FROM item_tags AS source WHERE source.tag_id = ? "
+                    "AND NOT EXISTS (SELECT 1 FROM item_tags AS target "
+                    "WHERE target.tag_id = ? AND target.item_id = source.item_id)",
+                    (tag_id, clash["id"])).fetchone()[0])
+                deduped = max(0, usage - links_moved)
+                merge_target = {"id": clash["id"], "name": clash["name"],
+                                "count": target_usage, "visible_count": target_visible,
+                                "children": target_children}
+
+            if effective_parent is None:
+                siblings = conn.execute("SELECT id, name, parent_id FROM tags "
+                                        "WHERE parent_id IS NULL AND id <> ?", (tag_id,)).fetchall()
+            else:
+                siblings = conn.execute("SELECT id, name, parent_id FROM tags "
+                                        "WHERE parent_id = ? AND id <> ?",
+                                        (effective_parent, tag_id)).fetchall()
+            folded = name.casefold()
+            hints = [{"id": s["id"], "name": s["name"], "parent_id": s["parent_id"]}
+                     for s in siblings
+                     if str(s["name"] or "").strip().casefold() == folded]
+
+        changes = {"name": name != row["name"], "color": color != (row["color"] or ""),
+                   "parent": effective_parent != row["parent_id"]}
+        warnings = []
+        if cycle_reset:
+            warnings.append("父级选择会形成环；保存时按现有语义落回根级")
+        if merge_target:
+            warnings.append("已有同名标签「%s」，保存会合并过去（来源标签消失）"
+                            % merge_target["name"])
+        if hints:
+            warnings.append("同一父级下还有仅大小写/空白不同的标签：%s"
+                            % "、".join(h["name"] for h in hints[:5]))
+        if children:
+            warnings.append("该标签有 %d 个子标签；保存只改本标签，子标签不会被移动" % children)
+        return {
+            "ok": True, "tag": {"id": row["id"], "name": row["name"],
+                                "color": row["color"] or "", "parent_id": row["parent_id"]},
+            "name": name, "color": color,
+            "parent_id": effective_parent, "requested_parent_id": parent,
+            "changes": changes, "changed": any(changes.values()),
+            "usage": usage, "visible_count": visible, "children": children,
+            "would_merge": bool(merge_target), "merge_target": merge_target,
+            "links_moved": links_moved, "deduped": deduped,
+            "children_moved": children if merge_target else 0,
+            "cycle_reset": cycle_reset, "duplicate_hints": hints,
+            "warnings": warnings,
+        }
+
     def _merge_tag(self, conn, from_id, to_id):
         conn.execute("UPDATE OR IGNORE item_tags SET tag_id = ? WHERE tag_id = ?", (to_id, from_id))
         conn.execute("DELETE FROM item_tags WHERE tag_id = ?", (from_id,))
@@ -1288,6 +1637,214 @@ class MediaLibrary(object):
             # 子标签上提到被删标签的父级，避免整棵子树变成孤儿
             conn.execute("UPDATE tags SET parent_id = NULL WHERE parent_id = ?", (tag_id,))
             return bool(cur.rowcount)
+
+    def collections(self):
+        """只读合集列表：计数只统计在场条目；损坏/缺失的空合集也会列出。"""
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT c.id, c.name, c.created_at, c.updated_at, "
+                "(SELECT COUNT(*) FROM collection_items ci JOIN items i ON i.id = ci.item_id "
+                " WHERE ci.collection_id = c.id AND i.missing_since IS NULL) AS count "
+                "FROM collections c ORDER BY c.name COLLATE NOCASE ASC LIMIT ?",
+                (MAX_COLLECTIONS + 1,)).fetchall()
+        items = [{"id": int(row["id"]), "name": row["name"], "count": int(row["count"] or 0),
+                  "created_at": float(row["created_at"] or 0),
+                  "updated_at": float(row["updated_at"] or 0)} for row in rows]
+        return {"items": items[:MAX_COLLECTIONS], "truncated": len(items) > MAX_COLLECTIONS}
+
+    def collection_save(self, name, collection_id=0):
+        """新建或重命名合集；名称去空白后 1–40 字符、大小写不敏感唯一。"""
+        clean = str(name or "").replace("\x00", "").strip()
+        if not clean:
+            return {"ok": False, "msg": "合集名称不能为空"}
+        if len(clean) > COLLECTION_NAME_MAX:
+            return {"ok": False, "msg": "合集名称不能超过 %d 个字符" % COLLECTION_NAME_MAX}
+        wanted = self._maybe_int(collection_id) or 0
+        now = time.time()
+        with self._db() as conn:
+            duplicate = conn.execute(
+                "SELECT id FROM collections WHERE name = ? COLLATE NOCASE AND id <> ?",
+                (clean, wanted)).fetchone()
+            if duplicate is not None:
+                return {"ok": False, "msg": "已有同名合集：%s" % clean}
+            if wanted > 0:
+                row = conn.execute("SELECT id FROM collections WHERE id = ?", (wanted,)).fetchone()
+                if row is None:
+                    return {"ok": False, "msg": "合集不存在"}
+                conn.execute("UPDATE collections SET name = ?, updated_at = ? WHERE id = ?",
+                             (clean, now, wanted))
+                return {"ok": True, "id": wanted, "name": clean, "created": False,
+                        "msg": "已重命名合集"}
+            count = conn.execute("SELECT COUNT(*) FROM collections").fetchone()[0]
+            if count >= MAX_COLLECTIONS:
+                return {"ok": False, "msg": "合集数量已达上限 %d 个" % MAX_COLLECTIONS}
+            cur = conn.execute(
+                "INSERT INTO collections(name, created_at, updated_at) VALUES(?, ?, ?)",
+                (clean, now, now))
+            return {"ok": True, "id": int(cur.lastrowid), "name": clean, "created": True,
+                    "msg": "已新建合集"}
+
+    def collection_delete(self, collection_id):
+        """删除合集与关联；不碰条目、标签、媒体文件。"""
+        wanted = self._maybe_int(collection_id) or 0
+        with self._db() as conn:
+            row = conn.execute("SELECT id, name FROM collections WHERE id = ?", (wanted,)).fetchone()
+            if row is None:
+                return {"ok": False, "msg": "合集不存在"}
+            removed = conn.execute("DELETE FROM collection_items WHERE collection_id = ?",
+                                   (wanted,)).rowcount
+            conn.execute("DELETE FROM collections WHERE id = ?", (wanted,))
+            return {"ok": True, "id": wanted, "name": row["name"],
+                    "items_removed": int(removed or 0),
+                    "msg": "已删除合集（未删除任何媒体文件）"}
+
+    def collection_add(self, collection_id, item_ids):
+        """把在场条目加入合集；重复添加幂等，单次最多 500 条。"""
+        wanted = self._maybe_int(collection_id) or 0
+        ids = sorted(set(_as_int_list(item_ids)))
+        if not ids:
+            return {"ok": False, "msg": "未选择任何条目", "added": 0, "rejected": []}
+        if len(ids) > COLLECTION_BATCH_MAX:
+            return {"ok": False, "msg": "单次最多 %d 项" % COLLECTION_BATCH_MAX,
+                    "added": 0, "rejected": []}
+        now = time.time()
+        with self._db() as conn:
+            row = conn.execute("SELECT id FROM collections WHERE id = ?", (wanted,)).fetchone()
+            if row is None:
+                return {"ok": False, "msg": "合集不存在", "added": 0, "rejected": []}
+            valid = {r["id"] for r in conn.execute(
+                "SELECT id FROM items WHERE id IN (%s) AND missing_since IS NULL"
+                % _placeholders(ids), ids)}
+            rejected = [{"id": item_id, "reason": "条目不存在或已缺失"}
+                        for item_id in ids if item_id not in valid]
+            existing = {r["item_id"] for r in conn.execute(
+                "SELECT item_id FROM collection_items WHERE collection_id = ? AND item_id IN (%s)"
+                % _placeholders(sorted(valid)), [wanted] + sorted(valid))} if valid else set()
+            added = 0
+            for item_id in sorted(valid):
+                if item_id in existing:
+                    continue
+                conn.execute("INSERT OR IGNORE INTO collection_items(collection_id, item_id, added_at) "
+                             "VALUES(?, ?, ?)", (wanted, item_id, now))
+                added += 1
+            if added:
+                conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?", (now, wanted))
+            return {"ok": True, "added": added, "existing": len(existing),
+                    "rejected": rejected,
+                    "msg": "已加入 %d 项%s" % (added, "，%d 项已在合集里" % len(existing) if existing else "")}
+
+    def collection_remove(self, collection_id, item_ids):
+        """从合集移出条目；只删关联，不碰条目与文件。"""
+        wanted = self._maybe_int(collection_id) or 0
+        ids = sorted(set(_as_int_list(item_ids)))
+        if not ids:
+            return {"ok": False, "msg": "未选择任何条目", "removed": 0}
+        if len(ids) > COLLECTION_BATCH_MAX:
+            return {"ok": False, "msg": "单次最多 %d 项" % COLLECTION_BATCH_MAX, "removed": 0}
+        with self._db() as conn:
+            row = conn.execute("SELECT id FROM collections WHERE id = ?", (wanted,)).fetchone()
+            if row is None:
+                return {"ok": False, "msg": "合集不存在", "removed": 0}
+            removed = conn.execute(
+                "DELETE FROM collection_items WHERE collection_id = ? AND item_id IN (%s)"
+                % _placeholders(ids), [wanted] + ids).rowcount
+            if removed:
+                conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?",
+                             (time.time(), wanted))
+            return {"ok": True, "removed": int(removed or 0),
+                    "msg": "已移出 %d 项" % int(removed or 0)}
+
+    def tag_merge(self, from_id, to_id, dry_run=False):
+        """把来源标签的条目关联与子标签并入目标标签，然后删除来源标签。
+
+        拒绝同 id、缺失 id、以及「目标是来源的子孙」——那会在删掉来源后留下环。
+        不动媒体文件、条目字段与目标标签颜色；目标已有的同条目关联自动去重。
+        """
+        from_id = self._maybe_int(from_id) or 0
+        to_id = self._maybe_int(to_id) or 0
+        if from_id <= 0 or to_id <= 0:
+            return {"ok": False, "dry_run": bool(dry_run), "merged": 0, "from": None, "to": None,
+                    "affected": 0, "msg": "标签 id 无效"}
+        if from_id == to_id:
+            return {"ok": False, "dry_run": bool(dry_run), "merged": 0, "from": None, "to": None,
+                    "affected": 0, "msg": "不能把标签合并到自己"}
+        with self._db() as conn:
+            src = conn.execute("SELECT id, name FROM tags WHERE id = ?", (from_id,)).fetchone()
+            dst = conn.execute("SELECT id, name FROM tags WHERE id = ?", (to_id,)).fetchone()
+            if src is None or dst is None:
+                return {"ok": False, "dry_run": bool(dry_run), "merged": 0,
+                        "from": dict(src) if src is not None else None,
+                        "to": dict(dst) if dst is not None else None, "affected": 0,
+                        "msg": "来源或目标标签不存在"}
+            if self._is_descendant(conn, to_id, from_id):
+                return {"ok": False, "dry_run": bool(dry_run), "merged": 0,
+                        "from": dict(src), "to": dict(dst), "affected": 0,
+                        "msg": "目标标签是来源标签的子孙，合并会形成环"}
+            affected = int(conn.execute(
+                "SELECT COUNT(*) FROM item_tags WHERE tag_id = ?", (from_id,)).fetchone()[0])
+            moved_children = int(conn.execute(
+                "SELECT COUNT(*) FROM tags WHERE parent_id = ?", (from_id,)).fetchone()[0])
+            from_info = {"id": from_id, "name": src["name"], "affected": affected,
+                         "children": moved_children}
+            to_info = {"id": to_id, "name": dst["name"]}
+            if dry_run:
+                return {"ok": True, "dry_run": True, "merged": 0, "from": from_info,
+                        "to": to_info, "affected": affected,
+                        "msg": "预览：将把「%s」并入「%s」，影响 %d 个条目"
+                               % (src["name"], dst["name"], affected)}
+            self._merge_tag(conn, from_id, to_id)
+        return {"ok": True, "dry_run": False, "merged": 1, "from": from_info, "to": to_info,
+                "affected": affected,
+                "msg": "已把「%s」并入「%s」（%d 个条目关联，%d 个子标签）"
+                       % (from_info["name"], to_info["name"], affected, moved_children)}
+
+    def tag_cleanup(self, ids, dry_run=False):
+        """删除未被任何条目使用且没有子标签的标签；整批校验，任一不满足整批拒绝。"""
+        wanted = sorted(set(_as_int_list(ids)))
+        if not wanted:
+            return {"ok": False, "dry_run": bool(dry_run), "purged": 0, "items": [],
+                    "rejected": [{"id": 0, "reason": "未选择任何标签"}],
+                    "msg": "整批拒绝，未做任何修改"}
+        if len(wanted) > TAG_BATCH_MAX:
+            return {"ok": False, "dry_run": bool(dry_run), "purged": 0, "items": [],
+                    "rejected": [{"id": 0, "reason": "单次最多 %d 个标签" % TAG_BATCH_MAX}],
+                    "msg": "整批拒绝，未做任何修改"}
+        with self._db() as conn:
+            rows = {r["id"]: r for r in conn.execute(
+                "SELECT id, name FROM tags WHERE id IN (%s)" % _placeholders(wanted), wanted)}
+            usage = {r["tag_id"]: int(r["n"]) for r in conn.execute(
+                "SELECT tag_id, COUNT(*) AS n FROM item_tags WHERE tag_id IN (%s) GROUP BY tag_id"
+                % _placeholders(wanted), wanted)}
+            children = {r["parent_id"]: int(r["n"]) for r in conn.execute(
+                "SELECT parent_id, COUNT(*) AS n FROM tags WHERE parent_id IN (%s) GROUP BY parent_id"
+                % _placeholders(wanted), wanted)}
+            rejected = []
+            items = []
+            for tag_id in wanted:
+                row = rows.get(tag_id)
+                if row is None:
+                    rejected.append({"id": tag_id, "reason": "标签不存在"})
+                    continue
+                used = usage.get(tag_id, 0)
+                if used:
+                    rejected.append({"id": tag_id, "reason": "仍被 %d 个条目使用" % used})
+                    continue
+                kids = children.get(tag_id, 0)
+                if kids:
+                    rejected.append({"id": tag_id, "reason": "仍有 %d 个子标签" % kids})
+                    continue
+                items.append({"id": tag_id, "name": row["name"]})
+            if rejected:
+                return {"ok": False, "dry_run": bool(dry_run), "purged": 0, "items": [],
+                        "rejected": rejected,
+                        "msg": "整批拒绝，未做任何修改：%d 个标签不满足条件" % len(rejected)}
+            if dry_run:
+                return {"ok": True, "dry_run": True, "purged": len(items), "items": items,
+                        "rejected": [], "msg": "预览：将删除 %d 个未使用标签" % len(items)}
+            conn.execute("DELETE FROM item_tags WHERE tag_id IN (%s)" % _placeholders(wanted), wanted)
+            conn.execute("DELETE FROM tags WHERE id IN (%s)" % _placeholders(wanted), wanted)
+        return {"ok": True, "dry_run": False, "purged": len(items), "items": items,
+                "rejected": [], "msg": "已删除 %d 个未使用标签" % len(items)}
 
     def export_annotations(self):
         """导出收藏与标签（§18）：只导「人工做过的事」，不导机器解析出来的元数据。
@@ -1487,6 +2044,134 @@ class MediaLibrary(object):
         with self._db() as conn:
             cur = conn.execute("DELETE FROM items WHERE missing_since IS NOT NULL AND missing_since < ?", (cutoff,))
             return int(cur.rowcount)
+
+    @staticmethod
+    def _missing_rejection(ids, dry_run, rejected):
+        return {"ok": False, "dry_run": bool(dry_run), "relinked": 0, "purged": 0,
+                "items": [], "rejected": rejected,
+                "msg": "整批拒绝，未做任何修改：%d 项不满足条件" % len(rejected)}
+
+    def missing_relink(self, ids, dry_run=False):
+        """把缺失行的收藏与标签复制到 1:1 匹配的在场行，然后删除旧索引行。
+
+        整批校验：任一 id 不存在、不在缺失状态、没有唯一候选或被别的缺失行竞争，整批拒绝。
+        绝不移动/删除媒体文件，不跟随海报；新行已有的标签保留。
+        """
+        wanted = sorted(set(_as_int_list(ids)))
+        if not wanted:
+            return self._missing_rejection([], dry_run, [{"id": 0, "reason": "未选择任何条目"}])
+        if len(wanted) > MISSING_BATCH_MAX:
+            return self._missing_rejection([], dry_run, [
+                {"id": 0, "reason": "单次最多 %d 项" % MISSING_BATCH_MAX}])
+        with self._db() as conn:
+            rows = {r["id"]: r for r in conn.execute(
+                "SELECT id, path, relpath, size, ext, missing_since, starred FROM items "
+                "WHERE id IN (%s)" % _placeholders(wanted), wanted)}
+            rejected = []
+            for item_id in wanted:
+                row = rows.get(item_id)
+                if row is None:
+                    rejected.append({"id": item_id, "reason": "条目不存在"})
+                elif row["missing_since"] is None:
+                    rejected.append({"id": item_id, "reason": "不是缺失条目"})
+            candidates = {}
+            for r in conn.execute(
+                    "SELECT o.id AS old_id, n.id AS new_id, n.path AS new_path "
+                    "FROM items o JOIN items n "
+                    "ON n.relpath = o.relpath AND n.size = o.size AND n.ext = o.ext "
+                    "WHERE o.id IN (%s) AND o.missing_since IS NOT NULL "
+                    "AND n.missing_since IS NULL AND o.path <> n.path "
+                    "ORDER BY n.path ASC" % _placeholders(wanted), wanted):
+                candidates.setdefault(r["old_id"], []).append(
+                    {"id": r["new_id"], "path": r["new_path"]})
+            solo = [bucket[0]["id"] for bucket in candidates.values() if len(bucket) == 1]
+            competitors = {}
+            if solo:
+                for r in conn.execute(
+                        "SELECT n.id AS new_id, COUNT(*) AS n FROM items o "
+                        "JOIN items n ON n.relpath = o.relpath AND n.size = o.size AND n.ext = o.ext "
+                        "WHERE o.missing_since IS NOT NULL AND n.missing_since IS NULL "
+                        "AND o.path <> n.path AND n.id IN (%s) GROUP BY n.id" % _placeholders(solo), solo):
+                    competitors[r["new_id"]] = int(r["n"])
+            planned = []
+            for item_id in wanted:
+                if item_id not in rows or rows[item_id]["missing_since"] is None:
+                    continue
+                bucket = candidates.get(item_id, [])
+                if not bucket:
+                    rejected.append({"id": item_id, "reason": "没有路径+体积+扩展名全等的在场行"})
+                    continue
+                if len(bucket) != 1:
+                    rejected.append({"id": item_id, "reason": "匹配到多个在场行，无法确定"})
+                    continue
+                new_id = bucket[0]["id"]
+                if competitors.get(new_id, 1) != 1:
+                    rejected.append({"id": item_id, "reason": "多个缺失行竞争同一在场行"})
+                    continue
+                planned.append((rows[item_id], bucket[0]))
+            if rejected:
+                return self._missing_rejection(wanted, dry_run, rejected)
+            items = []
+            for old, new in planned:
+                tag_count = int(conn.execute(
+                    "SELECT COUNT(*) FROM item_tags WHERE item_id = ?", (old["id"],)).fetchone()[0])
+                items.append({"id": old["id"], "path": old["path"], "new_id": new["id"],
+                              "new_path": new["path"], "tags": tag_count,
+                              "starred": bool(old["starred"])})
+            if dry_run:
+                return {"ok": True, "dry_run": True, "relinked": len(items), "purged": 0,
+                        "items": items, "rejected": [],
+                        "msg": "预览：将重连 %d 条缺失行" % len(items)}
+            for old, new in planned:
+                conn.execute("INSERT OR IGNORE INTO item_tags(item_id, tag_id) "
+                             "SELECT ?, tag_id FROM item_tags WHERE item_id = ?",
+                             (new["id"], old["id"]))
+                conn.execute("INSERT OR IGNORE INTO collection_items(collection_id, item_id, added_at) "
+                             "SELECT collection_id, ?, added_at FROM collection_items WHERE item_id = ?",
+                             (new["id"], old["id"]))
+                if old["starred"]:
+                    conn.execute("UPDATE items SET starred = 1 WHERE id = ?", (new["id"],))
+                conn.execute("DELETE FROM item_tags WHERE item_id = ?", (old["id"],))
+                conn.execute("DELETE FROM collection_items WHERE item_id = ?", (old["id"],))
+                conn.execute("DELETE FROM items WHERE id = ?", (old["id"],))
+            return {"ok": True, "dry_run": False, "relinked": len(items), "purged": 0,
+                    "items": items, "rejected": [],
+                    "msg": "已重连 %d 条缺失行（只改索引，未移动文件）" % len(items)}
+
+    def missing_purge(self, ids, dry_run=False):
+        """删除用户勾选的缺失索引行；只删 items 与 item_tags，不碰文件与海报。"""
+        wanted = sorted(set(_as_int_list(ids)))
+        if not wanted:
+            return self._missing_rejection([], dry_run, [{"id": 0, "reason": "未选择任何条目"}])
+        if len(wanted) > MISSING_BATCH_MAX:
+            return self._missing_rejection([], dry_run, [
+                {"id": 0, "reason": "单次最多 %d 项" % MISSING_BATCH_MAX}])
+        with self._db() as conn:
+            rows = {r["id"]: r for r in conn.execute(
+                "SELECT id, path, size, missing_since FROM items WHERE id IN (%s)"
+                % _placeholders(wanted), wanted)}
+            rejected = []
+            for item_id in wanted:
+                row = rows.get(item_id)
+                if row is None:
+                    rejected.append({"id": item_id, "reason": "条目不存在"})
+                elif row["missing_since"] is None:
+                    rejected.append({"id": item_id, "reason": "不是缺失条目，拒绝删除"})
+            if rejected:
+                return self._missing_rejection(wanted, dry_run, rejected)
+            items = [{"id": item_id, "path": rows[item_id]["path"],
+                      "size": int(rows[item_id]["size"] or 0)} for item_id in wanted]
+            if dry_run:
+                return {"ok": True, "dry_run": True, "relinked": 0, "purged": len(items),
+                        "items": items, "rejected": [],
+                        "msg": "预览：将删除 %d 条缺失索引行（不删除文件）" % len(items)}
+            conn.execute("DELETE FROM item_tags WHERE item_id IN (%s)" % _placeholders(wanted), wanted)
+            conn.execute("DELETE FROM collection_items WHERE item_id IN (%s)" % _placeholders(wanted), wanted)
+            cur = conn.execute("DELETE FROM items WHERE id IN (%s) AND missing_since IS NOT NULL"
+                               % _placeholders(wanted), wanted)
+            return {"ok": True, "dry_run": False, "relinked": 0, "purged": int(cur.rowcount),
+                    "items": items, "rejected": [],
+                    "msg": "已删除 %d 条缺失索引行（文件与海报未改动）" % int(cur.rowcount)}
 
     def set_poster(self, path, data=None):
         """写视频海报并同步 has_poster（契约 §3.1 未列此方法，A3 的 lib_save_poster 需要落盘入口）。

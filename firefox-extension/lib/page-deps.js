@@ -3,6 +3,8 @@
  */
 (function (root) {
   const MAX_REFS = 40;
+  const MAX_PAGES = 50;
+  const MAX_BATCH_REFS = 200;
   const HOST_RE = /^(www\.)?civitai\.(red|com)$/i;
   const WEIGHT_SUFFIX = /\.(safetensors|ckpt|pt|pth|gguf|bin|onnx|sft)$/i;
 
@@ -147,8 +149,81 @@
     return (Array.isArray(refs) ? refs : []).some((r) => r && r.name && WEIGHT_SUFFIX.test(r.name));
   }
 
+  /* 标签页清单 → 最多 50 个 C 站模型/图片页；去重、丢站外页，不读正文。 */
+  function batchPages(rawPages) {
+    const pages = [], seen = new Set();
+    let skipped = 0, duplicates = 0, dropped = 0;
+    for (const raw of Array.isArray(rawPages) ? rawPages : []) {
+      if (!raw || typeof raw !== 'object') { skipped++; continue; }
+      const page = classify(raw.url);
+      if (page.kind !== 'model' && page.kind !== 'image') { skipped++; continue; }
+      const key = page.url.toLowerCase();
+      if (seen.has(key)) { duplicates++; continue; }
+      seen.add(key);
+      if (pages.length >= MAX_PAGES) { dropped++; continue; }
+      pages.push({
+        url: page.url,
+        title: cleanTitle(raw.title) || (page.kind === 'image' ? 'Civitai 图片 #' + page.imageId : 'Civitai 模型 #' + page.modelId),
+        kind: page.kind,
+        site: page.site,
+      });
+    }
+    return { pages, skipped, duplicates, dropped };
+  }
+
+  /* 各页 refs → 跨页去重后的批次；页面顺序与每页明细保留。 */
+  function mergeBatch(entries, meta) {
+    const stats = meta || {};
+    const pages = [], merged = [], seen = new Set(), warnings = [];
+    let truncated = false;
+    for (const raw of Array.isArray(entries) ? entries : []) {
+      if (!raw || typeof raw !== 'object') continue;
+      const refs = normalizeRefs(raw.refs || []);
+      const pageWarnings = (Array.isArray(raw.warnings) ? raw.warnings : []).map((w) => String(w || '').slice(0, 300)).filter(Boolean);
+      pages.push({
+        url: String(raw.url || ''), title: cleanTitle(raw.title) || 'C站页面',
+        kind: raw.kind === 'image' ? 'image' : 'model',
+        refs, warnings: pageWarnings,
+      });
+      pageWarnings.forEach((w) => { if (!warnings.includes(w)) warnings.push(w); });
+      for (const ref of refs) {
+        const key = refKey(ref);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (merged.length >= MAX_BATCH_REFS) { truncated = true; continue; }
+        merged.push(ref);
+      }
+    }
+    if (stats.skipped) warnings.push('已跳过 ' + Number(stats.skipped) + ' 个非 C 站或无效标签页');
+    if (stats.dropped) warnings.push('标签页超过 ' + MAX_PAGES + ' 个，已只处理前 ' + MAX_PAGES + ' 个');
+    if (truncated) warnings.push('引用超过 ' + MAX_BATCH_REFS + ' 条，已截断');
+    return {
+      ok: true, pages, refs: merged, warnings,
+      summary: {
+        pages: pages.length, refs: merged.length,
+        skipped: Number(stats.skipped || 0), duplicates: Number(stats.duplicates || 0),
+        dropped: Number(stats.dropped || 0), truncated,
+      },
+    };
+  }
+
+  async function mapLimit(items, limit, fn) {
+    const list = Array.isArray(items) ? items : [];
+    const out = new Array(list.length);
+    let next = 0;
+    const run = async () => {
+      while (next < list.length) {
+        const i = next++;
+        out[i] = await fn(list[i], i);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(Math.max(1, limit || 1), list.length) }, run));
+    return out;
+  }
+
   root.CftPageDeps = {
     classify, modelRefs, imageRefs, normalizeRefs, cleanTitle, hasWeights,
-    MAX_REFS,
+    batchPages, mergeBatch, mapLimit, refKey,
+    MAX_REFS, MAX_PAGES, MAX_BATCH_REFS,
   };
 })(globalThis);

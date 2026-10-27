@@ -1,0 +1,153 @@
+/* 内容索引与完整性：状态、进度、按严重度分组的体检卡片。 */
+.int-dialog {
+  width: min(900px, 94vw);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  padding: 18px;
+}
+.int-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.int-head .rd-title { margin: 0; }
+.int-lead {
+  margin: 6px 0 10px; color: var(--text-dim);
+  font-size: calc(11px * var(--type-scale, 1)); line-height: 1.6;
+}
+.int-status {
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface2);
+  padding: 12px; margin-bottom: 10px;
+}
+.int-status > .int-actions { margin-top: 10px; }
+.int-cov strong { font-size: calc(13px * var(--type-scale, 1)); }
+.int-bar {
+  height: 7px; margin-top: 7px; border-radius: 999px; background: var(--surface);
+  overflow: hidden; border: 1px solid var(--border);
+}
+.int-bar i {
+  display: block; height: 100%; background: var(--primary);
+  transition: width .25s ease;
+}
+.int-progress { margin-top: 10px; }
+.int-status-line, .int-message, .int-warnline, .int-error, .int-note {
+  margin-top: 8px; font-size: calc(12px * var(--type-scale, 1)); line-height: 1.6;
+}
+.int-status-line { color: var(--text-dim); }
+.int-message { padding: 7px 9px; border-radius: 6px; background: var(--surface); }
+.int-warnline { color: #a16207; }
+.int-error { color: #b42318; }
+.int-note { color: var(--text-dim); }
+.int-errors { margin-top: 8px; font-size: calc(11px * var(--type-scale, 1)); }
+.int-errors summary { cursor: pointer; color: #b42318; }
+.int-errors ul { margin: 6px 0 0; padding-left: 18px; max-height: 160px; overflow: auto; }
+.int-errors li { margin-bottom: 3px; overflow-wrap: anywhere; }
+.int-body { overflow: auto; padding-right: 4px; min-height: 80px; }
+.int-summary {
+  display: flex; gap: 7px; flex-wrap: wrap; align-items: center;
+  margin: 4px 0 10px;
+}
+.int-badge {
+  display: inline-flex; align-items: center; min-height: 22px; padding: 2px 8px;
+  border: 1px solid var(--border); border-radius: 999px;
+  font-size: calc(11px * var(--type-scale, 1)); font-weight: 600; white-space: nowrap;
+}
+.int-badge.ok, .int-card.int-ok { --int-color: #18864b; }
+.int-badge.warn, .int-card.int-warn { --int-color: #a16207; }
+.int-badge.bad, .int-card.int-bad { --int-color: #b42318; }
+.int-badge.unknown, .int-card.int-unknown { --int-color: #6b7280; }
+.int-badge.ok, .int-badge.warn, .int-badge.bad, .int-badge.unknown {
+  color: var(--int-color);
+  border-color: color-mix(in srgb, var(--int-color) 40%, var(--border));
+  background: color-mix(in srgb, var(--int-color) 10%, transparent);
+}
+[data-theme^="dark"] .int-badge.ok { --int-color: #5ee0a0; }
+[data-theme^="dark"] .int-badge.warn { --int-color: #f2c94c; }
+[data-theme^="dark"] .int-badge.bad { --int-color: #ff8d8d; }
+[data-theme^="dark"] .int-badge.unknown { --int-color: #b6bcc8; }
+.int-group { margin-bottom: 12px; }
+.int-group-head {
+  font-size: calc(12px * var(--type-scale, 1)); font-weight: 700;
+  margin: 8px 0 6px;
+}
+.int-group > summary {
+  cursor: pointer; font-size: calc(12px * var(--type-scale, 1)); font-weight: 700;
+  margin: 8px 0 6px;
+}
+.int-card {
+  border: 1px solid var(--border); border-left: 3px solid var(--int-color, var(--border));
+  border-radius: 8px; padding: 11px; margin-bottom: 9px; background: var(--surface2);
+}
+.int-card-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.int-card-head strong {
+  font-size: calc(13px * var(--type-scale, 1)); overflow-wrap: anywhere;
+}
+.int-path {
+  margin-top: 5px; padding: 4px 7px; border-radius: 5px; background: var(--surface);
+  color: var(--text-dim); font-family: ui-monospace, Consolas, monospace;
+  font-size: calc(11px * var(--type-scale, 1)); overflow-wrap: anywhere;
+}
+.int-facts {
+  display: flex; flex-wrap: wrap; gap: 5px 14px; margin-top: 8px;
+  font-size: calc(11px * var(--type-scale, 1)); color: var(--text-dim);
+}
+.int-fact b { color: var(--text); font-weight: 600; margin-right: 4px; }
+.int-mono { font-family: ui-monospace, Consolas, monospace; }
+.int-issues {
+  margin: 8px 0 0; padding-left: 18px; font-size: calc(11px * var(--type-scale, 1));
+  line-height: 1.6;
+}
+.int-issue { overflow-wrap: anywhere; }
+.int-issue.bad { color: #b42318; }
+.int-issue.warn { color: #a16207; }
+.int-issue.unknown { color: var(--text-dim); }
+.int-issue-code {
+  display: inline-block; margin-right: 5px; padding: 0 5px; border-radius: 4px;
+  border: 1px solid var(--border); font-family: ui-monospace, Consolas, monospace;
+  color: var(--text-dim); font-size: calc(10px * var(--type-scale, 1));
+}
+.int-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 9px; }
+.int-actions .btn { font-size: calc(12px * var(--type-scale, 1)); padding: 6px 10px; }
+.int-confirm {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 9px;
+  padding: 8px 9px; border: 1px solid color-mix(in srgb, #b42318 45%, var(--border));
+  border-radius: 7px; background: color-mix(in srgb, #b42318 7%, transparent);
+  font-size: calc(12px * var(--type-scale, 1));
+}
+.int-confirm .btn { font-size: calc(12px * var(--type-scale, 1)); padding: 6px 10px; }
+.int-dim { color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); }
+.int-inline-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.int-inline-head .int-dim { overflow-wrap: anywhere; }
+.int-plan {
+  margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border);
+  font-size: calc(12px * var(--type-scale, 1));
+}
+.int-plan-head {
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;
+}
+.int-plan-group {
+  margin: 8px 0; padding: 8px 9px; border: 1px solid var(--border); border-radius: 7px;
+  background: color-mix(in srgb, var(--card, transparent) 70%, transparent);
+}
+.int-plan-keep { margin-bottom: 5px; overflow-wrap: anywhere; }
+.int-plan-row {
+  display: flex; align-items: flex-start; gap: 7px; padding: 3px 0;
+  overflow-wrap: anywhere;
+}
+.int-plan-row input { margin-top: 2px; flex: none; }
+.int-plan-name { min-width: 0; }
+.int-plan-conflict {
+  display: flex; justify-content: space-between; gap: 10px; padding: 2px 0;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: calc(10.5px * var(--type-scale, 1)); overflow-wrap: anywhere;
+}
+.int-conflict-group { margin: 6px 0; }
+.int-conflict-path {
+  display: flex; justify-content: space-between; gap: 10px; padding: 2px 0;
+  font-size: calc(10.5px * var(--type-scale, 1)); overflow-wrap: anywhere;
+}
+.int-conflict-path .int-mono { min-width: 0; }
+@media (max-width: 640px) {
+  .int-dialog { width: 96vw; max-height: 92vh; padding: 12px; }
+}

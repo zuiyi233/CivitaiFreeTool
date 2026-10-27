@@ -20,6 +20,7 @@ MAX_ERRORS = 30
 MAX_UNRESOLVED = 50
 MAX_REPORT_SAMPLES = 3
 MAX_PROFILE_SAMPLES = 50
+MAX_NODE_TYPES = 500
 SAMPLE_NAME_LIMIT = 300
 
 
@@ -95,17 +96,41 @@ def workflow_files(cfg, history=()):
     }
 
 
+def _workflow_node_types(graph=None, workflow=None):
+    """轻量收集 class_type，供工作流库做节点就绪度；不解析参数、不读图片。"""
+    out, seen = [], set()
+
+    def add(value):
+        text = _text(value, 300)
+        if text and text not in seen and len(out) < MAX_NODE_TYPES:
+            seen.add(text)
+            out.append(text)
+
+    if isinstance(graph, dict):
+        source = graph.get("prompt") if isinstance(graph.get("prompt"), dict) else graph
+        if isinstance(source, dict):
+            for value in list(source.values())[:10000]:
+                if isinstance(value, dict):
+                    add(value.get("class_type"))
+    if isinstance(workflow, dict):
+        for node in (workflow.get("nodes") or [])[:10000]:
+            if isinstance(node, dict):
+                add(node.get("type"))
+    return out
+
+
 def parse_workflow_file(path):
     """解析单个 JSON 工作流；与工作流分析共用 comfy_metadata 的引用口径。"""
     try:
         if os.path.getsize(path) > MAX_WORKFLOW_BYTES:
-            return {"ok": False, "msg": "文件超过 5MB"}
+            return {"ok": False, "msg": "文件超过 5MB", "node_types": []}
         with open(path, "r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
     except Exception as e:
-        return {"ok": False, "msg": "JSON 解析失败: %s" % str(e)[:160]}
+        return {"ok": False, "msg": "JSON 解析失败: %s" % str(e)[:160],
+                "node_types": []}
     if not isinstance(data, dict):
-        return {"ok": False, "msg": "不是 ComfyUI 工作流对象"}
+        return {"ok": False, "msg": "不是 ComfyUI 工作流对象", "node_types": []}
     graph = None
     workflow = None
     if isinstance(data.get("prompt"), dict):
@@ -117,7 +142,7 @@ def parse_workflow_file(path):
     elif any(isinstance(v, dict) and v.get("class_type") for v in data.values()):
         graph = data
     if graph is None and workflow is None:
-        return {"ok": False, "msg": "未找到工作流节点"}
+        return {"ok": False, "msg": "未找到工作流节点", "node_types": []}
     refs = comfy_metadata.extract_model_references(graph, workflow)
     node_count = 0
     if isinstance(workflow, dict) and isinstance(workflow.get("nodes"), list):
@@ -129,6 +154,7 @@ def parse_workflow_file(path):
         "models": list(refs.get("models") or []),
         "disabled_models": list(refs.get("disabled_models") or []),
         "node_count": node_count,
+        "node_types": _workflow_node_types(graph, workflow),
     }
 
 
@@ -147,7 +173,8 @@ def scan_workflows(cfg, history=(), cache=None):
         except OSError:
             continue
         old = cache.get(path)
-        if old and old.get("key") == key and isinstance(old.get("parsed"), dict):
+        if (old and old.get("key") == key and isinstance(old.get("parsed"), dict)
+                and "node_types" in old["parsed"]):
             parsed = old["parsed"]
         else:
             parsed = parse_workflow_file(path)
@@ -158,6 +185,7 @@ def scan_workflows(cfg, history=(), cache=None):
             "mtime": int(stat.st_mtime),
             "source": entry["source"],
             "node_count": parsed.get("node_count") or 0,
+            "node_types": list(parsed.get("node_types") or []),
             "models": list(parsed.get("models") or []),
             "disabled_models": list(parsed.get("disabled_models") or []),
             "error": "" if parsed.get("ok") else (parsed.get("msg") or "解析失败"),

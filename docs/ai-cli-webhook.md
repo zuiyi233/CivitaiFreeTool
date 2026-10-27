@@ -1,6 +1,6 @@
 # AI 调用面的 CLI / webhook 传输层
 
-> 状态：已实现，随 **v2.8.0** 发布。契约仍是 `ai_contract.py` 的 **29 个工具 / 21 类事件**；
+> 状态：已实现，随 **v2.8.0** 发布。契约仍是 `ai_contract.py` 的 **33 个工具 / 21 类事件**；
 > 本文只增加传输层，不新增工具、不改执行链、不改下载器状态机。
 >
 > 前置：MCP（stdio / Streamable HTTP）是唯一工具协议；OpenAPI 3.1、每工具别名、SSE 是同一契约的
@@ -40,7 +40,7 @@ OpenAPI importer ──────► POST /api/automation/tool/{name}
                      └─ sink ─► webhook_dispatch ──HTTP POST──► 用户端点
 ```
 
-## 2. 契约新增（不改变 29 / 21）
+## 2. 契约新增（不改变 33 / 21）
 
 只增加传输层常量，`TOOLS` 与 `EVENTS` 数量不变：
 
@@ -171,7 +171,7 @@ CivitaiFreeToolCLI.exe call cft_configure --args '{"action":"set","config":{
 }}'
 ```
 
-`cft_configure` 是 admin 工具（29 个之一）；不新增工具。配置保存前做整条校验：非法键、非法 URL、
+`cft_configure` 是 admin 工具（33 个之一）；不新增工具。配置保存前做整条校验：非法键、非法 URL、
 短密钥、未知事件名都整条拒绝（不做部分生效）。
 
 ### 4.2 投递契约
@@ -307,7 +307,7 @@ curl -s -X POST http://127.0.0.1:47531/api/automation/webhooks \
 
 | 层 | 用例 |
 | --- | --- |
-| 契约 | 仍是 29 工具 / 21 事件；`CLI_EXIT_CODES` / `WEBHOOK_LIMITS` / 默认组形状稳定 |
+| 契约 | 仍是 33 工具 / 21 事件；`CLI_EXIT_CODES` / `WEBHOOK_LIMITS` / 默认组形状稳定 |
 | EventHub | sink 收到事件；sink 单独存在时采样不退出；sink 异常不影响 publish；移除后按 idle 停采样 |
 | webhook 单元 | URL/密钥/事件名校验；userinfo/fragment/非 http 拒绝；公网默认拒绝、显式允许；HMAC 正确；过滤；队列满丢弃；重定向不跟随；日志/状态脱敏 |
 | webhook 集成 | 本机接收端 500→500→200 重试成功；400 不重试；`test` 合成事件头/签名/body schema；关闭后不再投递 |
@@ -321,7 +321,7 @@ curl -s -X POST http://127.0.0.1:47531/api/automation/webhooks \
 
 | 项 | 源码实例 | 打包 Web EXE |
 | --- | --- | --- |
-| `CivitaiFreeToolCLI.exe doctor` | ✅ 全绿（health/openapi/sse/webhook/cli/29 工具/21 事件） | ✅ 同样全绿 |
+| `CivitaiFreeToolCLI.exe doctor` | ✅ 全绿（health/openapi/sse/webhook/cli/33 工具/21 事件） | ✅ 同样全绿 |
 | `call cft_capabilities` | ✅ `caps.webhook/cli.available=true` | ✅ 同样为真 |
 | `events --max 2` | ✅ `stream.ready` + `state.snapshot` | ✅ 同样两帧 |
 | `POST /webhooks {"action":"test"}` | ✅ 本机接收端收到 `webhook.test`，HMAC 校验通过，状态响应无 secret/URL 路径 | ✅ 同样通过 |

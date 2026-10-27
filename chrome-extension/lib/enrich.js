@@ -268,6 +268,31 @@
     };
   }
 
+  // 同模型其他版本的紧凑清单：只带界面要显示的标量，文件明细留在各自版本的详情里。
+  // 为什么要挂在行上而不是让 popup 再去查模型文档：popup 的「先只读缓存」段也要能立刻看见其他版本。
+  function projectSiblings(doc, selfVersionId) {
+    const self = str(selfVersionId || '');
+    const out = [];
+    for (const v of (doc && doc.versions) || []) {
+      const vid = str(v && v.versionId);
+      if (!vid || vid === self) continue;
+      out.push({
+        versionId: vid, versionName: str(v.versionName), baseModel: str(v.baseModel),
+        totalMB: v.totalMB == null ? null : v.totalMB, fileCount: num(v.fileCount) || 0,
+      });
+    }
+    return out;
+  }
+
+  // 详情没缓存到的版本数：模型可能挂 40 个版本，但只保留最新 N 个的详情，
+  // 差额必须如实显示成「另有 X 个版本详情未缓存」，不许装作没有。
+  // 与本次行选中的版本无关：hidden = 总版本数 - 有详情的版本数。
+  function siblingHiddenCount(doc) {
+    const detailed = ((doc && doc.versions) || []).length;
+    const total = num(doc && doc.versionCount) || ((doc && doc.versionIds) || []).length;
+    return Math.max(0, total - detailed);
+  }
+
   // /api/v1/models/{mid} → 模型级字段 + 瘦身后的版本表（15.6KB 原样进缓存会立刻把体积顶满）
   function projectModelDoc(json, width) {
     const model = json && typeof json === 'object' ? json : {};
@@ -708,6 +733,10 @@
       finishUnit(ctx, u, res.channel);
     }
   }
+  function attachSiblings(unit, doc, selfVersionId) {
+    unit.fields.siblings = projectSiblings(doc, selfVersionId);
+    unit.fields.siblingHidden = siblingHiddenCount(doc);
+  }
   function applyDocToUnit(ctx, unit, doc, channel) {
     Object.assign(unit.fields, pickModelFields(doc));
     unit.docCk = unit.docCk || docCkOf(unit.site, doc.modelId);
@@ -719,10 +748,13 @@
         unit.versionPicked = 'first';
         Object.assign(unit.fields, v);
         unit.ref = Object.assign({}, unit.ref, { versionId: str(v.versionId) });
+        attachSiblings(unit, doc, v.versionId);
       } else unit.reason = '这个模型没有可展示的版本（modelVersions 为空）。';
       return;
     }
     const v = findVersionInDoc(doc, vid);
+    // 详情没缓存到的版本也要能看见「其他版本」：清单与未缓存数量都得挂上
+    attachSiblings(unit, doc, vid);
     if (v) { Object.assign(unit.fields, v); return; }
     if ((doc.versionIds || []).indexOf(vid) >= 0) unit.reason = '版本 ' + vid + ' 存在，但不在缓存保留的最新 ' + DEFAULTS.maxVersionsKept + ' 个版本详情里，文件大小/底模未补全。';
     else unit.reason = '版本 ' + vid + ' 不在模型 ' + str(doc.modelId) + ' 的版本表里（可能已删除，或不属于这个模型）。';
@@ -1207,7 +1239,8 @@
   root.CFT.enrich = {
     // 纯解析 / 投影（不联网，可单测）
     siteOf, parseRef, ckOf, docCkOf, chunk, thumbUrl,
-    projectModelDoc, projectVersionMeta, projectImage, pickModelFields, findVersionInDoc, modelTypeOf, baseModelOf, fileMB,
+    projectModelDoc, projectVersionMeta, projectSiblings, siblingHiddenCount,
+    projectImage, pickModelFields, findVersionInDoc, modelTypeOf, baseModelOf, fileMB,
     // 主入口
     enrich, peek, applyToRows,
     // 缓存与门禁

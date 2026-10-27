@@ -328,12 +328,14 @@ def _build_tools():
 
     add(_tool(
         "cft_repair_model", "Repair model postprocess",
-        "Re-run postprocess stages for a completed download (metadata/comments/cover/video/old cleanup). "
-        "Idempotent; returns postprocess_errors when finished.",
+        "Re-run postprocess stages for a completed download (metadata/comments/cover/examples/"
+        "video/old cleanup). `examples` fills <name>.images/ up to max_images_per_model stills "
+        "(0 = skipped). Idempotent; returns postprocess_errors when finished.",
         "core", "repair", annotations=_WRITE_IDEM,
         input_schema=_obj({
             "task_id": _str("Completed task id.", min_length=1),
-            "stages": _arr(_str(enum=["metadata", "comments", "cover", "video", "replace_old"])),
+            "stages": _arr(_str(enum=["metadata", "comments", "cover", "examples", "video",
+                                      "replace_old"])),
             "wait": _bool("Wait until repair finishes.", True),
             "timeout_s": _int("Wait budget in seconds.", 180, 1, 1800),
         }, required=["task_id"])))
@@ -353,12 +355,13 @@ def _build_tools():
 
     add(_tool(
         "cft_manage_library", "Manage model library",
-        "Run a model-library maintenance operation. Destructive ops (dedupe-delete, cleanup) require "
+        "Run a model-library maintenance operation. cleanup-plan is read-only (fresh hash index, "
+        "same-name conflicts, orphan sidecars/.part). Destructive ops (dedupe-delete, cleanup) require "
         "confirm=true and explicit paths; run the read-only preview first.",
         "core", "library_op", annotations=_DESTRUCTIVE,
         input_schema=_obj({
             "op": _str("Operation.", enum=[
-                "verify", "dedupe", "dedupe-delete", "localize", "gen-json",
+                "verify", "dedupe", "cleanup-plan", "dedupe-delete", "localize", "gen-json",
                 "download-covers", "check-updates", "update", "sync-local",
                 "organize", "rename-c", "rename-preview", "translate-descs", "cleanup"]),
             "paths": PATHS,
@@ -419,6 +422,56 @@ def _build_tools():
             "include_image": _bool("Include a resized preview image.", False),
             "max_side": _int("Preview longest side.", 1024, 256, 1536),
         }, required=["path"])))
+
+    add(_tool(
+        "cft_workflow_library", "Workflow library",
+        "Read-only workflow library: discover JSON workflows from ComfyUI directories and analysis "
+        "history, then report readiness (ready/blocked/unknown/error), missing models and missing "
+        "custom nodes. unknown never means ready. Results are cached for five minutes and the scan "
+        "reuses the same workflow/model indexes as cft_analyze_workflow.",
+        "core", "workflow_library", annotations=_READ,
+        input_schema=_obj({
+            "refresh": _bool("Rescan directories instead of using the five-minute cache.", False),
+            "query": _str("Filter by title, path or model name.", max_length=100),
+            "status": _str("Status filter.", enum=["ready", "blocked", "unknown", "error"]),
+            "source": _str("Source filter.", enum=["directory", "history"]),
+            "offset": _int("Pagination offset.", 0, 0, 1000000),
+            "limit": _int("Rows per page.", 50, 1, 200),
+        })))
+
+    add(_tool(
+        "cft_download_preflight", "Download preflight",
+        "Read-only download budget: per-file size, destination, existing-file skip, per-volume free "
+        "space and whether the batch fits. Creates no task, directory or file; sizes come only from "
+        "version metadata, and an unknown size is never treated as zero. Follow with cft_download_model "
+        "only for the non-skipped items the user approves.",
+        "core", "download_preflight", annotations=_READ,
+        input_schema=_obj({
+            "items": {
+                "type": "array", "minItems": 1, "maxItems": 50,
+                "description": "Same shape as cft_download_model: one entry per version.",
+                "items": _obj({
+                    "model_id": _int("Civitai model id.", minimum=1),
+                    "version_id": _int("Civitai model version id.", minimum=1),
+                    "file_ids": _arr(_int(), description="Only these file ids."),
+                }, required=["version_id"]),
+            },
+            "dest_subdir": _str("Optional subdirectory under the configured destination."),
+        }, required=["items"])))
+
+    add(_tool(
+        "cft_global_search", "Global search",
+        "Read-only search across local models, media library, workflows, download tasks/history "
+        "and tags. Each group is capped by limit and the whole result by 100. Never opens file "
+        "bodies, reads page content or uses the network.",
+        "core", "global_search", annotations=_READ,
+        input_schema=_obj({
+            "query": _str("Search text; trimmed and capped at 100 characters.",
+                          min_length=1, max_length=100),
+            "kinds": _arr(_str(enum=["models", "media", "workflows", "downloads", "tags"]),
+                          description="Groups to search; omit for all."),
+            "limit": _int("Rows per group.", 20, 1, 100),
+        }, required=["query"])))
 
     add(_tool(
         "cft_diagnostics", "Diagnostics",
@@ -564,6 +617,28 @@ def _build_tools():
             "status": _str("Status filter."),
             "detail": _bool("Return raw history rows.", False),
             "preview": _bool("Only report what would be removed.", False),
+        }, required=["action"])))
+
+    add(_tool(
+        "cft_app_state", "Audit, back up or restore app state",
+        "Audit JSON/SQLite app state, export a secret-redacted ZIP backup, or restore one. "
+        "audit, recovery-list, storage-report and health are read-only. backup excludes API keys "
+        "and webhook secrets by default and refuses the source install directory. restore requires "
+        "confirm=true, keeps current local secrets unless keep_current_secrets=false, writes a "
+        "pre-restore backup first, and never touches model or media files. Responses never echo "
+        "secret values.",
+        "admin", "app_state", annotations=_WRITE,
+        input_schema=_obj({
+            "action": _str("Action.", enum=["audit", "backup", "restore", "recovery-list",
+                                            "storage-report", "health"]),
+            "dest_path": _str("Absolute ZIP path for action=backup.", max_length=4096),
+            "zip_path": _str("Existing backup ZIP for action=restore.", max_length=4096),
+            "include_hash_index": _bool("Include model_hash_index.json (large).", False),
+            "include_posters": _bool("Include media_posters cache (large).", False),
+            "confirm_overwrite": _bool("Overwrite an existing backup ZIP.", False),
+            "confirm": _bool("Explicit confirmation for action=restore.", False),
+            "keep_current_secrets": _bool("Keep this machine's current secret values.", True),
+            "deep": _bool("action=health: also recompute manifest hashes (bounded).", False),
         }, required=["action"])))
 
     add(_tool(

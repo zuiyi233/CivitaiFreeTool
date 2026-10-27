@@ -1,0 +1,46 @@
+/* 标签治理：复用数据与备份面板的 appst 基础样式，只补分组与下拉。 */
+.tagd-dialog { width: min(760px, 94vw); }
+.tagd-group {
+  margin: 6px 0; padding: 6px 8px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface);
+}
+.tagd-group-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-weight: 600; font-size: calc(12px * var(--type-scale, 1));
+}
+.tagd-tag {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 2px 0; border-bottom: 1px dashed var(--border);
+  font-size: calc(11px * var(--type-scale, 1));
+}
+.tagd-tag:last-of-type { border-bottom: 0; }
+.tagd-tag-name { overflow-wrap: anywhere; }
+.tagd-merge { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.tagd-select {
+  padding: 2px 6px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface); color: var(--text);
+  font-size: calc(11px * var(--type-scale, 1));
+}
+.tagd-disabled { opacity: 0.6; }
+.tagd-tabs { display: flex; gap: 6px; margin: 4px 0 2px; }
+.tagd-tab {
+  padding: 3px 12px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface); color: var(--text-dim); cursor: pointer;
+  font-size: calc(12px * var(--type-scale, 1));
+}
+.tagd-tab.active { color: var(--text); border-color: var(--accent); background: var(--accent-soft, #2f6feb14); }
+.tagt-row {
+  display: flex; align-items: center; gap: 8px; padding-top: 5px; padding-bottom: 5px;
+  border-bottom: 1px dashed var(--border); min-width: 0;
+}
+.tagt-dot { width: 10px; height: 10px; border-radius: 50%; border: 1px solid var(--border); flex: 0 0 10px; }
+.tagt-name { font-weight: 600; overflow-wrap: anywhere; }
+.tagt-row .appst-dim { margin-right: auto; }
+.tagt-edit {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 8px; margin: 2px 0 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-2, var(--surface));
+}
+.tagt-edit .input { width: auto; min-width: 120px; }
+.tagt-edit-actions { display: flex; gap: 6px; flex-wrap: wrap; width: 100%; }
+.tagt-preview { width: 100%; padding: 6px 8px; border-radius: 6px; background: var(--surface); }

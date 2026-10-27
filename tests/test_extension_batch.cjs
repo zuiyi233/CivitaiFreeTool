@@ -135,6 +135,36 @@ const payloadMessage=(w,type,payload,sender={id:'test-id'})=>new Promise((resolv
  assert.equal(await payloadMessage(pd,'dependencySend',{refs:[pdImage.refs[0]]},{id:'other'}).then(r=>r&&r.ok),false);
  assert(!pd.requests.some(r=>r.body&&r.body.method==='set_pending_dependency_request'&&String(r.body.args&&r.body.args[1])==='extension'&&r.body.args[0][0].modelVersionId==='111'));
  ok('拒绝来源不明的依赖交接');
+ const bt=worker(null,null,{tabs:[
+  {id:1,url:'https://civitai.com/models/101/a?modelVersionId=1001&token=SECRET',title:'Alpha | Civitai'},
+  {id:2,url:'https://civitai.com/models/101/a?modelVersionId=1001',title:'Alpha duplicate'},
+  {id:3,url:'https://civitai.red/images/9001?utm_source=x',title:'Image'},
+  {id:4,url:'https://example.invalid/models/9',title:'other'},
+ ],rpc:{
+  'parse_image_models':{ok:true,resources:[{name:'base.safetensors',modelId:11,versionId:111,type:'Checkpoint'}]},
+  'set_pending_dependency_request':{ok:true,count:2,rev:9,warnings:[]},
+ }});
+ const batch=await payloadMessage(bt,'pageDependenciesBatch',{});
+ assert.equal(batch.ok,true);assert.equal(batch.pages.length,2);assert.equal(batch.summary.skipped,1);
+ assert.equal(batch.summary.duplicates,1);assert.equal(batch.refs.length,2);
+ assert(batch.refs.some(r=>r.modelVersionId==='1001'));assert(batch.refs.some(r=>r.modelVersionId==='111'));
+ assert(batch.pages.every(p=>p.refs.length>=1));
+ assert(!JSON.stringify(batch).includes('SECRET')&&!JSON.stringify(bt.requests).includes('SECRET'));
+ ok('批量收集所有 C 站标签页：跨页去重、站外跳过、引用上限由纯函数约束');
+ const sentBatch=await payloadMessage(bt,'dependencySend',{refs:batch.refs,pages:batch.pages});
+ assert.equal(sentBatch.ok,true);
+ const batchSendReq=[...bt.requests].reverse().find(r=>r.body&&r.body.method==='set_pending_dependency_request');
+ assert.equal(batchSendReq.body.args.length,3);assert.equal(batchSendReq.body.args[2].length,2);
+ assert(!JSON.stringify(batchSendReq.body.args[2]).includes('utm_source'));
+ ok('批量交接带来源页清单，token/追踪参数不进入桌面端');
+ const P=bt.ctx.CftPageDeps;
+ const many=Array.from({length:60},(_,i)=>({url:'https://civitai.com/models/'+(700+i),title:'M'+i}));
+ const capped=P.batchPages(many);assert.equal(capped.pages.length,50);assert.equal(capped.dropped,10);
+ const wide=P.mergeBatch(Array.from({length:6},(_,i)=>({url:'https://civitai.com/models/'+i,title:'M'+i,
+  refs:Array.from({length:40},(_,j)=>({modelVersionId:String(i*100+j+1)}))})));
+ assert.equal(wide.refs.length,200);assert.equal(wide.summary.truncated,true);
+ assert(wide.warnings.some(w=>/引用超过/.test(w)));
+ ok('批次硬上限：最多 50 页 / 200 个引用，超出如实提示');
  // 注入面是隐私声明的一部分，必须钉住：Chrome 只允许在 C 站的 models/images/posts 注入，
  // Firefox 侧目前根本没有 content script（它没有 offscreen，能力集不同，见任务#4）。
  const cm=JSON.parse(fs.readFileSync(path.join(root,'chrome-extension/manifest.json'),'utf8'));

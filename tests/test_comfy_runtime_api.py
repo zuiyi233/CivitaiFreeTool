@@ -56,6 +56,29 @@ class RuntimeApiTests(unittest.TestCase):
         self.assertEqual(out["models"]["candidate"], 2)
         self.assertTrue(out["paths"]["writable"])
         self.assertIn("vae", out["paths"]["type_dirs_missing"])
+        self.assertEqual(out["environment"]["summary"]["missing_packs"], 1)
+        self.assertEqual(out["environment"]["missing_packs"][0]["title"], "Pack B")
+        self.assertIn("git clone", out["environment"]["missing_packs"][0]["install_hint"])
+
+    @patch("comfy_runtime.runtime_status", return_value=status_fixture())
+    def test_node_environment_api_with_and_without_workflow(self, _status):
+        a = self.make_api()
+        a.analyze_workflow = Mock(return_value=json.dumps({
+            "ok": True, "file": "a.json", "source_path": "D:/out/a.json", "node_count": 2,
+            "nodes": [{"type": "A1"}, {"type": "B1"}],
+        }))
+        out = json.loads(a.node_environment("D:/out/a.json"))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["workflow"]["file"], "a.json")
+        self.assertEqual(out["summary"]["missing_packs"], 1)
+        self.assertEqual(out["missing"][0]["class_type"], "B1")
+        self.assertNotIn("manager", out["comfyui"])
+        self.assertNotIn("packs", out["comfyui"])
+
+        a.analyze_workflow = Mock(return_value=json.dumps({"ok": False, "msg": "文件不存在"}))
+        bad = json.loads(a.node_environment("missing.json"))
+        self.assertFalse(bad["ok"])
+        self.assertIn("文件不存在", bad["msg"])
 
     @patch("comfy_runtime.runtime_status", return_value=status_fixture())
     def test_bad_workflow_returns_analysis_error(self, _status):

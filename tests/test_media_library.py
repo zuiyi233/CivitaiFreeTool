@@ -129,7 +129,7 @@ class SchemaTests(LibraryCase):
 
     def test_schema_version_wal_indexes_and_kind_check(self):
         with ReadOnlyDb(self.lib.path) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
             names = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
@@ -203,7 +203,7 @@ class SchemaTests(LibraryCase):
 
     def test_spec_numbers_are_written_as_contracted(self):
         self.assertEqual(media_library.FACET_LIMIT, 300)
-        self.assertEqual(media_library.SCHEMA_VERSION, 2)                 # §15.2.1 PRAGMA user_version = 2
+        self.assertEqual(media_library.SCHEMA_VERSION, 3)                 # v3：手动合集表（user_version = 3）
         self.assertEqual(media_library.PAGE_SIZE_DEFAULT, 200)
         self.assertEqual(media_library.PAGE_SIZE_MAX, 500)
         self.assertEqual(media_library.THUMB_BATCH_MAX, 40)
@@ -555,7 +555,7 @@ class ScanTests(LibraryCase):
         self.scan()
         self.assertGreater(self.lib.last_scan_at(), 0)
         self.assertEqual(json.loads(self.lib.meta_value("scan_stats"))["added"], 1)
-        self.assertEqual(self.lib.meta_value("db_version"), "2")       # 与 user_version 同一口径
+        self.assertEqual(self.lib.meta_value("db_version"), "3")       # 与 user_version 同一口径
         self.assertEqual(self.lib.meta_value("不存在的键"), "")
 
 
@@ -1436,7 +1436,7 @@ CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"""
         lib = media_library.MediaLibrary(path)                          # 打开即迁移，不碰扫描
         self.assertEqual(self.calls, [])                                # 没有偷偷要求重扫（§15.2.2）
         with contextlib.closing(sqlite3.connect(path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
             cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
             idx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
         for name in ("seed", "steps", "cfg", "sampler", "scheduler", "fps"):
@@ -1488,8 +1488,8 @@ CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"""
             self.assertEqual(reopened.list_items({})["total"], 1)
             self.assertEqual(reopened.facets()["samplers"], [{"name": "Restart", "count": 1}])
         with contextlib.closing(sqlite3.connect(path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key = 'db_version'").fetchone()[0], "2")
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key = 'db_version'").fetchone()[0], "3")
 
     def test_migrated_rows_reparse_once_then_become_no_op(self):
         """迁移把 extra_json 的旧值提到列上；参数回收/帧率是新提取器才有的字段，
@@ -1516,7 +1516,7 @@ CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"""
         """没编 JSON1 的 sqlite：json_extract 报 OperationalError → 整库 meta_mtime=0 交给增量扫描（§15.2.2）。
 
         这里用一条必然抛 OperationalError 的语句代替回填 SQL，模拟的正是「回填不可用」这一可观测症状，
-        而不是去改实现；迁移本身必须照常完成（加列 + user_version=2）。
+        而不是去改实现；迁移本身必须照常完成（加列 + user_version=3）。
         """
         rows = [self.file_row("j1.png", {"seed": 1, "sampler": "Omni", "scheduler": "simple"}),
                 self.file_row("sub/j2.mp4", {"seed": 2, "sampler": "Omni", "scheduler": "simple"})]
@@ -1526,7 +1526,7 @@ CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"""
             lib = media_library.MediaLibrary(path)                       # 不许抛
         self.assertEqual(self.calls, [])                                 # 迁移自己不做任何解析
         with contextlib.closing(sqlite3.connect(path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertIn("seed", {r[1] for r in conn.execute("PRAGMA table_info(items)")})
         cols = {r["relpath"]: (r["seed"], r["sampler"], r["meta_mtime"]) for r in self._read_params(path)}
         self.assertEqual(cols["j1.png"], (None, "", 0.0))                 # 回填没跑成 → 列保持空
@@ -1565,7 +1565,7 @@ CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"""
         self.assertEqual((bad["seed"], bad["sampler"]), (None, ""))
         self.assertEqual(bad["meta_mtime"], 0.0)                           # 坏行留给增量扫描
         with contextlib.closing(sqlite3.connect(path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual(lib.list_items({})["total"], 2)
         # 隔离版本门控（§15.1 会把老行整体标一次补解析）：这里只验「坏行」这一条路径
         with contextlib.closing(sqlite3.connect(path)) as conn:

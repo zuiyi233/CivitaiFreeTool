@@ -84,6 +84,96 @@
       '</section>';
   }
 
+  function baselineHtml(data) {
+    const b = data.baseline || {};
+    if (!b.configured) {
+      return '<div class="insp-note">还没有节点基线；点「设为基线」记录当前已装包与 commit，之后可看出新增/移除/commit/禁用变化。' +
+        ((b.warnings || []).length ? " " + esc((b.warnings || []).join("；")) : "") + '</div>';
+    }
+    const d = b.drift || {};
+    const labels = {
+      added: "新增", removed: "移除", commit_changed: "commit 变化",
+      version_changed: "版本变化", disabled_changed: "禁用状态",
+      requirements_changed: "依赖状态",
+    };
+    const rows = [];
+    for (const key of Object.keys(labels)) {
+      (d[key] || []).forEach((item) => {
+        const detail = item.from != null || item.to != null
+          ? "（" + String(item.from) + " → " + String(item.to) + "）" : "";
+        rows.push('<li><strong>' + esc(labels[key]) + '</strong> ' + esc(item.title || item.key || "") +
+          esc(detail) + '</li>');
+      });
+    }
+    const savedAt = b.saved_at ? new Date(b.saved_at * 1000).toLocaleString() : "未知";
+    return '<details class="insp-collapse"' + (Number(d.changed || 0) ? " open" : "") + '><summary>节点基线与漂移 ' +
+      (Number(d.changed || 0) ? "（" + Number(d.changed) + " 项变化）" : "（与基线一致）") + '</summary>' +
+      '<div class="insp-note">基线 ' + esc(savedAt) + " · 当时 " + Number(d.baseline_count || 0) +
+      " 个包 · 现在 " + Number(d.current_count || 0) + " 个包" +
+      ((b.warnings || []).length ? "；" + esc((b.warnings || []).join("；")) : "") + '</div>' +
+      (rows.length ? '<ul class="insp-list">' + rows.join("") + '</ul>'
+        : '<div class="insp-note">与基线相比没有可见变化。</div>') + '</details>';
+  }
+
+  function environmentHtml(data) {
+    const e = data.environment;
+    if (!e) return "";
+    const s = e.summary || {}, c = e.coverage || {};
+    const missing = Array.isArray(e.missing_packs) ? e.missing_packs : [];
+    const conflicts = Array.isArray(e.conflicts) ? e.conflicts : [];
+    const disabled = Array.isArray(e.disabled_classes) ? e.disabled_classes : [];
+    const errors = Array.isArray(e.load_errors) ? e.load_errors : [];
+    const packs = Array.isArray(e.packs) ? e.packs : [];
+    const declared = packs.filter((p) => !p.disabled && (p.requirements || []).length).length;
+    const missingRows = missing.map((p) => {
+      const req = Array.isArray(p.requirements) ? p.requirements : [];
+      const classes = Array.isArray(p.classes) ? p.classes : [];
+      return '<div class="insp-row"><span class="insp-title"><strong>' + esc(p.title || p.repo || "未知节点包") + '</strong>' +
+        '<div class="insp-dim">class：' + esc(classes.join(", ") || "未知") +
+        (p.required_by ? " · 被引用 " + Number(p.required_by) + " 次" : "") + '</div>' +
+        (req.length ? '<div class="insp-dim">声明依赖：' + esc(req.join(", ")) + '</div>' :
+          '<div class="insp-dim">依赖：未读取（仓库尚未安装）</div>') +
+        (p.install_hint ? '<code class="insp-code">' + esc(p.install_hint) + '</code>' : "") +
+        '</span>' + badge("缺失", "miss") +
+        (p.repo ? '<button class="btn insp-url" data-url="' + esc(p.repo) + '" type="button">打开仓库</button>' : "") +
+        (p.install_hint ? '<button class="btn insp-copy" data-copy="' + esc(p.install_hint) + '" type="button">复制命令</button>' : "") +
+        '</div>';
+    }).join("");
+    const conflictRows = conflicts.map((x) =>
+      '<li><strong>' + esc(x.class_type) + '</strong> <span class="insp-dim">' +
+      esc((x.packs || []).map((p) => p.title || p.repo || "未知").join(" / ")) + '</span></li>').join("");
+    const disabledRows = disabled.map((x) =>
+      '<li><strong>' + esc(x.class_type) + '</strong> <span class="insp-dim">' +
+      esc((x.packs || []).map((p) => p.title || p.name || "").join(" / ")) + " · " + esc(x.reason || "") + '</span></li>').join("");
+    const errorRows = errors.map((x) =>
+      '<li>' + (x.pack_title || x.pack ? '<strong>' + esc(x.pack_title || x.pack) + '</strong> ' : "") +
+      '<span class="insp-dim">' + esc(x.reason || x.line || "") + '</span></li>').join("");
+    return '<section class="insp-sec"><div class="insp-sec-h"><strong>节点环境</strong>' +
+      badge(c.mode === "object_info" ? "在线 /object_info" : c.mode === "manager-map" ? "离线映射" : "未知",
+        c.mode === "object_info" ? "ok" : "warn") +
+      badge("已装 " + Number(s.installed || 0), "ok") +
+      (s.disabled ? badge("禁用 " + Number(s.disabled), "warn") : "") +
+      badge("缺包 " + Number(s.missing_packs || 0), s.missing_packs ? "miss" : "ok") +
+      (s.disabled_classes ? badge("禁用节点 " + Number(s.disabled_classes), "warn") : "") +
+      (s.conflicts ? badge("冲突 " + Number(s.conflicts), "warn") : "") +
+      (s.load_errors ? badge("日志错误 " + Number(s.load_errors), "miss") : "") +
+      (declared ? badge("依赖声明 " + declared + " 包", "info") : "") +
+      '</div>' +
+      (missingRows || '<div class="insp-note">没有发现缺失节点包。</div>') +
+      (conflictRows ? '<details class="insp-collapse"><summary>重复 class 冲突（' + conflicts.length + '）</summary><ul class="insp-list">' + conflictRows + '</ul></details>' : "") +
+      (disabledRows ? '<details class="insp-collapse"><summary>已安装但被禁用的节点（' + disabled.length + '）</summary><ul class="insp-list">' + disabledRows + '</ul></details>' : "") +
+      (errorRows ? '<details class="insp-collapse"><summary>ComfyUI 日志加载失败（' + errors.length + '）</summary><ul class="insp-list">' + errorRows + '</ul></details>' : "") +
+      baselineHtml(data) +
+      '<div class="insp-actions"><button class="btn" id="rtNodePlan" type="button">复制安装清单</button>' +
+      '<button class="btn" id="rtNodeBaseline" type="button">设为基线</button>' +
+      (data.baseline && data.baseline.configured
+        ? '<button class="btn" id="rtNodeBaselineClear" type="button">清除基线</button>' : "") +
+      '<button class="btn" id="rtNodeRefresh" type="button">安装后复检</button></div>' +
+      '<div class="insp-note">' + (c.log_found ? "日志：" + esc(c.log || "") :
+        "未找到 ComfyUI 日志；加载失败原因只能按节点包清单推断。") +
+      " 只读诊断，不执行节点代码、不运行 pip、不自动安装。</div></section>";
+  }
+
   function pathsHtml(data) {
     const p = data.paths || {};
     const c = data.comfyui || {};
@@ -104,9 +194,37 @@
     if (data.loading) return '<div class="insp-note">正在检查 ComfyUI、节点与模型库…</div>';
     if (data.error) return '<div class="insp-error">' + esc(data.error) + '</div>';
     const warnings = Array.isArray(data.warnings) ? data.warnings : [];
-    return modelsHtml(data) + nodesHtml(data) + pathsHtml(data) +
+    return modelsHtml(data) + nodesHtml(data) + environmentHtml(data) + pathsHtml(data) +
       (warnings.length ? '<section class="insp-sec"><div class="insp-sec-h"><strong>提示</strong></div><ul class="insp-list">' +
         warnings.map((w) => '<li>' + esc(w) + '</li>').join("") + '</ul></section>' : "");
+  }
+
+  function nodePlanText(env) {
+    const e = env || {};
+    const s = e.summary || {};
+    const lines = ["节点安装清单",
+      "已装 " + Number(s.installed || 0) + " / 禁用 " + Number(s.disabled || 0) +
+      " / 缺包 " + Number(s.missing_packs || 0) + " / 冲突 " + Number(s.conflicts || 0) +
+      " / 日志错误 " + Number(s.load_errors || 0)];
+    (e.missing_packs || []).forEach((p, i) => {
+      lines.push("");
+      lines.push((i + 1) + ". " + (p.title || p.repo || "未知节点包"));
+      lines.push("   class：" + ((p.classes || []).join(", ") || "未知") +
+        (p.required_by ? "（引用 " + Number(p.required_by) + " 次）" : ""));
+      if (p.repo) lines.push("   仓库：" + p.repo);
+      if ((p.requirements || []).length) lines.push("   声明依赖：" + p.requirements.join(", "));
+      else lines.push("   依赖：未读取（仓库尚未安装）");
+      if (p.install_hint) lines.push("   命令：" + p.install_hint);
+    });
+    (e.conflicts || []).forEach((x) => lines.push("冲突：" + x.class_type + " → " +
+      (x.packs || []).map((p) => p.title || p.repo).join(" / ")));
+    (e.disabled_classes || []).forEach((x) => lines.push("禁用节点：" + x.class_type +
+      "（" + (x.packs || []).map((p) => p.title || p.name).join(" / ") + "）"));
+    (e.load_errors || []).forEach((x) => lines.push("加载失败：" +
+      (x.pack_title || x.pack || "未知包") + " · " + (x.reason || x.line || "")));
+    lines.push("");
+    lines.push("说明：只读诊断，不执行节点代码、不运行 pip；安装后请在体检面板点「安装后复检」。");
+    return lines.join("\n");
   }
 
   function reportText(data) {
@@ -117,6 +235,17 @@
     const n = data.nodes || {};
     lines.push("节点：" + (n.mode || "unknown") + " / 缺失 " + ((n.missing || []).length) + " / 无法确认 " + (n.unknown_total || 0));
     (n.missing || []).forEach((x) => lines.push("  - " + x.class_type + ((x.packs || []).length ? " → " + x.packs.map((p) => p.title || p.url).join(" / ") : "")));
+    const e = data.environment || {};
+    if (e.summary) {
+      const s = e.summary;
+      lines.push("节点环境：已装 " + Number(s.installed || 0) + " / 禁用 " + Number(s.disabled || 0) +
+        " / 缺包 " + Number(s.missing_packs || 0) + " / 冲突 " + Number(s.conflicts || 0) +
+        " / 日志错误 " + Number(s.load_errors || 0));
+      (e.missing_packs || []).forEach((p) => lines.push("  - 缺包 " + (p.title || p.repo) +
+        "：" + ((p.classes || []).join(", ") || "") + (p.install_hint ? " → " + p.install_hint : "")));
+      (e.load_errors || []).forEach((x) => lines.push("  - 加载失败 " + (x.pack_title || x.pack || "未知包") +
+        "：" + (x.reason || x.line || "")));
+    }
     const p = data.paths || {};
     lines.push("models 根：" + (p.models_root || "未找到") + "（" + (p.exists ? "存在" : "不存在") + (p.writable ? "，可写" : "，不可写") + "）");
     (data.warnings || []).forEach((w) => lines.push("提示：" + w));
@@ -133,6 +262,50 @@
       '</div></div><button class="icon-btn insp-close" type="button" aria-label="关闭"><svg class="ic" viewBox="0 0 24 24"><use href="#i-x"/></svg></button></div>' +
       '<div class="insp-body">' + bodyHtml({ ...data, loading: st.loading }) + '</div>' +
       '<div class="rd-actions"><button class="btn" id="rtCopy" type="button">复制缺失清单</button><button class="btn insp-close" type="button">关闭</button></div>';
+  }
+
+  function copy(value, okMsg) {
+    const text = String(value || "");
+    return Promise.resolve(window.__copyText ? window.__copyText(text) : navigator.clipboard.writeText(text))
+      .then((ok) => { if (typeof window.showToast === "function") window.showToast(ok === false ? "复制失败" : okMsg); })
+      .catch(() => { if (typeof window.showToast === "function") window.showToast("复制失败"); });
+  }
+
+  function load(st, refresh) {
+    st.loading = true;
+    st.error = "";
+    render();
+    Promise.resolve(api.call("workflow_runtime_check", st.path, !!refresh)).then((raw) => {
+      if (current !== st) return;
+      const data = asJson(raw);
+      if (!data.ok) { st.loading = false; st.error = data.msg || "运行体检失败"; }
+      else st.data = data;
+      st.loading = false;
+      render();
+    }).catch((err) => {
+      if (current !== st) return;
+      st.loading = false;
+      st.error = String(err && err.message || err);
+      render();
+    });
+  }
+
+  async function setBaseline(st, save) {
+    const msg = save
+      ? "把当前已装节点包、commit 与依赖声明记为基线？"
+      : "清除节点基线？不会改动任何节点包文件。";
+    const ok = typeof window.confirmBox === "function" ? await window.confirmBox(msg) : false;
+    if (!ok) return;
+    let res;
+    try {
+      res = asJson(await api.call("node_environment_baseline", save ? "save" : "clear", false));
+    } catch (e) {
+      res = { ok: false, msg: "节点基线操作失败：" + String((e && e.message) || e) };
+    }
+    if (typeof window.showToast === "function") {
+      window.showToast(res.msg || (res.ok ? "节点基线已更新" : "节点基线操作失败"));
+    }
+    if (res.ok) load(st, true);
   }
 
   function open(path, preset) {
@@ -159,9 +332,22 @@
     dlg.addEventListener("click", (e) => {
       if (e.target.closest(".insp-close")) { close(); return; }
       if (e.target.closest("#rtCopy")) {
-        const text = reportText(st.data || {});
-        Promise.resolve(window.__copyText ? window.__copyText(text) : navigator.clipboard.writeText(text))
-          .then((ok) => { if (typeof window.showToast === "function") window.showToast(ok === false ? "复制失败" : "缺失清单已复制"); });
+        copy(reportText(st.data || {}), "缺失清单已复制");
+        return;
+      }
+      if (e.target.closest("#rtNodePlan")) {
+        copy(nodePlanText((st.data || {}).environment || {}), "节点安装清单已复制");
+        return;
+      }
+      if (e.target.closest("#rtNodeBaseline")) { setBaseline(st, true); return; }
+      if (e.target.closest("#rtNodeBaselineClear")) { setBaseline(st, false); return; }
+      if (e.target.closest("#rtNodeRefresh")) {
+        load(st, true);
+        return;
+      }
+      const cp = e.target.closest(".insp-copy");
+      if (cp) {
+        copy(cp.dataset.copy || "", "安装命令已复制");
         return;
       }
       const one = e.target.closest(".insp-one");
@@ -183,19 +369,7 @@
     });
     render();
     if (preset) return;
-    Promise.resolve(api.call("workflow_runtime_check", path, false)).then((raw) => {
-      if (current !== st) return;
-      const data = asJson(raw);
-      if (!data.ok) { st.loading = false; st.error = data.msg || "运行体检失败"; }
-      else st.data = data;
-      st.loading = false;
-      render();
-    }).catch((err) => {
-      if (current !== st) return;
-      st.loading = false;
-      st.error = String(err && err.message || err);
-      render();
-    });
+    load(st, false);
   }
 
   window.CftRuntime = { open, close };

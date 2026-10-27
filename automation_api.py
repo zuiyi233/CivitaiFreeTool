@@ -376,7 +376,7 @@ def _manifest(api, ctx):
              "params": {"action": "pause|resume|retry|start|remove|archive", "ids": "[str]", "all": "bool"},
              "desc": "批量任务控制，逐项返回结果"},
             {"method": "POST", "path": "/api/automation/tasks/repair",
-             "params": {"task_id": "str", "stages": "[metadata|comments|cover|video|replace_old]?",
+             "params": {"task_id": "str", "stages": "[metadata|comments|cover|examples|video|replace_old]?",
                         "wait": "0|1", "timeout": "s"},
              "desc": "重跑下载收尾（幂等），默认阻塞到完成并回报 postprocess_errors"},
             {"method": "GET", "path": "/api/automation/events",
@@ -519,7 +519,7 @@ def _state(api, ctx, query=None):
         cfg = out.get("config") or {}
         out["config"] = {k: cfg.get(k) for k in (
             "download_dir", "download_target_dir", "models_dir", "comfyui_models_root",
-            "route_by_type", "ask_move_after_download", "site_domain", "proxy_enabled",
+            "route_by_type", "route_model_group", "ask_move_after_download", "site_domain", "proxy_enabled",
             "ssl_verify", "target_env", "organize_mode",
             "onboarding_done", "auto_guides") if k in cfg}
     fields = _fields_from(q)
@@ -906,8 +906,22 @@ def _plan_payload(api, body, model_id, version_id, version, model, files):
                 decision = model_routing.classify(model.get("type"), f.get("type"),
                                                   version.get("baseModel"), header)
         folder = decision.folder
-        bundle = model_routing.bundle_name_for(os.path.splitext(base)[0], "")
-        dest = model_routing.resolve_dest_dir(root, folder, bundle) if (route_on and folder) else None
+        # 落点交给桌面端那个唯一判定函数：它自己 resolve_dest_dir 另算一遍的话，
+        # 「按模型分组」打开时就和真实落盘分家（预测说没有、磁盘上已经在那儿）。
+        # create=False 保持干跑，decision 传进去免得这里再嗅一次 safetensors 头。
+        dest = api._route_dest_dir(model, version, f, os.path.splitext(base)[0],
+                                   create=False, decision=decision, allow_sniff=False)[0] \
+            if (route_on and folder) else None
+        # bundle = 相对类型 key 的落点目录：分组压平后它就是模型窝名，只有窝内撞名才会多出一层
+        # 文件段。名字留着（老调用方在读），但值改成「真会写出来的那一层」，不再凭空造一级目录。
+        bundle = ""
+        if dest and folder and root:
+            try:
+                bundle = os.path.relpath(dest, os.path.join(root, folder))
+            except Exception:
+                bundle = ""
+        if not bundle:
+            bundle = model_routing.bundle_name_for(os.path.splitext(base)[0], "")
         subdir = str((body or {}).get("dest_subdir") or "").strip()
         final_dir = dest or ""
         if not final_dir and subdir:
@@ -1790,7 +1804,10 @@ _CONFIG_HINTS = {
                        "推送的事件类型/组；空数组 = 除 api 外的领域事件"),
     "webhook_secret": ("secret", "", "HMAC-SHA256 密钥；启用时至少 16 字符，响应里打码"),
     "webhook_allow_remote": ("bool", "", "允许公网 webhook 目标（默认只允许本机/局域网）"),
-    "route_by_type": ("bool", "", "按类型分流到 <comfyui_models_root>/<类型key>/<文件名主干>/"),
+    "route_by_type": ("bool", "", "按类型分流到 <comfyui_models_root>/<类型key>/，"
+                                  "分组开时再套一层 <模型名>/（权重与附属文件同窝同级）"),
+    "route_model_group": ("bool", "", "分流时在 <类型key>/ 下再分一层模型窝 <模型名>/，"
+                                     "权重与附属文件同窝同级；关 = 退回一文件一目录"),
     "comfyui_models_root": ("path", "", "ComfyUI 的 models 根目录；空或不存在 = 不分流"),
     "download_target_dir": ("path", "", "下载落地目录；空 = 用 download_dir"),
     "download_name_mode": ("enum", ["original", "civitai", "chinese"], "模型文件命名来源"),
@@ -1806,8 +1823,9 @@ _CONFIG_HINTS = {
     "download_cover": ("bool", "", "下载后保存封面"),
     "archive_comments": ("bool", "", "下载后抓取评论"),
     "translate_filename": ("bool", "", "下载时把模型名翻成中文作文件名"),
-    "max_images_per_model": ("int", [0, 200], "每个模型最多保存的示例图数"),
-    "images_dir_autofill": ("bool", "", "详情打开后后台补齐 <名>.images/"),
+    "max_images_per_model": ("int", [0, 200], "自动补齐示例图时每个模型最多存几张（0=不自动补；"
+                                             "详情里的「下载全部示例图」不受此限）"),
+    "images_dir_autofill": ("bool", "", "自动补齐 <名>.images/ 示例图的总开关（下载完成与打开详情两处都受它控制）"),
     "metadata_format": ("enum", ["sd", "civitai", "both"], "生成的元数据格式"),
     "target_env": ("enum", ["", "webui", "comfyui"], "整理目标环境"),
     "organize_mode": ("enum", ["manual", "civitai", "rules"], "整理分类模式"),
@@ -1818,6 +1836,8 @@ _CONFIG_HINTS = {
 _MM_OPS = {
     "verify": ("mm_verify", "mm", "校验哈希 + 补全 C 站元数据"),
     "dedupe": ("mm_dedupe", "mm", "SHA256 查重（只算不删）"),
+    "cleanup-plan": ("library_cleanup_plan", "sync",
+                     "只读清理计划：新鲜哈希查重、同名冲突与孤儿附属文件"),
     "dedupe-delete": ("mm_dedupe_delete", "mm", "把指定重复文件移入回收站（需 confirm:true）"),
     "localize": ("mm_localize", "mm", "汉化文件名（需要百度翻译密钥）"),
     "gen-json": ("mm_gen_json", "mm", "生成 WebUI 可读的 SD json"),
@@ -1878,6 +1898,7 @@ def _schema(api, ctx):
         "routing": {
             "models_root": str(cfg.get("comfyui_models_root") or ""),
             "enabled": bool(cfg.get("route_by_type")),
+            "model_group": bool(cfg.get("route_model_group")),
             "core_folders": sorted(model_routing.CORE_FOLDERS),
             "type_to_folder": dict(model_routing.COMFYUI_TYPE_DIRS),
         },
@@ -2585,7 +2606,8 @@ def _storage_migrate(api, ctx, body):
     return (200 if r.get("ok") else 400), r
 
 
-_REPAIR_STAGES = ("metadata", "comments", "cover", "video", "replace_old")
+_REPAIR_STAGES = ("metadata", "comments", "cover", "examples", "video", "replace_old")
+"""与 webui._POST_STAGES 同一张表：收尾阶段名，也是重跑接口能接受的全部取值。"""
 
 
 def _task_repair(api, ctx, body):

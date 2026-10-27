@@ -21,14 +21,21 @@ def make_root(base):
     manager = {
         "https://github.com/acme/pack-a": [["A1", "A2"], {"title_aux": "Pack A"}],
         "https://github.com/acme/pack-b": [["B1"], {"title_aux": "Pack B"}],
+        "https://github.com/acme/pack-c": [["A1", "C1"], {"title_aux": "Pack C"}],
     }
     with open(os.path.join(root, "custom_nodes", "ComfyUI-Manager",
                            "extension-node-map.json"), "w", encoding="utf-8") as f:
         json.dump(manager, f)
     pack = os.path.join(root, "custom_nodes", "pack-a")
-    os.makedirs(os.path.join(pack, ".git"), exist_ok=True)
+    os.makedirs(os.path.join(pack, ".git", "refs", "heads"), exist_ok=True)
     with open(os.path.join(pack, ".git", "config"), "w", encoding="utf-8") as f:
         f.write('[remote "origin"]\n    url = https://github.com/acme/pack-a.git\n')
+    with open(os.path.join(pack, ".git", "HEAD"), "w", encoding="utf-8") as f:
+        f.write("ref: refs/heads/main\n")
+    with open(os.path.join(pack, ".git", "refs", "heads", "main"), "w", encoding="utf-8") as f:
+        f.write("abcdef1234567890abcdef1234567890abcdef12\n")
+    with open(os.path.join(pack, "requirements.txt"), "w", encoding="utf-8") as f:
+        f.write("# node deps\ntorch>=2.0\nnumpy\n")
     return root
 
 
@@ -60,6 +67,45 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn("CoreNode", [x["class_type"] for x in check["unknown"]])
             self.assertEqual(check["ignored"], ["Reroute"])
             self.assertIn("loras", status["type_dirs"])
+
+    def test_node_environment_reports_missing_disabled_conflicts_and_logs(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = make_root(d)
+            disabled = os.path.join(root, "custom_nodes", "pack-b.disabled")
+            os.makedirs(os.path.join(disabled, ".git"), exist_ok=True)
+            with open(os.path.join(disabled, ".git", "config"), "w", encoding="utf-8") as f:
+                f.write('[remote "origin"]\n    url = https://github.com/acme/pack-b.git\n')
+            with open(os.path.join(disabled, "requirements.txt"), "w", encoding="utf-8") as f:
+                f.write("insightface\n")
+            with open(os.path.join(root, "comfyui.log"), "w", encoding="utf-8") as f:
+                f.write("IMPORT FAILED: custom_nodes\\\\pack-a\nModuleNotFoundError: No module named 'torch'\n")
+            with patch.object(comfy_runtime, "fetch_object_info",
+                              return_value={"ok": False, "classes": set(), "url": "", "error": "offline"}):
+                status = comfy_runtime.runtime_status(self.cfg(root))
+            env = comfy_runtime.node_environment(
+                self.cfg(root),
+                [{"type": "A1"}, {"type": "B1"}, {"type": "C1"}, {"type": "Reroute"}],
+                status=status)
+            self.assertEqual(env["summary"]["installed"], 1)
+            self.assertEqual(env["summary"]["disabled"], 1)
+            self.assertEqual(env["summary"]["missing_packs"], 1)
+            self.assertEqual(env["summary"]["missing_classes"], 1)
+            self.assertEqual(env["summary"]["disabled_classes"], 1)
+            self.assertEqual(env["summary"]["conflicts"], 1)
+            self.assertEqual(env["summary"]["load_errors"], 1)
+            self.assertEqual([x["class_type"] for x in env["missing"]], ["C1"])
+            self.assertEqual([x["class_type"] for x in env["disabled_classes"]], ["B1"])
+            self.assertEqual(env["conflicts"][0]["class_type"], "A1")
+            self.assertEqual(env["missing_packs"][0]["title"], "Pack C")
+            self.assertEqual(env["missing_packs"][0]["requirements_status"], "unknown")
+            self.assertIn("git clone", env["missing_packs"][0]["install_hint"])
+            pack_a = next(p for p in env["packs"] if p["name"] == "pack-a")
+            self.assertEqual(pack_a["commit"], "abcdef123456")
+            self.assertIn("torch>=2.0", pack_a["requirements"])
+            self.assertEqual(pack_a["requirements_status"], "declared")
+            self.assertEqual(env["load_errors"][0]["pack"], "pack-a")
+            self.assertTrue(env["coverage"]["log_found"])
+            self.assertTrue(env["coverage"]["log"].endswith("comfyui.log"))
 
     def test_object_info_is_authoritative_when_available(self):
         with tempfile.TemporaryDirectory() as d:
