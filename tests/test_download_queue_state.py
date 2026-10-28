@@ -67,7 +67,7 @@ class DownloadQueueStateTests(unittest.TestCase):
 
     def test_retry_resets_downloading_state_and_speed(self):
         d=self.manager();t=downloader.DownloadTask('fixture.invalid','', 'fixture');t.status=downloader.ST_DOWNLOADING;seen=[]
-        d._resolve_dest=Mock(return_value='');d._notify=lambda task:seen.append((task.status,task.speed,task.error))
+        d._resolve_dest=Mock(return_value=str(Path('fixture_dir')));d._notify=lambda task:seen.append((task.status,task.speed,task.error))
         attempts=[]
         def attempt(task):
             attempts.append((task.status,task.speed,task.error))

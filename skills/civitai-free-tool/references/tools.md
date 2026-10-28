@@ -211,7 +211,7 @@ Verify a downloaded model file, optional SHA256, sidecars, preview and image dir
 
 ### `cft_repair_model`
 
-Re-run postprocess stages for a completed download (metadata/comments/cover/video/old cleanup). Idempotent; returns postprocess_errors when finished.
+Re-run postprocess stages for a completed download (metadata/comments/cover/examples/video/old cleanup). `examples` fills <name>.images/ up to max_images_per_model stills (0 = skipped). Idempotent; returns postprocess_errors when finished.
 
 - Safety: write · idem · local
 - Returns: text
@@ -219,7 +219,7 @@ Re-run postprocess stages for a completed download (metadata/comments/cover/vide
 | Parameter | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `task_id` | string | yes | Completed task id; minLength: 1 |
-| `stages` | array<string> | no | enum: "metadata", "comments", "cover", "video", "replace_old" |
+| `stages` | array<string> | no | enum: "metadata", "comments", "cover", "examples", "video", "replace_old" |
 | `wait` | boolean | no | Wait until repair finishes; default: true |
 | `timeout_s` | integer | no | Wait budget in seconds; default: 180; min: 1; max: 1800 |
 

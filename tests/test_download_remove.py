@@ -139,21 +139,39 @@ class RemoveDownloadTests(unittest.TestCase):
     def test_promote_part_retries_through_transient_lock(self):
         """Windows 上目标被杀软/资源管理器短占：退避重试后必须成功，不能假报完成。"""
         src=self.root/'x.part';src.write_bytes(b'payload');dst=self.root/'x.bin'
-        real=os.replace;calls=[]
+        move_name='rename' if os.name=='nt' else 'link'
+        real=getattr(os,move_name);calls=[]
         def flaky(a,b):
             calls.append(1)
             if len(calls)<3:raise PermissionError('locked')
             return real(a,b)
-        with patch.object(downloader.os,'replace',side_effect=flaky):
-            ok,err=self.d._promote_part(str(src),str(dst))
-        self.assertTrue(ok);self.assertIsNone(err);self.assertEqual(dst.read_bytes(),b'payload')
+        with patch.object(downloader.os,move_name,side_effect=flaky):
+            ok,err,kind=self.d._promote_part(str(src),str(dst))
+        self.assertTrue(ok);self.assertIsNone(err);self.assertEqual(kind,'moved')
+        self.assertEqual(dst.read_bytes(),b'payload')
 
     def test_promote_part_reports_failure_and_keeps_source(self):
         src=self.root/'y.part';src.write_bytes(b'payload');dst=self.root/'y.bin'
-        with patch.object(downloader.os,'replace',side_effect=PermissionError('locked')):
-            ok,err=self.d._promote_part(str(src),str(dst),attempts=2)
-        self.assertFalse(ok);self.assertIsInstance(err,OSError)
+        move_name='rename' if os.name=='nt' else 'link'
+        with patch.object(downloader.os,move_name,side_effect=PermissionError('locked')):
+            ok,err,kind=self.d._promote_part(str(src),str(dst),attempts=2)
+        self.assertFalse(ok);self.assertIsInstance(err,OSError);self.assertEqual(kind,'error')
         self.assertTrue(src.exists());self.assertFalse(dst.exists())
+
+    def test_promote_part_never_overwrites_different_destination(self):
+        src=self.root/'z.part';src.write_bytes(b'new-content')
+        dst=self.root/'z.bin';dst.write_bytes(b'old-content')
+        ok,err,kind=self.d._promote_part(str(src),str(dst))
+        self.assertFalse(ok);self.assertEqual(kind,'conflict')
+        self.assertIn('未覆盖',err);self.assertEqual(dst.read_bytes(),b'old-content')
+        self.assertEqual(src.read_bytes(),b'new-content')
+
+    def test_promote_part_discards_identical_partial(self):
+        src=self.root/'w.part';src.write_bytes(b'same-content')
+        dst=self.root/'w.bin';dst.write_bytes(b'same-content')
+        ok,err,kind=self.d._promote_part(str(src),str(dst))
+        self.assertTrue(ok);self.assertIsNone(err);self.assertEqual(kind,'same')
+        self.assertEqual(dst.read_bytes(),b'same-content');self.assertFalse(src.exists())
 
 
 if __name__=='__main__':unittest.main()

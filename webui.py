@@ -842,6 +842,8 @@ class Api:
         self.lock = threading.Lock()
         # 模型管理
         self.model_rows = []
+        # 模型列表脏位：下载收尾/移动完成后置位，进入模型页自动扫描一次；扫描成功即清零
+        self._mm_dirty = False
         self._model_index_cache = None
         self._model_index_key = None
         self._model_index_rows = None
@@ -1116,6 +1118,14 @@ class Api:
                                             "" if os.path.isfile(dest) else "下载完成但目标文件不在原处")
             except Exception:
                 pass
+            # 收尾完成 = 模型列表与磁盘不一致：置脏位，模型页进入时自动扫一次；落点不可见只警告不搬
+            try:
+                dest = os.path.join(task.dest_dir, task.filename)
+                if os.path.isfile(dest):
+                    info["visibility_warning"] = self._task_visibility_warning(dest)
+                    self._mark_models_dirty("download")
+            except Exception:
+                pass
 
     def repair_download_postprocess(self, task_id, stages=None):
         """按 task_id 重跑下载收尾（可只跑指定阶段）。
@@ -1302,6 +1312,7 @@ class Api:
             self.dl.save_tasks()
         except Exception:
             pass
+        self._mark_models_dirty("move")
         return {"ok": True, "msg": "已移动 %d 个文件到 %s" % (len(moved), dest_dir), "path": os.path.join(dest_dir, os.path.basename(path))}
 
     # ---------------- 下载目标文件夹（下载页选择 / 设置里预设） ----------------
@@ -1347,7 +1358,8 @@ class Api:
         except Exception:
             pass
         moved = 0
-        msg = "后续下载目标已设为：%s（已有模型不会移动）" % (p or "默认下载目录")
+        msg = ("后续下载目标已设为：%s（显式目标优先于自动分流，已有模型不会移动）"
+               % (p or "默认下载目录"))
         return json.dumps({"ok": True, "target": p, "msg": msg, "moved": moved}, ensure_ascii=False)
 
     def _target_allowed(self, p):
@@ -1448,6 +1460,12 @@ class Api:
         legacy = path_util.norm_root(self.cfg.get("models_dir") or "")
         if legacy and legacy not in dirs:
             dirs.insert(0, legacy)
+        # 分流产生的文件都在 comfyui_models_root 下：分流开着时必须把它并入扫描，
+        # 否则「下载完成自动入库」对这些文件不成立（v2.9.0 的帮助文案也这么承诺）。
+        # 分流关着时不并入：手放进 ComfyUI 目录的文件仍按「模型列表看不到」给出可见性警告。
+        comfy = path_util.norm_root(str(self.cfg.get("comfyui_models_root") or ""))
+        if self.cfg.get("route_by_type") and comfy and os.path.isdir(comfy) and comfy not in dirs:
+            dirs.append(comfy)
         # 去重保序（规范化后），每个候选标注可达状态
         seen, out = set(), []
         for d in dirs:
@@ -1468,13 +1486,57 @@ class Api:
     def _models_roots(self):
         """有效的模型管理目录列表（多目录支持：models_dirs + 兼容 models_dir）。
 
-        分流开启且 comfyui_models_root 有效时并入：否则落进 <root>\\vae、<root>\\controlnet 的文件
-        软件自己看不见（_target_allowed 会拒绝、模型管理扫描也扫不到）。"""
+        comfyui_models_root 只要有效就并入，不再以 route_by_type 为门限：用户可能在关闭
+        自动分流时手动把文件放进 <root>\\vae、<root>\\controlnet，或把这里选成下载目标；
+        不并入的话文件夹选择器会拒绝、模型管理扫描也扫不到。"""
         roots = [r["path"] for r in self._model_roots_with_status() if r.get("status") == "ok"]
         extra = path_util.norm_root(str(self.cfg.get("comfyui_models_root") or ""))
-        if self.cfg.get("route_by_type") and extra and os.path.isdir(extra) and extra not in roots:
+        if extra and os.path.isdir(extra) and extra not in roots:
             roots.append(extra)
         return roots
+
+    def _download_target_state(self):
+        """当前全局下载目标 → (路径, 错误文案)。空目标不是错误。"""
+        target = (self.cfg.get("download_target_dir") or "").strip()
+        if not target:
+            return "", ""
+        if os.path.isdir(target):
+            return target, ""
+        return target, "下载目标文件夹不可用：%s（不存在或不是文件夹）" % target
+
+    def detect_comfy_root(self, paths=None):
+        """只读识别 ComfyUI models 根目录：候选目录下至少 2 个已知类型子目录。
+
+        引导页用它决定是否询问「下载后按类型自动放进对应目录」。只 stat 一层，不递归、
+        不写配置；返回 candidates 便于前端说明为什么没识别出来。"""
+        if isinstance(paths, str):
+            try:
+                paths = json.loads(paths)
+            except (TypeError, ValueError):
+                paths = [paths]
+        if not isinstance(paths, (list, tuple)):
+            paths = []
+        import model_routing
+        markers = set(model_routing.COMFYUI_TYPE_DIRS.values()) | {"unet"}
+        candidates = []
+        seen = set()
+        for raw in paths[:20]:
+            root = path_util.norm_root(str(raw or ""))
+            if not root or root in seen or not os.path.isdir(root):
+                continue
+            seen.add(root)
+            try:
+                entries = {name.lower(): name for name in os.listdir(root)}
+            except OSError:
+                continue
+            hits = sorted(markers & set(entries))
+            if hits:
+                candidates.append({"root": root, "markers": hits, "score": len(hits)})
+        candidates.sort(key=lambda c: (-c["score"], len(c["root"]), c["root"].lower()))
+        best = next((c for c in candidates if c["score"] >= 2), None)
+        return {"ok": True, "root": best["root"] if best else "",
+                "markers": list(best["markers"]) if best else [],
+                "candidates": candidates[:10]}
 
     def _root_of(self, path):
         """返回包含该文件的模型目录根（多目录时定位归属）"""
@@ -2195,6 +2257,10 @@ class Api:
         urls = [u for u in (urls or []) if u and u.strip()]
         if not urls:
             return {"started": False, "msg": "没有链接"}
+        _target, target_err = self._download_target_state()
+        if target_err:
+            return {"started": False,
+                    "msg": target_err + "；请重新选择或清空下载目标文件夹后再试"}
         state = {"running": True, "total": len(urls), "done": 0, "items": [], "finished": False}
         self._parse_state = state
 
@@ -2231,6 +2297,18 @@ class Api:
                         state["items"].append({"url": u, "ok": False, "cancelled": True, "msg": "已取消文件下载"})
                         state["done"] += 1
                         continue
+                    if len(files) > 1:
+                        probe = (self._download_target_state()[0]
+                                 or (str(self.cfg.get("comfyui_models_root") or "")
+                                     if self.cfg.get("route_by_type") else "")
+                                 or self.cfg.get("download_dir") or "")
+                        blockers, warnings = self._download_batch_space_check(files, probe)
+                        if blockers:
+                            state["items"].append({"url": u, "ok": False,
+                                                   "msg": "；".join(blockers),
+                                                   "blockers": blockers, "warnings": warnings})
+                            state["done"] += 1
+                            continue
                     for f in files:
                         hashes = f.get("hashes") or {}
                         model_obj = None
@@ -2275,10 +2353,35 @@ class Api:
                         task.info["route_source"] = route_source
                         if routed:
                             task.info["routed_dir"] = routed
+                        tdir = (routed or self._download_target_state()[0]
+                                or self.cfg.get("download_dir") or "").strip()
+                        dup = self._download_duplicate(
+                            version_id, f.get("id"), hashes.get("SHA256"), fname, tdir)
+                        if dup:
+                            state["items"].append({
+                                "url": u, "ok": False, "skipped": True,
+                                "msg": self._download_duplicate_msg(dup),
+                                "dest_dir": dup.get("path") or tdir,
+                                "route_reason": route_reason})
+                            continue
+                        size_bytes, size_known = self._preflight_file_size(f)
+                        blockers, warnings = self._download_placement_check(
+                            tdir, fname, size_bytes, size_known)
+                        if blockers:
+                            state["items"].append({
+                                "url": u, "ok": False, "msg": "；".join(blockers),
+                                "blockers": blockers, "warnings": warnings,
+                                "dest_dir": tdir, "route_reason": route_reason})
+                            continue
+                        task.info["warnings"] = warnings
                         self._prefetch_task_cover(task)
                         self.dl.add_task(task)
-                        state["items"].append({"url": u, "ok": True, "msg": "已加入: %s" % fname,
-                                               "dest_dir": routed or "", "route_reason": route_reason})
+                        ok_msg = "已加入: %s" % fname
+                        if warnings:
+                            ok_msg += "（注意：%s）" % "；".join(warnings[:2])
+                        state["items"].append({"url": u, "ok": True, "msg": ok_msg,
+                                               "dest_dir": routed or "", "route_reason": route_reason,
+                                               "warnings": warnings})
                 except Exception as e:
                     state["items"].append({"url": u, "ok": False, "msg": str(e)[:120]})
                 state["done"] += 1
@@ -2321,6 +2424,8 @@ class Api:
                     "postprocess_errors": list((t.info or {}).get("postprocess_errors") or []),
                     "postprocess": (t.info or {}).get("postprocess"),
                     "postprocess_repair": (t.info or {}).get("postprocess_repair"),
+                    # 落点在模型管理/ComfyUI 之外：下载成功但新模型可能看不见（只提示，不自动搬）
+                    "visibility_warning": (t.info or {}).get("visibility_warning", ""),
                     "created_at": t.created_at, "finished_at": t.finished_at,
                 })
             return out
@@ -2955,6 +3060,30 @@ class Api:
         return True
 
     # ---------------- 模型管理 ----------------
+    def _mark_models_dirty(self, reason=""):
+        """模型列表与磁盘不再一致：只置位，扫描交给模型页（不在下载线程里全量 walk）。"""
+        self._mm_dirty = True
+        self._mm_dirty_reason = str(reason or "")
+
+    def _task_visibility_warning(self, path):
+        """收尾后落点可见性：模型管理/ComfyUI 看不到时返回提示；只警告，不移动、不加根。"""
+        try:
+            target = os.path.abspath(str(path or ""))
+            if not target or not os.path.isfile(target):
+                return ""
+            # 模型列表只扫描配置的模型目录；comfyui_models_root 不在里面（除非用户自己加了），
+            # 所以在 ComfyUI 根里的文件 ComfyUI 看得见、列表却看不到 —— 必须分开判。
+            roots = [item["path"] for item in self._model_roots_with_status()
+                     if item.get("status") == "ok"]
+            if any(path_util.is_within(root, target) for root in roots):
+                return ""
+            comfy = str(self.cfg.get("comfyui_models_root") or "").strip()
+            if comfy and os.path.isdir(comfy) and path_util.is_within(os.path.abspath(comfy), target):
+                return "文件在 ComfyUI 模型根内，但不在模型管理目录：ComfyUI 可能可见，模型列表看不到"
+            return "文件不在模型管理/ComfyUI 目录内：下载完成，但模型列表和 ComfyUI 可能都看不到"
+        except Exception:
+            return ""
+
     def scan_models(self):
         """后台扫描；返回立即，进度/结果轮询 get_scan_state"""
         if self.mm_scan_state["running"]:
@@ -2965,6 +3094,7 @@ class Api:
         self.mm_scan_state = {"running": True, "rows": [], "msg": "", "roots": []}
 
         def work():
+            self._mm_dirty = False   # 扫描开始即清脏位；失败在 except 里恢复，下次进入模型页重试
             try:
                 with_status = self._model_roots_with_status()
                 # 不可达根直接进状态，不中断其他根
@@ -2980,6 +3110,16 @@ class Api:
                 hidden = set(self.cfg.get("hidden_model_folders", []))
                 show_root = self.cfg.get("show_root_models", True)
                 files = [f for f in files if model_filters.folder_visible(f["rel"], self.cfg)]
+                # 根目录可能互相嵌套（例如 models_dir=<ComfyUI models>\loras，同时并入 ComfyUI 根）：
+                # 同一个文件只保留一行，否则模型列表条数与占用会翻倍。
+                seen_paths, unique = set(), []
+                for f in files:
+                    key = os.path.normcase(os.path.abspath(f.get("path") or ""))
+                    if key in seen_paths:
+                        continue
+                    seen_paths.add(key)
+                    unique.append(f)
+                files = unique
                 rows = []
                 for f in files:
                     info_path = model_manager.find_info_file(f["path"])
@@ -3025,6 +3165,7 @@ class Api:
                 self.mm_scan_state["msg"] = "扫描完成：%d 个模型" % len(rows)
             except Exception as e:
                 self.mm_scan_state["msg"] = "扫描失败: %s" % e
+                self._mm_dirty = True   # 失败保留脏位：下次进入模型页自动重试
             finally:
                 self.mm_scan_state["running"] = False
 
@@ -3036,6 +3177,7 @@ class Api:
         return {"running": self.mm_scan_state["running"],
                 "msg": self.mm_scan_state["msg"],
                 "total": len(self.mm_scan_state["rows"]),
+                "dirty": bool(getattr(self, "_mm_dirty", False)),
                 "roots": list(self.mm_scan_state.get("roots") or [])}
 
     def get_scan_rows(self):
@@ -3859,6 +4001,16 @@ class Api:
         exists=false，等于让 AI 重复下载）。
         """
         try:
+            # 用户显式选定的全局目标优先于自动分流：目标存在时绝不偷偷改到类型目录。
+            # 目标缺失也不在这里回落——入队/预检会把它当阻断项，下载不会在错误目录里开始。
+            # 这里直接读 cfg（不调 _download_target_state）：本方法是跨模块借用的唯一落点判定，
+            # 干跑口只绑了这个函数与 cfg，不能要求它再造一个方法。
+            target = str(self.cfg.get("download_target_dir") or "").strip()
+            if target:
+                if not os.path.isdir(target):
+                    return (None, "未分流：下载目标文件夹不可用：%s（下载不会开始）" % target,
+                            "target")
+                return None, "已设置下载目标文件夹，按目标落盘（未分流）", "target"
             if not self.cfg.get("route_by_type"):
                 return None, "未开启分流", "none"
             models_root = str(self.cfg.get("comfyui_models_root") or "").strip()
@@ -4274,6 +4426,17 @@ class Api:
                     files = self._choose_model_files(version)
                 if not files:
                     return {**item, "cancelled": True, "msg": "已取消文件下载"}
+                if len(files) > 1:
+                    probe = (dest_dir or self._download_target_state()[0]
+                             or (str(self.cfg.get("comfyui_models_root") or "")
+                                 if self.cfg.get("route_by_type") else "")
+                             or self.cfg.get("download_dir") or "")
+                    blockers, warnings = self._download_batch_space_check(files, probe)
+                    if blockers:
+                        return {**item, "ok": False, "msg": "；".join(blockers),
+                                "blockers": blockers, "warnings": warnings}
+                    if warnings:
+                        item["warnings"] = warnings
                 results = [self._enqueue_one(u, dest_dir, skip_if_exists, version, file, model_id, dest_subdir=dest_subdir, allow_route=allow_route) for file in files]
                 if len(results) == 1: return results[0]
                 out = {**item, "ok": any(r.get("ok") for r in results), "items": results,
@@ -4333,7 +4496,11 @@ class Api:
                 # （逃逸校验复用 _safe_archive_path）—— 这条就是历史行为，逐字不变
                 dest_dir = self._safe_archive_path(self._archive_root(), subdir)
                 info["dest_explicit"] = True      # 同样标记，不被全局目标/自动归位搬走
-            # —— 落点优先级：显式指定（更新下载）> 按类型分流 > 归档子目录 dest_subdir > 全局目标 ——
+            target, target_err = self._download_target_state()
+            if target_err and not dest_dir and not subdir:
+                item["msg"] = target_err + "；请重新选择或清空下载目标文件夹"
+                return item
+            # —— 落点优先级：显式指定（更新下载/归档子目录）> 有效全局目标 > 按类型分流 > 默认 ——
             # 归档子目录排到分流之后，是给「声明了 bundle 能力」的新扩展让路：它带 dest_subdir 只是
             # 归档目录名，真正的落点由分流决定、靠令牌回传；判不出分流时才用 dest_subdir（老行为）。
             bundle_token = ""
@@ -4380,23 +4547,36 @@ class Api:
             if not dl_url:
                 item["msg"] = "无下载链接"
                 return item
-            # ★ 防重复（更新下载专用）：同一版反复点「更新」不再重复入队/重复下载
-            if skip_if_exists:
-                tdir = (dest_dir or info.get("routed_dir") or "").strip()
-                fname = base_name + src_ext
-                if tdir and os.path.exists(os.path.join(tdir, fname)):
-                    item.update({"msg": "已经在目标文件夹里了：%s（要重新下载请先删掉它）" % fname, "skipped": True})
-                    return item
-                dup = self._dup_in_queue(version_id, hashes.get("SHA256"), fname, tdir)
-                if dup:
-                    item.update({"msg": "这个版本已经在下载队列里了（状态 %s），没有重复添加" % dup.status, "skipped": True})
-                    return item
+            # ★ 全入口查重：目标文件、队列、下载历史、模型库、内容哈希索引任一命中都跳过。
+            # 不用 URL 判（签名链接每次都变）；命中时绝不建任务、不写 .part，也绝不覆盖。
+            fname = base_name + src_ext
+            tdir = (dest_dir or info.get("routed_dir")
+                    or self._download_target_state()[0]
+                    or self.cfg.get("download_dir") or "").strip()
+            dup = self._download_duplicate(version_id, f.get("id"), hashes.get("SHA256"), fname, tdir)
+            if dup:
+                item.update({"msg": self._download_duplicate_msg(dup), "skipped": True,
+                             "dest_dir": dup.get("path") or tdir})
+                return item
+            size_bytes, size_known = self._preflight_file_size(f)
+            blockers, warnings = self._download_placement_check(
+                tdir, fname, size_bytes, size_known)
+            if blockers:
+                item.update({"ok": False, "msg": "；".join(blockers),
+                             "blockers": blockers, "warnings": warnings,
+                             "dest_dir": tdir})
+                return item
+            if warnings:
+                item["warnings"] = warnings
             task = downloader.DownloadTask(
                 url=dl_url, dest_dir=dest_dir, filename=base_name + src_ext,
                 expected_sha256=hashes.get("SHA256") or "", info=info)
             self._prefetch_task_cover(task)
             self.dl.add_task(task)
-            item.update({"ok": True, "msg": "已加入队列: %s" % (base_name + src_ext), "task_id": task.id})
+            ok_msg = "已加入队列: %s" % (base_name + src_ext)
+            if warnings:
+                ok_msg += "（注意：%s）" % "；".join(warnings[:2])
+            item.update({"ok": True, "msg": ok_msg, "task_id": task.id})
             # 落点信息给下载列表展示（前端字段由后续任务接；这里保证后端齐全）：
             # dest_dir = 已确定的绝对落点（分流成功或显式指定），空 = 下载开始那一刻才解析全局目标
             item["dest_dir"] = info.get("routed_dir") or dest_dir
@@ -5283,8 +5463,8 @@ class Api:
         if base and os.path.isdir(base):
             roots.append(base)
         if self.cfg.get("route_by_type"):
-            # _models_roots() 自带「route_by_type 开启且 comfyui_models_root 有效才并入」的门限，
-            # 这里复用它，绝不在这条链路上再抄一遍判定（两处门限早晚会分叉）。
+            # _models_roots() 已包含有效的 comfyui_models_root（不再以分流开关为门限），
+            # 复用同一判定，绝不在这条链路上再抄一遍根目录规则（两处门限早晚会分叉）。
             roots.extend(r for r in (self._models_roots() or []) if r)
         out = set()
         seen = set()
@@ -5352,6 +5532,23 @@ class Api:
                 # 不受扩展 caps 门限约束，直接按类型分流（拿不到落点就保持现有落盘）。
                 routed, route_reason, route_source = self._route_dest_dir(
                     model, version, f, os.path.splitext(fname)[0])
+                tdir = (routed or self._download_target_state()[0] or base or "").strip()
+                dup = self._download_duplicate(
+                    version.get("id"), f.get("id"), (f.get("hashes") or {}).get("SHA256"),
+                    fname, tdir)
+                if dup:
+                    skipped += 1
+                    detail.append({"name": r.get("name") or fname, "type": r.get("type") or "",
+                                   "status": "skip", "msg": self._download_duplicate_msg(dup)})
+                    existing.add(fname.lower())
+                    continue
+                size_bytes, size_known = self._preflight_file_size(f)
+                blockers, warnings = self._download_placement_check(
+                    tdir, fname, size_bytes, size_known)
+                if blockers:
+                    detail.append({"name": r.get("name") or fname, "type": r.get("type") or "",
+                                   "status": "fail", "msg": "；".join(blockers)})
+                    continue
                 task = downloader.DownloadTask(
                     url=dl_url,
                     dest_dir=base or "",
@@ -7248,6 +7445,9 @@ class Api:
 
     def _preflight_dest(self, model_obj, version, f, base_name, dest_subdir):
         """预检落点：与 _enqueue_one 同口径，但不创建目录、不登记令牌。"""
+        target, target_err = self._download_target_state()
+        if target_err:
+            return "", "", "target", "target", target_err + "（下载不会开始）"
         routed, reason, source = self._route_dest_dir(
             model_obj, version, f, base_name, create=False)
         if routed:
@@ -7259,10 +7459,9 @@ class Api:
                         "归档子目录", "subdir", "subdir", "")
             except Exception as e:
                 return "", "", "", "", "归档子目录非法：%s" % str(e)[:160]
-        target = str(self.cfg.get("download_target_dir") or "").strip()
-        base = target if (target and os.path.isdir(target)) else ""
-        if not base:
-            base = str(self.cfg.get("download_dir") or "").strip()
+        if target:
+            return target, "已设置下载目标文件夹，按目标落盘（未分流）", "target", "target", ""
+        base = str(self.cfg.get("download_dir") or "").strip()
         if not base:
             return "", "", "", "", "没有配置下载目录"
         return base, "全局下载目录", "global", "global", ""
@@ -7285,6 +7484,98 @@ class Api:
         if not os.access(probe, os.W_OK):
             return "目标目录不可写"
         return ""
+
+    @staticmethod
+    def _path_utf16_len(path):
+        """Windows 路径上限按 UTF-16 单元计；中文占 1、emoji 占 2，不能用 len() 糊弄。"""
+        try:
+            return len(str(path or "").encode("utf-16-le")) // 2
+        except Exception:
+            return len(str(path or ""))
+
+    def _download_longest_path(self, dest, filename):
+        """权重与已知侧车里最长的那个路径（最长的不一定是权重本身）。"""
+        import model_manager
+        name = str(filename or "")
+        stem = os.path.splitext(name)[0]
+        paths = [os.path.join(dest, name)]
+        for suffix in model_manager._SIDE_EXTS:
+            if stem:
+                paths.append(os.path.join(dest, stem + suffix))
+        if stem:
+            images = os.path.join(dest, stem + ".images")
+            paths.append(os.path.join(images, "image_01.jpg"))
+            paths.append(os.path.join(images, "video_01.mp4"))
+        return max(paths, key=self._path_utf16_len)
+
+    def _download_placement_check(self, dest, filename, size_bytes=0, size_known=False):
+        """入队前的落点检查：可写、空间、最长路径、模型/ComfyUI 可见性。
+
+        返回 (blockers, warnings)。blockers 非空时不入队；未知空间/未知体积只警告。
+        """
+        blockers, warnings = [], []
+        dest = str(dest or "").strip()
+        filename = str(filename or "").strip()
+        if not dest:
+            return ["没有可用的下载落点（下载目录/目标文件夹/分流目录均为空）"], warnings
+        err = self._preflight_dest_error(dest)
+        if err:
+            blockers.append(err)
+        volume, free, volume_err = self._preflight_volume(dest)
+        if size_known and int(size_bytes or 0) > 0:
+            want = int(size_bytes)
+            reserve = max(64 * 1024 * 1024, int(want * 0.10))
+            if free is None:
+                warnings.append("无法读取剩余空间，下载能否完成未知：%s" % (volume_err or volume or dest))
+            elif int(free) < want + reserve:
+                blockers.append("磁盘空间不足：%s 剩余 %s，本次约需 %s（含 10%%/64MB 余量）"
+                                % (volume or os.path.splitdrive(dest)[0] or dest,
+                                   self._fmt_bytes(int(free)),
+                                   self._fmt_bytes(want + reserve)))
+        if filename:
+            try:
+                longest = self._download_longest_path(dest, filename)
+                units = self._path_utf16_len(longest)
+                if units > 259:
+                    blockers.append("落点路径过长：含侧车最长 %d 字符，超过 259；"
+                                    "请换更短的目录或缩短文件名" % units)
+            except Exception:
+                pass
+        try:
+            roots = [os.path.abspath(r) for r in (self._models_roots() or []) if r]
+            visible = any(path_util.is_within(r, dest) for r in roots)
+            if not visible:
+                warnings.append("落点不在模型管理/ComfyUI 目录内，下载后模型列表和 ComfyUI 可能看不到；"
+                                "可把目录加入模型目录，或启用按类型自动分流")
+        except Exception:
+            pass
+        return blockers, warnings
+
+    def _download_batch_space_check(self, files, dest):
+        """多文件版本在父级按总大小做一次空间预算，避免逐个下到一半才失败。"""
+        total = 0
+        known = 0
+        for f in files or []:
+            size, has = self._preflight_file_size(f)
+            if has:
+                total += size
+                known += 1
+        if not known:
+            return [], []
+        volume, free, err = self._preflight_volume(dest)
+        reserve = max(64 * 1024 * 1024, int(total * 0.10))
+        if free is None:
+            return [], ["无法读取剩余空间，多文件总大小 %s 能否放下未知：%s"
+                        % (self._fmt_bytes(total), err or dest)]
+        if int(free) < total + reserve:
+            return ["多文件版本总大小约 %s，%s 剩余 %s（含余量），空间不足，整批未入队"
+                    % (self._fmt_bytes(total),
+                       volume or os.path.splitdrive(dest)[0] or dest,
+                       self._fmt_bytes(int(free)))], []
+        if known < len(files or []):
+            return [], ["部分文件体积未知，空间预算按已知的 %d/%d 个文件计算"
+                        % (known, len(files or []))]
+        return [], []
 
     def download_preflight(self, items, dest_subdir=""):
         """依赖下载前的只读账本：体积、落点、跳过与按卷空间；不建任务/目录。"""
@@ -7378,6 +7669,15 @@ class Api:
                         results.append({"model_id": mid, "version_id": vid,
                                         "file_id": str(f.get("id") or ""),
                                         "name": filename, "ok": False, "msg": dest_error})
+                        continue
+                    longest = self._download_longest_path(dest_dir, filename)
+                    units = self._path_utf16_len(longest)
+                    if units > 259:
+                        results.append({"model_id": mid, "version_id": vid,
+                                        "file_id": str(f.get("id") or ""),
+                                        "name": filename, "ok": False,
+                                        "msg": "落点路径过长：含侧车最长 %d 字符，超过 259；"
+                                               "请换更短的目录或缩短文件名" % units})
                         continue
                     dest_path = os.path.join(dest_dir, filename)
                     hashes = f.get("hashes") or {}
@@ -8922,8 +9222,117 @@ class Api:
         self._save_wl(wl)
         return {"ok": True, "msg": "已移出白名单：下次检查会重新提示"}
 
+    def _hash_index_entries_for(self, sha256):
+        """按内容哈希查本地索引；索引按 mtime 缓存，避免每次入队都读整份 JSON。"""
+        sha = str(sha256 or "").strip().lower()
+        if not sha:
+            return []
+        path = self._hash_index_path()
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return []
+        cache = getattr(self, "_dup_hash_cache", None)
+        if not isinstance(cache, dict) or cache.get("mtime") != mtime:
+            import model_integrity
+            data, _warnings = model_integrity.load_index(path)
+            by_sha = {}
+            for rec in (data.get("entries") or {}).values():
+                key = str(rec.get("sha256") or "").lower()
+                if key:
+                    by_sha.setdefault(key, []).append(rec)
+            cache = {"mtime": mtime, "by_sha": by_sha}
+            self._dup_hash_cache = cache
+        return list(cache.get("by_sha", {}).get(sha) or [])
+
+    def _download_duplicate(self, version_id, file_id, sha256, filename, dest_dir):
+        """入队前查重：目标文件 / 队列 / 下载历史 / 模型库 / 内容哈希索引。
+
+        只读，不计算大文件哈希。命中返回 {kind, path, source, ...}；没有命中返回 None。
+        `kind=target` 表示计划落点已有同名文件（版本未知，仍按「不覆盖」跳过）。
+        """
+        try:
+            vid = str(version_id or "").strip()
+            fid = str(file_id or "").strip()
+            sha = str(sha256 or "").strip().lower()
+            fn = str(filename or "").strip()
+            dest = os.path.abspath(dest_dir) if dest_dir else ""
+            if dest and fn:
+                target = os.path.join(dest, fn)
+                if os.path.isfile(target):
+                    return {"kind": "target", "path": target, "source": "target",
+                            "version_known": False}
+            busier = ("pending", "downloading", "paused", "retrying")
+            for t in list(self.dl.tasks):
+                if getattr(t, "status", "") not in busier:
+                    continue
+                info = t.info or {}
+                meta = (info.get("meta") or {}).get("info") or {}
+                tvid = str(info.get("version_id") or meta.get("id") or "")
+                tfid = str(info.get("fileId") or "")
+                tsha = str(getattr(t, "expected_sha256", "") or "").lower()
+                same_name = bool(fn) and t.filename == fn
+                same_version = bool(vid) and tvid == vid
+                same_file = (not fid) or (not tfid) or fid == tfid
+                if (same_name and (not vid or same_version)) or (same_version and same_file and same_name):
+                    return {"kind": "queue", "path": os.path.join(t.dest_dir or "", t.filename),
+                            "source": "queue", "task_id": t.id, "status": t.status,
+                            "version_known": same_version}
+                if sha and tsha == sha:
+                    return {"kind": "queue", "path": os.path.join(t.dest_dir or "", t.filename),
+                            "source": "queue", "task_id": t.id, "status": t.status,
+                            "version_known": same_version}
+            for row in self.dl.get_history():
+                if row.get("status") != "done":
+                    continue
+                path = row.get("file_path") or os.path.join(row.get("dest_dir") or "",
+                                                            row.get("filename") or "")
+                if not path or not os.path.isfile(path):
+                    continue
+                rvid = str(row.get("version_id") or "")
+                rsha = {str(row.get("actual_sha256") or "").lower(),
+                        str(row.get("expected_sha256") or "").lower()}
+                same_name = bool(fn) and str(row.get("filename") or "") == fn
+                same_version = bool(vid) and rvid == vid
+                if (same_version and same_name) or (sha and sha in rsha):
+                    return {"kind": "history", "path": path, "source": "history",
+                            "task_id": row.get("id") or "", "version_known": same_version}
+            for row in list(getattr(self, "model_rows", None) or []):
+                path = str(row.get("path") or "")
+                if not path or not os.path.isfile(path):
+                    continue
+                if fn and os.path.basename(path) != fn:
+                    continue
+                rvid = str(row.get("verId") or "")
+                if vid and rvid == vid:
+                    return {"kind": "library", "path": path, "source": "library",
+                            "version_known": True}
+            if sha:
+                for rec in self._hash_index_entries_for(sha):
+                    path = str(rec.get("path") or "")
+                    if path and os.path.isfile(path):
+                        return {"kind": "library", "path": path, "source": "hash_index",
+                                "version_known": False}
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _download_duplicate_msg(dup):
+        kind = (dup or {}).get("kind")
+        path = str((dup or {}).get("path") or "")
+        name = os.path.basename(path) if path else "同名文件"
+        if kind == "queue":
+            return "这个版本/文件已经在下载队列里了（状态 %s），没有重复添加" % (
+                (dup or {}).get("status", ""))
+        if kind == "target":
+            return "目标文件夹已有同名文件：%s（未覆盖；要重新下载请先删除或改名）" % name
+        if kind == "history":
+            return "下载历史里已有这个文件：%s（要重新下载请先删除它）" % (path or name)
+        return "本地已有这个文件：%s（未重复下载；要重新下载请先删除或改名）" % (path or name)
+
     def _dup_in_queue(self, version_id, sha256, filename, dest_dir):
-        """该版本是否已经在下载队列里（等待中/下载中/已暂停）——防重复点击下好几遍。
+        """该版本是否已经在下载队列里（等待中/下载中/已暂停/等待重试）——防重复点击下好几遍。
 
         注意不能用 URL 判：task.url 是带签名的 CDN 链接，每次解析都不一样。
         用三个稳定标识任一命中即算重复：C 站版本 id、文件 SHA256、目标文件名+目录。
@@ -8931,11 +9340,12 @@ class Api:
         try:
             dest = os.path.abspath(dest_dir) if dest_dir else ""
             for t in self.dl.tasks:
-                if t.status not in ("pending", "downloading", "paused"):
+                if t.status not in ("pending", "downloading", "paused", "retrying"):
                     continue
                 info = t.info or {}
                 meta = (info.get("meta") or {}).get("info") or {}
-                if version_id and str(meta.get("id") or "") == str(version_id):
+                tvid = str(info.get("version_id") or meta.get("id") or "")
+                if version_id and tvid == str(version_id):
                     return t
                 if sha256 and getattr(t, "expected_sha256", "") and t.expected_sha256 == sha256:
                     return t

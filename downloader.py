@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import queue
+import tempfile
 import threading
 import time
 import uuid
@@ -256,7 +257,7 @@ class Downloader:
         for other in self.tasks:
             # 只有「还可能在写」的任务才算引用：已完成任务占的是最终文件，不碰 .part。
             # 不筛状态的话，重复下载一个已存在的模型再移除任务，191MB 的 .part 会永远留下（实测）。
-            if other.status not in (ST_PENDING, ST_DOWNLOADING, ST_PAUSED):
+            if other.status not in (ST_PENDING, ST_DOWNLOADING, ST_PAUSED, ST_RETRYING):
                 continue
             other_path = os.path.abspath(os.path.join(other.dest_dir or self._resolve_dest(other), other.filename))
             if os.path.normcase(other_path) == norm:
@@ -271,29 +272,194 @@ class Downloader:
                 return False
             if os.path.isfile(path):
                 os.unlink(path)
+                try:
+                    if os.path.isfile(path + ".meta"):
+                        os.unlink(path + ".meta")
+                except OSError:
+                    pass
                 return True
         except OSError:
             task.partial_cleanup_error = '临时文件清理失败（占用或权限），请在所在目录核对'
         return False
 
     @staticmethod
-    def _promote_part(tmp, dest, attempts=4):
-        """把 .part 改名成最终文件；Windows 上被杀软/资源管理器短占会失败，退避重试几次。
+    def _same_content(a, b):
+        """逐块比较两个文件；用于目标已存在时的「同内容不覆盖、不同内容报冲突」。"""
+        try:
+            if os.path.getsize(a) != os.path.getsize(b):
+                return False
+            with open(a, "rb") as fa, open(b, "rb") as fb:
+                while True:
+                    ba = fa.read(CHUNK)
+                    bb = fb.read(CHUNK)
+                    if ba != bb:
+                        return False
+                    if not ba:
+                        return True
+        except OSError:
+            return False
 
-        返回 (是否成功, 最后一次的 OSError)。**调用方必须据此决定状态**：改名没成功就不能
-        报 DONE —— 否则队列显示「已完成」，目录里却只有一个 .part，用户按最终名找不到文件。
+    @staticmethod
+    def _settle_existing_part(tmp, dest):
+        """目标已存在：同内容删临时文件，不同内容保留临时文件并报冲突。"""
+        if Downloader._same_content(tmp, dest):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return True, None, "same"
+        return False, "目标已存在同名文件且内容不同，未覆盖；完整内容在 %s" % os.path.basename(tmp), "conflict"
+
+    @staticmethod
+    def _promote_part(tmp, dest, attempts=4):
+        """把 .part 改名成最终文件，**绝不覆盖已有文件**；Windows 短占会退避重试。
+
+        返回 (是否成功, 最后一次错误, 结果)。结果：
+        - `moved`：正常改名完成；
+        - `same`：目标已有完全相同的内容，临时文件已删除；
+        - `conflict`：目标已有不同内容，临时文件保留；
+        - `error`：改名失败（占用/权限），临时文件保留。
+        **调用方必须据此决定状态**：没成功就不能报 DONE。
         """
+        if os.path.exists(dest):
+            return Downloader._settle_existing_part(tmp, dest)
         delay = 0.4
         last = None
         for _ in range(max(1, int(attempts))):
             try:
-                os.replace(tmp, dest)
-                return True, None
+                if os.name == "nt":
+                    # Windows 的 os.rename 在目标已存在时直接失败，既有原子性又不会覆盖；
+                    # os.replace 会覆盖，不能用于最终落盘。
+                    os.rename(tmp, dest)
+                    return True, None, "moved"
+                # POSIX：rename 会覆盖，用硬链接做「不存在才创建」的原子落盘。
+                os.link(tmp, dest)
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                return True, None, "moved"
+            except FileExistsError:
+                return Downloader._settle_existing_part(tmp, dest)
             except OSError as e:
                 last = e
                 time.sleep(delay)
                 delay *= 2
-        return False, last
+        return False, last, "error"
+
+    def _finish_promote(self, task, tmp, dest):
+        """收尾改名并按结果置任务状态；绝不把冲突/失败报成完成。"""
+        ok, err, kind = self._promote_part(tmp, dest)
+        if ok:
+            try:
+                os.unlink(tmp + ".meta")
+            except OSError:
+                pass
+            task.status = ST_DONE
+            task.progress = 100.0
+            task.speed = 0.0
+            self._notify(task)
+            return True
+        task.status = ST_ERROR
+        if kind == "conflict":
+            task.error = ("目标已存在同名文件，未覆盖；本次下载的完整内容保留在 %s。"
+                          "请删除或改名目标文件后重试，或改选保存位置。" % os.path.basename(tmp))
+        else:
+            task.error = ("文件已下载完但改名失败（目标被占用或只读）：%s。完整内容在 %s；"
+                          "关闭占用该文件的程序后点「重试」即可，无需重新下载。"
+                          % (err, os.path.basename(tmp)))
+        self._notify(task)
+        return False
+
+    @staticmethod
+    def _url_fingerprint(url):
+        """下载 URL 的短指纹：meta 不落完整签名 URL。"""
+        return hashlib.sha256(str(url or "").encode("utf-8")).hexdigest()[:32]
+
+    @staticmethod
+    def _read_part_meta(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _write_part_meta(meta_path, payload):
+        """原子写 .part.meta；写失败不影响下载（只是下次少一层身份校验）。"""
+        try:
+            folder = os.path.dirname(os.path.abspath(meta_path))
+            os.makedirs(folder, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix=".cft-part-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                    json.dump(payload, f, ensure_ascii=False)
+                os.replace(tmp, meta_path)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    @staticmethod
+    def _retire_partial(tmp, reason):
+        """把不能安全续传的 .part 改名留档（不删除），并清掉 meta。"""
+        stale = ""
+        try:
+            if os.path.exists(tmp):
+                stale = tmp + ".stale-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+                os.replace(tmp, stale)
+        except OSError as e:
+            return "", str(e)
+        try:
+            if os.path.exists(tmp + ".meta"):
+                os.unlink(tmp + ".meta")
+        except OSError:
+            pass
+        return stale, ""
+
+    def _resume_problem(self, task, meta, size, url_fp):
+        """返回不能续传的原因；空串表示可以继续用这个 .part。"""
+        if not size:
+            return ""
+        if not meta:
+            # 老版本留下的 .part 没有身份信息：有期望 SHA 就先续，最终哈希失败会自动重来；
+            # 没有 SHA 就没有任何证据证明它属于本次文件，直接留档重下。
+            return "" if str(task.expected_sha256 or "").strip() else "临时文件缺少校验信息"
+        if not meta.get("url_sha"):
+            return "临时文件校验信息不完整"
+        if str(meta.get("url_sha")) != url_fp:
+            return "下载地址已变化"
+        want = str(task.expected_sha256 or "").strip().lower()
+        got = str(meta.get("expected_sha256") or "").strip().lower()
+        if want and got and want != got:
+            return "期望 SHA256 已变化"
+        try:
+            total = int(task.total or meta.get("total") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        if total and size > total:
+            return "临时文件比远端总大小更大"
+        return ""
+
+    def _resume_restart(self, task, tmp, reason):
+        """清断点并让 _download_impl 自动从 0 重下一次。"""
+        stale, err = self._retire_partial(tmp, reason)
+        task._partial_path = None
+        task.downloaded = 0
+        task.total = 0
+        task.progress = 0.0
+        task.status = ST_ERROR
+        if err:
+            task.error = "断点文件与远端不一致（%s），且无法保留旧临时文件：%s" % (reason, err)
+        else:
+            task.error = ("RESUME_RESTART: %s；旧临时文件保留为 %s，本次从 0 重新下载"
+                          % (reason, os.path.basename(stale)))
+        self._notify(task)
 
     def pause_task(self, task):
         ev = self._pause_events.get(task.id)
@@ -326,6 +492,7 @@ class Downloader:
         task.downloaded = 0
         task.finished_at = None
         task._metadata_started = False
+        task._resume_restarted = False
         ev = self._cancel_events.get(task.id)
         if ev:
             ev.clear()
@@ -493,16 +660,18 @@ class Downloader:
         """决定任务落地目录，优先级从高到低：
 
         1. `dest_explicit` + `task.dest_dir`：用户单独指定过的落点（更新下载、归档桥子目录、
-           下载管理「保存到」列）—— 显式意图永远压过分流与全局目标。
-        2. `info["routed_dir"]`：按类型分流的嵌套落点 `<models_root>\\<类型key>\\<模型名>\\`（开「按模型分组」，
-           权重与附属文件同窝同级）或 `<models_root>\\<类型key>\\<文件名主干>\\`（关分组）；
-           由 webui._route_dest_dir 在入队时算好。**目录已不存在/不可写就回落**，
-           绝不在这里 mkdir 分流目录（用户手删或换盘时不能报错，也不能造出扫不到的空目录）。
-        3. 「当前」全局目标 `download_target_dir`（含 HF 相对子目录）→ 任务自带目录 → 默认下载目录。
+           下载管理「保存到」列）。
+        2. `info["routed_dir"]`：按类型分流的嵌套落点（开「按模型分组」时权重与附属同窝，
+           关分组时一文件一目录）。**已分流的在途任务保持原落点**：扩展的封面/评论令牌
+           还指向那里，中途改到全局目标会让本体与附属文件分家。新任务在目标存在时根本
+           不会算分流（见 webui._route_dest_dir），所以「目标优先」由入队时保证。
+        3. 「当前」全局目标 `download_target_dir`（含 HF 相对子目录）。目标失效时返回空串，
+           由 `_dest_problem` 报错——绝不静默换目录。
+        4. 任务自带目录 → 默认下载目录。
 
         注意：老任务（v2.1.18 及以前）的 dest_dir 是入队时烤进去的旧全局目标，
         没有 dest_explicit 标记，所以按「当前全局目标」走 —— 用户改了目标就跟着改。
-        分流任务的 dest_dir 入队时留空（同老任务），靠 routed_dir 压过全局目标才不被搬走。"""
+        分流任务的 dest_dir 入队时留空（同老任务），靠 routed_dir 落到类型目录。"""
         info = task.info or {}
         if info.get("dest_explicit") and task.dest_dir:
             return task.dest_dir
@@ -510,13 +679,31 @@ class Downloader:
         if routed and os.path.isdir(routed) and os.access(routed, os.W_OK):
             return routed
         t = (self.cfg.get("download_target_dir") or "").strip()
-        base = t if (t and os.path.isdir(t)) else ""
-        if not base:
+        if t:
+            base = t if os.path.isdir(t) else ""
+        else:
             base = (task.dest_dir or "").strip() or (self.cfg.get("download_dir") or "").strip()
         rel = (info.get("hf_rel") or "").strip().strip("/\\")
         if rel and base:
             return os.path.join(base, rel.replace("/", os.sep))
-        return base or os.getcwd()
+        return base or ""
+
+    def _dest_problem(self, task):
+        """返回「这个任务现在不能开始」的原因；空串表示落点可用。
+
+        全局目标失效属于显式选择失效：报错并向用户说明，绝不回落到默认目录。"""
+        info = task.info or {}
+        if info.get("dest_explicit"):
+            return "" if str(task.dest_dir or "").strip() else "指定保存目录为空，无法开始下载"
+        routed = str(info.get("routed_dir") or "").strip()
+        t = (self.cfg.get("download_target_dir") or "").strip()
+        if t and not os.path.isdir(t) and not (routed and os.path.isdir(routed)):
+            return ("下载目标文件夹不可用：%s（不存在或不是文件夹）；"
+                    "请重新选择或清空目标文件夹后重试" % t)
+        if not t and not routed and not str(task.dest_dir or "").strip() \
+                and not str(self.cfg.get("download_dir") or "").strip():
+            return "没有可用的下载目录，请先在设置里选择下载目录"
+        return ""
 
     def _worker(self):
         while not self._stop:
@@ -565,13 +752,28 @@ class Downloader:
         （SSL EOF / 连接超时），单次失败就报错会白扔掉已经下好的几百 MB。
         每次重试都由 _download_once 从 .part 现有大小续传（Range），不重下。
         """
+        problem = self._dest_problem(task)
+        if problem:
+            task.status = ST_ERROR
+            task.speed = 0.0
+            task.error = problem
+            self._notify(task)
+            return
         # 落地目录在「下载开始这一刻」决定：任务没显式指定时用当前全局目标，
         # 而不是入队时的旧值 —— 否则用户入队后再选文件夹就不生效（实测踩过）。
         task.dest_dir = getattr(task,"_claimed_dest",None) or self._resolve_dest(task)
+        if not task.dest_dir:
+            task.status = ST_ERROR
+            task.speed = 0.0
+            task.error = "没有可用的下载目录，请先在设置里选择下载目录"
+            self._notify(task)
+            return
         try:
             attempts = max(0, int(self.cfg.get("download_retry", 5) or 5))
         except Exception:
             attempts = 5
+        resume_restarts = 0
+        task._resume_restarted = False
         for attempt in range(attempts + 1):
             if getattr(task,'_removed',False):task.status=ST_CANCELED;task.speed=0;self._notify(task);return
             if self._cancel_events.get(task.id,threading.Event()).is_set():task.status=ST_CANCELED;task.speed=0;self._notify(task);return
@@ -584,6 +786,23 @@ class Downloader:
             if task.status in (ST_DONE, ST_CANCELED, ST_PAUSED):
                 return
             err = task.error or ""
+            if err.startswith("RESUME_RESTART:"):
+                if resume_restarts < 1:
+                    resume_restarts += 1
+                    task._resume_restarted = True
+                    task.status = ST_RETRYING
+                    task.speed = 0.0
+                    task.total = 0
+                    task.downloaded = 0
+                    task.progress = 0.0
+                    task.error = "断点与远端不一致，正在从 0 重新下载…"
+                    self._notify(task)
+                    continue
+                task.status = ST_ERROR
+                task.error = ("断点文件与远端不一致，重启后仍失败："
+                              + err.split(":", 1)[1][:160])
+                self._notify(task)
+                return
             # 重试无意义的错误：HTTP 状态错误（403/404/416…）、C 站限制、证书错误、哈希不符
             if (err.startswith("HTTP ") or "暂不可下载" in err
                     or "SHA256 校验失败" in err or "CERTIFICATE" in err.upper()
@@ -630,12 +849,33 @@ class Downloader:
             task.status=ST_CANCELED;task.speed=0;self._notify(task);return
 
         start_byte = 0
+        meta_path = tmp + ".meta"
+        url_fp = self._url_fingerprint(task.url)
+        part_meta = self._read_part_meta(meta_path)
+        try:
+            if not task.total and part_meta.get("total"):
+                task.total = int(part_meta["total"])
+        except (TypeError, ValueError):
+            pass
         if os.path.exists(tmp):
             start_byte = os.path.getsize(tmp)
+            problem = self._resume_problem(task, part_meta, start_byte, url_fp)
+            if problem:
+                self._resume_restart(task, tmp, problem)
+                return
             task._partial_path = os.path.abspath(tmp)
+        elif os.path.exists(meta_path):
+            try:
+                os.unlink(meta_path)       # 没有 .part 的孤儿 meta：清掉
+            except OSError:
+                pass
         task.downloaded = start_byte
-        # 收尾被掐断（数据其实已收全：字节数已达 Content-Length）→ 不重试也不发 416 请求，直接收尾
-        if start_byte and task.total and start_byte >= task.total:
+        if start_byte and task.total and start_byte > task.total:
+            self._resume_restart(task, tmp, "临时文件比远端总大小更大")
+            return
+        # 收尾被掐断（数据其实已收全：字节数 == Content-Length）→ 不发 416 请求，直接收尾。
+        # 只有「完全相等」才算收全；偏大必须先重启，不能把未知内容当成品。
+        if start_byte and task.total and start_byte == task.total:
             if task.expected_sha256:
                 try:
                     h = hashlib.sha256()
@@ -649,26 +889,29 @@ class Downloader:
                     task.actual_sha256 = h.hexdigest()
                     task.verification_status = "verified" if task.actual_sha256 == task.expected_sha256.strip().lower() else "mismatch"
                     if task.verification_status == "mismatch":
-                        task.status = ST_ERROR
-                        task.error = "SHA256 校验失败（文件已保留；可能为 C 站哈希不匹配或下载不完整）"
-                        self._notify(task)
+                        if not getattr(task, "_resume_restarted", False):
+                            self._resume_restart(task, tmp, "续传内容与期望 SHA256 不一致")
+                        else:
+                            task.status = ST_ERROR
+                            task.error = ("SHA256 校验失败（文件完整保留在 %s；未改名为最终文件，未覆盖已有文件）。"
+                                          % os.path.basename(tmp))
+                            self._notify(task)
                         return
                 except OSError:
                     pass
+            else:
+                # 没有期望 SHA：只有 meta 证明这份 .part 就是本次任务、大小也完全相等时才敢收尾。
+                try:
+                    meta_total = int(part_meta.get("total") or 0)
+                except (TypeError, ValueError):
+                    meta_total = 0
+                if (not part_meta or str(part_meta.get("url_sha") or "") != url_fp
+                        or meta_total != start_byte):
+                    self._resume_restart(task, tmp, "临时文件缺少可验证的完成信息")
+                    return
             if cancel_ev.is_set() or pause_ev.is_set():
                 task.status=ST_CANCELED if cancel_ev.is_set() else ST_PAUSED;self._notify(task);return
-            ok, err = self._promote_part(tmp, dest)
-            if not ok:
-                task.status = ST_ERROR
-                task.error = ("文件已下载完但改名失败（目标被占用或只读）：%s。完整内容在 %s；"
-                              "关闭占用该文件的程序后点「重试」即可，无需重新下载。"
-                              % (err, os.path.basename(tmp)))
-                self._notify(task)
-                return
-            task.status = ST_DONE
-            task.progress = 100.0
-            task.speed = 0.0
-            self._notify(task)
+            self._finish_promote(task, tmp, dest)
             return
 
         headers = {"User-Agent": "Mozilla/5.0 (CivitaiFreeTool)"}
@@ -692,6 +935,30 @@ class Downloader:
                     task.error = "暂不可下载（C 站限制 / Early Access，可能需购买或等待免费，可加入待办）"
                     self._notify(task)
                     return
+                etag = str(resp.headers.get("ETag") or "")
+                last_modified = str(resp.headers.get("Last-Modified") or "")
+                if start_byte and part_meta:
+                    bad = ""
+                    if part_meta.get("etag") and etag and str(part_meta["etag"]) != etag:
+                        bad = "远端 ETag 已变化"
+                    elif (part_meta.get("last_modified") and last_modified
+                          and str(part_meta["last_modified"]) != last_modified):
+                        bad = "远端 Last-Modified 已变化"
+                    elif resp.status == 206:
+                        cr = str(resp.headers.get("Content-Range") or "")
+                        try:
+                            start_at = int(cr.split(" ", 1)[1].split("-", 1)[0])
+                            if start_at != start_byte:
+                                bad = "Content-Range 起点与本地断点不一致"
+                        except (IndexError, ValueError):
+                            pass
+                    if bad:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                        self._resume_restart(task, tmp, bad)
+                        return
                 total = task.total or 0
                 try:
                     total = int(resp.headers.get("Content-Length", 0)) + (start_byte if resp.status == 206 else 0)
@@ -701,8 +968,14 @@ class Downloader:
                 if resp.status != 206 and start_byte:
                     start_byte = 0
                     task.downloaded = 0
-                    task.total = total
                 task.total = total
+                # 身份信息随 .part 落盘：下次续传前先比对 URL 指纹/期望 SHA/总大小/ETag。
+                self._write_part_meta(meta_path, {
+                    "v": 1, "url_sha": url_fp,
+                    "expected_sha256": str(task.expected_sha256 or "").strip().lower(),
+                    "total": total, "etag": etag, "last_modified": last_modified,
+                    "updated_at": int(time.time()),
+                })
                 mode = "ab" if (resp.status == 206 and start_byte) else "wb"
                 with open(tmp, mode) as f:
                     task._partial_path = os.path.abspath(tmp)
@@ -754,30 +1027,23 @@ class Downloader:
                 task.actual_sha256 = h.hexdigest()
                 task.verification_status = "verified" if task.actual_sha256 == task.expected_sha256.strip().lower() else "mismatch"
                 if task.verification_status == "mismatch":
-                    # 校验失败：保留文件（可能是 C 站 CDN 哈希不匹配而非损坏），重命名为最终名
-                    ok, err = self._promote_part(tmp, dest)
-                    task.status = ST_ERROR
-                    task.error = ("SHA256 校验失败（文件已保留；可能为 C 站哈希不匹配或下载不完整）"
-                                  if ok else
-                                  "SHA256 校验失败，且保留文件改名失败（%s）；完整内容在 %s"
-                                  % (err, os.path.basename(tmp)))
-                    self._notify(task)
+                    if start_byte and not getattr(task, "_resume_restarted", False):
+                        # 续传拼出来的内容不对：保留旧 .part 留档，整单自动从 0 再来一次。
+                        self._resume_restart(task, tmp, "续传内容与期望 SHA256 不一致")
+                    else:
+                        # 全新下载或已经重启过：保留 .part 供排查，但绝不改名为最终文件、绝不覆盖旧文件。
+                        task.status = ST_ERROR
+                        task.error = ("SHA256 校验失败（文件完整保留在 %s；未改名为最终文件，未覆盖已有文件）。"
+                                      "可能为 C 站哈希不匹配或下载不完整。" % os.path.basename(tmp))
+                        self._notify(task)
                     return
-            ok, err = self._promote_part(tmp, dest)
-            if not ok:
-                task.status = ST_ERROR
-                task.error = ("文件已下载完但改名失败（目标被占用或只读）：%s。完整内容在 %s；"
-                              "关闭占用该文件的程序后点「重试」即可，无需重新下载。"
-                              % (err, os.path.basename(tmp)))
-                self._notify(task)
-                return
-            task.status = ST_DONE
-            task.progress = 100.0
-            task.speed = 0.0
-            self._notify(task)
+            self._finish_promote(task, tmp, dest)
         except urllib.error.HTTPError as e:
-            task.status = ST_ERROR
-            task.error = "HTTP %d: %s" % (e.code, e.reason)
+            if e.code == 416 and os.path.exists(tmp) and not getattr(task, "_resume_restarted", False):
+                self._resume_restart(task, tmp, "服务端拒绝断点范围（HTTP 416）")
+            else:
+                task.status = ST_ERROR
+                task.error = "HTTP %d: %s" % (e.code, e.reason)
         except Exception as e:
             task.status = ST_ERROR
             task.error = str(e)[:200]

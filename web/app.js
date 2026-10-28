@@ -1212,6 +1212,10 @@ async function dlRefresh() {
       const ppBadge = pp.length
         ? '<span class="pp-warn" title="' + esc(pp.map(e => (e.stage || "") + ": " + (e.error || "")).join("\n")) + '">收尾未完成</span>'
         : "";
+      // 落点在模型管理/ComfyUI 之外：下载成功但新模型可能看不到（只提示，不自动搬）
+      const visBadge = t.visibility_warning
+        ? '<span class="pp-warn" title="' + esc(t.visibility_warning) + '">位置不可见</span>'
+        : "";
       // 「保存到」列：显示该任务会落在哪（未单独指定时显示全局目标）；点一下可单独换
       // 分流任务必须优先看 routed_dir：dest_dir 要到下载真正开始那一刻才写入，
       // 否则等待中的任务一直显示「默认」，用户看不出它会落进哪个 ComfyUI 类型目录。
@@ -1231,7 +1235,7 @@ async function dlRefresh() {
         '<td class="dl-check-col"><span class="dl-check-controls"><button type="button" class="dl-drag-handle" draggable="true" aria-label="拖动调整下载顺序" data-tip="拖动排序：前面的等待任务优先，不中断当前下载">'+ '<svg class="ic dl-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.7"/><circle cx="16" cy="6" r="1.7"/><circle cx="8" cy="12" r="1.7"/><circle cx="16" cy="12" r="1.7"/><circle cx="8" cy="18" r="1.7"/><circle cx="16" cy="18" r="1.7"/></svg>' +'</button><input type="checkbox" class="dl-task-check" aria-label="选择下载任务 ' + esc(t.filename) + '"'+(selPaths.has(t.id)?' checked':'')+'/></span></td>' + "<td class='c-thumb'>" + thumb + "</td><td class='c-file'><div>" + esc(t.filename) + "</div>" +
         (effFull ? '<div class="file-subpath" title="' + esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + '">' +
           esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + "</div>" : "") +
-        "</td>" + destCell + "<td class='dl-task-status'>" + esc(st) + ppBadge + (t.hash_mismatch && !t.manual_binding ? '<button type="button" class="btn btn-tiny" data-bind-download="' + esc(t.id) + '" data-tip="仅关联已保存的 C站信息，不修改文件、不代表通过校验">' + _icon('file') + '关联模型信息</button>' : '') + (["done", "error", "canceled"].includes(t.status) ? '<button class="btn btn-tiny task-archive" data-archive-task="' + esc(t.id) + '">' + _icon("clock") + '移入历史</button>' : "") + "</td><td>" + esc(prog) + "</td>" +
+        "</td>" + destCell + "<td class='dl-task-status'>" + esc(st) + ppBadge + visBadge + (t.hash_mismatch && !t.manual_binding ? '<button type="button" class="btn btn-tiny" data-bind-download="' + esc(t.id) + '" data-tip="仅关联已保存的 C站信息，不修改文件、不代表通过校验">' + _icon('file') + '关联模型信息</button>' : '') + (["done", "error", "canceled"].includes(t.status) ? '<button class="btn btn-tiny task-archive" data-archive-task="' + esc(t.id) + '">' + _icon("clock") + '移入历史</button>' : "") + "</td><td>" + esc(prog) + "</td>" +
         "<td>" + esc(speed) + "</td><td>" + esc(size) + "</td>" + errCell + "</tr>";
     }).join("");
     syncDlSelection();
@@ -1529,8 +1533,14 @@ $("#ctxMenu").addEventListener("click", async (e) => {
 });
 
 // ================= 模型管理 =================
-function mmScanIfNeeded() {
-  if (!state.models.length && !$("#mmScan").disabled) mmScan();
+async function mmScanIfNeeded() {
+  if ($("#mmScan").disabled) return;
+  if (!state.models.length) { mmScan(); return; }
+  // 下载/移动完成后列表不再与磁盘一致：进入模型页自动补扫一次（脏位由后端扫描成功清零）
+  try {
+    const s = await api.call("get_scan_state");
+    if (s && s.dirty && !s.running) mmScan();
+  } catch (e) { /* 状态取不到时不强行扫描 */ }
 }
 
 async function mmScan() {
@@ -5368,7 +5378,7 @@ const SETTING_TIPS = {
   "ask_move_after_download": "下载完成后询问是否把文件移动到指定文件夹（适合按类型归档；设了「下载目标文件夹」后本项自动不弹）",
   "window_wait_seconds": "窗口启动默认至少等待 30 秒（范围 30–600 秒），仍有启动活动时继续宽限。旧版过短设置自动按 30 秒处理；真正无法显示时使用浏览器兜底。想直接用浏览器可修改运行方式",
   "update_keep_old": "「更新页面」下载新版完成后的旧版处理：默认【保留旧版文件】（新版和旧版并存，要清理可用「查重 → 删旧留新」）；选【删除旧版】则下载完成后把旧版文件移入回收站（含预览图/元数据，可还原）。只影响「更新下载」，不影响普通批量下载",
-  "download_target_dir": "预设下载落地文件夹（在模型目录里选）：下载的模型连 json/封面直接放进它，不再弹窗询问。也可在「批量下载」页临时选择",
+  "download_target_dir": "预设下载落地文件夹（在模型目录里选）：设置后桌面下载、扩展提交与图片页都直接放进它，优先于「按类型自动分流」，不再弹窗询问。也可在「批量下载」页临时选择；清空后恢复分流/默认下载目录",
   "metadata_format": "sd = WebUI 能直接识别的扁平 json；civitai = C 站原始 info 结构；both = 两个都生成（.civitai.info 始终生成）",
   "baidu_appid": "百度翻译开放平台 APP ID（免费申请），用于反向解析自动翻译模型名/简介",
   "baidu_key": "百度翻译开放平台密钥，与 APP ID 配套",
@@ -5866,6 +5876,26 @@ function renderOnboarding() {
   $('#obSkipAll').onclick=finishOnboarding;
 }
 
+// 引导完成：检测 ComfyUI 模型根，用户确认后才开启按类型分流
+async function maybeOfferComfyRouting(dirs) {
+  if (!Array.isArray(dirs) || !dirs.length) return;
+  if (state.cfg.comfyui_models_root || state.cfg.route_by_type) return;
+  if ((state.cfg.download_target_dir || "").trim()) return;
+  let info = null;
+  try { info = await api.call("detect_comfy_root", JSON.stringify(dirs)); } catch (_) { return; }
+  if (!info || !info.ok || !info.root) return;
+  let yes = false;
+  try {
+    yes = await confirmBox(
+      "检测到 ComfyUI 模型根目录：\n" + info.root + "\n\n" +
+      "是否让下载按类型自动放进 " + info.markers.slice(0, 4).join(" / ") +
+      " 等对应目录？\n选「取消」保持当前下载目录不变。");
+  } catch (_) { yes = false; }
+  if (!yes) return;
+  state.cfg.comfyui_models_root = info.root;
+  state.cfg.route_by_type = true;
+}
+
 // 引导完成：保存全部配置
 async function finishOnboarding() {
   if(!obKeyVal.trim()){obStep=0;renderOnboarding();showToast("请先申请并填写 Civitai API Key");return false;}
@@ -5876,6 +5906,7 @@ async function finishOnboarding() {
   const dirs = obModelDirs.filter(Boolean);
   state.cfg.models_dirs = dirs;
   if (dirs.length) state.cfg.models_dir = dirs[0];
+  await maybeOfferComfyRouting(dirs);
   document.documentElement.dataset.theme = obTheme;
         applyUiAppearance();
   if(!await api.call("save_config", state.cfg)){showToast("设置保存失败，请重试");return;}

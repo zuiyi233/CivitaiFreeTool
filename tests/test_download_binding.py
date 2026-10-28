@@ -125,6 +125,9 @@ class DownloadBindingTests(unittest.TestCase):
         d.save_tasks=Mock(return_value=True)
         for correct in (False,True):
             task=copy.deepcopy(self.task);task.expected_sha256=self.sha if correct else '0'*64
+            for suffix in ('.part', '.part.meta'):
+                try: (Path(task.dest_dir)/(task.filename+suffix)).unlink()
+                except OSError: pass
             response=io.BytesIO(b'synthetic downloaded bytes');response.status=200;response.headers={'Content-Length':str(task.total)}
             opener=Mock();opener.open.return_value=response
             with patch('civitai_api.build_opener',return_value=opener):d._download_once(task)

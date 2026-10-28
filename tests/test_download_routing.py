@@ -148,7 +148,7 @@ def make_app(tmp_path, **over):
     cfg = {**config.DEFAULTS,
            "api_key": KEY,
            "download_dir": str(tmp_path / "downloads"),
-           "download_target_dir": str(tmp_path / "global"),
+           "download_target_dir": "",
            "models_dir": str(tmp_path / "downloads"),
            "models_dirs": [str(tmp_path / "downloads")],
            "download_cover": False, "gen_metadata": False, "archive_comments": False,
@@ -231,7 +231,7 @@ def test_disabled_routing_keeps_pre_change_destination(tmp_path):
     assert "routed_dir" not in task.info
     assert task.info["route_reason"] == "未开启分流"
     assert task.dest_dir == ""                       # 入队时不落定，与改动前完全一致
-    assert make_downloader(a.cfg)._resolve_dest(task) == str(tmp_path / "global")
+    assert make_downloader(a.cfg)._resolve_dest(task) == str(tmp_path / "downloads")
 
 
 def test_missing_or_bogus_models_root_counts_as_disabled(tmp_path):
@@ -517,6 +517,46 @@ def test_enqueue_with_explicit_dest_skips_routing(tmp_path):
     assert "指定落点优先" in task.info["route_reason"]
     assert make_downloader(a.cfg)._resolve_dest(task) == str(explicit)
     assert not os.path.isdir(os.path.join(root, "checkpoints", "demo"))
+
+
+def test_enqueue_skips_routing_when_explicit_target_is_set(tmp_path):
+    """用户显式选了下载目标：入队就不算分流，也不创建模型窝（新优先级）。"""
+    root = comfy_root(tmp_path, "checkpoints")
+    target = tmp_path / "target"
+    target.mkdir()
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root,
+                 download_target_dir=str(target))
+    item, task = enqueue(a)
+    assert item["ok"], item
+    assert "routed_dir" not in task.info
+    assert "目标" in task.info["route_reason"] and "未分流" in task.info["route_reason"]
+    assert not os.path.isdir(os.path.join(root, "checkpoints", "Demo Model"))
+    assert make_downloader(a.cfg)._resolve_dest(task) == str(target)
+
+
+def test_invalid_target_blocks_enqueue_and_parse_urls(tmp_path):
+    """目标目录失效是显式选择失效：不建任务、不静默回落到默认目录。"""
+    root = comfy_root(tmp_path, "checkpoints")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root,
+                 download_target_dir=str(tmp_path / "拔掉的移动硬盘"))
+    item, task = enqueue(a)
+    assert not item["ok"] and "下载目标文件夹不可用" in item["msg"]
+    assert task is None
+    started = a.parse_urls(["https://civitai.red/models/456?modelVersionId=123"])
+    assert started.get("started") is False and "下载目标文件夹不可用" in started.get("msg", "")
+    assert not os.path.isdir(os.path.join(root, "checkpoints", "Demo Model"))
+
+
+def test_detect_comfy_root_finds_type_dir_layout(tmp_path):
+    root = comfy_root(tmp_path, "loras", "checkpoints", "vae")
+    other = tmp_path / "普通下载目录"
+    other.mkdir()
+    a = make_app(tmp_path)
+    info = a.detect_comfy_root([str(other), root])
+    assert info["ok"] and info["root"] == root
+    assert set(info["markers"]) >= {"loras", "checkpoints", "vae"}
+    assert a.detect_comfy_root([str(other)])["root"] == ""
+    assert a.detect_comfy_root([str(tmp_path / "不存在")])["root"] == ""
 
 
 def test_hf_relative_subdir_semantics_unchanged(tmp_path):
@@ -958,14 +998,14 @@ def test_images_dir_is_created_inside_the_bundle(tmp_path):
 
 # ---------------------------------------------------------------- 可见性（roots / _target_allowed）
 
-def test_models_roots_gains_comfy_root_only_when_routing(tmp_path):
+def test_models_roots_include_comfy_root_regardless_of_routing(tmp_path):
+    """关闭自动分流时也要能选择/扫描 ComfyUI 类型目录（显式保存目标可能就落在那里）。"""
     root = comfy_root(tmp_path, "loras")
     off = make_app(tmp_path)                          # route_by_type 默认 False
-    assert root not in off._models_roots()
-    assert off._target_allowed(os.path.join(root, "loras", "Demo")) is False
+    assert root in off._models_roots()
+    assert off._target_allowed(os.path.join(root, "loras", "Demo")) is True
     on = make_app(tmp_path, route_by_type=True, comfyui_models_root=root)
     assert root in on._models_roots()
-    assert on._target_allowed(os.path.join(root, "loras", "Demo")) is True
     assert len(on._models_roots()) == len(set(on._models_roots()))          # 不重复并入
     assert on._root_of(os.path.join(root, "loras", "Demo", "m.safetensors")) == root
     gone = make_app(tmp_path, route_by_type=True, comfyui_models_root=str(tmp_path / "不存在"))
@@ -1108,3 +1148,157 @@ def test_preflight_landing_matches_download_landing(tmp_path):
     expect, _r, _s = a._route_dest_dir(model, version, LORA_FILE, "demo_lora", create=False)
     assert dest == expect == gnest(root, "loras", model["name"])
     assert not os.path.isdir(dest), "预检只算不建"
+
+
+def test_enqueue_blocks_low_disk_space(tmp_path):
+    a = make_app(tmp_path)
+    with patch.object(webui.shutil, "disk_usage", return_value=Mock(free=1024)):
+        item, task = enqueue(a)
+    assert not item["ok"] and "磁盘空间不足" in item["msg"]
+    assert task is None
+    assert a.dl.add_task.call_count == 0
+
+
+def test_enqueue_blocks_too_long_path(tmp_path):
+    long_dir = tmp_path
+    while len(str(long_dir)) < 210:
+        long_dir = long_dir / ("d" * 20)
+        long_dir.mkdir()
+    need = 235 - len(str(long_dir)) - 1
+    if need > 0:
+        long_dir = long_dir / ("d" * need)
+        long_dir.mkdir()
+    a = make_app(tmp_path, download_dir=str(long_dir))
+    item, task = enqueue(a)
+    assert not item["ok"] and "路径过长" in item["msg"]
+    assert task is None
+
+
+def test_enqueue_warns_when_destination_is_outside_model_roots(tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    a = make_app(tmp_path, download_dir=str(other))
+    item, task = enqueue(a)
+    assert item["ok"] and task is not None
+    assert any("不在模型管理" in w for w in item["warnings"])
+
+
+def test_parse_urls_blocks_low_disk_space_without_task(tmp_path):
+    a = make_app(tmp_path)
+    with patch.object(webui.shutil, "disk_usage", return_value=Mock(free=1024)):
+        started = a.parse_urls(["https://civitai.red/models/456?modelVersionId=123"])
+        for _ in range(100):
+            state = a.get_parse_state()
+            if state.get("finished"):
+                break
+            time.sleep(0.02)
+    assert started.get("started") is True
+    assert state["items"] and state["items"][0]["ok"] is False
+    assert "磁盘空间不足" in state["items"][0]["msg"]
+    assert a.dl.add_task.call_count == 0
+
+
+def test_batch_space_check_uses_total_size(tmp_path):
+    a = make_app(tmp_path)
+    files = [{"size": 80 * 1024 * 1024}, {"size": 80 * 1024 * 1024}]
+    with patch.object(webui.shutil, "disk_usage", return_value=Mock(free=100 * 1024 * 1024)):
+        blockers, warnings = a._download_batch_space_check(files, str(tmp_path))
+    assert blockers and "总大小" in blockers[0]
+    assert warnings == []
+
+
+def test_longest_path_includes_sidecars(tmp_path):
+    a = make_app(tmp_path)
+    weight = os.path.join(str(tmp_path), "demo.safetensors")
+    longest = a._download_longest_path(str(tmp_path), "demo.safetensors")
+    assert a._path_utf16_len(longest) > a._path_utf16_len(weight)
+    assert (longest.endswith(".civitai.info") or ".images" in longest
+            or longest.endswith(".preview.png"))
+
+
+# ---------------------------------------------------------------- 全入口查重
+
+def _task(status="downloading", version_id="123", filename="demo.safetensors", sha="", dest=""):
+    t = downloader.DownloadTask("https://cdn.example/x", dest, filename,
+                                expected_sha256=sha,
+                                info={"version_id": version_id, "fileId": "1"})
+    t.status = status
+    return t
+
+
+def test_duplicate_target_file_skips_without_task(tmp_path):
+    a = make_app(tmp_path)
+    a.dl.get_history.return_value = []
+    (tmp_path / "downloads").mkdir()
+    (tmp_path / "downloads" / "demo.safetensors").write_bytes(b"old")
+    item, task = enqueue(a)
+    assert item["skipped"] is True and task is None
+    assert "未覆盖" in item["msg"]
+    a.dl.add_task.assert_not_called()
+
+
+def test_duplicate_same_version_in_queue_skips(tmp_path):
+    a = make_app(tmp_path)
+    a.dl.get_history.return_value = []
+    a.dl.tasks = [_task()]
+    item, task = enqueue(a)
+    assert item["skipped"] is True and task is None
+    assert "队列" in item["msg"]
+    a.dl.add_task.assert_not_called()
+
+
+def test_duplicate_history_done_with_existing_file_skips(tmp_path):
+    a = make_app(tmp_path)
+    done = tmp_path / "elsewhere" / "demo.safetensors"
+    done.parent.mkdir()
+    done.write_bytes(b"done")
+    a.dl.tasks = []
+    a.dl.get_history.return_value = [{
+        "id": "old", "status": "done", "filename": "demo.safetensors",
+        "dest_dir": str(done.parent), "file_path": str(done),
+        "version_id": "123", "actual_sha256": "", "expected_sha256": "",
+    }]
+    item, task = enqueue(a)
+    assert item["skipped"] is True and task is None
+    assert "下载历史" in item["msg"]
+
+
+def test_duplicate_library_version_hit_skips(tmp_path):
+    a = make_app(tmp_path)
+    a.dl.get_history.return_value = []
+    lib_file = tmp_path / "elsewhere" / "demo.safetensors"
+    lib_file.parent.mkdir()
+    lib_file.write_bytes(b"lib")
+    a.model_rows = [{"path": str(lib_file), "verId": "123"}]
+    item, task = enqueue(a)
+    assert item["skipped"] is True and task is None
+    assert "本地已有" in item["msg"]
+
+
+def test_duplicate_hash_index_hit_skips(tmp_path):
+    a = make_app(tmp_path)
+    a.dl.get_history.return_value = []
+    lib_file = tmp_path / "downloads" / "renamed.safetensors"
+    lib_file.parent.mkdir()
+    lib_file.write_bytes(b"hashed")
+    index_path = tmp_path / "model_hash_index.json"
+    index_path.write_text(json.dumps({
+        "version": 1, "updated_at": 1, "roots": [],
+        "entries": {str(lib_file): {
+            "path": str(lib_file), "size": 6, "mtime": 1,
+            "sha256": "1" * 64, "at": 1}},
+    }), encoding="utf-8")
+    a._hash_index_path = lambda: str(index_path)
+    item, task = enqueue(a)
+    assert item["skipped"] is True and task is None
+    assert "本地已有" in item["msg"]
+
+
+def test_same_filename_different_version_not_skipped(tmp_path):
+    a = make_app(tmp_path)
+    a.dl.get_history.return_value = []
+    a.dl.tasks = [_task(version_id="999", sha="")]
+    item, task = enqueue(a)
+    assert item.get("skipped") is not True and item["ok"] is True
+    assert task is not None
+    assert str(task.info["version_id"]) == "123"
