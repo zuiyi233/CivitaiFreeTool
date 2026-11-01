@@ -128,6 +128,17 @@ async function importJson(json, merge) {
     return { added, updated, total: byKey.size };
 }
 
+// restoreFrom(desktopRecords)：桌面端是权威，本地 IndexedDB 空时把历史回填回来。
+// 浏览器被重置（扩展被摘掉再重新加载）后 IDB 是空的，这一步就是那条回血路径；
+// 本地非空时一律不动，免得用桌面的旧副本盖掉本机刚归档出来的记录。
+async function restoreFrom(desktopRecords) {
+    const rows = Array.isArray(desktopRecords) ? desktopRecords : [];
+    if (!rows.length) return 0;
+    if ((await all()).length) return 0;
+    const out = await importJson(JSON.stringify(rows), true);
+    return (out && out.added) || 0;
+}
+
 // mirrorFile(writeFileFn)：把全量数组 JSON.stringify 后调用
 //   writeFileFn({relPath:'_civitai_archive_history.json', ...})，失败不抛错
 async function mirrorFile(writeFileFn) {
@@ -164,4 +175,5 @@ globalThis.CFT.history = {
     exportJson,
     importJson,
     mirrorFile,
+    restoreFrom,
 };

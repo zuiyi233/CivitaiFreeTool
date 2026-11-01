@@ -1,4 +1,59 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.10.1）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.10.2）
+
+## v2.10.2：扩展的开关与归档历史改由桌面端持有，浏览器重置不再清空
+
+> 状态：本地已实现，全量回归与真机端点验证见 §4；**尚未重打 EXE，未提交、未推远端**。
+> 桌面端 2.10.1 → 2.10.2，Chrome 扩展 2.8.1 → 2.8.2（`key` 保留，扩展 ID 不变，原地重载）；
+> Firefox 扩展保持 1.9.1——它没有配置模块、没有归档链路，parity 门禁也不允许它出现归档能力。
+
+1. **为什么动**：用户的默认浏览器反复被重置。实测（2026-11-01）重置后 Chrome 与 Edge 的
+   `Secure Preferences` 里扩展 ID 命中数为 0，而扩展的九个开关与「归档历史」只存在
+   `chrome.storage.local` / IndexedDB 里。下载本身由本机桥执行，文件与下载历史都在磁盘上不受影响，
+   **丢的是扩展自己的状态**：`sendModelToSoftware` 这类一旦回落到默认值会静默改变行为的开关、
+   以及那份「哪些版本已经归档过」的记录。
+   更糟的是这条历史此前是**只写不读的死端**：`importJson` 全仓零调用方，桌面 Python 与 `web/*.js`
+   对 `_civitai_archive_history.json` 0 命中——磁盘上写了镜像，但没有任何东西读它，实测那份镜像只有 1 条记录。
+
+2. **所有权上收**（契约 `docs/ext-state-contract.md`，唯一事实源）：
+   - 九个开关进 `user_config.json` 的嵌套键 `ext_config`，校验表在 `config.EXT_CONFIG_DEFAULTS` /
+     `sanitize_ext_config()`。选它而不是另起文件：备份、恢复点、审计、数据目录迁移四条既有链路已经覆盖这个文件。
+   - 归档历史进 `ext_archive_history.json`，同时登记进 `app_state.STATE_FILES`（纳入备份/恢复点/自检）
+     与 `data_storage.JSON_NAMES`（纳入数据目录迁移）。
+   - 新端点：`GET/POST /api/ext/config`、`POST /api/ext/history/append`、`GET /api/ext/history`。
+     写侧沿用扩展来源二次校验 + 逐路由体积上限（8 KiB / 16 KiB）+ 413 前排空；读侧沿用全局来源白名单。
+     合并语义与扩展侧 `importJson(merge=true)` 逐字对齐：`modelId@modelVersionId` 为键，新 `archiveTime` 胜，
+     上限 2000 条淘汰最旧。
+   - **新加的闸门**：`fallbackDirPrefix` 会被拼进 `chrome.downloads.download({filename})`，含 `../` 或盘符
+     就能把文件写到下载目录之外。此前这个值只由扩展自己的 storage 挡着，现在由服务端校验：
+     只允许字母数字与 `._-` 与内部空格，禁路径分隔符、禁以 `.` 开头、禁 Windows 保留设备名，非法即回落默认值并回 `warnings`。
+
+3. **扩展侧降级为缓存**（Chrome 2.8.2）：SW 醒来同步一次（限流 10 分钟，时间戳存 storage 而非内存——
+   MV3 的 SW 几十秒就可能重起一次），把桌面值写回 `cft_config_v1` 并记快照；content script 与 offscreen
+   的读取路径一行没改。本机被外部改过的键按快照差集识别，**先推后读**，避免离线编辑被在线拉取静默覆盖。
+   归档记录改走 `POST /api/ext/history/append`；IndexedDB 为空时才 `GET /api/ext/history` 回填
+   （这条让 `importJson` 第一次有了调用方，死端接活）。桥不通或桌面端 <2.10.2 回 404 时，
+   整体退回上收前的行为：开关只用本地值，历史继续写归档根镜像，不报错也不静默改值。
+
+4. **回归与真机**：
+   - 新增 `tests/test_ext_state.py`（42 项）、`tests/test_browser_ext_state.py`（31 项，真起桥打 HTTP）、
+     `tests/test_ext_state_sync.cjs`（13 项，含「老桌面端退回镜像」「两条通道都没落成要留痕」）。
+   - 全量 Python：`python -m pytest -q --ignore=.test_tmp` → **2100 passed / 3 skipped / 457 subtests**（105.91s）；
+     仅 `test_browser_bridge.py::BundleCapsTest` 两条失败，已按同参数在 HEAD `0f34812` 复跑对表——
+     **同两条用例、同两处行号（:1326 / :1341）同样失败**，是这批改动之前就存在的顺序依赖 flaky，不是本次引入。
+   - 扩展 `.cjs`：`tests/` 下 **47 个文件全绿**（`PLAYWRIGHT_PATH`/`PLAYWRIGHT_BROWSERS_PATH` 指向 `.tools/`；
+     未开 `CFT_EXT_REAL=1` 的 headed 真扩展加载段，那部分按既有约定 SKIP）。
+   - 真机（源码模式起桥，version 回 `2.10.2`）：`GET /api/ext/config` 回九个键；PATCH 把 `maxPics:5000` 钳到 1000、
+     `fallbackDirPrefix:"../outside"` 回落默认并出告警、`api_key` 作为未知键被忽略；改完再 GET 与新值一致；
+     追加一条归档记录后 `total=1`，重放同键旧时间戳 `changed=0`；记录里的 `cookie` 字段没落盘；
+     网页来源 POST 403、超 8 KiB 413（带 `limit_bytes`）、`limit=3000` 400。
+   - 存量救回（真实数据，只读）：用临时数据目录跑一次性导入，从 `D:\C站\_civitai_archive_history.json`
+     成功救回那 1 条（`Re-Zero Anime Style - Character Lora - H3`，`imported=1`）。
+   - 未覆盖（如实记录）：冻结版 EXE 尚未重打；「浏览器里删掉扩展 → 重新加载 → 状态自己回来」这条主判据
+     需要用户重新加载扩展后才能真机走一遍（截至本批完成，用户浏览器里的扩展仍处于被重置状态）。
+     桌面端设置界面没有这九个开关的编辑入口（今天也没有），本批不加 UI。
+
+5. **升级方式**：替换 `CivitaiFreeToolWeb.exe`（同批重打 MCP/CLI）；扩展原地重载即可，
+   不需要移除或重新选目录。数据目录、下载历史与既有模型库都不动，本批不迁移任何已落盘文件形状。
 
 ## v2.10.1：点名的文件按扩展名放行，异步入队失败不再静默
 

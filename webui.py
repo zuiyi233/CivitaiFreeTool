@@ -14,7 +14,7 @@ import urllib.parse
 
 import webview
 
-APP_VERSION = "2.10.1"
+APP_VERSION = "2.10.2"
 
 from functools import wraps
 
@@ -37,6 +37,7 @@ import civitai_api
 import config
 import downloader
 import example_media
+import ext_state
 import model_integrity
 import model_manager
 import path_util
@@ -973,6 +974,13 @@ class Api:
         _set_model_status = getattr(browser_bridge, "set_model_status_handler", None)
         if callable(_set_model_status):
             _set_model_status(self.model_status)
+        # 扩展状态上收（docs/ext-state-contract.md）：旧桥没有这个 setter 时同样只关端点
+        _set_ext_state = getattr(browser_bridge, "set_ext_state_handlers", None)
+        if callable(_set_ext_state):
+            _set_ext_state(config_get_fn=self.ext_config_get,
+                           config_patch_fn=self.ext_config_patch,
+                           history_append_fn=self.ext_history_append,
+                           history_get_fn=self.ext_history_get)
         _set_reveal = getattr(browser_bridge, "set_reveal_handler", None)
         if callable(_set_reveal):
             _set_reveal(self.reveal_registered_path)
@@ -4976,6 +4984,33 @@ class Api:
         """归档配置：archive_root 未设置时回落 download_dir"""
         return {"archive_root": self.cfg.get("archive_root") or self.cfg.get("download_dir") or "",
                 "download_dir": self.cfg.get("download_dir") or ""}
+
+    # —— 浏览器扩展状态（权威副本在桌面，扩展侧只是缓存；docs/ext-state-contract.md）——
+
+    def _ext_state_roots(self):
+        """旧镜像所在的候选根：归档根（含 download_dir 回落）+ 下载目录，去重保序。"""
+        roots = []
+        for raw in (self.cfg.get("archive_root"), self.cfg.get("download_dir")):
+            text = str(raw or "").strip()
+            if text and text not in roots:
+                roots.append(text)
+        return roots
+
+    def ext_config_get(self):
+        return {"ok": True, "source": "desktop", "app_version": APP_VERSION,
+                "config": ext_state.get_config(self.cfg)}
+
+    def ext_config_patch(self, patch):
+        saved, clean, warnings = ext_state.patch_config(self.cfg, patch)
+        if not saved:
+            return {"ok": False, "msg": "扩展配置写入失败", "config": clean, "warnings": warnings}
+        return {"ok": True, "config": clean, "warnings": warnings}
+
+    def ext_history_append(self, records):
+        return ext_state.append_records(records, roots=self._ext_state_roots())
+
+    def ext_history_get(self, limit=500):
+        return ext_state.get_history(limit, roots=self._ext_state_roots())
 
     def _archive_root(self):
         """归档根目录（回落下载目录）；为空抛 ValueError"""

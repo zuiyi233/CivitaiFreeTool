@@ -77,6 +77,30 @@ function sendBg(type, payload) {
   return chrome.runtime.sendMessage({ __cft: true, to: 'bg', type, payload: payload || {} });
 }
 
+// 归档记录上收：先交桌面端存权威副本；没收下（老版本回 404、或桥根本不通）才退回磁盘镜像。
+// 两条通道都没落成才进 bag.errors——上收失败不该让一次已经写好的归档看起来像失败了。
+async function pushArchiveHistory(record, bag) {
+  let pushed = null;
+  try {
+    pushed = await sendBg('appendExtHistory', record);
+  } catch (e) {
+    clog('warn', '历史上收通道异常', e);
+  }
+  if (pushed && pushed.ok) return 'desktop';
+  try {
+    const ok = await CFT.history.mirrorFile((arg) => sendBg('writeFile', {
+      relPath: arg.relPath, dataB64: arg.dataB64, overwrite: true,
+    }));
+    if (ok) return 'mirror';
+  } catch (e) {
+    clog('warn', '历史镜像失败(不影响归档)', e);
+  }
+  if (bag && Array.isArray(bag.errors)) {
+    bag.errors.push('[history] 上收与镜像均未落地' + ((pushed && pushed.msg) ? '（' + pushed.msg + '）' : ''));
+  }
+  return 'none';
+}
+
 // offscreen 文档只暴露 chrome.runtime（Chrome/Edge 同此限制，实测 Edge 155 的 chrome.tabs 为
 // undefined）。直连 chrome.tabs.sendMessage 会在第一次上报进度时抛 TypeError，整条归档链路中断
 // 且不留日志；content 消息一律交给 background 代发到具体 tab。
@@ -1090,15 +1114,7 @@ async function finishArchiveSuccess(bag) {
     clog('error', '历史记录写入失败', e);
     bag.errors.push('[history] 写入失败: ' + ((e && e.message) || e));
   }
-  try {
-    const ok = await CFT.history.mirrorFile((arg) => sendBg('writeFile', {
-      relPath: arg.relPath, dataB64: arg.dataB64, overwrite: true,
-    }));
-    if (!ok) bag.errors.push('[history] 镜像写入失败');
-  } catch (e) {
-    clog('warn', '历史镜像失败(不影响归档)', e);
-    bag.errors.push('[history] 镜像失败: ' + ((e && e.message) || e));
-  }
+  await pushArchiveHistory(record, bag);
   // 批量模式不发逐页 notifyArchiveDone：由批量结束统一重扫（契约 8.2）
   if (!bag.isBatch) {
     try { await sendBg('notifyArchiveDone', { dirName: bag.dirName }); }
@@ -1628,6 +1644,6 @@ try {
     fetchCommentsText, commentsDegradeNote, countDomCommentLines, promptGapNote, collectPromptList,
     // 落点通道（bundle 令牌）：写盘形态选择与模型提交，node 下可直接驱动 sendBg 的假实现
     writeFileToBg, writeRouteOf, submitModelFile, pickModelFileForSend, applySoftwareRoute,
-    enqueueModelTask, runArchiveVersion,
+    enqueueModelTask, runArchiveVersion, pushArchiveHistory,
   };
 } catch (_) { /* 忽略 */ }

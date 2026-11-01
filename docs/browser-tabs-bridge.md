@@ -177,6 +177,27 @@ dry-run 响应：`{ok, dry_run: true, count, will_close:[{tabId,windowId,modelId
 - 完整用法与限制见 [extension-dev-mode.md](extension-dev-mode.md)（Chrome 2.7.0 起，扩展重载后由后台 `ping`
   探测再把自家内容脚本注回已匹配页面，不再必须手动刷新；Firefox 侧没有内容脚本）。
 
+## 扩展状态上收（/api/ext/config 与 /api/ext/history）
+
+桌面端是扩展状态的权威，浏览器侧 storage/IndexedDB 降级为缓存（起因与判据见
+[ext-state-contract.md](ext-state-contract.md)）。CFT 2.10.2 / Chrome 扩展 2.8.2 起：
+
+| 端点 | 谁能用 | 语义 |
+|---|---|---|
+| `GET /api/ext/config` | 来源白名单内均可读 | 回九个开关的钳制值 + `app_version`；扩展 SW 醒来拉一次，限流 10 分钟 |
+| `POST /api/ext/config` | 仅浏览器扩展来源，≤8 KiB | `{patch:{…}}` 按键合并；非法值只废自己那一项并回 `warnings` |
+| `POST /api/ext/history/append` | 仅浏览器扩展来源，≤16 KiB | 一条或一小批归档记录，`modelId@modelVersionId` 幂等、新 `archiveTime` 胜 |
+| `GET /api/ext/history?limit=` | 来源白名单内均可读 | `limit` 默认 500、上限 2000；本地 IndexedDB 为空时扩展用它回填 |
+
+- 权威落点：开关在 `user_config.json` 的 `ext_config`，历史在数据目录的 `ext_archive_history.json`，
+  两者都进备份、恢复点自检与数据目录迁移清单。
+- 扩展上报的字段先做形状收口：`modelId`/`modelVersionId` 缺一整条丢弃，字符串逐个截断并剥 NUL，
+  未知字段不进历史文件——**不读也不收 Cookie、API Key、页面正文**。
+- `fallbackDirPrefix` 由服务端校验（它会被拼进 `chrome.downloads` 的文件名）：禁路径分隔符、禁 `..`、
+  禁以 `.` 开头、禁 Windows 保留设备名，非法回落默认值。
+- 老桌面端（<2.10.2）这两个端点回 404：扩展整体退回上收前的行为（开关只用本地值、历史写归档根镜像），
+  并写退避标记，不会每次探活重复打桥。
+
 ## 安全边界
 
 - 数据最小化：只读 `tabs` 的 `title / url / id`；只保留 Civitai 模型页；不读 DOM、Cookie、storage。

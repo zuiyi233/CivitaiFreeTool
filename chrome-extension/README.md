@@ -1,4 +1,4 @@
-# CivitaiFreeTool 扩展 2.8.1 · Chrome / Edge
+# CivitaiFreeTool 扩展 2.8.2 · Chrome / Edge
 
 ## 安装 / 更新
 **首次安装**：把 ZIP 解压到一个你会长期保留的固定位置（"全部提取"出来的目录名固定是 `CivitaiFreeTool-ChromeExtension`，不带版本号）。打开 `chrome://extensions`，右上角启用「开发者模式」→「加载已解压的扩展程序」→ 选中该目录。
@@ -32,6 +32,25 @@ C 站模型页关掉。安全边界在两侧都写死——桥只收**显式 tab
 `confirm` 必须是 `true` 才入队，否则只做 dry-run；扩展执行前还会逐个 `tabs.get` 复核 URL，
 不在名单里的标签页一概不碰。回执只带 tabId 与原因常量（`gone` / `not_civitai` / `remove_failed`），
 不含标题和 URL。这条通道**只认模型页**：搜索页/榜单页不在索引里，给不了 tabId。
+
+## 状态所有权在 CFT（2.8.2 起）
+
+浏览器被重置会把扩展的 `chrome.storage` 与 IndexedDB 一起摘掉，而下载本来就由 CFT 本机桥执行，
+所以扩展侧的两份状态改成「CFT 是权威、扩展是缓存」（契约见 `docs/ext-state-contract.md`）：
+
+- **九个开关**（`coverSaveMode` / `downloadImages` / `downloadVideos` / `sendModelToSoftware` /
+  `maxPics` / `badgeEnabled` / `globalConcurrency` / `fallbackDirPrefix` / `autoConfirmDuplicate`）
+  存在 CFT 的 `user_config.json` 里，跟着备份、恢复点和数据目录迁移一起走。扩展醒来时拉一次
+  （限流 10 分钟，桌面端比扩展晚启动会在下次探活时补做），把值写回 `cft_config_v1` 缓存；
+  页面与后台读的还是那份缓存，读取路径没变。
+- **归档历史**存在 CFT 数据目录的 `ext_archive_history.json`。每次归档把这条记录上报给
+  `POST /api/ext/history/append`；本地 IndexedDB 是空的（刚重新加载扩展）就从
+  `GET /api/ext/history` 回填。
+- **离线保持今天的行为**：桥不通就按本机缓存继续跑，不弹层、不阻塞归档。
+- **老版本 CFT（<2.10.2）没有这两个端点**：回 404 时整体退回上收前的做法——
+  开关只用本地值，历史继续写归档根的 `_civitai_archive_history.json` 镜像。
+- `fallbackDirPrefix`（降级落点的子目录名）现在由 CFT 侧校验：只允许字母数字与 `._-` 和内部空格，
+  不含路径分隔符、不以 `.` 开头、不是 Windows 保留设备名。这个值会被拼进下载文件名，越界写法一律回落默认值。
 
 ## 开发态（免打包）
 

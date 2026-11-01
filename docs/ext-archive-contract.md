@@ -2,6 +2,10 @@
 
 > 所有参与开发的代理必须遵守本契约。 Phase 1-4（脚本功能吸收进扩展）统一按此实现。
 > 参考源：`D:\油猴脚本\Civitai一键下载模型并归档.user.js`（下称"脚本"）。
+>
+> **勘误（v2.10.2 起）**：归档历史与扩展开关的所有权已上收桌面端，见 `docs/ext-state-contract.md`。
+> 本文第 5 节的 IndexedDB 与 `_civitai_archive_history.json` 现在只是**缓存与对老桌面端的降级通道**，
+> 权威副本在软件数据目录的 `ext_archive_history.json`。落盘目录形状（第 0 节）不受影响。
 
 ## 0. 目录结构
 

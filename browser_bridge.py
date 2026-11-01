@@ -73,6 +73,11 @@ _archive_config_fn = None  # def config() -> dict
 _archive_write_fn = None   # def write(rel_path, data: bytes) -> str/False
 _archive_done_fn = None    # def done(dir_name) -> 任意（尽力而为）
 _archive_check_fn = None   # def check(version_id) -> dict {found, paths}
+# 扩展状态上收（docs/ext-state-contract.md）：权威在桌面，扩展侧 chrome.storage 只是缓存
+_ext_config_get_fn = None     # def () -> dict {ok, config, app_version}
+_ext_config_patch_fn = None   # def (patch) -> dict {ok, config, warnings}
+_ext_history_append_fn = None  # def (records) -> dict {ok, total, changed}
+_ext_history_get_fn = None    # def (limit) -> dict {total, records}
 _model_status_fn = None    # def status(items, include_updates=True) -> dict
 _reveal_fn = None          # def reveal(path) -> dict（扩展「打开所在目录」；只认桌面端已登记路径）
 # 资源库媒体流（GET /api/media）：可读根目录由 webui.Api 注入，桥层不 import webui
@@ -515,6 +520,20 @@ def set_archive_handlers(config_fn=None, write_fn=None, done_fn=None, check_fn=N
     _archive_check_fn = check_fn
 
 
+def set_ext_state_handlers(config_get_fn=None, config_patch_fn=None,
+                           history_append_fn=None, history_get_fn=None):
+    """注册扩展状态入口：webui.Api 启动时把开关读写与归档历史读写注册进来。
+
+    四个入口都可以只注册一部分；没注册的那个端点回 500，其余照常工作。
+    """
+    global _ext_config_get_fn, _ext_config_patch_fn
+    global _ext_history_append_fn, _ext_history_get_fn
+    _ext_config_get_fn = config_get_fn
+    _ext_config_patch_fn = config_patch_fn
+    _ext_history_append_fn = history_append_fn
+    _ext_history_get_fn = history_get_fn
+
+
 # ---------------- bundle 令牌：注册 / 解析 / 释放 ----------------
 
 def register_bundle(abs_dir):
@@ -864,6 +883,12 @@ _TAB_CLOSE_HOST_RE = re.compile(r"^(www\.)?civitai\.(com|red)$", re.I)
 _TAB_CLOSE = {"seq": 0, "cmd": None}
 _TAB_CLOSE_LOCK = threading.Lock()
 
+# ---- 扩展状态上收（docs/ext-state-contract.md §3）----
+EXT_CONFIG_MAX_BYTES = 8 * 1024      # 九个开关的补丁，用不到更大
+EXT_HISTORY_MAX_BYTES = 16 * 1024    # 一次追加一条记录
+EXT_HISTORY_DEFAULT_LIMIT = 500
+EXT_HISTORY_MAX_LIMIT = 2000
+
 
 def _tab_close_url_ok(url):
     try:
@@ -1131,6 +1156,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self._handle_ext_tabs_close_state(origin)
         if path == "/api/ext/dev/state":
             return self._handle_ext_dev_state(origin)
+        if path == "/api/ext/config":
+            return self._handle_ext_config_get(origin)
+        if path == "/api/ext/history":
+            return self._handle_ext_history_get(origin)
         if path.startswith("/api/automation"):
             return self._automation(origin, "GET")
         if path == "/api/archive/config":
@@ -1823,6 +1852,102 @@ class _Handler(BaseHTTPRequestHandler):
         command_id = (query.get("command_id") or [""])[0]
         return self._json(200, tab_close_state(command_id or None), origin)
 
+    def _read_ext_state_body(self, origin, cap):
+        """扩展状态写侧取体：非扩展来源 403，超限先排空再 413，格式错 400。
+
+        返回 None 表示已经应答过，调用方直接 return。
+        """
+        if origin and not _EXT_ORIGIN_RE.match(origin):
+            self._json(403, {"ok": False, "msg": "只接受浏览器扩展来源"}, origin)
+            return None
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > cap:
+            self._drain_rejected_body(length, cap)
+            self._json(413, {"ok": False, "msg": "请求体过大", "limit_bytes": cap}, origin)
+            return None
+        try:
+            raw = self.rfile.read(length) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+            return None
+        if not isinstance(data, dict):
+            self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+            return None
+        return data
+
+    def _handle_ext_config_get(self, origin):
+        """GET /api/ext/config：桌面侧权威开关（扩展启动时拉一次，之后当缓存用）。"""
+        fn = _ext_config_get_fn
+        if fn is None:
+            return self._json(500, {"ok": False, "msg": "扩展状态服务未就绪"}, origin)
+        try:
+            result = fn() or {}
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": "扩展配置读取失败: %s" % str(e)[:120]}, origin)
+        return self._json(200, {"ok": True, **result}, origin)
+
+    def _handle_ext_config_patch(self, origin):
+        """POST /api/ext/config：{patch:{键:值}} 按键合并；钳制与告警都由桌面判。"""
+        data = self._read_ext_state_body(origin, EXT_CONFIG_MAX_BYTES)
+        if data is None:
+            return
+        fn = _ext_config_patch_fn
+        if fn is None:
+            return self._json(500, {"ok": False, "msg": "扩展状态服务未就绪"}, origin)
+        try:
+            result = fn(data.get("patch")) or {}
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": "扩展配置写入失败: %s" % str(e)[:120]}, origin)
+        if not isinstance(result, dict):
+            return self._json(500, {"ok": False, "msg": "扩展配置写入返回格式异常"}, origin)
+        return self._json(200, {"ok": result.get("ok") is not False, **result}, origin)
+
+    def _handle_ext_history_append(self, origin):
+        """POST /api/ext/history/append：一条（或一小批）归档记录，幂等合并。"""
+        data = self._read_ext_state_body(origin, EXT_HISTORY_MAX_BYTES)
+        if data is None:
+            return
+        fn = _ext_history_append_fn
+        if fn is None:
+            return self._json(500, {"ok": False, "msg": "扩展状态服务未就绪"}, origin)
+        try:
+            result = fn(data.get("records", data)) or {}
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": "归档历史写入失败: %s" % str(e)[:120]}, origin)
+        if not isinstance(result, dict):
+            return self._json(500, {"ok": False, "msg": "归档历史写入返回格式异常"}, origin)
+        return self._json(200, {"ok": result.get("ok") is not False, **result}, origin)
+
+    def _handle_ext_history_get(self, origin):
+        """GET /api/ext/history?limit=：把历史交还给扩展回填 IndexedDB（删扩展后重新加载的回血路径）。"""
+        fn = _ext_history_get_fn
+        if fn is None:
+            return self._json(500, {"ok": False, "msg": "扩展状态服务未就绪"}, origin)
+        try:
+            query = urllib.parse.parse_qs(urlsplit(self.path).query)
+        except Exception:
+            query = {}
+        raw_limit = (query.get("limit") or [str(EXT_HISTORY_DEFAULT_LIMIT)])[0]
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            return self._json(400, {"ok": False, "msg": "limit 必须是整数"}, origin)
+        if limit < 0 or limit > EXT_HISTORY_MAX_LIMIT:
+            return self._json(400, {"ok": False, "msg": "limit 超出范围（0..%d）" % EXT_HISTORY_MAX_LIMIT}, origin)
+        try:
+            result = fn(limit) or {}
+        except ValueError as e:
+            return self._json(400, {"ok": False, "msg": str(e)[:120]}, origin)
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": "归档历史读取失败: %s" % str(e)[:120]}, origin)
+        if not isinstance(result, dict):
+            return self._json(500, {"ok": False, "msg": "归档历史读取返回格式异常"}, origin)
+        return self._json(200, {"ok": True, **result}, origin)
+
     def _handle_ext_dev_state(self, origin):
         """开发态：扩展与重载标记的只读状态。"""
         with _EXT_DEV_LOCK:
@@ -1922,6 +2047,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self._handle_ext_tabs_close(origin)
         if path == "/api/ext/dev/reload":
             return self._handle_ext_dev_reload(origin)
+        if path == "/api/ext/config":
+            return self._handle_ext_config_patch(origin)
+        if path == "/api/ext/history/append":
+            return self._handle_ext_history_append(origin)
         if path == "/api/model/status":
             return self._handle_model_status(origin)
         if path != "/api/download":

@@ -1135,6 +1135,8 @@ async function handleGetArchiveConfig() {
   if (_archiveCfgCache && now - _archiveCfgCache.at < ARCHIVE_CONFIG_TTL_MS) {
     return _archiveCfgCache.value;
   }
+  // 桌面端比扩展晚启动是常态：这次既然已经连上了桥，就把没做成的状态同步补上（内部限流）
+  void syncExtStateWithDesktop();
   // archiveRoot=软件归档根（旧语义：落盘实际位置）。分流落地后模型本体其实在
   // <ComfyUI>\models\<类型>\ 下，这里只是附属文件与历史镜像所在的根；弹层把它当"实际落点"
   // 展示已经不再准确，真实落点要看 /api/download 回包的 dest_dir（见 submitResultMsg）。
@@ -1170,6 +1172,85 @@ async function handleGetArchiveConfig() {
   _archiveCfgCache = { at: now, value: out };
   return out;
 }
+
+// ---- 扩展状态与桌面端同步（权威在桌面，本机 storage/IndexedDB 只是缓存）----
+// 浏览器被重置会把扩展的 storage 与 IndexedDB 一起摘掉，而下载本来就由桌面执行；
+// 这里醒来时拉一次权威值、把本机改过的键推回去、本地历史为空时回填。
+// 限流写在 storage 里而不是内存：MV3 的 SW 每隔几十秒就可能重起一次，内存标记等于没有限流。
+// 老桌面端（无这两个端点）回 404 时整体退回今天的行为，不报错也不静默改值。
+const EXT_HISTORY_RESTORE_LIMIT = 2000;
+const EXT_STATE_SYNC_KEY = 'cftExtStateSyncAtV1';
+const EXT_STATE_SYNC_MIN_MS = 10 * 60 * 1000;
+let _extStateInFlight = null;
+async function syncExtStateWithDesktop(force) {
+  // 去重只合并「顺路」的同步；调用方明确 force 时要真的跑，不能复用一次已经被限流跳过的 in-flight
+  if (_extStateInFlight && !force) return _extStateInFlight;
+  const armThrottle = async () => { try { await writeJson(EXT_STATE_SYNC_KEY, Date.now()); } catch (_) {} };
+  const run = (async () => {
+    const out = { ok: false, applied: false, pushed: 0, restored: 0, warnings: [], reason: 'offline' };
+    try {
+      if (!force) {
+        const last = Number(await readJson(EXT_STATE_SYNC_KEY, 0)) || 0;
+        if (Date.now() - last < EXT_STATE_SYNC_MIN_MS) return { ok: true, skipped: true, reason: 'fresh' };
+      }
+      // 1) 本机相对上次快照改过的键先推上去，避免「离线编辑被在线拉取静默覆盖」
+      let edits = {};
+      try { edits = (await CFT.config.localEdits()) || {}; } catch (_) { edits = {}; }
+      if (Object.keys(edits).length) {
+        const p = await bridgeFetch('/api/ext/config', { method: 'POST', body: { patch: edits }, timeoutMs: 5000 });
+        if (p.status === 404) { await armThrottle(); return { ok: true, reason: 'too-old', skipped: true }; }
+        if (p.httpOk && p.data && p.data.ok) {
+          out.pushed = Object.keys(edits).length;
+          out.warnings = Array.isArray(p.data.warnings) ? p.data.warnings : [];
+        }
+      }
+      // 2) 拉权威值写回缓存：content script 与 offscreen 的读取路径一行没改，只是这份缓存现在有人喂
+      const g = await bridgeFetch('/api/ext/config', { timeoutMs: 4000 });
+      if (g.status === 404) { await armThrottle(); return { ok: true, reason: 'too-old', skipped: true }; }
+      if (!(g.httpOk && g.data && g.data.ok && g.data.config)) return out;
+      out.reason = 'desktop';
+      await CFT.config.desktopApply(g.data.config);
+      out.ok = true;
+      out.applied = true;
+      // 3) 归档历史：只有本地 IndexedDB 是空的才回填（重置后的回血路径，不是每次同步都拖 2000 条）
+      let localRows = [];
+      try { localRows = (await CFT.history.all()) || []; } catch (_) { localRows = []; }
+      if (!localRows.length) {
+        const h = await bridgeFetch('/api/ext/history?limit=' + EXT_HISTORY_RESTORE_LIMIT, { timeoutMs: 6000 });
+        if (h.httpOk && h.data && h.data.ok && Array.isArray(h.data.records)) {
+          out.restored = (await CFT.history.restoreFrom(h.data.records)) || 0;
+        }
+      }
+      await writeJson(EXT_STATE_SYNC_KEY, Date.now());
+      return out;
+    } catch (_) {
+      return out;
+    }
+  })();
+  _extStateInFlight = run;
+  run.then(() => { _extStateInFlight = null; }, () => { _extStateInFlight = null; });
+  return run;
+}
+
+// appendExtHistory：一条归档记录交给桌面端存权威副本。
+// unsupported 是明确信号：调用方（offscreen）要因此退回旧的磁盘镜像通道，不能两头都不写。
+async function handleAppendExtHistory(record) {
+  try {
+    const r = await bridgeFetch('/api/ext/history/append', { method: 'POST', body: record, timeoutMs: 6000 });
+    if (r.status === 404) return { ok: false, unsupported: true };
+    const d = r.data || {};
+    return { ok: !!(r.httpOk && d.ok), total: d.total, changed: d.changed, msg: d.msg || '' };
+  } catch (_) {
+    return { ok: false, msg: 'CFT 未连接，归档历史未上收' };
+  }
+}
+
+// SW 醒来即同步一次：放在函数定义之后，模块顶层的执行顺序还没走到 let 声明时不能提前调用。
+void syncExtStateWithDesktop().then((r) => {
+  if (r && (r.restored || r.pushed || r.applied)) {
+    bgLog('info', '扩展状态已与桌面端同步: 推送 ' + (r.pushed || 0) + ' 项，回填 ' + (r.restored || 0) + ' 条');
+  }
+}).catch(() => {});
 
 // ---- writeFile（通道顺序：软件 POST → downloads data:URL 降级，降级必须可见） ----
 // 两种请求形态（与桌面端 browser_bridge.py 约定，两端都要向后兼容）：
@@ -1535,6 +1616,12 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
         case 'invalidateArchiveConfig': // 用户在 CFT 改了归档目录后由 UI 侧调用，立刻重探活
           invalidateArchiveConfigCache(String((payload && payload.reason) || '调用方要求失效'));
           respond({ ok: true });
+          break;
+        case 'syncExtState': // 弹层/侧栏要立刻看桌面权威值时点一次；force=true 跳过限流
+          respond(await syncExtStateWithDesktop(!!(payload && payload.force)));
+          break;
+        case 'appendExtHistory': // 归档记录上收桌面端；unsupported 时调用方退回旧的磁盘镜像
+          respond(await handleAppendExtHistory(payload));
           break;
         case 'writeFile':
           respond(await handleWriteFile(payload));

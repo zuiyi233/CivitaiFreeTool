@@ -143,6 +143,8 @@ DEFAULTS = {
     "close_action": "exit",             # 点窗口关闭按钮：exit 退出（默认）/ minimize 最小化到任务栏
     "webview_disable_gpu": False,       # 禁用 WebView2 GPU 加速（软件渲染；默认关。软渲染会让氛围动画吃满 CPU）
     "default_page": "models",           # 启动默认页（download/dlmanager/models/library/reverse/settings）
+    # 浏览器扩展九个开关的权威副本（chrome.storage.local 只是缓存），校验见 EXT_CONFIG_DEFAULTS
+    "ext_config": {},
 }
 
 CONFIG_PATH = os.path.join(APP_DIR, "user_config.json")
@@ -232,6 +234,7 @@ def load():
     except (TypeError, ValueError, OverflowError):
         cfg["window_wait_seconds"] = 30
     normalize_ui_preferences(cfg)
+    normalize_ext_config(cfg)
     return cfg
 
 
@@ -275,6 +278,98 @@ def normalize_ui_preferences(cfg):
     try:cfg["recovery_last_at"]=max(0,int(cfg.get("recovery_last_at") or 0))
     except (TypeError,ValueError,OverflowError):cfg["recovery_last_at"]=0
     cfg["archive_dir"]=str(cfg.get("archive_dir") or "").strip()[:1000]
+
+
+# —— 浏览器扩展的九个开关（docs/ext-state-contract.md §2）——
+# fallbackDirPrefix 会被拼进 chrome.downloads.download({filename})，含分隔符或 .. 就能把文件
+# 写到下载目录之外；这个值过去只由扩展自己的 storage 挡着，所有权上收后闸门必须落在服务端。
+EXT_CONFIG_DEFAULTS = {
+    "coverSaveMode": "video",
+    "downloadImages": True,
+    "downloadVideos": True,
+    "sendModelToSoftware": True,
+    "maxPics": 100,
+    "badgeEnabled": True,          # 全仓无消费者（死键），本期只登记不删
+    "globalConcurrency": 4,
+    "fallbackDirPrefix": "CivitaiArchive",
+    "autoConfirmDuplicate": False,
+}
+EXT_CONFIG_ENUMS = {"coverSaveMode": ("image", "video")}
+EXT_CONFIG_INTS = {"maxPics": (0, 1000), "globalConcurrency": (1, 16)}
+EXT_CONFIG_BOOLS = ("downloadImages", "downloadVideos", "sendModelToSoftware",
+                    "badgeEnabled", "autoConfirmDuplicate")
+EXT_CONFIG_PREFIX_DEFAULT = "CivitaiArchive"
+EXT_CONFIG_PREFIX_MAX = 64
+_SAFE_PREFIX_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- ")
+# Windows 保留设备名：目录叫 NUL/CON1 这类名字会被系统吞掉，降级落点直接失效
+_RESERVED_NAMES = frozenset(("con", "prn", "aux", "nul") +
+                            tuple("com%d" % i for i in range(1, 10)) +
+                            tuple("lpt%d" % i for i in range(1, 10)))
+
+
+def is_safe_dir_prefix(value):
+    """降级落点目录名的闸：它会被拼进 chrome.downloads.download({filename})。
+
+    放行内部空格（"My Archive" 是正常目录名），但绝不允许路径分隔符、盘符、`..`、
+    以 `.` 开头或首尾留空白/点——Windows 会静默裁掉尾部的点和空格，等于悄悄改落点。
+    """
+    text = str(value or "")
+    if not text or len(text) > EXT_CONFIG_PREFIX_MAX:
+        return False
+    if text != text.strip() or text.startswith(".") or text.endswith("."):
+        return False
+    if ".." in text or "/" in text or "\\" in text or ":" in text:
+        return False
+    if not all(ch in _SAFE_PREFIX_CHARS for ch in text):
+        return False
+    return text.split(".")[0].lower() not in _RESERVED_NAMES
+
+
+def sanitize_ext_config(raw):
+    """逐键钳制，返回 (干净配置, 告警列表)。
+
+    非法值只替换自己那一项并留痕，绝不整批拒绝——一次写入不该因为一个字符串废掉其余开关。
+    """
+    src = raw if isinstance(raw, dict) else {}
+    out = dict(EXT_CONFIG_DEFAULTS)
+    warnings = []
+    for key in src:
+        if key not in EXT_CONFIG_DEFAULTS:
+            warnings.append("已忽略未知配置项 %s" % str(key)[:40])
+    for key, allowed in EXT_CONFIG_ENUMS.items():
+        if key not in src:
+            continue
+        if src[key] in allowed:
+            out[key] = src[key]
+        else:
+            warnings.append("%s 取值非法，已用默认值 %s" % (key, out[key]))
+    for key, (lo, hi) in EXT_CONFIG_INTS.items():
+        if key not in src:
+            continue
+        if isinstance(src[key], bool):
+            warnings.append("%s 不是整数，已用默认值 %s" % (key, out[key]))
+            continue
+        try:
+            out[key] = max(lo, min(hi, int(src[key])))
+        except (TypeError, ValueError, OverflowError):
+            warnings.append("%s 不是整数，已用默认值 %s" % (key, out[key]))
+    for key in EXT_CONFIG_BOOLS:
+        if key not in src:
+            continue
+        if isinstance(src[key], bool):
+            out[key] = src[key]
+        else:
+            warnings.append("%s 不是布尔值，已用默认值 %s" % (key, out[key]))
+    if "fallbackDirPrefix" in src:
+        if is_safe_dir_prefix(src["fallbackDirPrefix"]):
+            out["fallbackDirPrefix"] = str(src["fallbackDirPrefix"])
+        else:
+            warnings.append("fallbackDirPrefix 含非法字符，已用默认值 %s" % EXT_CONFIG_PREFIX_DEFAULT)
+    return out, warnings
+
+
+def normalize_ext_config(cfg):
+    cfg["ext_config"], _ignored = sanitize_ext_config(cfg.get("ext_config"))
 
 
 def _save_json_atomic(path, value):

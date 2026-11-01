@@ -39,6 +39,7 @@ STATE_FILES = (
     ("organize_log.json", "整理日志", "list"),
     ("model_archive.json", "模型归档清单", "dict"),
     ("smart_albums.json", "智能相册", "dict"),
+    ("ext_archive_history.json", "扩展归档历史", "list"),
 )
 OPTIONAL_FILES = (
     ("model_hash_index.json", "内容哈希索引", "dict"),

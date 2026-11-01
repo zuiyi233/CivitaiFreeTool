@@ -70,10 +70,60 @@ function get() {
     return Object.assign({}, _cache);
 }
 
+// 与桌面权威同步用的第二份键：上次和桌面一致时的快照。
+// 认出「本机被改过」只能靠比对快照——今天没有任何 UI 或 save() 调用点，
+// 实际写入路径就是直接动 chrome.storage（AI 调试、测试基座、手工）。
+const SYNC_SNAPSHOT_KEY = 'cftConfigSyncedV1';
+
+function _knownKeys(obj) {
+    const src = (obj && typeof obj === 'object') ? obj : {};
+    const out = {};
+    for (const key of Object.keys(CONFIG_DEFAULTS)) {
+        if (Object.prototype.hasOwnProperty.call(src, key)) out[key] = src[key];
+    }
+    return out;
+}
+
+// desktopApply(desktopConfig)：把桌面回包写成本地缓存并记快照；未知键就地丢掉。
+async function desktopApply(desktopConfig) {
+    const clean = _withDefaults(_knownKeys(desktopConfig));
+    _cache = clean;
+    const st = _storage();
+    if (st) {
+        try {
+            await st.set({ [CONFIG_STORAGE_KEY]: clean, [SYNC_SNAPSHOT_KEY]: JSON.parse(JSON.stringify(clean)) });
+        } catch (_) { /* 缓存写不进去只影响离线兜底，内存值照用 */ }
+    }
+    return Object.assign({}, clean);
+}
+
+// localEdits()：本机相对上次快照改过的已知键；没有快照就返回空（第一次还没和桌面比过，不推）。
+async function localEdits() {
+    const st = _storage();
+    if (!st || typeof st.get !== 'function') return {};
+    let raw = null;
+    try {
+        raw = await st.get([CONFIG_STORAGE_KEY, SYNC_SNAPSHOT_KEY]);
+    } catch (_) {
+        return {};
+    }
+    const snapshot = raw ? raw[SYNC_SNAPSHOT_KEY] : null;
+    if (!snapshot || typeof snapshot !== 'object') return {};
+    const current = _withDefaults(raw ? raw[CONFIG_STORAGE_KEY] : null);
+    const edits = {};
+    for (const key of Object.keys(CONFIG_DEFAULTS)) {
+        if (JSON.stringify(current[key]) !== JSON.stringify(snapshot[key])) edits[key] = current[key];
+    }
+    return edits;
+}
+
 globalThis.CFT.config = {
     CONFIG_DEFAULTS,
     CONFIG_STORAGE_KEY,
+    SYNC_SNAPSHOT_KEY,
     load,
     save,
     get,
+    desktopApply,
+    localEdits,
 };

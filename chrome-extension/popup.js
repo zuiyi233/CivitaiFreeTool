@@ -1494,6 +1494,12 @@ async function send(urls, pickedRows, opts) {
   finally{busy=false;updateButtons();}
 }
 document.addEventListener('DOMContentLoaded',async()=>{
+  // 刚在浏览器里重新加载过扩展（默认浏览器被重置那种）时，打开小窗/侧栏是最自然的回血时机。
+  // 不等它：桌面端在线时几十毫秒就回来，卡住也不能拖慢界面首屏。
+  try {
+    const p = ext.runtime.sendMessage({ __cft: true, to: 'bg', type: 'syncExtState', payload: { force: true } });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (_) {}
   try {
     await loadTasks();   // 先恢复"发送到 CFT 之后"的跟踪，再读标签页：重开小窗也不能空屏
     const [tab]=await ext.tabs.query({active:true,currentWindow:true});

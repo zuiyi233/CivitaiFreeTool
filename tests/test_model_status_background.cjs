@@ -178,11 +178,12 @@ const req = [{ key: 'version:1001:file:choose', modelId: '101', versionId: '1001
   assert.equal(w.stored.cftModelStatusV1.entries['version:1001'].state, 'downloaded');
   assert(w.actionCalls.some(([kind, o]) => kind === 'text' && o.tabId === 11 && o.text === '✓'),
     JSON.stringify(w.actionCalls));
-  assert.equal(w.fetchCalls.length, 1);
-  assert.deepEqual(w.fetchCalls[0].body.items, [{ model_id: '101', version_id: '1001', url: req[0].url }]);
+  const statusCalls = () => w.fetchCalls.filter((c) => c.url.includes('/api/model/status'));
+  assert.equal(statusCalls().length, 1);
+  assert.deepEqual(statusCalls()[0].body.items, [{ model_id: '101', version_id: '1001', url: req[0].url }]);
   r = await w.message('modelStatusQuery', { items: req, refresh: 'auto' });
   assert.equal(r.cachedOnly, true);
-  assert.equal(w.fetchCalls.length, 1, '新鲜缓存不应重复打桥');
+  assert.equal(statusCalls().length, 1, '新鲜缓存不应重复打桥');
   ok('在线查询：状态入缓存、逐标签 ✓ 徽章、请求体只含 ID/URL；新鲜缓存零请求');
 
   // 2. 离线：保留上次真实状态，只标 offline
