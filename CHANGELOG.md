@@ -48,9 +48,28 @@
      网页来源 POST 403、超 8 KiB 413（带 `limit_bytes`）、`limit=3000` 400。
    - 存量救回（真实数据，只读）：用临时数据目录跑一次性导入，从 `D:\C站\_civitai_archive_history.json`
      成功救回那 1 条（`Re-Zero Anime Style - Character Lora - H3`，`imported=1`）。
-   - 未覆盖（如实记录）：冻结版 EXE 尚未重打；「浏览器里删掉扩展 → 重新加载 → 状态自己回来」这条主判据
-     需要用户重新加载扩展后才能真机走一遍（截至本批完成，用户浏览器里的扩展仍处于被重置状态）。
+   - 冻结包真机（三个 spec 已重打，`dist/CivitaiFreeToolWeb.exe` 内嵌 `FileVersion=2.10.2`；
+     副本放 `.tools\smoke_all`，`preflight` 判定写入点就在隔离目录，正式 `dist/user_config.json`
+     全程未被写、也没有 `ext_config` 键）：`/api/health` 回 `version=2.10.2`；
+     `GET /api/ext/config` 回九个键 + `source=desktop`，证明 `ext_state` 随 `webui` 的顶层 import 进了包
+     （静态分析没漏，不需要补 `hiddenimports`）；PATCH 里 `maxPics:5000`→1000（范围钳制属归一化，不出告警，
+     只有类型/枚举/不安全前缀才出告警）、`"../outside"`→默认值并出告警、`api_key` 作未知键被忽略、
+     `globalConcurrency:7` 原样收下；网页来源 403、超 8 KiB → 413 带 `limit_bytes=8192`、`limit=3000` → 400；
+     归档记录重放旧 `archiveTime` 得 `changed=0` 且 `imgCount` 仍是 3，记录里的 `cookie` 没落盘。
+   - 同批既有门禁：5 个前端资源与源码 SHA-256 逐字节一致；MCP `--selftest` 回 `app: ok version=2.10.2`
+     （core 22 工具）；`limits` 三件（普通端点 413 / 大体积工具过闸后报 `invalid_argument` /
+     SSE 8 条接入 + 第 9 条 429 带 hint）；`config-roundtrip save_raw_json` 翻转与恢复都确认。
+   - 收尾只动归属可证的进程：先 `--dry-run` 核对 `image_path` 在隔离目录内且 `health.pid` 一致才杀；
+     冒烟自启的 MCP 侧车仍占 47532，按同样路径判据单独停掉后两个端口都释放——
+     不清就会把下一次「正式版自启是否正常」的判断带偏。
+     副作用如实记录：冒烟实例把 MCP HTTP 令牌刷新到了共享的
+     `%LOCALAPPDATA%\CivitaiFreeToolWeb\mcp_http_token.txt`（数据目录没越界，但令牌文件是公用的；
+     客户端按文件读令牌，正式版启动会重写它）。
+   - 未覆盖（如实记录）：「浏览器里删掉扩展 → 重新加载 → 状态自己回来」这条主判据需要用户重新加载扩展
+     后才能真机走一遍（截至本批完成，用户浏览器里的扩展仍处于被重置状态）。
      桌面端设置界面没有这九个开关的编辑入口（今天也没有），本批不加 UI。
+     `ai_flow_audit.py` 在隔离目录下有 1 个阻塞项「文件操作（预览/移动/浏览）——模型库为空」，
+     是空库的环境前置，不是本批缺陷。
 
 5. **升级方式**：替换 `CivitaiFreeToolWeb.exe`（同批重打 MCP/CLI）；扩展原地重载即可，
    不需要移除或重新选目录。数据目录、下载历史与既有模型库都不动，本批不迁移任何已落盘文件形状。
