@@ -108,6 +108,9 @@ Civitai 模型页，并把找到的页面交给现有下载自动化工具。
 
 ## 自动化工具
 
+`cft_browser_tabs` 把 GET 的结果原样交给本机 Agent（只读、只回显索引）。
+
+
 新增只读工具 `cft_browser_tabs`（core toolset）：
 
 ```json
@@ -122,6 +125,48 @@ Civitai 模型页，并把找到的页面交给现有下载自动化工具。
 1. `cft_browser_tabs {"query":"wallpaper"}` → 得到目标 URL/versionId；
 2. `cft_download_model {"url":"...","wait":true,"verify":true}`；
 3. `cft_list_tasks` / `cft_verify_model` 核对落盘与校验。
+
+## 关闭标签页（POST /api/ext/tabs/close + GET 查状态）
+
+下完一批模型后清理打开的页面是常态，所以桥提供一条**只按显式 tabId 关闭**的指令通道。
+扩展只能主动连桥（回环），桥没有反向通道，因此指令搭在索引上报的响应里，和 `dev_reload_at`
+同一套路：Agent 排指令 → 扩展下一次上报（≤1 分钟）时取走并执行 → 结果随下一次上报回传。
+
+### POST /api/ext/tabs/close
+
+```json
+{ "tab_ids": [1144131501, 1144131502], "confirm": false }
+```
+
+| 规则 | 说明 |
+|---|---|
+| 名单 | `tab_ids` 必须是非空整数数组，上限 500；重复 id 去重 |
+| 索引 | 只认**当前索引里确实存在**的 tabId；对不上的进 `refused`，绝不按标题/模型名猜 |
+| 域名 | 该行 URL 必须仍是 `civitai.com` / `civitai.red`（含 `www`）；CDN 子域不算 |
+| 新鲜度 | 索引超过 150s 未上报 → `409`，先等扩展心跳，不允许拿旧快照关当前页面 |
+| confirm | 必须是 JSON `true` 才入队；缺省/其他值一律 dry-run，只回「将会关哪些」 |
+| 体积 | 请求体上限 64 KiB，超出 `413` |
+
+dry-run 响应：`{ok, dry_run: true, count, will_close:[{tabId,windowId,modelId,title,url}], refused:[{tabId,reason}]}`
+入队响应：`{ok, dry_run: false, queued, command_id, will_close, refused}`。
+`refused.reason` 取值：`bad_tab_id` / `not_in_index` / `not_civitai`。
+
+单槽语义：新指令替换旧指令；指令 120s 内没被扩展取走就作废（`expired`），不会被迟到的上报突然执行。
+
+### GET /api/ext/tabs/close?command_id=N
+
+返回 `{ok, command: {id, at, age_s, state, count, result}}`，`state` ∈ `pending` / `sent` /
+`done` / `expired`；`result` 为 `{id, at, closed:[tabId], skipped:[{tabId,reason}], failed:[{tabId,reason}]}`。
+
+### 扩展侧执行
+
+`lib/tab-index.js` 只做纯解析（`parseCloseCommand` / `sanitizeCommandResult` / `isCivitaiSite`），
+真正执行在 `background.js` 的 `maybeCloseTabs`：
+
+1. 逐 tab 调 `chrome.tabs.get`（Firefox `browser.tabs.get`）复核 URL 仍是 C 站站点——桥校验过一次，扩展不信单一来源；
+2. 通过才 `tabs.remove`；已关闭/非 C 站/取消失败分别记 `skipped`(`gone`/`not_civitai`) 与 `failed`(`remove_failed`)；
+3. 回执只带 tabId 与原因常量，不回传标题/URL；随下一次索引上报（`command_result`）回来。
+
 
 ## 开发态重载
 

@@ -1,5 +1,10 @@
 # 按模型分组落点契约（route_model_group）
 
+> **⚠️ 窝内又压了一层（2026-10-29）**：示例媒体从 `<主干>.images/` 子目录搬进窝根，改名
+> `<主干>_image_NN.jpg` / `<主干>_video_NN.mp4`。本文的形状示例已按新落点改写；**存量 `.images/`
+> 目录不搬家**，读取侧两种形状一起认。判据与验收见 docs/example-media-flatten-contract.md。
+> 分组本身（`<类型key>\<模型窝>\<文件>`）一字未动。
+
 > 状态：已实施（两层压平形状）。起因是 2026-10-27 的实战调演：C 站模型 2947136「鲸鱼娘-DeepSeek Whalegirl」
 > 一个模型挂 7 个版本（底座 MOSS Image / Anima / Krea 2 / Qwen 2.1，风格「鲸鱼娘」「年轻鲸鱼娘」），
 > 每个版本恰好 1 个权重文件。按当时的分流，7 次下载会在 `models\loras\` 下产生 7 个互不相干的平行目录，
@@ -15,7 +20,8 @@
 ### 1.1 目标
 
 1. 分流落点是「一个模型一个窝」，**窝内不再按文件套目录**：权重与它的附属文件同窝同级。
-2. 附属产物（`.civitai.info` / `.json` / 封面 / `_评论.txt` / `<名>.images/` / 扩展写的 `example.json`、
+2. 附属产物（`.civitai.info` / `.json` / 封面 / `_评论.txt` / 示例帧 `<主干>_image_NN.*`、
+   `<主干>_video_NN.*`（存量库里的 `<名>.images/` 目录仍按旧形状读） / 扩展写的 `example.json`、
    `评论.txt`、`模型名.txt`）继续跟着**各自的文件**走，并且**点一次模型就能看到图**。
 3. 两个版本恰好用了同一个文件名时**谁也不覆盖谁**：唯一性守卫（§2.1）。
 4. 中文/长名不再撞 Windows 路径上限：总长度守卫，收缩顺序确定、可解释。
@@ -43,7 +49,7 @@
 models\loras\鲸鱼娘-DeepSeek Whalegirl\Anima-年轻鲸鱼娘.safetensors
 models\loras\鲸鱼娘-DeepSeek Whalegirl\Anima-年轻鲸鱼娘.civitai.info
 models\loras\鲸鱼娘-DeepSeek Whalegirl\Anima-年轻鲸鱼娘.preview.png
-models\loras\鲸鱼娘-DeepSeek Whalegirl\Anima-年轻鲸鱼娘.images\image_01.jpg
+models\loras\鲸鱼娘-DeepSeek Whalegirl\Anima-年轻鲸鱼娘_image_01.jpg
 models\loras\鲸鱼娘-DeepSeek Whalegirl\moss-鲸鱼娘.safetensors
 …（7 个版本 = 1 个模型窝 + 7 组同名主干的附属文件，全在同一层）
 ```
@@ -59,7 +65,11 @@ models\loras\鲸鱼娘-DeepSeek Whalegirl\moss-鲸鱼娘.safetensors
 权重文件名本身**不允许**由分流改写成 `_v2` 这种后缀（那是 `model_naming` 的事），所以撞名时
 唯一能动的是「要不要给它套一层目录」。判据只看窝内一层、只翻 `<权重主干>` 相关的那几个名字
 （`<主干><扩展名>`、`<主干>.civitai.info`、`<主干>.json`、`<主干>.preview.{png,jpg,webp}`、
-`<主干>_评论.txt`、`<主干>.images/`），绝不递归扫盘：
+`<主干>_评论.txt`、`<主干>_image_NN.*` / `<主干>_video_NN.*` 这些摊平的示例帧，以及存量
+`<主干>.images/`），绝不递归扫盘：
+
+示例帧也算占位：帧文件没有 `versionId` 可判「是不是同一版」，同主干的两个版本都往窝里写
+`<主干>_image_01.jpg` 会互相覆盖，所以一律当占位、让守卫去开单独一层。
 
 | 窝里 `<主干>` 相关名字的现状 | 落点 |
 |---|---|
@@ -148,7 +158,8 @@ models\loras\鲸鱼娘-DeepSeek Whalegirl\moss-鲸鱼娘.safetensors
    权重与附属文件时，整批上移一层进窝。
 2. 上移前按 §2.1 判窝内是否已有同主干的东西：有就不动（保持原层级），把冲突如实列进预览。
 3. 窝名如果与别的 `modelId` 冲突，沿用 §3 的追加规则；搬家不重命名任何**已有**文件。
-4. `*.images/` 目录跟着自己的主干一起上移；空掉的文件段目录才删，非空的一律留着。
+4. `*.images/` 目录跟着自己的主干一起上移；摊平后的示例帧本来就与权重同目录，跟着权重一起走。
+   空掉的文件段目录才删，非空的一律留着。
 5. 移动只用「同卷 rename」，失败就整批停手并报告；不复制、不删除任何权重字节。
 6. 预览先行：逐条 `旧路径 → 新路径`，标明不动项与原因，**用户确认后才执行**。
 
@@ -182,7 +193,8 @@ models\loras\鲸鱼娘-DeepSeek Whalegirl\moss-鲸鱼娘.safetensors
 
 1. 关掉 `route_model_group`：落点逐字等于旧形状，旧断言全绿。
 2. 打开：一个模型的多个版本落进同一个 `loras\鲸鱼娘-DeepSeek Whalegirl\`，**窝内一层**就能看到
-   每个版本的 `.safetensors` / `.civitai.info` / 封面 / `_评论.txt` / `<名>.images\`。
+   每个版本的 `.safetensors` / `.civitai.info` / 封面 / `_评论.txt` / 示例帧
+   （`<主干>_image_NN.*`、`<主干>_video_NN.*`）。
 3. 两个版本用同一个文件名时：先到的平铺，后到的拿到 `<主干>_<版本名>\`，两边的权重与侧车都还在原处。
 4. 同版本重下：仍然平铺并「已存在就跳过」，不产生第二份、也不多一层。
 5. 两个不同 `modelId` 但同名的模型不会共用一个窝（归属守卫生效并有原因文案）。

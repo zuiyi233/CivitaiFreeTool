@@ -653,5 +653,47 @@ class OfflineImportTests(unittest.TestCase):
         self.assertEqual(proc.stdout.split(), ["diffusion_models", "diffusion_models"])
 
 
+class BaseModelFamilyTests(unittest.TestCase):
+    """底模家族键：表按本机真实库采到的写法建，认不出也要给一个稳定 key。"""
+
+    def test_observed_library_values_map(self):
+        # 这 8 个写法是扫 D:\C站 与 ComfyUI models 的 .civitai.info 实测得到的
+        cases = {
+            "MiniMax H3": "minimax-h3",
+            "SDXL 1.0": "sdxl",
+            "Anima": "anima",
+            "Krea 2": "krea",
+            "MOSS Image": "moss-image",
+            "Pony": "pony",
+            "Wan Video 14B i2v 480p": "wan2.1",
+            "Qwen 2.1": "qwen-image",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(routing.base_model_family(raw), want, raw)
+
+    def test_specific_before_generic(self):
+        # Kontext 同时含 flux；Wan 2.2 不能被 wan2.1 的泛化片段吃掉
+        self.assertEqual(routing.base_model_family("FLUX.1 Kontext dev"), "kontext")
+        self.assertEqual(routing.base_model_family("FLUX.1 dev"), "flux.1")
+        self.assertEqual(routing.base_model_family("WAN 2.2 14B"), "wan2.2")
+        self.assertEqual(routing.base_model_family("Wan Video 14B t2v 720p"), "wan2.1")
+
+    def test_unknown_never_returns_empty(self):
+        """认不出不能回空串：空串在界面上与「这个模型没底模」长得一样，正是本次要修的失效模式。"""
+        self.assertEqual(routing.base_model_family(""), "")      # 只有真空值才回空
+        self.assertEqual(routing.base_model_family(None), "")
+        got = routing.base_model_family("未知小众底座 X")
+        self.assertTrue(got and got != "x", got)                  # 中文不许被剥成单字母
+        self.assertEqual(routing.base_model_family("未知小众底座 X"), got)  # 稳定，可分组
+
+    def test_family_is_display_only_not_update_key(self):
+        """i2v 与 t2v 同族但互不通用——家族键必须仍然区分得出来？不，它故意区分不了。
+
+        这条锁的是设计边界：家族只用于聚合展示，同底模比较一律继续比 raw，
+        谁哪天拿 base_model_family 去判可装性，这条就把他挡住。"""
+        self.assertEqual(routing.base_model_family("Wan Video 14B i2v 480p"),
+                         routing.base_model_family("Wan Video 14B t2v 720p"))
+
+
 if __name__ == "__main__":
     unittest.main()

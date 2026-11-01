@@ -2,6 +2,12 @@
 
 > 已实施完成，留档供后续维护。目标：模型详情/瀑布流支持 C 站视频预览（mp4 + 首帧海报）与全量多图展示。
 
+> **⚠️ 落点形状已变更（2026-10-29）**：本文里所有 `<base>.images/image_XX.jpg` / `video_XX.mp4`
+> 的**目录位置**已被 `docs/example-media-flatten-contract.md` §1 取代——示例帧现在直接落在权重同窝，
+> 名字是 `<主干>_image_XX.jpg` / `<主干>_video_XX.mp4`。本文其余内容（`type` 不可只信它、
+> 同序号 = 这条视频的首帧、本地优先、首帧由谁生产、纯色图判据、`/api/media` 分流）**全部仍然有效**，
+> 变的只有「住在哪个目录、名字带不带主干前缀」。存量 `<主干>.images/` 目录不搬家，读取侧两种形状一起认。
+
 ## 0. images 数组规范（数据真相源）
 
 C 站 `modelVersions[].images` 每项：`{url, type: 'image'|'video', imageUrl(视频首帧图，仅 video 有), width, height, nsfw}`。

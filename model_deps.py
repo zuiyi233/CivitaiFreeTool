@@ -3,6 +3,9 @@
 
 纯标准库；不联网、不读模型文件内容、不计算磁盘哈希。索引优先来自
 `Api.model_rows`，没有扫描结果时退回一次目录 walk（调用方缓存结果）。
+
+示例媒体摊平（2026-10-29 决策）后帧文件与模型同目录：它们既不进模型索引，也不当依赖引用，
+判据统一走 `example_media`（见 `is_example_frame`），历史 `<主干>.images/` 目录继续被剪掉。
 """
 import json
 import os
@@ -10,10 +13,13 @@ import re
 import unicodedata
 from urllib.parse import parse_qs, urlsplit
 
+import example_media
 from comfy_metadata import WEIGHT_SUFFIXES
 
 MAX_REF_LEN = 4096
 _WEIGHT_EXT = tuple(sorted(set(WEIGHT_SUFFIXES) | {".sft"}))
+# 示例媒体的扩展名清单来自 example_media（命名唯一事实源），这里只拼成集合供判定用。
+_MEDIA_EXT = frozenset(example_media.IMAGE_EXTS) | frozenset(example_media.VIDEO_EXTS)
 _QUERY_NOISE = re.compile(
     r"(?i)(?:[-_. ](?:fp16|fp32|fp8|bf16|pruned|noema|ema|safetensors|ckpt|pt|pth|gguf|bin|onnx))+$")
 
@@ -187,7 +193,13 @@ def build_walk_index(roots, max_files=100000):
         if not root or not os.path.isdir(root):
             continue
         for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".") and not d.lower().endswith(".images")]
+            # 只剪历史形状 `<主干>.images/`（存量不迁移，进去也只会白走一遍）。摊平后的示例帧
+            # 就躺在模型目录里，**不能**改成「名字像帧就剔掉」：`x_image_01.safetensors` 这类真权重
+            # 一旦不进索引，依赖面板会把它报成缺失并劝用户重下一个盘上明明有的模型。
+            # 帧不被当成模型的判据是下面这条扩展名白名单：示例帧只会是图片或视频扩展名，
+            # 与 _WEIGHT_EXT（safetensors/ckpt/pt/pth/gguf/bin/onnx/sft）无交集。
+            dirnames[:] = [d for d in dirnames
+                           if not d.startswith(".") and not example_media.is_legacy_images_dir(d)]
             for filename in filenames:
                 if os.path.splitext(filename)[1].lower() not in _WEIGHT_EXT:
                     continue
@@ -290,11 +302,24 @@ def match_refs(index, refs):
     return [match_ref(index, ref) for ref in (refs or [])]
 
 
+def is_example_frame(name):
+    """文件名是不是示例帧（摊平后与模型同目录的 `<主干>_image_NN.jpg` / `<主干>_video_NN.mp4`）。
+
+    必须**同时**命中「媒体扩展名」和「帧命名」：`x_image_01.safetensors` 是真权重，名字撞了帧格式，
+    把它当成帧会让依赖解析漏掉一个盘上确实存在的模型，进而劝用户重下。"""
+    ext = os.path.splitext(str(name or ""))[1].lower()
+    if ext not in _MEDIA_EXT:
+        return False
+    return bool(example_media.parse(name))
+
+
 def is_model_ref(value):
     name = ref_name(value)
     if not name or len(name) > MAX_REF_LEN:
         return False
     if name.startswith("."):
+        return False
+    if is_example_frame(name):
         return False
     return True
 

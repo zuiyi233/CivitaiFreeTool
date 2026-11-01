@@ -130,7 +130,7 @@ class RepairPostprocessTest(unittest.TestCase):
         self.assertTrue(pp.get("done"), pp)
         self.assertIn("finished_at", pp)
         self.assertEqual(pp["stages"], ["metadata", "comments", "cover", "examples", "video",
-                                        "replace_old"])
+                                        "replace_old", "modelspec"])
 
 
 class UiFlagsTest(unittest.TestCase):

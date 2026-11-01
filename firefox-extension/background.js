@@ -13,6 +13,7 @@ const DEV_RELOAD_SEEN_KEY = 'cftDevReloadSeenV1';
 
 // ---- 打开的模型页索引：只读上报给本机桥（契约见 docs/browser-tabs-bridge.md） ----
 let tabIndexTimer = null, tabIndexInFlight = false, tabIndexAgain = false;
+let pendingCloseResult = null;
 function scheduleTabIndexPush(delay) {
   if (tabIndexTimer) clearTimeout(tabIndexTimer);
   tabIndexTimer = setTimeout(() => {
@@ -27,8 +28,9 @@ async function pushTabIndex() {
   tabIndexInFlight = true;
   try {
     const tabs = await ext.tabs.query({});
+    const sentCloseResult = pendingCloseResult;
     const payload = index.buildPayload(tabs, {
-      source: 'firefox-extension', extVersion: extensionVersion(),
+      source: 'firefox-extension', extVersion: extensionVersion(), commandResult: sentCloseResult,
     });
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);
@@ -38,7 +40,9 @@ async function pushTabIndex() {
         body: JSON.stringify(payload), signal: ctrl.signal,
       });
       const data = await res.json().catch(() => ({}));
+      if (sentCloseResult && pendingCloseResult === sentCloseResult) pendingCloseResult = null;
       await maybeDevReload(data);
+      await maybeCloseTabs(data);
     } finally {
       clearTimeout(timer);
     }
@@ -70,6 +74,28 @@ async function maybeDevReload(data) {
   if (at <= seen) return;
   try { await ext.storage.local.set({ [DEV_RELOAD_SEEN_KEY]: at }); } catch (_) { return; }
   try { ext.runtime.reload(); } catch (_) {}
+}
+
+// 关闭标签页：桥在索引上报的响应里带 tab_close 指令（显式 tabId 白名单）。
+// 执行前逐个复核 URL 仍是 C 站站点；不在名单里的标签页一概不碰。
+async function maybeCloseTabs(data) {
+  const index = globalThis.CftTabIndex;
+  const cmd = index && typeof index.parseCloseCommand === 'function' ? index.parseCloseCommand(data) : null;
+  if (!cmd) return;
+  const result = { id: cmd.id, closed: [], skipped: [], failed: [] };
+  for (const tabId of cmd.tabIds) {
+    let tab = null;
+    try { tab = await ext.tabs.get(tabId); }
+    catch (_) { result.skipped.push({ tabId, reason: 'gone' }); continue; }
+    if (!tab || !index.isCivitaiSite(tab.url)) {
+      result.skipped.push({ tabId, reason: 'not_civitai' });
+      continue;
+    }
+    try { await ext.tabs.remove(tabId); result.closed.push(tabId); }
+    catch (_) { result.failed.push({ tabId, reason: 'remove_failed' }); }
+  }
+  pendingCloseResult = result;
+  scheduleTabIndexPush(400);   // 立刻回传回执 + 新索引
 }
 
 // ---- 免点击自动显示下载状态（与 Chrome 版共用同一份 lib/model-status.js） ----

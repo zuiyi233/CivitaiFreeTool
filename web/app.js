@@ -2147,7 +2147,10 @@ function _frameInfoIndex(frame) {
   return _videoFrameInfoIndex(Array.isArray(frame) ? frame[0] : frame);
 }
 function _videoFrameInfoIndex(src) {
-  const m = /[\\/]video_(\d+)\.[a-z0-9]+(?:[?#].*)?$/i.exec(String(src || ""));
+  // 摊平前帧住在 `<主干>.images/video_01.mp4`，`video_` 前面必然是路径分隔符；摊平后它是
+  // `<主干>_video_01.mp4`，前面变成下划线。只认分隔符会让本地已落盘的视频全部回认失败，
+  // 首帧序号错到 orig_url 那条分支上去对（远程串里没有序号），表现就是「第二次打开详情视频没了」。
+  const m = /(?:[\\/]|_)video_(\d+)\.[a-z0-9]+(?:[?#].*)?$/i.exec(String(src || ""));
   return m ? Number(m[1]) - 1 : -1;
 }
 // 本地落盘的视频/图片要交给 media 元素时用这一条：浏览器兜底模式的页面是 http origin，
@@ -3833,9 +3836,19 @@ function startAutofillWatch(d, generation, panel) {
         return;
       }
       const row = _autofillRow(panel, path);
+      // 配额挡掉的条数要显式说出来：以前 9/9 全是视频的示例只落 3 条，这行字照样写「补帧结束 8/8」，
+      // 用户以为齐了。total 是「这次排进清单的」，quota 才是「侧车一共有多少、被哪道闸拦下几条」。
+      const q = st.quota || {};
+      const dq = (Number(q.dropped_stills) || 0), dv = (Number(q.dropped_videos) || 0);
+      const rq = (Number(q.ready_stills) || 0), rv = (Number(q.ready_videos) || 0);
+      const quotaText = (dq || dv) ? "，配额未取 静帧" + dq + "/视频" + dv
+                                   : ((Number(q.total) || 0) > total ? "，侧车共 " + q.total + " 项" : "");
+      // 「本地已有」不是凑数：摊平不搬家，存量旧目录里的帧算齐了，这行字得说清它认了哪几条，
+      // 否则用户看到的是「新增 0」而无从判断到底是齐了还是没干活。
+      const readyText = (rq || rv) ? "，本地已有 静帧" + rq + "/视频" + rv : "";
       if (row) _autofillText(row, "补帧结束 " + done + "/" + total +
         (downloaded ? "，新增 " + downloaded : "") + (failed ? "，失败 " + failed : "") +
-        (skipped ? "，跳过 " + skipped : "") + (msg ? "：" + msg : ""), false);
+        (skipped ? "，跳过 " + skipped : "") + readyText + quotaText + (msg ? "：" + msg : ""), false);
       // 刚落地的首帧要立刻出现在当前详情里：以前得关掉重开才有画面，而"打开就是空白"正是用户报的现象。
       // 只在"本来就没东西可看"时重渲染——主图已有内容、或用户已经选过某一帧，都不打扰他正在看的东西。
       if (downloaded > 0 && detailRow === d && generation === detailGeneration &&
@@ -3990,7 +4003,7 @@ async function showModelDetail(path, historyId = "") {
         '<button class="btn" id="dJson" data-tip="生成 WebUI 能识别的元数据文件">' + _icon("file") + '生成 SD 可读 JSON</button>' +
       "</div></div>" +
       '<div class="dt-ag"><div class="dt-ag-h">图片</div><div class="dt-ag-b">' +
-        '<button class="btn" id="dAllImgs" data-tip="把 C 站该模型的示例图（最多 20 张，视频取首帧）下载到「模型名.images」文件夹">' + _icon("download") + '下载示例图</button>' +
+        '<button class="btn" id="dAllImgs" data-tip="把 C 站该模型的示例图（最多 20 张，视频取首帧）下载到模型所在的文件夹">' + _icon("download") + '下载示例图</button>' +
       "</div></div>" +
     "</div>" +
     "</div></div>";
@@ -4827,7 +4840,7 @@ async function showMoveDialog(path) {
     const progress=await api.call('get_mm_progress');if(progress?.running){setStatus('已有模型操作正在进行');return;}
     const destination=await pickFolderModal({title:'移动当前模型到…文件夹',anyFolder:true});if(!destination)return;
     const name=String(path).split(/[\\/]/).pop();
-    const confirmation=await confirmBoxRaw('<p>只移动当前模型：<b>'+esc(name)+'</b></p><p>目标：'+esc(destination)+'</p><p>附属文件、同名 .images 图片目录一起移动。同名冲突不覆盖，不包含其它勾选模型。</p>','移动单个模型');
+    const confirmation=await confirmBoxRaw('<p>只移动当前模型：<b>'+esc(name)+'</b></p><p>目标：'+esc(destination)+'</p><p>附属文件、示例图（含老版 `.images` 图片目录）一起移动。同名冲突不覆盖，不包含其它勾选模型。</p>','移动单个模型');
     if(!confirmation)return;if(confirmation.root)confirmation.root.remove();
     const result=await api.call('move_file_to',path,destination);setStatus(result?.msg||'移动未完成');
     if(result?.ok){_mmFolderTree=null;mmScan();if(detailRow?.path===path&&result.path)showModelDetail(result.path);}
@@ -5184,6 +5197,7 @@ const SETTING_FIELDS = [
   ["下载", "gen_metadata", "完成后自动生成 json/info", "bool"],
   ["下载", "download_cover", "完成后自动下载封面", "bool"],
   ["下载", "max_images_per_model", "完成后自动补齐示例图张数（0=不补）", "number"],
+  ["下载", "video_limit_per_model", "每个模型最多落几条视频（0=不限）", "number"],
   ["下载", "ask_move_after_download", "完成后询问移动分类", "bool"],
   ["下载", "download_target_dir", "下载目标文件夹（预设）", "dir"],
   ["下载", "route_by_type", "按类型自动分流到 ComfyUI", "bool"],
@@ -5257,7 +5271,8 @@ const SETTING_FIELDS = [
   ["界面", "image_max_mb", "单张静帧体积上限（MB，超限整张丢弃不留半张）", "number"],
   ["界面", "video_max_mb", "单个视频体积上限（MB，超限不落盘）", "number"],
   ["界面", "fetch_deadline_s", "单帧在线读取总时限（秒，超时该帧留到下次打开）", "number"],
-  ["界面", "images_dir_autofill", "打开详情后自动补齐「模型名.images」缺的示例图（会往模型同目录写文件，详情里可取消）", "bool"],
+  ["界面", "images_dir_autofill", "打开详情后自动补齐该模型缺的示例图（直接落在模型所在的文件夹，会往那里写文件，详情里可取消）", "bool"],
+  ["下载", "modelspec_inject", "下载完成后往 safetensors 头写 modelspec 元数据（会改变文件 SHA256，默认关）", "bool"],
   ["界面", "close_action", "点窗口关闭按钮时", "select", [["exit", "退出软件（默认）"], ["minimize", "最小化到任务栏（不退出）"]]],
   ["下载", "update_keep_old", "更新后如何处理旧版本", "select", [["keep", "保留旧版文件（默认）"], ["delete", "删除旧版（移入回收站，可还原）"]]],
   ["界面", "webview_disable_gpu", "禁用 GPU 加速（软件渲染）", "bool"],
@@ -5374,7 +5389,8 @@ const SETTING_TIPS = {
   "hash_threads": "计算文件哈希（校验/反向解析用）的线程数",
   "gen_metadata": "下载完成后自动生成 <模型名>.civitai.info / .json 元数据；没有它，模型管理里看不到名称/触发词",
   "download_cover": "下载完成后自动把 C 站预览图保存到模型目录（模型管理显示缩略图用）。示例图另见下一项",
-  "max_images_per_model": "下载完成后自动把该模型的示例图补到「模型名.images」目录里，这里限每个模型最多补几张（同时只跑 1 个任务、串行 1 张、已存在即跳过；0=下载后不自动补，打开详情也不补。详情里的「下载全部示例图」按钮不受此限，按字面意思下全部）",
+  "max_images_per_model": "下载完成后自动把该模型的示例图补到**模型自己所在的那个文件夹**里（2.9.x 起不再另建「模型名.images」子目录，图与权重同级），这里限每个模型最多补几张（同时只跑 1 个任务、串行 1 张、已存在即跳过；0=下载后不自动补，打开详情也不补。详情里的「下载全部示例图」按钮不受此限，按字面意思下全部）",
+  "video_limit_per_model": "每个模型最多落几条视频原片（0=不限，默认就是不限）。以前这里写死 3 条：C 站有整条示例全是视频的模型（实测 9/9），于是只落 3 条且什么都不报。现在不限条数，管住带宽的是「磁盘剩余空间」和「单条视频体积上限」两道闸；被配额挡掉的条数会写进任务收尾统计与补帧进度，不再静默吞",
   "ask_move_after_download": "下载完成后询问是否把文件移动到指定文件夹（适合按类型归档；设了「下载目标文件夹」后本项自动不弹）",
   "window_wait_seconds": "窗口启动默认至少等待 30 秒（范围 30–600 秒），仍有启动活动时继续宽限。旧版过短设置自动按 30 秒处理；真正无法显示时使用浏览器兜底。想直接用浏览器可修改运行方式",
   "update_keep_old": "「更新页面」下载新版完成后的旧版处理：默认【保留旧版文件】（新版和旧版并存，要清理可用「查重 → 删旧留新」）；选【删除旧版】则下载完成后把旧版文件移入回收站（含预览图/元数据，可还原）。只影响「更新下载」，不影响普通批量下载",
@@ -5602,7 +5618,7 @@ $("#settingsForm").addEventListener("change", (e) => {
     if(key==="cache_original_images" && val===false && typeof clearViewerImageCache==="function")clearViewerImageCache();
     if(key==="masonry_autoplay")_mmAutoSetInterval(val!==false);   // 关的时候要连已挂的自动叠帧一起收回，不只是停下一次心跳
     applyUiAppearance();
-    if(["image_max_mb","video_max_mb","fetch_deadline_s","gallery_display_width","gallery_display_quality","images_dir_autofill"].includes(key))setStatus(key==="images_dir_autofill"?(val?"已保存：打开详情后会往「模型名.images」写缺的示例图":"已保存并关闭：不再往模型同目录补帧"):"已保存：下一次读取图片与补帧时生效");
+    if(["image_max_mb","video_max_mb","fetch_deadline_s","gallery_display_width","gallery_display_quality","images_dir_autofill"].includes(key))setStatus(key==="images_dir_autofill"?(val?"已保存：打开详情后会往模型所在文件夹补缺的示例图":"已保存并关闭：不再往模型同目录补帧"):"已保存：下一次读取图片与补帧时生效");
     api.call("save_config", { [key]: val }).catch(() => setStatus("设置保存失败"));
   } else if (key === "masonry_card_width") {
     setMasonrySize(val,true);
@@ -5632,30 +5648,37 @@ $("#btnTestBaidu").addEventListener("click", async () => {
 });
 $("#btnOnboarding").addEventListener("click", () => showOnboarding());
 
-// 清理图片缓存（删除 *.images 文件夹）
+// 清理示例媒体（摊平后的 <主干>_image_NN.* 与历史 *.images 目录），一律移入回收站
 $("#settingsForm").addEventListener("click", async (e) => {
   const btn = e.target.closest("#btnCleanImgCache");
   if (!btn) return;
   const r = JSON.parse(await api.call("cleanup_img_cache", true) || "{}");
   if (!r.ok || !r.count) {
-    showToast(r.msg || "没有图片缓存文件夹（未下载过全部图片）");
+    showToast(r.msg || "没有本地示例媒体（未下载过全部图片）");
     return;
   }
   const mb = (r.size / 1048576).toFixed(1);
-  const list = r.dirs.slice(0, 5).map((d) => "· " + d.path).join("\n");
-  const more = r.dirs.length > 5 ? "\n… 等 " + r.dirs.length + " 个" : "";
+  // count 里含散在模型目录里的帧文件，确认框却只列目录就等于让用户批准了一份他没看到的清单
+  const dirs = r.dirs || [], files = r.files || [];
+  const list = dirs.slice(0, 5).map((d) => "· " + d.path).join("\n");
+  const fileLines = files.slice(0, 5).map((f) => "· " + f.path).join("\n");
+  const more = (dirs.length + files.length) > 10
+    ? "\n… 等 " + (dirs.length + files.length) + " 项" : "";
   const ok = await confirmBox(
-    "将删除 <b>" + r.count + "</b> 个图片缓存文件夹（共 <b>" + mb + " MB</b>）：<br/>" +
-    esc(list).replace(/\n/g, "<br/>") + esc(more).replace(/\n/g, "<br/>") +
-    "<br/><br/>删除后详情面板的本地示例图会清空（封面缩略图不受影响）。确定删除？");
+    "将移入回收站 <b>" + r.count + "</b> 项本地示例媒体（共 <b>" + mb + " MB" +
+    "</b>，其中历史目录 " + dirs.length + " 个、示例帧 " + files.length + " 张）：<br/>" +
+    esc(list + (list && fileLines ? "\n" : "") + fileLines).replace(/\n/g, "<br/>") +
+    esc(more).replace(/\n/g, "<br/>") +
+    "<br/><br/>移入后详情面板的本地示例图会空出来（封面缩略图不受影响），" +
+    "需要时可在回收站还原。确定清理？");
   if (!ok) return;
   const r2 = JSON.parse(await api.call("cleanup_img_cache", false) || "{}");
   if (r2 && r2.ok) {
-    showToast("已删除 " + (r2.removed || 0) + " 个图片缓存文件夹");
+    showToast("已移入回收站 " + (r2.removed || 0) + " 项示例媒体");
     // 刷新模型管理（缩略图可能变化）
     api.call("scan_models");
   } else {
-    showToast("清理失败");
+    showToast("清理未全部完成：" + ((r2 && r2.msg) || "见日志") + "，失败项原样保留");
   }
 });
 

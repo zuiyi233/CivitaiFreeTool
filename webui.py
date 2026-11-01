@@ -14,7 +14,7 @@ import urllib.parse
 
 import webview
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.10.1"
 
 from functools import wraps
 
@@ -36,6 +36,7 @@ def requires_civitai_key(kind="dict"):
 import civitai_api
 import config
 import downloader
+import example_media
 import model_integrity
 import model_manager
 import path_util
@@ -68,7 +69,7 @@ def _pick_cover_url(imgs):
     return reverse_parse.pick_cover_url(imgs)
 
 
-_VIDEO_LIMIT_PER_MODEL = 3  # 每模型自动/批量落盘的视频数上限（防止单模型拉爆带宽）
+_VIDEO_LIMIT_FALLBACK = 0  # 读不到配置时的兜底：0=不限，与 config.video_limit_per_model 默认一致
 _AUTOFILL_WAIT_MAX = 32     # 补帧闸门被占时的排队上限：批量下载要有兜底，但不许把队列长成无限清单
 # 评论/评价 sidecar：桌面端下载是「模型 + 一堆同名前缀的附属文件」，所以不能像扩展那样
 # 只叫 评论.txt（同目录多个模型会互相覆盖），前缀用模型文件名，内容口径与扩展一致。
@@ -149,19 +150,22 @@ def _still_poster_url(img):
 def _frame_slot(fp):
     """本地文件名 → info images[] 的 0 基序号，认不出返回 -1。
 
-    序号是「详情 / 瀑布流 / 补帧 / 抓帧回传」四条链路共用的帧身份（image_XX.jpg 归第 XX-1 帧，
-    video_XX.mp4 归同一条视频），判定必须只有一份：三处各写一遍 `image_(\\d+)[.]` 迟早漂——
-    少个尾点就会把 image_02.jpg.bak 认成 2 号帧，多个前缀就会把首帧错认成静帧。"""
-    m = re.match(r"image_(\d+)[.]", os.path.basename(str(fp or "")), re.I)
-    return -1 if not m else int(m.group(1)) - 1
+    序号是「详情 / 瀑布流 / 补帧 / 抓帧回传」四条链路共用的帧身份（`<主干>_image_XX.jpg` 归第
+    XX-1 帧，`<主干>_video_XX.mp4` 归同一条视频），判定必须只有一份，实现在 `example_media`。
+    2.9.x 摊平之前帧叫裸名 `image_XX.jpg` 且住在 `<主干>.images/` 里，存量不搬家，
+    所以这里新旧两种形状都要认：只认新形状会让老模型的详情整片空白。"""
+    idx = example_media.frame_index(fp)
+    return idx if idx >= 0 else example_media.legacy_frame_index(fp)
 
 
 _VIDEO_FILE_EXTS = (".mp4", ".webm", ".mov", ".mkv", ".avi")
 
-_POST_STAGES = ("metadata", "comments", "cover", "examples", "video", "replace_old")
+_POST_STAGES = ("metadata", "comments", "cover", "examples", "video", "replace_old", "modelspec")
 """下载收尾可单独重跑的阶段名。与 _handle_dl_done 里的 _want(stage) 一一对应，
 也是任务行 postprocess_errors[].stage 的取值域（重跑接口按它过滤/清理）。
-examples = 把 <名>.images/ 的示例图补齐（张数按设置 max_images_per_model，0 就跳过）。"""
+examples = 把示例图补齐到权重同窝（`<主干>_image_NN.*`，张数按设置 max_images_per_model，0 就跳过）。
+modelspec = 往 safetensors 头写 modelspec/ss_*，排在最后：它要重写整份文件，必须等落点与旧版清理
+都定下来再动，而且默认关（config.modelspec_inject），因为它会让本地 SHA256 偏离 C 站那一份。"""
 
 
 def _video_ext_for(url):
@@ -177,20 +181,43 @@ def _video_ext_for(url):
     return ext if ext in _VIDEO_FILE_EXTS else ".mp4"
 
 
+def _frame_file(base, kind, idx, ext=""):
+    """帧的落点：**与权重同窝**（2.9.x 起不再建 `<主干>.images/` 子目录）。
+
+    `base` 是去了扩展名的权重路径，所以主干名就是它的 basename；命名与归属规则只在
+    `example_media` 一份，别在这里再拼一次字符串。"""
+    return os.path.join(os.path.dirname(os.path.abspath(base)) or ".",
+                        example_media.frame_name(os.path.basename(base), kind, idx, ext))
+
+
 def _local_video_file(base, idx, ext=".mp4"):
-    """第 idx 个视频项的本地落盘路径（<base>.images/video_XX.<ext>，与 image_XX 首帧同索引）"""
-    return os.path.join(base + ".images", "video_%02d%s" % (idx, ext or ".mp4"))
+    """第 idx 个视频项的本地落盘路径（`<主干>_video_XX.<ext>`，与 `<主干>_image_XX` 首帧同索引）"""
+    return _frame_file(base, example_media.VIDEO, idx, ext or ".mp4")
+
+
+def _legacy_video_file(base, idx, ext=".mp4"):
+    """历史形状：`<主干>.images/video_XX.<ext>`。只读，写入侧不得再产出。"""
+    return os.path.join(base + example_media.LEGACY_DIR_SUFFIX, "video_%02d%s" % (idx, ext or ".mp4"))
+
+
+def _video_exists(fp):
+    """视频算「已落盘」的口径：>1KB。历史实现就按这条认定「已下载」，避免把截断的 mp4 当成品。"""
+    try:
+        return os.path.isfile(fp) and os.path.getsize(fp) > 1024
+    except OSError:
+        return False
 
 
 def _find_local_video(base, idx):
-    """已落盘的本地视频（扩展名可能不是 mp4），不存在返回 ''"""
+    """已落盘的本地视频（扩展名可能不是 mp4），不存在返回 ''。新形状优先，老形状兜底。"""
     for ext in _VIDEO_FILE_EXTS:
         fp = _local_video_file(base, idx, ext)
-        try:
-            if os.path.isfile(fp) and os.path.getsize(fp) > 1024:
-                return fp
-        except OSError:
-            continue
+        if _video_exists(fp):
+            return fp
+    for ext in _VIDEO_FILE_EXTS:
+        fp = _legacy_video_file(base, idx, ext)
+        if _video_exists(fp):
+            return fp
     return ""
 
 
@@ -273,6 +300,44 @@ def _max_images_per_model(cfg):
     return max(0, min(v, 200))
 
 
+def _video_limit_per_model(cfg):
+    """设置「每个模型最多保存的视频数」→ int（0=不限）。
+
+    以前这里写死 `_VIDEO_LIMIT_PER_MODEL = 3`：C 站一条 9/9 全是视频的示例（实测模型 1431085）
+    只会落 3 条 mp4，剩下 6 条**连一句截断都不报**，用户在盘上看到的就是「示例图少了 6 条」。
+    默认改成不限，闸门交给磁盘余量（`_fill_free_space_ok`）与单条体积（config.video_max_mb）——
+    那两道才管得住「拉爆带宽」这个真实风险，按条数一刀切只是把缺陷藏得更深。
+    要限仍然能限：设置里填几个就只落几条。"""
+    raw = (cfg or {}).get("video_limit_per_model", _VIDEO_LIMIT_FALLBACK)
+    if raw in (None, ""):
+        raw = _VIDEO_LIMIT_FALLBACK
+    try:
+        v = int(str(raw).strip())
+    except (TypeError, ValueError):
+        v = _VIDEO_LIMIT_FALLBACK
+    return max(0, min(v, 200))
+
+
+def _fill_root_writable(folder):
+    """摊平后帧直接落权重所在目录，守的是「这个目录本身可写、且不是重解析点」。
+
+    历史事故：`<名>.images` 被做成指向别处的 junction，旧守卫只查「目标与模型同层」，
+    realpath 的同层校验照样通过，字节就写到模型目录之外去了（image_gallery.py 的注释记着这条）。
+    摊平之后没有那层子目录可以守了，等价攻击面变成**窝目录自己**被换成 junction/symlink，
+    所以这里查目录本身，而不是查它与模型的关系。`os.path.islink` 对 junction 返回 False，
+    必须走 `_is_reparse_path`。"""
+    try:
+        raw = str(folder or "").strip()
+        if not raw:
+            return False   # 空值不能让 abspath 兜成当前工作目录——那会把"没传路径"判成"目录可写"
+        d = os.path.abspath(raw)
+        if _is_reparse_path(d) or os.path.islink(d):
+            return False
+        return os.path.isdir(d) and os.access(d, os.W_OK)
+    except (OSError, ValueError):
+        return False
+
+
 def _fill_dir_writable(out_dir, model_path=None):
     """补帧落盘前的目录校验：目录不能是重解析点，且必须解析到模型同层（不跟着链接写到别处）。"""
     try:
@@ -292,27 +357,30 @@ def _fill_dir_writable(out_dir, model_path=None):
         return False
 
 
-def _ensure_local_videos(base, images, proxy=None, verify=True, limit=_VIDEO_LIMIT_PER_MODEL, max_bytes=None):
-    """把 images 中的 video 项下载落盘为 <base>.images/video_XX.mp4（跳过已存在；返回新增数量）。
+def _ensure_local_videos(base, images, proxy=None, verify=True, limit=None, max_bytes=None):
+    """把 images 中的 video 项下载落盘为 `<主干>_video_XX.<ext>`，与权重同窝（跳过已存在）。
+
     供下载完成自动流程/下载示例图/批量下载封面共用。
+    `limit`：本次最多落几条，0 或 None = 不限（调用方按 `video_limit_per_model` 传进来，别在这儿留暗档）。
+    返回的是这份账 `{videos, added, skipped_cap, skipped_dir, failed}`，不是一个裸 added：
+    「侧车有 9 条视频、这次落了几条、剩下的为什么没落」必须让调用方看得见。
     max_bytes 缺省取 config.video_max_mb（默认 100MB；无 cfg 时同一个默认，不留更大的暗档）。"""
-    out_dir = base + ".images"
+    stats = {"videos": 0, "added": 0, "skipped_cap": 0, "skipped_dir": 0, "failed": 0}
     if max_bytes is None:
         max_bytes = _video_cap_bytes(None)
-    if not _fill_dir_writable(out_dir):
-        return 0
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-    except Exception:
-        return 0
-    added = 0
+    if not _fill_root_writable(os.path.dirname(os.path.abspath(base))):
+        stats["skipped_dir"] = 1
+        return stats
+    cap = None if not limit else max(0, int(limit))
     for i, im in enumerate(images or []):
-        if added >= limit:
-            break
         if not _is_video_entry(im):
             continue
         u = _video_source_url(im)
         if not u:
+            continue
+        stats["videos"] += 1
+        if cap is not None and stats["added"] >= cap:
+            stats["skipped_cap"] += 1
             continue
         dest = _local_video_file(base, i + 1, _video_ext_for(u))
         if _is_reparse_path(dest) or os.path.islink(dest):
@@ -320,8 +388,10 @@ def _ensure_local_videos(base, images, proxy=None, verify=True, limit=_VIDEO_LIM
         if _find_local_video(base, i + 1):
             continue
         if _download_video(u, dest, proxy=proxy, verify=verify, max_bytes=max_bytes):
-            added += 1
-    return added
+            stats["added"] += 1
+        else:
+            stats["failed"] += 1
+    return stats
 
 
 def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_bytes=None, deadline=None):
@@ -385,60 +455,118 @@ def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_
 
 
 def _images_fill_targets(base, images, want_videos=True, video_limit=None, want_posters=None,
-                         image_limit=None):
-    """info images[] → <base>.images/ 落盘清单 [(kind, url, dest)]，kind 为 'image' / 'video' / 'poster'。
+                         image_limit=None, quota=None):
+    """info images[] → 落窝根的帧清单 [(kind, url, dest)]，kind 为 'image' / 'video' / 'poster'。
 
-    命名与「已存在即跳过」的幂等语义完全沿用 download_all_images：静帧 image_%02d.<ext>；
-    视频首帧 poster 落 image_%02d.jpg、原片落 video_%02d.mp4（同序号，本地优先取用靠这个约定）。
-    判定一律走 _is_video_entry —— 老 info 没有 type 字段，只按 type 判会把 mp4 存成 image_XX.jpg。
-    video_limit：本次最多落几个 mp4（None=不限）。自动补帧必须带上限，见调用处。
-    image_limit：本次最多落几张**图片**（静帧 + 视频首帧都算，落盘的都是 .images 里的图片文件；
-    None=不限）。自动路径按设置 max_images_per_model 限，手动「下载全部示例图」不限。
+    命名（2.9.x 摊平，契约见 docs/example-media-flatten-contract.md §1）：静帧 `<主干>_image_%02d.<ext>`、
+    视频首帧 `<主干>_image_%02d.jpg`、原片 `<主干>_video_%02d.<ext>`，**全部与权重同目录**，
+    不再建 `<主干>.images/` 子目录。序号语义不变：同序号的 image 与 video 就是「这条视频的首帧」，
+    幂等语义也不变（已存在即跳过）。主干前缀是归属判据——一窝里可能有多个权重的帧，裸名会互抢。
+    判定一律走 _is_video_entry —— 老 info 没有 type 字段，只按 type 判会把 mp4 存成静帧。
+    video_limit：本次最多落几个 mp4（0/None=不限）。自动补帧必须带上限，见调用处。
+    image_limit：本次最多落几张**图片**（静帧 + 视频首帧都算；None=不限）。
+    自动路径按设置 max_images_per_model 限，手动「下载全部示例图」不限。
     kind='poster' 的"url"有两种：本地 mp4 路径（零网络直接取帧），或 C 站的
     `width=460` **小视频档直链**（本地还没有原片时，取一小条到临时目录出帧后即删）。
     真实库 107 个视频帧的 imageUrl 实测 100% 为空，CDN 又不肯直接给首帧 JPEG，
-    首帧只能由程序从视频字节里取（video_thumb 走 Windows 外壳）——但不能为此等一整条原片。"""
+    首帧只能由程序从视频字节里取（video_thumb 走 Windows 外壳）——但不能为此等一整条原片。
+
+    `quota` 是可选的出参字典（与 `_images_fill_run` 的 `state` 同一条约定）：填这一趟的账
+    `{total, stills, videos, kept_stills, kept_videos, dropped_stills, dropped_videos,
+      ready_stills, ready_videos}`——「侧车有多少 / 这次允许落多少 / 被哪道闸拦下几条 /
+      盘上已经有几条」。静默截断是这条链路最坏的旧行为
+    （9 条全是视频的示例只落 3 条，界面什么都不说），所以计数与清单必须在同一趟循环里算出来，
+    **不许**在调用方再写第二份计数。
+    `stills` 只数「本趟真的还要下的静帧」：`ready_*` 那几条已经问过盘上有没有、不进配额闸门，
+    所以三本账相加才等于侧车里的对应总数（`total` 是所有条目，含视频条目附带的首帧）。"""
     import video_thumb
     if want_posters is None:
         want_posters = video_thumb.available()
-    out_dir = base + ".images"
     targets = []
-    videos_left = None if video_limit is None else max(0, int(video_limit))
+    videos_left = None if not video_limit else max(0, int(video_limit))   # 0 = 不限，与 _ensure_local_videos 同口径
     images_left = None if image_limit is None else max(0, int(image_limit))
+    q = {"total": 0, "stills": 0, "videos": 0,
+         "kept_stills": 0, "kept_videos": 0, "dropped_stills": 0, "dropped_videos": 0,
+         "ready_stills": 0, "ready_videos": 0}
+    present = {}
+    for fp, k, idx in example_media.collect(base):
+        if idx >= 0:
+            present[(k, idx)] = fp
+
+    def slot_taken(kind, i, poster=False):
+        """这个序号在盘上是否已有可用的帧（新形状或历史 `<主干>.images/` 都算）—— 有就不排队。
+
+        摊平不搬家（2026-10-29 用户决定）意味着**旧目录那份必须继续算数**：只在窝根找文件的话，
+        每次打开详情都把同一批示例图按新形状重下一份，白烧 CDN 还在窝里留下重复文件。
+        "可用"的门槛与 `_fill_pending_targets` 同口径：静帧 >0B、原片 >1KB（截断的 mp4 不算成品），
+        否则会连 0 字节旧文件也认成齐了，把该重下的挡掉。
+        首帧再过一道纯色闸：旧的那张是黑场就放行重取，不然历史黑帧永远修不好。"""
+        fp = present.get((kind, i))
+        if not fp:
+            return False
+        try:
+            size = os.path.getsize(fp)
+        except OSError:
+            return False
+        if size <= 0 or (kind == example_media.VIDEO and size <= 1024):
+            return False
+        if poster:
+            return not _flat_poster_needs_repair(fp)
+        return True
 
     def take_still():
         """占一张「图片」配额；用完了这一帧就不进清单（视频原片不受此限，另按 video_limit）。"""
         nonlocal images_left
+        q["stills"] += 1
         if images_left is None:
+            q["kept_stills"] += 1
             return True
         if images_left <= 0:
+            q["dropped_stills"] += 1
             return False
         images_left -= 1
+        q["kept_stills"] += 1
         return True
 
     for i, im in enumerate(images or []):
         if not isinstance(im, dict):
             continue
+        q["total"] += 1
         if _is_video_entry(im):
             poster = _still_poster_url(im)
-            poster_dest = os.path.join(out_dir, "image_%02d.jpg" % (i + 1))
-            if poster and take_still():
-                targets.append(("image", poster, poster_dest))
+            poster_dest = _frame_file(base, example_media.IMAGE, i + 1, ".jpg")
+            # 先问盘上有没有，再谈配额：已在盘上的那份不该占本次预算，否则 max_images_per_model=3
+            # 的库永远补不满（旧帧把额度吃光，新帧一条也进不了清单）
+            if poster:
+                if slot_taken(example_media.IMAGE, i):
+                    q["ready_stills"] += 1
+                elif take_still():
+                    targets.append(("image", poster, poster_dest))
             local_video = _find_local_video(base, i + 1)   # 扩展名可能不是 mp4，取真实路径
             have_video = bool(local_video)
             mp4 = _video_source_url(im)
-            if mp4 and want_videos and (videos_left is None or videos_left > 0):
-                vdest = _local_video_file(base, i + 1, _video_ext_for(mp4))
-                if videos_left is not None:
-                    videos_left -= 1
-                targets.append(("video", mp4, vdest))
+            if mp4 and want_videos:
+                q["videos"] += 1
+                if slot_taken(example_media.VIDEO, i):
+                    q["ready_videos"] += 1
+                elif videos_left is None or videos_left > 0:
+                    vdest = _local_video_file(base, i + 1, _video_ext_for(mp4))
+                    if videos_left is not None:
+                        videos_left -= 1
+                    q["kept_videos"] += 1
+                    targets.append(("video", mp4, vdest))
+                else:
+                    q["dropped_videos"] += 1
             # 首帧不排队等原片。本地已有原片就零网络直接取帧；没有就**另取一条 width=460 的小视频档**
             # 到临时目录取帧后即删。实测一条视频原片 8.9~19MB、同一条的 460 档 2.3MB，而 CDN
             # 不肯直接给首帧 JPEG（width=/format=jpeg/resize= 三种写法返回的全是 content-type: video/mp4）。
             # 把 poster 排在它自己的 video 之后，纯视频模型就要先等完整片才有一张画面——
             # 真实库 108 个模型里 19 个是「示例图全是视频」，界面因此长时间停在「正在补齐示例图 0/N」。
             if want_posters and not poster:
-                if have_video:
+                still_ready = slot_taken(example_media.IMAGE, i, poster=True)
+                if still_ready:
+                    q["ready_stills"] += 1
+                elif have_video:
                     if take_still():
                         targets.append(("poster", local_video, poster_dest))
                 elif mp4 and take_still():
@@ -449,9 +577,14 @@ def _images_fill_targets(base, images, want_videos=True, video_limit=None, want_
             continue
         head = u.lower().split("?")[0]
         ext = ".webp" if ".webp" in head else ".png" if ".png" in head else ".jpg"
+        if slot_taken(example_media.IMAGE, i):
+            q["ready_stills"] += 1
+            continue
         if not take_still():
             continue
-        targets.append(("image", u, os.path.join(out_dir, "image_%02d%s" % (i + 1, ext))))
+        targets.append(("image", u, _frame_file(base, example_media.IMAGE, i + 1, ext)))
+    if quota is not None:
+        quota.update(q)
     return targets
 
 
@@ -610,7 +743,7 @@ def _images_fill_run(path, targets, cfg, state=None, cancel=None, deadline_s=Non
     # 就再也没机会跑（video_probe 里的残留因此能堆到 12MB × 崩溃次数）。
     _poster_probe_sweep(cfg)
     note = ""   # 最后一项的跳过/失败原因；空清单时也要有值可报
-    # 磁盘余量按模型所在盘探测：<名>.images 首次补帧时还不存在，直接探它会抛错、把整批误判成「空间不足」
+    # 磁盘余量按模型所在盘探测：帧与权重同窝，窝目录一定在，探它不会再抛错把整批误判成「空间不足」
     probe_dir = os.path.dirname(os.path.abspath(path)) if path else None
     out_dir = None
 
@@ -629,17 +762,20 @@ def _images_fill_run(path, targets, cfg, state=None, cancel=None, deadline_s=Non
             target_dir = os.path.dirname(dest)
             if out_dir is None:
                 out_dir = target_dir
-                if not _fill_dir_writable(target_dir, path):
+                # 摊平后帧与权重同窝：守的是「窝目录本身可写且不是重解析点」，
+                # 旧的「目标目录必须与模型同层」判据在这里恒假（那个目录就是模型目录自己）。
+                if not _fill_root_writable(target_dir):
                     stats["skipped"] += len(targets)
-                    stats["msg"] = "图片目录不可写，或会写到模型目录之外，已跳过"
+                    stats["msg"] = "模型目录不可写，或是指向别处的链接，已跳过"
                     return stats
-                os.makedirs(target_dir, exist_ok=True)
             if _is_reparse_path(dest) or os.path.islink(dest):
-                stats["skipped"] += 1   # 符号链接/junction 指向别处，绝不跟随
+                # 符号链接/junction 指向别处，绝不跟随。跳过就是跳过：以前这里 skipped+1 之后
+                # 又落到循环尾的 failed+1，一项算成两个坏消息，"跳过几条"和"失败几条"一起失真。
+                dep_skip, note = True, "落点是指向别处的链接，未跟随"
             else:
                 enough, note = _fill_free_space_ok(probe_dir or target_dir, cfg, kind)
                 if not enough:
-                    stats["skipped"] += 1
+                    dep_skip = True
                 elif kind == "video":
                     ok = _download_video(url, dest, timeout=min(180, max(5, int(left))), proxy=proxy,
                                          verify=verify, max_bytes=_video_cap_bytes(cfg),
@@ -747,17 +883,19 @@ def _gallery_preview(item, cfg):
     return image_gallery.preview(item, cfg, **kwargs)
 
 
-def _local_video_uri(base, idx):
-    """本地视频的 file:/// URI（不存在返回 ''）。页面经 file:// 加载时同源可播；
-    浏览器兜底模式（http origin）下由前端降级远程 URL。"""
-    fp = _find_local_video(base, idx)
-    if fp:
-        try:
-            import pathlib
-            return pathlib.Path(fp).as_uri()
-        except Exception:
-            pass
-    return ""
+def _file_uri(fp):
+    """绝对路径 → file:/// URI（空路径或异常返回 ''）。
+
+    窗口模式（pywebview 的 file:// 页面）下同源可播；浏览器兜底模式（http origin）里 Chromium
+    拒载 file:/// 子资源，由前端换成同源 /api/media?p=<绝对路径>（docs/media-gallery-contract.md
+    §本地落盘视频分流）。本地视频条目同时带 local_path，就是为了让改写有原始路径可用。"""
+    if not fp:
+        return ""
+    try:
+        import pathlib
+        return pathlib.Path(fp).as_uri()
+    except Exception:
+        return ""
 
 
 def _civitai_thumb_url(u, width=460):
@@ -947,6 +1085,72 @@ class Api:
         except Exception:
             pass
 
+    def _note_media_stats(self, task, stage, stats):
+        """把「侧车有多少媒体 / 这次落了几条 / 剩下的为什么没落」挂到任务行的 postprocess.media。
+
+        截断必须可见：9/9 全是视频的示例以前只落 3 条 mp4，任务行和界面上都看不出少了 6 条，
+        用户只能靠翻目录发现。配额拦下的、磁盘余量拒掉的、单条体积超限的都算「没落」，
+        但原因分开记，别混成一句「失败」。"""
+        try:
+            if not isinstance(stats, dict) or not stats:
+                return
+            info = task.info if isinstance(task.info, dict) else {}
+            pp = info.get("postprocess")
+            if not isinstance(pp, dict):
+                pp = {}
+                info["postprocess"] = pp
+            media = pp.get("media")
+            if not isinstance(media, dict):
+                media = {}
+                pp["media"] = media
+            media[stage] = dict(stats)
+            task.info = info
+        except Exception:
+            pass
+
+    def _annotate_modelspec(self, task, dest):
+        """按设置往 safetensors 头写 modelspec/ss_*，并把双哈希登记进侧车与任务行。
+
+        为什么必须登记：改头 = 改字节。下载时的校验发生在改写**之前**（所以那一关是干净的），
+        但之后的重算哈希、扩展端按 SHA256 去重、更新影响分析与回滚都拿 `actual_sha256` 当身份。
+        不记 `original_sha256` 就等于让下游把「我们自己的改写」判成文件损坏。"""
+        import modelspec_meta
+        info = {}
+        try:
+            source = model_manager.find_info_file(dest)
+            if source:
+                with open(source, encoding="utf-8") as f:
+                    info = json.load(f) or {}
+        except Exception:
+            info = {}
+        if not isinstance(info, dict):
+            info = {}
+        spec = modelspec_meta.build_spec(
+            info, base_model=(task.info or {}).get("baseModel") or info.get("baseModel"),
+            model_name=info.get("name") or (task.info or {}).get("modelName"),
+            author=((info.get("creator") or {}).get("username")
+                    if isinstance(info.get("creator"), dict) else info.get("creator")))
+        res = modelspec_meta.annotate(dest, spec)
+        self._note_media_stats(task, "modelspec", res)
+        if not res.get("ok") or not res.get("changed"):
+            return res
+        # 侧车登记：`.civitai.info` 是 C 站原文的镜像，往里加自己的键会污染它，
+        # 所以只登记进我们生成的 `.json`（读侧认的就是它）。
+        try:
+            side = os.path.splitext(dest)[0] + ".json"
+            if os.path.isfile(side):
+                with open(side, encoding="utf-8") as f:
+                    doc = json.load(f) or {}
+                if isinstance(doc, dict):
+                    doc["modelspec_annotated"] = True
+                    doc["original_sha256"] = res.get("original_sha256") or ""
+                    doc["local_sha256"] = res.get("local_sha256") or ""
+                    with config._json_write_lock:
+                        config._save_json_atomic(side, doc)
+        except Exception as e:
+            self._note_postprocess_error(task, "modelspec", "侧车登记双哈希失败：%s" % str(e)[:120])
+        return res
+
     def _handle_dl_done(self, task, stages=None, repair=False):
         """下载完成后收尾。stages 限定跑哪几段（None=全部）；repair=True 时同步拉视频，
         并在 task.info['postprocess_repair'] 上写完成标记，供 /tasks/repair 等待。"""
@@ -1040,9 +1244,11 @@ class Api:
                 if has_video and _want("video"):
                     def _fetch_videos():
                         try:
-                            _ensure_local_videos(
+                            stats = _ensure_local_videos(
                                 base, imgs, proxy=proxy_cfg, verify=verify_cfg,
+                                limit=_video_limit_per_model(self.cfg),
                                 max_bytes=_video_cap_bytes(self.cfg))
+                            self._note_media_stats(task, "video", stats)
                         except Exception as e:
                             self._note_postprocess_error(task, "video", e)
                     # 重跑时同步执行：否则「重跑完成」会比视频落盘早到，等待方会误判成功
@@ -1050,7 +1256,7 @@ class Api:
                         _fetch_videos()
                     else:
                         threading.Thread(target=_fetch_videos, daemon=True).start()
-            # 3) 示例图补齐（<名>.images/）：以前只有「打开详情」或手点「下载全部示例图」才会落盘，
+            # 3) 示例图补齐（落权重同窝）：以前只有「打开详情」或手点「下载全部示例图」才会落盘，
             #    而扩展/桥发起的下载从不打开详情 —— 于是 info 里 10 张示例图只留下 1 张封面。
             #    张数按设置 max_images_per_model 限，走同一条有闸门、串行、已存在即跳过的补帧链路。
             if _want("examples"):
@@ -1059,9 +1265,10 @@ class Api:
                     # 单条实测 8.8~19MB，重复拉就是白烧带宽），这里只补静帧与首帧。
                     videos_covered = _want("video") and bool(self.cfg.get("download_cover", True))
                     if repair:
-                        self._fill_examples_now(dest, want_videos=not videos_covered)
+                        fill = self._fill_examples_now(dest, want_videos=not videos_covered)
                     else:
-                        self._start_images_autofill(dest, "download", want_videos=not videos_covered)
+                        fill = self._start_images_autofill(dest, "download", want_videos=not videos_covered)
+                    self._note_media_stats(task, "examples", fill)
                 except Exception as e:
                     self._note_postprocess_error(task, "examples", e)
             # Completed files stay where the user classified them. Global target only affects
@@ -1099,6 +1306,15 @@ class Api:
                         self._note_postprocess_error(task, "save_tasks", e)
             except Exception as e:
                 self._note_postprocess_error(task, "replace_old", e)
+
+            # 5) modelspec 头注入：默认关（config.modelspec_inject）。开了一定记双哈希——
+            #    改头就是改字节，不登记 original_sha256 的话，下游校验会把「我们自己的改写」
+            #    报成 SHA256 校验失败，扩展端的哈希级去重也会把这份当成没下过的模型。
+            if _want("modelspec") and self.cfg.get("modelspec_inject") is True:
+                try:
+                    self._annotate_modelspec(task, dest)
+                except Exception as e:
+                    self._note_postprocess_error(task, "modelspec", e)
 
         except Exception as e:
             self._note_postprocess_error(task, "dl_done", e)
@@ -1287,6 +1503,9 @@ class Api:
         src_dir = os.path.dirname(path)
         candidates = [path] + [os.path.join(src_dir,base+suffix) for suffix in
                                model_manager._SIDE_EXTS+(".images", _COMMENTS_SIDECAR_SUFFIX)]
+        # 摊平后的示例帧（`<主干>_image_NN.*` / `<主干>_video_NN.*`）躺在窝里、不在任何子目录里，
+        # 上面那串「主干+后缀」拼不出它们：不显式收进来，移动模型会把示例图丢在原地。
+        candidates += [fp for fp, _k, _i in example_media.collect(path)]
         if any(os.path.lexists(os.path.join(dest_dir, os.path.basename(f))) for f in candidates if os.path.lexists(f)):
             return {"ok": False, "msg": "目标存在同名模型或附属文件，请先处理冲突"}
         moved = []
@@ -2217,8 +2436,19 @@ class Api:
             return []
 
     # ---------------- 批量下载 ----------------
+    def _downloadable_variants(self, version):
+        """按类型过滤出的可下载变体；整版都被判成附件时返回空表。
+
+        「被点名的文件」可以绕过类型过滤（Civitai 会把真权重标成 type=Other），这时按类型过滤必然判空，
+        不能让它把入队链路炸回「该版本没有可下载的权重」——命名与变体后缀只关心「有没有并列变体」。
+        """
+        try:
+            return self.api.model_files(version)
+        except civitai_api.CivitaiError:
+            return []
+
     def _variant_suffix(self, version, file):
-        files = self.api.model_files(version)
+        files = self._downloadable_variants(version)
         def cleaned(f):
             return model_manager.clean_model_name(model_manager.sanitize_filename(os.path.splitext(f.get("name") or "")[0]), self.cfg.get("rename_clean_rules"))
         if sum(cleaned(f).lower() == cleaned(file).lower() for f in files) > 1:
@@ -2343,6 +2573,9 @@ class Api:
                             expected_sha256=hashes.get("SHA256") or "",
                             info={"fileId": f.get("id"), "modelName": model_name,
                                   "versionName": version.get("name", ""), "url": u, "meta": meta,
+                                  # 底模要落到历史行：状态查询走 mid/vid 快路径时不读快照，
+                                  # 只靠快照回填的话新下载的记录 base_model 永远是空串（实测过）
+                                  "baseModel": version.get("baseModel") or "",
                                   # 扩展跟踪要按版本认任务：同模型重下新版时不能拿旧 done 当结果
                                   "model_id": str(model_id or ""),
                                   "version_id": str(version_id or "")})
@@ -3139,7 +3372,7 @@ class Api:
                         _cre = _cre.get("username") or _cre.get("name") or ""
                     _cre = str(_cre or "").strip()
                     category, category_source = model_filters.model_category(meta.get("type") or (meta.get("model").get("type") if isinstance(meta.get("model"),dict) else ""), f["path"])
-                    # 行级封面标记：瀑布流「仅看有图/无图」筛选用；find_cover 命中具名封面，.images/ 回退字典序首图
+                    # 行级封面标记：瀑布流「仅看有图/无图」筛选用；find_cover 命中具名封面，示例帧回退序号最小那张
                     has_cover = bool(model_manager.find_cover(f["path"]) or self._images_dir_first(f["path"]))
                     rows.append({
                         "type_filter": category, "type_source": category_source,
@@ -3251,14 +3484,10 @@ class Api:
                 return None, None
 
         covers = []
-        # 本地封面：优先 <base>.images/ 目录全部图片
+        # 本地帧：摊平后是窝里的 `<主干>_image_NN.*`，存量还可能是 `<主干>.images/image_NN.*`。
+        # 两种形状一起收、同序号新形状优先 —— 用户决定不搬家，只认新形状会让老模型的详情整片空白。
         base = os.path.splitext(path)[0]
-        imgs_dir = base + ".images"
-        img_files = []
-        if os.path.isdir(imgs_dir):
-            for fn in sorted(os.listdir(imgs_dir)):
-                if fn.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-                    img_files.append(os.path.join(imgs_dir, fn))
+        img_files = [r[0] for r in example_media.collect(path, kinds=(example_media.IMAGE,))]
         cover = model_manager.find_cover(path)
         video_idx = {i for i, img in enumerate(images) if _is_video_entry(img)}
 
@@ -3274,8 +3503,8 @@ class Api:
                 still_files.append(fp)
         if still_files:
             cover = still_files[0]
-        # 本地优先：本地 .images/ 已落盘的帧先出，同序号 info 的远程 URL 不再出现（避免同帧重复）。
-        # 按 image_%02d 精确匹配而不是按张数计数；一个编号名都对不上才退回按位置猜。
+        # 本地优先：本地已落盘的帧先出，同序号 info 的远程 URL 不再出现（避免同帧重复）。
+        # 按序号精确匹配而不是按张数计数；一个编号名都对不上才退回按位置猜。
         local_img_slots = {k for k in map(_frame_slot, still_files) if k >= 0}
         if not local_img_slots:
             fb = (set(range(len(still_files))) if still_files
@@ -3295,7 +3524,7 @@ class Api:
                 _p, _n = _local_img_prompt(cover)
                 if _p is None:
                     _p, _n = _img_prompt(0)
-                covers.append({"b64": _b64.b64encode(buf.getvalue()).decode(),
+                covers.append({"type": "image", "b64": _b64.b64encode(buf.getvalue()).decode(),
                                "local": True, "local_path": cover,
                                "prompt": _p, "negative": _n})
             except Exception:
@@ -3316,7 +3545,7 @@ class Api:
                 _p, _n = _local_img_prompt(fp)
                 if _p is None:
                     _p, _n = _img_prompt(idx)
-                covers.append({"b64": _b64.b64encode(buf.getvalue()).decode(),
+                covers.append({"type": "image", "b64": _b64.b64encode(buf.getvalue()).decode(),
                                "local": True, "local_path": fp,
                                "prompt": _p, "negative": _n})
             except Exception:
@@ -3343,9 +3572,11 @@ class Api:
                     pb = self._cover_thumb(path, pfp, _DETAIL_THUMB_W, 0, None)
                     if pb:
                         poster_b64 = "data:image/jpeg;base64," + pb
-                local_uri = _local_video_uri(base, i + 1)
+                local_video = _find_local_video(base, i + 1)
+                local_uri = _file_uri(local_video)
                 remote_poster = self._remote_frame_thumb(_still_poster_url(img) or None, _DETAIL_THUMB_W)
                 covers.append({"type": "video", "url": local_uri or u, "local": bool(local_uri),
+                               "local_path": local_video,
                                "poster": poster_b64 or remote_poster,
                                "prompt": (img.get("meta") or {}).get("prompt") or "",
                                "negative": (img.get("meta") or {}).get("negativePrompt") or "",
@@ -3370,10 +3601,12 @@ class Api:
             c.update(image_gallery.generation(image,c.get('local_path'),site_base=self._site_base()))
             if isinstance(c.get('meta',{}).get('comfyPrompt'),dict):
                 c['prompt']=c['meta'].get('prompt') or '';c['negative']=c['meta'].get('negativePrompt') or ''
-            if c.get('local_path') and not re.search(r'image_\d+',os.path.basename(c['local_path']),re.I) and c.get('metadata_source')=='C站模型信息缓存':
+            if (c.get('local_path') and c.get('type') != 'video'
+                    and not re.search(r'image_\d+',os.path.basename(c['local_path']),re.I)
+                    and c.get('metadata_source')=='C站模型信息缓存'):
                 c['metadata_source']='模型缓存首图参数；自定义封面可能不对应'
         covers=self._remember_gallery_detail(path,covers)
-        # 顺手把 <名>.images/ 缺的帧排进后台补帧（开关关/本地已齐/已有任务 → 不起线程；失败只记状态）
+        # 顺手把窝里缺的示例帧排进后台补帧（开关关/本地已齐/已有任务 → 不起线程；失败只记状态）
         # 没起来的原因要留痕：前端只轮询 get_images_autofill_state，拿不到这里的返回值，
         # 否则「开关关了 / 磁盘不足 / 目录被拒」在界面上和「这个模型没示例图」长得一模一样。
         try:
@@ -3545,7 +3778,7 @@ class Api:
         except Exception:return {'ok':False,'msg':'改名失败，请检查名称冲突或文件权限；不会改动其他模型'}
 
     def set_model_cover(self, path, img_path, img_url=""):
-        """把图片设为模型缩略图。img_path 为本地图；本地没有时用 img_url 自动下载到 <名>.images/ 再设置。"""
+        """把图片设为模型缩略图。img_path 为本地图；本地没有时用 img_url 自动下载一张再设置。"""
         try:
             import os as _os
             from PIL import Image
@@ -3554,16 +3787,12 @@ class Api:
             base, _ = _os.path.splitext(path)
             mdir = _os.path.dirname(_os.path.abspath(path))
             if (not img_path or not _os.path.exists(img_path)) and img_url:
-                idir = _os.path.join(mdir, _os.path.basename(base) + ".images")
-                # 在线取图会往模型目录写文件：必须先过补帧那套 重解析点/可写 守卫，
-                # 否则 <名>.images 做成 junction 时，封面就顺着链接写到模型目录之外。
-                if not _fill_dir_writable(idir, path):
-                    return {"ok": False, "msg": "封面目录是符号链接/junction 或会写到模型目录之外，已拒绝"}
-                try:
-                    _os.makedirs(idir, exist_ok=True)
-                except Exception:
-                    return {"ok": False, "msg": "封面目录不可写，已拒绝"}
-                dl = _os.path.join(idir, "image_cover.png")
+                # 在线取图会往模型目录写文件：摊平后它落在窝里，名字 `<主干>_image_cover.png`
+                # 自带归属（example_media.collect 认它，详情里看得见）。守卫查目录本身是不是
+                # 重解析点——旧形状靠 `.images` 那层子目录挡 junction，现在没那层了。
+                if not _fill_root_writable(mdir):
+                    return {"ok": False, "msg": "模型目录是符号链接/junction 或不可写，已拒绝"}
+                dl = _os.path.join(mdir, _os.path.basename(base) + "_image_cover.png")
                 okd = _download_image(img_url, dl,
                                       proxy=self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
                                       verify=self.cfg.get("ssl_verify", True), cfg=self.cfg)
@@ -3621,18 +3850,37 @@ class Api:
         return json.dumps({"ok": True, "version": APP_VERSION}, ensure_ascii=False)
 
     def cleanup_img_cache(self, preview=True):
-        """清理伪 C 站图片缓存：删除所有 <模型名>.images/ 目录（下载全部图片的产物）。
-        preview=True 只统计；False 执行删除。封面缩略图（preview.png）不受影响。"""
-        import shutil
+        """清理示例图产物：把下载的示例帧（摊平后的 `<主干>_image_NN.*` 与历史 `<主干>.images/`）
+        **移入回收站**。preview=True 只统计；False 执行。封面缩略图（preview.png / cover.*）不受影响。
+
+        删得掉的判据是「这个文件名归属于同目录里真实存在的某个权重」：只有 `<主干>_image_*` 前缀
+        对得上同目录的 `<主干>.safetensors/.ckpt...` 才算帧。少了这条，摊平后的清理会连手工放的
+        图片一起删——那是用户的东西，不是缓存。"""
         roots = self._models_roots() or []
         dirs = []
+        loose = []
         total_size = 0
+        model_exts = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".onnx", ".gguf", ".sft")
         for root in roots:
             if not root or not os.path.isdir(root):
                 continue
             for dirpath, dirnames, filenames in os.walk(root):
+                stems = {os.path.splitext(f)[0] for f in filenames
+                         if f.lower().endswith(model_exts)}
+                for f in filenames:
+                    if not any(example_media.is_frame_of(f, s) for s in stems):
+                        continue
+                    fp = os.path.join(dirpath, f)
+                    try:
+                        if _is_reparse_path(fp) or os.path.islink(fp):
+                            continue   # 链接指向别处：删它等于删别人的文件
+                        sz = os.path.getsize(fp)
+                    except OSError:
+                        continue
+                    loose.append({"path": fp, "size": sz})
+                    total_size += sz
                 for d in list(dirnames):
-                    if d.lower().endswith(".images"):
+                    if example_media.is_legacy_images_dir(d):
                         fp = os.path.join(dirpath, d)
                         try:
                             sz = sum(os.path.getsize(os.path.join(r, f))
@@ -3643,16 +3891,29 @@ class Api:
                         total_size += sz
                         dirnames.remove(d)  # 不深入该缓存目录
         if preview:
-            return json.dumps({"ok": True, "count": len(dirs), "size": total_size, "dirs": dirs},
+            return json.dumps({"ok": True, "count": len(dirs) + len(loose), "size": total_size,
+                               "dirs": dirs, "files": loose},
                               ensure_ascii=False)
-        removed = 0
-        for d in dirs:
+        # 移入回收站，不是 os.remove/rmtree：示例媒体要 VPN + CDN 才能重新拿到，而这里的入口在
+        # 设置页（一键），判错一次就该还能反悔。摊平后帧是散在模型目录里的**文件**，
+        # 一旦硬删就是直接删掉用户库里的东西，比删一个缓存目录严重得多。
+        removed, failed = 0, []
+        for p in [d["path"] for d in dirs] + [f["path"] for f in loose]:
             try:
-                shutil.rmtree(d["path"], ignore_errors=True)
-                removed += 1
+                if posix_compat.IS_WINDOWS:
+                    ok = bool(_recycle_to_trash([p]))
+                else:
+                    ok = bool(posix_compat.trash([p]))
             except Exception:
-                pass
-        return json.dumps({"ok": True, "removed": removed}, ensure_ascii=False)
+                ok = False
+            if ok:
+                removed += 1
+            else:
+                failed.append(os.path.basename(str(p)))
+        msg = ("已移入回收站" if removed and not failed else
+               "%d 项没能移入回收站，文件原样保留" % len(failed) if failed else "")
+        return json.dumps({"ok": not failed, "removed": removed, "failed": len(failed),
+                           "failed_names": failed[:20], "msg": msg}, ensure_ascii=False)
 
     def _info_images(self, path):
         """读该模型的 C 站信息文件，返回归一化后的 images[]（只保留 dict 项）。读不到 → []。"""
@@ -3670,7 +3931,7 @@ class Api:
         return [x for x in images if isinstance(x, dict)] if isinstance(images, list) else []
 
     def download_all_images(self, path):
-        """手动「下载全部示例图」到 <base>.images/（同步跑，前端轮询 get_img_dl_state 拿进度）。
+        """手动「下载全部示例图」到权重同窝（同步跑，前端轮询 get_img_dl_state 拿进度）。
 
         落盘命名与「已存在即跳过」的幂等语义和后台补帧共用同一套（_images_fill_targets / _images_fill_run）：
         静帧 image_%02d.<ext>，视频首帧 poster image_%02d.jpg + 原片 video_%02d.mp4（同序号）。
@@ -3683,28 +3944,30 @@ class Api:
         if not images:
             return json.dumps({"ok": False, "msg": "no images in info"})
         base = os.path.splitext(path)[0]
-        out_dir = base + ".images"
-        if not _fill_dir_writable(out_dir, path):
-            return json.dumps({"ok": False, "msg": "图片目录不可写，或会写到模型目录之外，已拒绝"})
-        try:
-            os.makedirs(out_dir, exist_ok=True)
-        except Exception:
-            pass
-        targets = _images_fill_targets(base, images)
+        out_dir = os.path.dirname(os.path.abspath(path))
+        if not _fill_root_writable(out_dir):
+            return json.dumps({"ok": False, "msg": "模型目录不可写，或是指向别处的链接，已拒绝"})
+        quota = {}
+        targets = _images_fill_targets(base, images, quota=quota)   # 手动「下载全部示例图」不受配额限
         pending = _fill_pending_targets(targets)
-        existing = len(targets) - len(pending)
+        # 已存在分两层数：规划阶段认出盘上有的（含历史 `<主干>.images/` 那份）不进清单，
+        # 执行前那道幂等闸还会再挡掉排队之后刚落地的。只算后者会把"存量已经齐了"报成 0。
+        existing = (int(quota.get("ready_stills") or 0) + int(quota.get("ready_videos") or 0)
+                    + len(targets) - len(pending))
+        # 进度分母把「盘上已有」算进去，否则存量齐全时前端看到的是 done 比 total 大。
         # downloaded 只计本次真正新下的字节；已存在的单列 existing，绝不计入新下载（前端据此如实报数）
-        state = {"total": len(targets), "done": existing, "downloaded": 0, "failed": 0}
+        total = existing + len(pending)
+        state = {"total": total, "done": existing, "downloaded": 0, "failed": 0}
         self._img_dl_state = state
         stats = _images_fill_run(path, pending, self.cfg, state=state,
                                  deadline_s=_fetch_deadline_s(self.cfg) * max(1, len(targets)))
-        state["done"] = len(targets)
+        state["done"] = total
         state["existing"] = existing
         return json.dumps({"ok": True, "downloaded": stats["downloaded"], "existing": existing, "dir": out_dir,
                            "failed": stats["failed"], "skipped": stats["skipped"], "msg": stats["msg"]})
 
     def save_model_video_poster(self, path, index, data_b64):
-        """前端 canvas 抓到的视频首帧 → 落盘成 <名>.images/image_XX.jpg（与补帧同一命名约定）。
+        """前端 canvas 抓到的视频首帧 → 落盘成 `<主干>_image_XX.jpg`（与补帧同一命名约定）。
 
         老 info 没有 imageUrl 字段，而纯 stdlib 解不了 H.264 —— 能拿出首帧像素的只有浏览器。抓一次回传，
         之后详情与瀑布流都按本地静帧读，不再"只有播起来才看得见画面"。守卫与补帧同一条：目录必须是模型
@@ -3746,10 +4009,10 @@ class Api:
                 im.save(buf, "JPEG", quality=82)
             out = buf.getvalue()
             base = os.path.splitext(path)[0]
-            out_dir = base + ".images"
-            if not _fill_dir_writable(out_dir, path):
-                return {"ok": False, "msg": "图片目录不可写，或会写到模型目录之外，已拒绝"}
-            dest = os.path.join(out_dir, "image_%02d.jpg" % (idx + 1))
+            out_dir = os.path.dirname(os.path.abspath(path))
+            if not _fill_root_writable(out_dir):
+                return {"ok": False, "msg": "模型目录不可写，或是指向别处的链接，已拒绝"}
+            dest = _frame_file(base, example_media.IMAGE, idx + 1, ".jpg")
             if _is_reparse_path(dest) or os.path.islink(dest):
                 return {"ok": False, "msg": "首帧目标是指向别处的链接，已拒绝"}
             if os.path.isfile(dest) and os.path.getsize(dest) > 0:
@@ -3757,7 +4020,6 @@ class Api:
                     return {"ok": True, "msg": "本地已有首帧，未覆盖", "path": dest}
                 # 盘上这张是旧版留下的纯色图：来的是真像素就覆盖它，否则「不覆盖」这条幂等守卫
                 # 会把用户永远锁在一块黑上——那正是本功能要修的症状。
-            os.makedirs(out_dir, exist_ok=True)
             tmp = dest + ".tmp"
             created = False
             try:
@@ -3790,20 +4052,22 @@ class Api:
         if not path or not os.path.isfile(path):
             return {"filled": False, "reason": "模型文件不存在"}
         base = os.path.splitext(path)[0]
-        out_dir = base + ".images"
-        if not _fill_dir_writable(out_dir, path):
-            return {"filled": False, "reason": "图片目录不可写，或会写到模型目录之外，已拒绝"}
+        out_dir = os.path.dirname(os.path.abspath(path))
+        if not _fill_root_writable(out_dir):
+            return {"filled": False, "reason": "模型目录不可写，或是指向别处的链接，已拒绝"}
         images = self._info_images(path)
         if not images:
             return {"filled": False, "reason": "模型信息里没有示例图"}
+        quota = {}
         pending = _fill_pending_targets(_images_fill_targets(
-            base, images, want_videos=want_videos, video_limit=_VIDEO_LIMIT_PER_MODEL, image_limit=limit))
+            base, images, want_videos=want_videos, video_limit=_video_limit_per_model(self.cfg),
+            image_limit=limit, quota=quota))
         if not pending:
-            return {"filled": False, "reason": "本地帧已齐全", "total": len(images)}
+            return {"filled": False, "reason": "本地帧已齐全", "total": len(images), "quota": quota}
         job = {"total": len(pending), "done": 0, "downloaded": 0, "failed": 0, "skipped": 0, "msg": ""}
         stats = _images_fill_run(path, pending, self.cfg, state=job,
                                  deadline_s=_fetch_deadline_s(self.cfg) * max(1, len(pending)))
-        return {"filled": True, "dir": out_dir, "total": len(images), **stats}
+        return {"filled": True, "dir": out_dir, "total": len(images), "quota": quota, **stats}
 
     def _autofill_registry(self):
         """补帧任务表：全局同时只允许 1 个任务（reg['current'] 是它的 key），后来的排进 reg['wait']。
@@ -3819,7 +4083,8 @@ class Api:
 
         硬约束都在这里落：受 config.images_dir_autofill 开关控制；进程内同时只 1 个任务、任务内串行 1 张、
         后来的排进队尾；张数受 config.max_images_per_model 限（0 直接不补）；
-        已存在的帧直接跳过（幂等，重复打开详情零成本）；目录必须是模型同层的 <名>.images 且不跟随符号链接；
+        已存在的帧直接跳过（幂等，重复打开详情零成本）；落点是权重自己那个窝目录，它必须是真目录、
+        可写、且不是重解析点（摊平后没有 `.images` 那层子目录可挡 junction，守卫挪到目录本身）；
         磁盘余量不足则跳过并写明原因；写失败只进任务状态，绝不影响当前查看。
         `want_videos=False` 用于 mp4 已由下载收尾的 video 阶段负责的场合，避免同一条视频拉两遍。"""
         try:
@@ -3835,17 +4100,19 @@ class Api:
             if getattr(self, "_storage_migrating", False):
                 return {"ok": True, "started": False, "reason": "数据目录迁移中，暂不补帧"}
             base = os.path.splitext(path)[0]
-            out_dir = base + ".images"
-            if not _fill_dir_writable(out_dir, path):
-                return {"ok": False, "started": False, "reason": "图片目录不可写，或会写到模型目录之外，已拒绝"}
+            out_dir = os.path.dirname(os.path.abspath(path))
+            if not _fill_root_writable(out_dir):
+                return {"ok": False, "started": False, "reason": "模型目录不可写，或是指向别处的链接，已拒绝"}
             images = self._info_images(path)
             if not images:
                 return {"ok": True, "started": False, "reason": "模型信息里没有示例图"}
+            quota = {}
             pending = _fill_pending_targets(_images_fill_targets(
-                base, images, want_videos=want_videos, video_limit=_VIDEO_LIMIT_PER_MODEL,
-                image_limit=limit))
+                base, images, want_videos=want_videos, video_limit=_video_limit_per_model(self.cfg),
+                image_limit=limit, quota=quota))
             if not pending:
-                return {"ok": True, "started": False, "reason": "本地帧已齐全", "total": len(images)}
+                return {"ok": True, "started": False, "reason": "本地帧已齐全",
+                        "total": len(images), "quota": quota}
             key = os.path.normcase(os.path.abspath(path))
             reg = self._autofill_registry()
             with reg["lock"]:
@@ -3870,14 +4137,14 @@ class Api:
                             "total": running.get("total", 0)}
                 job = {"path": path, "dir": out_dir, "total": len(pending), "done": 0, "downloaded": 0,
                        "failed": 0, "skipped": 0, "msg": "", "cancel": threading.Event(),
-                       "finished": False, "trigger": reason}
+                       "finished": False, "trigger": reason, "quota": quota}
                 reg["jobs"][key] = job
                 for stale in list(reg["jobs"])[:-32]:   # 只留最近 32 条进度（前端按 path 轮询，历史无需长存）
                     if reg["jobs"][stale].get("finished"):
                         reg["jobs"].pop(stale, None)
                 reg["current"] = key
             threading.Thread(target=self._images_autofill_worker, args=(key, job, pending), daemon=True).start()
-            return {"ok": True, "started": True, "total": len(pending), "dir": out_dir}
+            return {"ok": True, "started": True, "total": len(pending), "dir": out_dir, "quota": quota}
         except Exception as e:
             return {"ok": False, "started": False, "reason": "补帧启动失败：%s" % str(e)[:80]}
 
@@ -3916,7 +4183,7 @@ class Api:
                         pass
 
     def autofill_model_images(self, path):
-        """RPC：把该模型 <名>.images/ 缺的示例图排进后台补帧（开关关闭时直接返回原因）。"""
+        """RPC：把该模型缺的示例图排进后台补帧（开关关闭时直接返回原因）。"""
         result = self._start_images_autofill(path, "rpc")
         self._autofill_registry()["last_reason"] = "" if result.get("started") else result.get("reason", "")
         return json.dumps(result, ensure_ascii=False)
@@ -3935,6 +4202,7 @@ class Api:
                            "dir": job.get("dir", ""), "total": job.get("total", 0), "done": job.get("done", 0),
                            "downloaded": job.get("downloaded", 0), "failed": job.get("failed", 0),
                            "skipped": job.get("skipped", 0), "reason": job.get("reason", ""),
+                           "quota": job.get("quota") or {},
                            "msg": job.get("msg", "")}, ensure_ascii=False)
 
     def cancel_images_autofill(self, path=""):
@@ -4084,7 +4352,8 @@ class Api:
         """按模型分组的落点：`<类型key>\\<模型窝>`，权重与它的附属文件直接躺在窝里。
 
         窝名 = 清洗过的 C 站模型名；窝内文件名照原样（`.civitai.info`/`.json`/封面/评论/
-        `<名>.images` 全部与权重同级），所以资源库里点一次模型就能看到图，不用再多钻一层。
+        示例帧 `<主干>_image_NN.*` 全部与权重同级），所以资源库里点一次模型就能看到图，
+        不用再多钻一层。存量库里的 `<名>.images/` 子目录仍然能读（用户决定不搬家）。
         唯一性守卫见 _nest_slot_free：窝里同名的文件或侧车登记的是**别的版本**，才退回
         `<窝>\\<文件段_版本名>` 那一层，两个版本撞同一个文件名时谁也不会覆盖谁。
 
@@ -4172,6 +4441,9 @@ class Api:
             return True
         occupied = [os.path.join(nest, name)]
         occupied += [os.path.join(nest, stem + s) for s in self._NEST_GUARD_SUFFIXES]
+        # 摊平后的示例帧也算占用：同主干的两个版本都往窝里写 `<主干>_image_01.jpg` 会互相覆盖，
+        # 而帧没有 versionId 可判「是不是同一版」——只能一律算占位，让守卫去开单独一层。
+        occupied += [fp for fp, _k, _i in example_media.collect(os.path.join(nest, name))]
         weight = occupied[0]
         if not any(os.path.lexists(p) for p in occupied):
             # 主干级全空 → 这一版从来没平铺进过窝；再看模型级通用名（别的版本归档留下的）
@@ -4367,7 +4639,7 @@ class Api:
         model_name = (model_obj or {}).get("name") or ""
         filename = model_naming.download_name(
             self.cfg, f, model_name, version.get("name", ""),
-            multi=len(self.api.model_files(version)) > 1)
+            multi=len(self._downloadable_variants(version)) > 1)
         base_name, src_ext = os.path.splitext(filename)
         if (self.cfg.get("download_name_mode", "original") == "original"
                 and self._variant_suffix(version, f)):
@@ -4419,9 +4691,8 @@ class Api:
                 if explicit:
                     if len(set(explicit)) != 1 or not explicit[0].isdigit():
                         raise civitai_api.CivitaiError('下载链接的文件 ID 无效，未退回下载主文件')
-                    files = [f for f in api.model_files(version) if str(f.get('id')) == explicit[0]]
-                    if not files:
-                        raise civitai_api.CivitaiError('指定文件不属于这个版本，未退回下载主文件')
+                    # 已点名的文件按扩展名判（Civitai 会把真权重标成 type=Other），未点名的仍走附件过滤
+                    files = api.model_files(version, explicit_file_id=explicit[0])
                 else:
                     files = self._choose_model_files(version)
                 if not files:
@@ -4465,7 +4736,8 @@ class Api:
             filename, base_name, src_ext = self._download_filename(version, f, model_obj)
             selected_version = dict(version, files=[dict(f, primary=True)] + [dict(other, primary=False) for other in version.get("files", []) if other is not f])
             info = {"fileId": f.get("id"), "source": "civitai", "model_name": model_name or base_name,
-                    "modelName": model_name, "versionName": version.get("name", "")}
+                    "modelName": model_name, "versionName": version.get("name", ""),
+                    "baseModel": version.get("baseModel") or ""}
             if model_id:
                 info["model_id"] = model_id
                 info["url"] = "https://%s/models/%s" % ((self.cfg.get("site_domain") or "civitai.red"), model_id)
@@ -4610,6 +4882,11 @@ class Api:
             state["done"] += 1
             state["finished"] = True
             state["running"] = False
+            # 调用方拿到的是 started:true，没人再回头读 state：后台失败不写 error.log 就是静默腐烂
+            #（实测模型 2986532 的权重被判附件，提交后队列与历史零痕迹，只能靠对账磁盘才发现）
+            if not item.get("ok") and not item.get("cancelled"):
+                self.log_error("download_submit", "入队失败：%s | %s" % (
+                    str(item.get("msg") or "未知原因")[:200], str(url)[:200]))
 
         threading.Thread(target=work, daemon=True).start()
         return {"started": True}
@@ -5018,6 +5295,7 @@ class Api:
         （60s 节流）；此时“没找到”一律返回 unknown，绝不把“还没读”说成“没下载”。
         """
         items = items if isinstance(items, list) else []
+        import model_routing
         if len(items) > 500:
             return {"ok": False, "msg": "一次最多查询 500 个模型"}
         roots_status = self._model_roots_with_status()
@@ -5084,6 +5362,7 @@ class Api:
                    "path": row.get("path") or "", "size": row.get("size") or 0,
                    "model_name": row.get("civitai_name") or row.get("name") or "",
                    "version_name": row.get("ver") or "", "base_model": row.get("base") or "",
+                   "base_model_family": model_routing.base_model_family(row.get("base") or ""),
                    "finished_at": row.get("mtime") or 0}
             if vid:
                 lib_by_ver.setdefault(vid, []).append(rec)
@@ -5100,12 +5379,14 @@ class Api:
                 continue
             mid, vid, meta = self._status_history_meta(row, tid)
             ver = meta.get("version") if isinstance(meta.get("version"), dict) else {}
+            base_raw = (row.get("baseModel") or meta.get("baseModel") or ver.get("baseModel") or "")
             rec = {"source": "history", "model_id": mid, "version_id": vid,
                    "file_path": row.get("file_path") or os.path.join(row.get("dest_dir", ""), row.get("filename", "")),
                    "task_id": tid, "size": row.get("total") or 0,
                    "model_name": row.get("modelName") or meta.get("name") or "",
                    "version_name": row.get("versionName") or ver.get("name") or "",
-                   "base_model": meta.get("baseModel") or ver.get("baseModel") or "",
+                   "base_model": base_raw,
+                   "base_model_family": model_routing.base_model_family(base_raw),
                    "finished_at": row.get("finished_at") or row.get("updated_at") or 0}
             if vid:
                 hist_by_ver.setdefault(vid, []).append(rec)
@@ -5178,6 +5459,7 @@ class Api:
                 if g is None:
                     g = groups[key] = {"version_id": vid, "version_name": e.get("version_name") or "",
                                        "model_name": e.get("model_name") or "", "base_model": e.get("base_model") or "",
+                                       "base_model_family": e.get("base_model_family") or "",
                                        "source": e.get("source") or "", "paths": [], "entries": [],
                                        "size": 0, "finished_at": 0}
                     order.append(key)
@@ -5193,6 +5475,9 @@ class Api:
                     g["model_name"] = e.get("model_name")
                 if not g.get("base_model") and e.get("base_model"):
                     g["base_model"] = e.get("base_model")
+                    g["base_model_family"] = e.get("base_model_family") or g.get("base_model_family") or ""
+                elif not g.get("base_model_family") and e.get("base_model_family"):
+                    g["base_model_family"] = e.get("base_model_family")
                 if e.get("source") == "library" and not g.get("source"):
                     g["source"] = "library"
             out = []
@@ -5211,7 +5496,9 @@ class Api:
                 return None
             return {"source": group.get("source") or "", "version_id": group.get("version_id") or "",
                     "version_name": group.get("version_name") or "", "model_name": group.get("model_name") or "",
-                    "base_model": group.get("base_model") or "", "path": group.get("path") or "",
+                    "base_model": group.get("base_model") or "",
+                    "base_model_family": group.get("base_model_family") or "",
+                    "path": group.get("path") or "",
                     "paths": list(group.get("paths") or []), "file_count": len(group.get("paths") or []),
                     "size": int(group.get("size") or 0), "exists": bool(group.get("exists"))}
 
@@ -7503,9 +7790,10 @@ class Api:
             if stem:
                 paths.append(os.path.join(dest, stem + suffix))
         if stem:
-            images = os.path.join(dest, stem + ".images")
-            paths.append(os.path.join(images, "image_01.jpg"))
-            paths.append(os.path.join(images, "video_01.mp4"))
+            # 摊平后最重的帧就是 `<主干>_image_01.jpg`（与权重同窝，不再叠一层 .images 目录）。
+            # 老形状更长（`.images` + 分隔符），但新落盘按新形状算——预检报的是「这次会不会塞不下」。
+            paths.append(os.path.join(dest, stem + "_image_01.jpg"))
+            paths.append(os.path.join(dest, stem + "_video_01.mp4"))
         return max(paths, key=self._path_utf16_len)
 
     def _download_placement_check(self, dest, filename, size_bytes=0, size_known=False):
@@ -8053,26 +8341,27 @@ class Api:
         }, ensure_ascii=False)
 
     def _images_dir_files(self, p):
-        """<base>.images/ 下全部图片文件（字典序）。返回绝对路径列表，目录缺失返回 []。"""
-        base = os.path.splitext(p)[0]
-        d = base + ".images"
-        if not os.path.isdir(d):
-            return []
+        """该权重的本地示例图：新形状是窝里的 `<主干>_image_NN.*`，历史形状是 `<主干>.images/`。
+
+        摊平后帧与权重同级，而存量仍在老目录里（用户决定不搬家），所以两种形状一起认，
+        同序号新形状优先。返回绝对路径列表，按序号排、没有序号的手工图排最后。"""
         exts = (".jpg", ".jpeg", ".png", ".webp")
-        try:
-            names = sorted(fn for fn in os.listdir(d)
-                           if fn.lower().endswith(exts) and os.path.isfile(os.path.join(d, fn)))
-        except OSError:
-            return []
-        return [os.path.join(d, fn) for fn in names]
+        out = []
+        for fp, _kind, _idx in example_media.collect(p, kinds=(example_media.IMAGE,)):
+            try:
+                if str(fp).lower().endswith(exts) and os.path.isfile(fp):
+                    out.append(fp)
+            except OSError:
+                continue
+        return out
 
     def _images_dir_first(self, p):
-        """封面候选回退：<base>.images/ 下 image_%d.* 命名优先，否则字典序第一个图片文件。"""
+        """封面候选回退：有序号的示例图里取序号最小那张，没有序号的按顺序取第一张。"""
         files = self._images_dir_files(p)
         if not files:
             return None
-        numbered = [fp for fp in files if re.match(r"image_\d+[.]", os.path.basename(fp), re.I)]
-        ordered = sorted(numbered) if numbered else files
+        numbered = [fp for fp in files if _frame_slot(fp) >= 0]
+        ordered = sorted(numbered, key=_frame_slot) if numbered else files
         return ordered[0]
 
     def _cover_thumb(self, p, cover, size, seq=0, thumb_dir=None):
@@ -8280,7 +8569,7 @@ class Api:
                                 poster = _data(b)
                         if not poster:
                             poster = self._remote_frame_thumb(_still_poster_url(img) or None)
-                        local_uri = _local_video_uri(base_p, i + 1)
+                        local_uri = _file_uri(_find_local_video(base_p, i + 1))
                         if local_uri:
                             items.append([local_uri, True, poster, i])   # 本地落盘视频：离线可播
                             continue
@@ -10427,19 +10716,25 @@ class Api:
                     msg = (res or {}).get("msg") if isinstance(res, dict) else "回滚失败"
                     return json.dumps({"ok": False, "msg": msg or "回滚失败",
                                        "entry": entry}, ensure_ascii=False)
-                # 示例图目录不在 rm_file 的已知侧车清单里；只回收，失败就留痕不中断
-                images_dir = os.path.splitext(new_path)[0] + ".images"
+                # 示例图不在 rm_file 的已知侧车清单里；只回收，失败就留痕不中断。
+                # 摊平后有两种形状要收：窝里的 `<主干>_image_NN.*` 与老的 `<主干>.images/`。
+                # 少收一种，回滚完盘上还留着新版的示例图，而权重已经退回旧版了。
                 images_note = ""
-                if os.path.isdir(images_dir):
+                doomed = []
+                legacy_dir = os.path.splitext(new_path)[0] + example_media.LEGACY_DIR_SUFFIX
+                if os.path.isdir(legacy_dir):
+                    doomed.append(legacy_dir)
+                doomed += [fp for fp, _k, _i in example_media.collect(new_path, include_legacy=False)]
+                for images_dir in doomed:
                     try:
                         if posix_compat.IS_WINDOWS:
                             ok_img = _recycle_to_trash([images_dir])
                         else:
                             ok_img = posix_compat.trash([images_dir])
                         if not ok_img:
-                            images_note = "；示例图目录未能移入回收站，已保留"
+                            images_note = "；示例图未能移入回收站，已保留"
                     except Exception:
-                        images_note = "；示例图目录回收失败，已保留"
+                        images_note = "；示例图回收失败，已保留"
                 entry["rollback"] = {"at": int(time.time()), "status": "done", "mode": "trash_new",
                                      "path": os.path.abspath(new_path),
                                      "msg": "新版已移入回收站，旧版未改动" + images_note}
@@ -10660,6 +10955,7 @@ class Api:
                         _ensure_local_videos(b, imgs,
                                              proxy=self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
                                              verify=self.cfg.get("ssl_verify", True),
+                                             limit=_video_limit_per_model(self.cfg),
                                              max_bytes=_video_cap_bytes(self.cfg))
                     except Exception:
                         pass
@@ -10828,11 +11124,26 @@ class Api:
                         side_n += 1
                     except Exception:
                         pass
-            imgs = base_src + ".images"
+            imgs = base_src + example_media.LEGACY_DIR_SUFFIX
             if os.path.isdir(imgs):
                 try:
-                    shutil.move(imgs, base_dst + ".images")
+                    shutil.move(imgs, base_dst + example_media.LEGACY_DIR_SUFFIX)
                     side_n += 1
+                except Exception:
+                    pass
+            # 摊平后的帧与权重同窝、名字带主干前缀，上面那串拼不出它们：不一起搬就是
+            # 「模型走了、示例图留在原地」，而且旧前缀的名字在新窝里无法归属。
+            for fp, kind, idx in example_media.collect(src, include_legacy=False):
+                ext = os.path.splitext(fp)[1]
+                new_fp = (os.path.join(dest_abs, example_media.frame_name(
+                              os.path.basename(base_dst), kind, idx + 1, ext))
+                          if idx >= 0 else
+                          os.path.join(dest_abs, os.path.basename(fp).replace(
+                              os.path.basename(base_src), os.path.basename(base_dst), 1)))
+                try:
+                    if not os.path.lexists(new_fp):
+                        shutil.move(fp, new_fp)
+                        side_n += 1
                 except Exception:
                     pass
             return {"ok": True, "msg": "已移动到 " + dest_abs + ("（附属文件 %d 个）" % side_n if side_n else ""),

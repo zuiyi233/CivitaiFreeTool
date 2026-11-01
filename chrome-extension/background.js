@@ -162,6 +162,7 @@ async function bridgeFetch(path, opts) {
 // ---- 打开的模型页索引：只读上报给本机桥（契约见 docs/browser-tabs-bridge.md） ----
 // 只使用 tabs 的 title/url/id；不读页面正文、Cookie、API Key，也不上报非 C 站页面。
 let tabIndexTimer = null, tabIndexInFlight = false, tabIndexAgain = false;
+let pendingCloseResult = null;
 function scheduleTabIndexPush(delay) {
   if (tabIndexTimer) clearTimeout(tabIndexTimer);
   tabIndexTimer = setTimeout(() => {
@@ -176,9 +177,14 @@ async function pushTabIndex() {
   try {
     const tabs = await ext.tabs.query({});
     const source = 'chrome-extension';
-    const payload = CftTabIndex.buildPayload(tabs, { source, extVersion: extensionVersion() });
+    const sentCloseResult = pendingCloseResult;
+    const payload = CftTabIndex.buildPayload(tabs, {
+      source, extVersion: extensionVersion(), commandResult: sentCloseResult,
+    });
     const res = await bridgeFetch('/api/ext/tabs', { method: 'POST', body: payload, timeoutMs: 5000 });
+    if (sentCloseResult && pendingCloseResult === sentCloseResult) pendingCloseResult = null;
     await maybeDevReload(res);
+    await maybeCloseTabs(res);
   } catch (_) {
     // 桌面端未启动/端口未开：下次标签页事件或心跳再试；不要把 URL 写进日志
   } finally {
@@ -212,6 +218,28 @@ async function maybeDevReload(resp) {
   if (at <= seen) return;
   try { await ext.storage.local.set({ [DEV_RELOAD_SEEN_KEY]: at }); } catch (_) { return; }
   try { ext.runtime.reload(); } catch (_) {}
+}
+
+// 关闭标签页：桥在索引上报的响应里带 tab_close 指令（显式 tabId 白名单，契约见 docs/browser-tabs-bridge.md）。
+// 执行前逐个复核 URL 仍是 C 站站点 —— 桥侧校验过一次，这里不信单一来源；不在名单里的标签页一概不碰。
+async function maybeCloseTabs(resp) {
+  const cmd = CftTabIndex && typeof CftTabIndex.parseCloseCommand === 'function'
+    ? CftTabIndex.parseCloseCommand(resp && resp.data) : null;
+  if (!cmd) return;
+  const result = { id: cmd.id, closed: [], skipped: [], failed: [] };
+  for (const tabId of cmd.tabIds) {
+    let tab = null;
+    try { tab = await ext.tabs.get(tabId); }
+    catch (_) { result.skipped.push({ tabId, reason: 'gone' }); continue; }
+    if (!tab || !CftTabIndex.isCivitaiSite(tab.url)) {
+      result.skipped.push({ tabId, reason: 'not_civitai' });
+      continue;
+    }
+    try { await ext.tabs.remove(tabId); result.closed.push(tabId); }
+    catch (_) { result.failed.push({ tabId, reason: 'remove_failed' }); }
+  }
+  pendingCloseResult = result;
+  scheduleTabIndexPush(400);   // 立刻回传回执 + 新索引：关掉的页要尽快从索引里消失
 }
 
 // ---- 下载状态：缓存 / 查询 / 徽章（契约见 docs/extension-model-status.md） ----

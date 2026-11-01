@@ -314,8 +314,11 @@ def _build_tools():
 
     add(_tool(
         "cft_verify_model", "Verify model",
-        "Verify a downloaded model file, optional SHA256, sidecars, preview and image directory. "
+        "Verify a downloaded model file, optional SHA256, sidecars, preview and example frames. "
         "ok means the model file itself is usable; bundle_ok means configured sidecars are complete. "
+        "images counts example frames in BOTH shapes — `<name>_image_NN.<ext>` / `<name>_video_NN.<ext>` "
+        "lying next to the weight, plus the legacy `<name>.images/` folder — and reports which shape "
+        "it saw (`flat` / `legacy` / `shapes`), so `images.count` is a measurement, not a guess. "
         "With task_id the download-time verdict is passed through (expected_sha256 / actual_sha256 / "
         "verification_status), so an unchecked hash is never mistaken for a checked one; "
         "hash=true recomputes it.",
@@ -329,13 +332,18 @@ def _build_tools():
     add(_tool(
         "cft_repair_model", "Repair model postprocess",
         "Re-run postprocess stages for a completed download (metadata/comments/cover/examples/"
-        "video/old cleanup). `examples` fills <name>.images/ up to max_images_per_model stills "
-        "(0 = skipped). Idempotent; returns postprocess_errors when finished.",
+        "video/old cleanup). `examples` writes `<name>_image_NN.<ext>` and `<name>_video_NN.<ext>` "
+        "frames directly next to the weight (flattened shape; the legacy `<name>.images/` folder of "
+        "already-downloaded models stays as is and is still read, never rewritten) up to "
+        "max_images_per_model stills (0 = skipped) and up to video_limit_per_model clips "
+        "(0 = unlimited); the per-stage counts "
+        "land in postprocess.media so a truncated set is visible instead of silent. Idempotent; "
+        "returns postprocess_errors when finished.",
         "core", "repair", annotations=_WRITE_IDEM,
         input_schema=_obj({
             "task_id": _str("Completed task id.", min_length=1),
             "stages": _arr(_str(enum=["metadata", "comments", "cover", "examples", "video",
-                                      "replace_old"])),
+                                      "replace_old", "modelspec"])),
             "wait": _bool("Wait until repair finishes.", True),
             "timeout_s": _int("Wait budget in seconds.", 180, 1, 1800),
         }, required=["task_id"])))
@@ -513,7 +521,10 @@ def _build_tools():
     add(_tool(
         "cft_view_model", "View model images",
         "Return model cover/sample images as MCP image content (or paths) plus prompts, generation params "
-        "and dimensions. Videos return a JPEG first frame, never mp4 bytes.",
+        "and dimensions. Videos return a JPEG first frame, never mp4 bytes: for a video item `path` is the "
+        "local clip next to the weight (`<name>_video_NN.<ext>`, '' when only remote) and `poster_path` the "
+        "still whose bytes came back. is_video trusts Civitai `type` first and the extension as fallback, "
+        "so a mp4 is never reported as a still just because a field is missing.",
         "vision", "view_model", annotations=_READ, returns="mixed",
         input_schema=_obj({
             "path": _str("Absolute model file path.", min_length=1),

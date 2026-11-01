@@ -2,15 +2,24 @@
 """媒体缓存只读计划：孤儿海报与无主 `.images` 目录。
 
 只读：不创建目录、不移动或删除文件；海报只按既有键规则比对，不读图片内容。
+
+示例媒体摊平（2026-10-29 决策）后，帧文件与权重同目录（`<主干>_image_NN.jpg`）。它们**不进**
+本模块的孤儿清单：回收入口是按这里的结果授权的，而帧与权重的对应关系会因为改名/归档/搬家短暂
+断开，误删示例媒体不可恢复。历史 `<主干>.images/` 目录照旧继续找（存量不迁移），但「有主」的
+判据补上新形状能给的那两点证据（同名权重本体、同主干的摊平帧），免得把同一个 bundle 劈成半份。
 """
 import os
 
+import example_media
 import media_library
 import storage_report
+from comfy_metadata import WEIGHT_SUFFIXES
 
 MAX_IMAGES_DIRS = 20000
 MAX_SIZED_DIRS = 200
 MAX_PLAN_ITEMS = 500
+# 权重扩展名（comfy_metadata 唯一事实源）：历史 `.images` 目录的「有主」判定要认同名权重本体。
+_WEIGHT_EXTS = tuple(sorted(set(WEIGHT_SUFFIXES)))
 
 
 def _is_reparse(path):
@@ -69,8 +78,28 @@ def orphan_posters(poster_dir, valid_paths, missing_paths):
     return out
 
 
+def _legacy_dir_owner_ok(base_real, wanted, frame_stems):
+    """历史 `<主干>.images/` 目录有没有主人：同名的媒体/权重本体在，或同主干的摊平帧在。
+
+    权重本体也算主人是新形状带来的必要证据：模型根被加进媒体根时（用户真这么配过），
+    只按图片/视频扩展名找同名的话，一个**活着**的模型的 `<主干>.images/` 会被判成孤儿并
+    进回收清单——那等于让用户一键删掉自己模型的首帧与原片。
+    `frame_stems` 同理：`<主干>_image_01.jpg` 还在就说明这套示例媒体整体还在，只搬走一半会
+    把「image_NN ↔ video_NN 同序号即同一帧」的对应关系劈断。"""
+    name = os.path.basename(base_real).casefold()
+    if not name:
+        return False
+    if name in frame_stems:
+        return True
+    if any(os.path.isfile(base_real + ext) for ext in wanted):
+        return True
+    return any(os.path.isfile(base_real + ext) for ext in _WEIGHT_EXTS)
+
+
 def orphan_images_dirs(roots, exts, max_dirs=MAX_IMAGES_DIRS, max_sized=MAX_SIZED_DIRS):
-    """在媒体根下找 `<名>.images/`，同目录没有任何同名媒体文件时列为孤儿。"""
+    """在媒体根下找 `<名>.images/`，同目录没有任何同名媒体文件时列为孤儿。
+
+    只报**目录**：摊平后的示例帧是散在模型目录里的文件，一条都不进这里（见模块文档）。"""
     out = {"dirs": [], "warnings": [], "scanned": 0, "truncated": False}
     wanted = {str(ext).casefold() for ext in exts or [] if str(ext).strip()}
     if not wanted:
@@ -92,20 +121,31 @@ def orphan_images_dirs(roots, exts, max_dirs=MAX_IMAGES_DIRS, max_sized=MAX_SIZE
             out["warnings"].append("媒体目录是符号链接或 junction，已跳过：%s" % target)
             continue
         try:
-            for dirpath, dirnames, _filenames in os.walk(target):
+            for dirpath, dirnames, filenames in os.walk(target):
                 if out["scanned"] >= max_dirs:
                     out["truncated"] = True
                     break
+                # 摊平帧的主干（同目录一次算好，供历史目录的「有主」判定用）。
+                # 只认示例媒体扩展名：`x_image_01.safetensors` 是真权重，名字撞了帧格式，
+                # 不能替它的邻居 `x` 认领示例目录。
+                frame_stems = set()
+                for fn in filenames:
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext not in example_media.IMAGE_EXTS and ext not in example_media.VIDEO_EXTS:
+                        continue
+                    parsed = example_media.parse(fn)
+                    if parsed:
+                        frame_stems.add(parsed[0].casefold())
                 keep = []
                 for name in dirnames:
                     full = os.path.join(dirpath, name)
                     if _is_reparse(full):
                         continue
-                    if not name.casefold().endswith(".images"):
+                    if not example_media.is_legacy_images_dir(name):
                         keep.append(name)
                         continue
-                    base = full[:-len(".images")]
-                    if any(os.path.isfile(base + ext) for ext in wanted):
+                    base = full[:-len(example_media.LEGACY_DIR_SUFFIX)]
+                    if _legacy_dir_owner_ok(base, wanted, frame_stems):
                         continue          # 有同名媒体，目录有主；也不进入它内部继续扫
                     usage = {"bytes": 0, "files": 0, "truncated": False}
                     if len(out["dirs"]) < max_sized:
@@ -145,6 +185,9 @@ def _index_plan(plan):
             items[os.path.normcase(os.path.abspath(path))] = ("poster", path)
     for item in (plan.get("orphans", {}) or {}).get("images", []) or []:
         path = str(item.get("path") or "").strip()
-        if path:
-            items[os.path.normcase(os.path.abspath(path))] = ("images", path)
+        # 回收授权只发给历史 `<主干>.images/ **目录**：摊平后的帧是散在模型目录里的文件，
+        # 万一上游（或旧版本前端）把某条帧塞进这份清单，这里不放行就永远删不到它。
+        if not path or not example_media.is_legacy_images_dir(os.path.basename(path)):
+            continue
+        items[os.path.normcase(os.path.abspath(path))] = ("images", path)
     return items

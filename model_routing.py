@@ -191,6 +191,71 @@ def normalize_type(s):
     return re.sub(r"[\s\-_]+", "", str(s if s is not None else "")).casefold()
 
 
+BASE_MODEL_FAMILIES = (
+    # (家族 key, 归一化后的匹配片段…)。**顺序即优先级，先具体后泛化**，
+    # 片段一律写成 `normalize_type` 处理过的形状（无空格/连字符/下划线、全小写，点号保留），
+    # 所以 "Wan Video 14B i2v 480p" 与 "wan2.1-i2v" 都会落到 wan2.1。
+    # 表是按本机真实库采到的写法建的（MiniMax H3 / SDXL 1.0 / Anima / Krea 2 / MOSS Image /
+    # Pony / Wan Video 14B i2v 480p / Qwen 2.1），再补上 C 站常见的其它底座。
+    ("wan2.2", ("wan2.2", "wan22")),
+    ("wan2.1", ("wan2.1", "wan21", "wanvideo", "wan14b", "wan1.3b")),
+    ("hunyuan", ("hunyuan",)),
+    ("ltx-video", ("ltx",)),
+    ("minimax-h3", ("minimaxh3", "hailuoh3")),
+    ("krea", ("krea",)),
+    ("moss-image", ("mossimage", "moss")),
+    ("qwen-image", ("qwenimage", "qwen")),
+    ("ideogram", ("ideogram",)),
+    ("seedream", ("seedream",)),
+    ("kontext", ("kontext",)),          # 必须在 flux 之前：FLUX.1 Kontext 两边都含
+    ("flux.1", ("flux",)),
+    ("illustrious", ("illustrious",)),
+    ("noobai", ("noobai",)),
+    ("pony", ("pony",)),
+    ("hidream", ("hidream",)),
+    ("kolors", ("kolors",)),
+    ("chroma", ("chroma",)),
+    ("pixart", ("pixart",)),
+    ("cogvideox", ("cogvideo",)),
+    ("mochi", ("mochi",)),
+    ("halo", ("halo",)),
+    ("openvision", ("openvision",)),
+    ("lumina", ("lumina",)),
+    ("neta", ("neta",)),
+    ("novelai", ("novelai", "nai")),
+    ("stablecascade", ("stablecascade",)),
+    ("sd3", ("sd3", "stable diffusion 3", "stablediffusion3")),
+    ("sd2", ("sd2", "stable diffusion 2", "stablediffusion2")),
+    ("sdxl", ("sdxl", "stable diffusion xl", "stablediffusionxl")),
+    ("sd1.5", ("sd1.5", "sd15", "stable diffusion 1.5", "stablediffusion1.5")),
+    ("sd1.4", ("sd1.4", "sd14", "stable diffusion 1.4", "stablediffusion1.4")),
+    ("anima", ("anima",)),
+)
+"""底模家族键：用于「按家族分组/筛选」这一类聚合展示。
+
+**不要拿它当同底模比较的判据**：`Wan Video 14B i2v 480p` 与 `... t2v 720p` 同属 wan2.1，
+但 i2v 的 LoRA 换到 t2v 上根本不工作——更新检查与依赖匹配一律继续比 raw（见
+`webui.mm_check_updates` 的规则），家族只是 raw 之上的一个展示与聚合维度。"""
+
+
+def base_model_family(raw):
+    """C 站 baseModel 原文 → 家族 key；认不出就回一个稳定 slug，绝不回空。
+
+    认不出也要给个能分组的值：库里大量行的 base_model 是空串，底模筛选因此整片失效
+    （实测 `/api/model/status` 的 `local.base_model` 就是 ""，而侧车明明写着
+    "Wan Video 14B i2v 480p"）。返回空等于把「不知道」又变成「没有」。"""
+    s = normalize_type(raw)
+    if not s:
+        return ""
+    for family, patterns in BASE_MODEL_FAMILIES:
+        if any(p.replace(" ", "") in s for p in patterns):
+            return family
+    # 认不出也要给一个能分组的稳定 key：只替分隔符、不剥非 ASCII（中文底座名是真实存在的，
+    # 按 [^a-z0-9] 一刀切会把 "未知小众底座 X" 压成 "x"，等于换了个说法继续丢信息）。
+    slug = re.sub(r"[\s\-_/\\:]+", "-", str(raw).strip().casefold()).strip("-.")[:40]
+    return slug or s[:40]
+
+
 def file_type_kind(value):
     """files[].type → 归一化形式，**口径与 civitai_api.normalize_file_type 完全一致**。
 
@@ -484,10 +549,12 @@ def resolve_dest_dir(models_root, folder_key, bundle_name, create_missing=False)
 def resolve_nest_dir(models_root, folder_key, model_segment):
     r"""分组落点 = `<models_root>\<类型key>\<模型窝>`，权重与它的侧车**直接躺在窝里**。
 
-    2.9.0 起分组只有两层：窝下面不再给每个文件套一层目录，`.civitai.info`/`.json`/封面/评论/
-    `<名>.images` 全和权重同级，资源库里点一下模型就能看到图。硬约束与 resolve_dest_dir 逐字
-    相同（同一套 _child_dir_under_type），只是把「为什么不行」一起带出来，窝不存在也照常返回。
-    返回 `(窝 or None, 原因)`。
+    2.9.0 起分组只有两层：窝下面不再给每个文件套一层目录，`.civitai.info`/`.json`/封面/评论
+    与权重同级。示例帧也是（2026-10-29 摊平，契约 docs/example-media-flatten-contract.md §1）：
+    `<主干>_image_NN.<ext>` / `<主干>_video_NN.<ext>`，命名与归属只在 `example_media` 一份。
+    存量库里仍有 `<主干>.images/` 子目录（用户决定不搬家），读取侧两种形状一起认。
+    硬约束与 resolve_dest_dir 逐字相同（同一套 _child_dir_under_type），只是把「为什么不行」
+    一起带出来，窝不存在也照常返回。返回 `(窝 or None, 原因)`。
     """
     return _child_dir_under_type(models_root, folder_key, model_segment)
 

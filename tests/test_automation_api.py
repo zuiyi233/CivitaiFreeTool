@@ -11,12 +11,20 @@ import automation_api
 import webui
 
 
-def make_tree(root, stem="demo", with_sidecars=True):
-    """在 root 下造一个模型落点：本体 + 可选附属文件"""
+def make_tree(root, stem="demo", with_sidecars=True, flat_media=False):
+    """在 root 下造一个模型落点：本体 + 可选附属文件
+
+    `flat_media=True` 额外造 2026-10-29 摊平后的形状：帧直接躺在窝里、名字带主干前缀
+    （`<主干>_image_01.jpg` / `<主干>_video_01.mp4`）。默认仍造历史的 `<主干>.images/`，
+    因为用户决定**不搬存量**，两种形状必须同时被读侧认。"""
     os.makedirs(root, exist_ok=True)
     path = os.path.join(root, stem + ".safetensors")
     with open(path, "wb") as f:
         f.write(b"weights")
+    if flat_media:
+        for name in (stem + "_image_01.jpg", stem + "_video_01.mp4"):
+            with open(os.path.join(root, name), "wb") as f:
+                f.write(b"x")
     if with_sidecars:
         for suf in (".civitai.info", ".json", ".preview.png", "_评论.txt"):
             with open(os.path.join(root, stem + suf), "w", encoding="utf-8") as f:
@@ -158,7 +166,9 @@ class FakeApi:
                 "coverage": {"models": 0, "indexed": 0}, "totals": {}, "warnings": []}
 
     def download_all_images(self, path):
-        return json.dumps({"ok": True, "downloaded": 3, "existing": 0, "dir": path + ".images"})
+        # 摊平后 webui 回的是**窝目录**（帧与权重同级），不再是 `<主干>.images`
+        return json.dumps({"ok": True, "downloaded": 3, "existing": 0,
+                           "dir": os.path.dirname(os.path.abspath(path))})
 
     def get_img_dl_state(self):
         return json.dumps({"total": 3, "done": 3})
@@ -241,9 +251,83 @@ class VerifyDirTest(unittest.TestCase):
             self.assertTrue(out["ok"], out)
             self.assertTrue(out["bundle_ok"], out)
             self.assertTrue(out["exists"])
+            # 存量形状（`<主干>.images/`）不搬家也必须数得着
             self.assertEqual(out["images"]["count"], 1)
+            self.assertEqual(out["images"]["shapes"], ["legacy"])
+            self.assertEqual(out["images"]["flat"], 0)
+            self.assertEqual(out["images"]["legacy"], 1)
+            self.assertEqual(out["images"]["kinds"], {"image": 0, "video": 1})
             self.assertEqual(out["sidecars"]["missing"], [])
             self.assertEqual(out["sidecars"]["expected_missing"], [])
+
+    def test_images_counts_flat_frames_in_the_nest(self):
+        """摊平后的形状：`<主干>_image_NN` / `<主干>_video_NN` 躺在窝里，verify 必须数得着。
+
+        旧实现只数 `<主干>.images/`：新下好的模型在它眼里是 `exists=false / count=0`，
+        「示例图没补齐」于是变成假报——AI 照着这句去 cft_repair_model 再下一遍，
+        而盘上图早就齐了。这条断言就是那句话的可测量版本。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            make_tree(d, with_sidecars=False, flat_media=True)
+            out = automation_api._verify_dir(d, "demo.safetensors")
+            self.assertTrue(out["images"]["exists"], out["images"])
+            self.assertEqual(out["images"]["shapes"], ["flat"])
+            self.assertEqual(out["images"]["flat"], 2)
+            self.assertEqual(out["images"]["legacy"], 0)
+            self.assertEqual(out["images"]["count"], 2)
+            self.assertEqual(out["images"]["kinds"], {"image": 1, "video": 1})
+
+    def test_images_prefers_flat_and_reports_both_shapes(self):
+        """同序号新旧都有 → 只算新形状那一条（与 example_media.collect 同口径）；
+        序号不重叠时两种形状一起数，并在 shapes 里如实说出看到了哪两种。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            make_tree(d, flat_media=True)     # 窝里两种帧 + `.images/video_01.mp4`
+            out = automation_api._verify_dir(d, "demo.safetensors")
+            self.assertEqual(out["images"]["count"], 2)
+            self.assertEqual(out["images"]["flat"], 2)
+            self.assertEqual(out["images"]["legacy"], 0)
+            self.assertEqual(out["images"]["shapes"], ["flat"])
+            # 撤掉窝里的视频，历史目录里那条同序号视频就补上位
+            os.unlink(os.path.join(d, "demo_video_01.mp4"))
+            out = automation_api._verify_dir(d, "demo.safetensors")
+            self.assertEqual(out["images"]["count"], 2)
+            self.assertEqual(out["images"]["flat"], 1)
+            self.assertEqual(out["images"]["legacy"], 1)
+            self.assertEqual(out["images"]["shapes"], ["flat", "legacy"])
+            self.assertIn("新旧两种形状", out["images"]["note"])
+
+    def test_images_ignores_stray_and_tmp_files(self):
+        """示例图账面只数**媒体文件**：`.images/` 里手工丢的 `notes.txt` 与写到一半的
+        `demo_image_09.tmp` 都不算一张（旧实现按「除 .tmp 以外的所有文件」数，会虚报）；
+        带主干前缀但没有序号的 `<主干>_image_cover.png` 仍然算——它按定义就属于这个权重，
+        只认 `image_NN` 会让这类封面凭空消失。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            make_tree(d, flat_media=True)
+            with open(os.path.join(d, "demo.images", "notes.txt"), "w", encoding="utf-8") as f:
+                f.write("not a frame")
+            with open(os.path.join(d, "demo_image_09.tmp"), "wb") as f:
+                f.write(b"half written")
+            with open(os.path.join(d, "demo_image_cover.png"), "wb") as f:
+                f.write(b"cover")
+            out = automation_api._verify_dir(d, "demo.safetensors")
+            self.assertEqual(out["images"]["count"], 3)
+            self.assertEqual(out["images"]["kinds"], {"image": 2, "video": 1})
+            self.assertEqual(out["images"]["shapes"], ["flat"])
+
+    def test_images_reports_zero_for_legacy_dir_of_another_weight(self):
+        """别的权重的帧不算到本模型头上：一窝多版本时 `<主干>_` 前缀就是归属。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            make_tree(d, stem="neighbor", with_sidecars=False, flat_media=True)
+            own = os.path.join(d, "demo.safetensors")
+            with open(own, "wb") as f:
+                f.write(b"weights")
+            out = automation_api._verify_dir(d, "demo.safetensors")
+            self.assertFalse(out["images"]["exists"])
+            self.assertEqual(out["images"]["count"], 0)
+            self.assertEqual(out["images"]["shapes"], [])
 
     def test_missing_sidecar_keeps_file_ok_but_fails_bundle(self):
         """ok 只对模型文件负责：配置要求写的附属文件缺失走 bundle_ok。

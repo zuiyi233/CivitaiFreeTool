@@ -1,4 +1,106 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.9.0）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.10.1）
+
+## v2.10.1：点名的文件按扩展名放行，异步入队失败不再静默
+
+> 状态：本地已实现、全量回归通过，并已重打 EXE 用真模型补齐；尚未提交、未推远端。
+> 桌面端从 2.10.0 升到这里——同一批评测里改过工作树就不能再复用旧版本号重打（v2.6.32 静默发旧包的坑）。
+
+1. **`type=Other` 的真权重此前一律下不动**：Civitai 的 `files[].type` 由作者手填，实测有模型把
+   284 MB 的 `.safetensors` 标成 `Other` 且同时打 `primary`（模型 2986532 / 版本 v8.0，同版本还挂一个
+   `Config` 的 json）。`model_files()` 先命中 `ATTACHMENT_FILE_TYPES` 才轮到扩展名兜底，而 `other`
+   就在附件表里 → 那句「未知类型按扩展名放行」是死代码，整只版本被判
+   「该版本没有可下载的模型权重文件，未自动下载附件」，显式带 `fileId` 也一样。
+   **只在调用方已经点名一个文件时放宽**：`model_files(version, explicit_file_id=…)` 改按扩展名
+   （`WEIGHT_FILE_SUFFIXES`）判定，点名的 `.zip` / `.json` 仍一律拒绝并给明确文案；不带 fileId 的
+   路径（文件选择弹窗、`multi_file_download`、`pick_file` 主模型判定）判据逐字不变。
+   命名链路上两处 `model_files()` 调用（`_variant_suffix` / `_download_filename`）只关心「有没有并列变体」，
+   改走容错的 `_downloadable_variants()`，否则放行之后仍会在命名处炸回原报错。
+
+2. **异步提交失败必须留痕**：`dl_submit_url` / `dl_enqueue_url` 先回 `started:true`，后台线程里
+   `_enqueue_one` 返回的 `ok:false` 只落进没人再读的 `_parse_state`——上面那只模型提交后
+   任务行、下载历史、error.log 三处零痕迹，只能靠把 76 只逐只对账磁盘才发现。
+   现在非「用户取消文件选择」的入队失败一律 `log_error("download_submit", …)`，带上原因与 URL。
+
+3. **下完一批模型后按名单关闭 C 站标签页**（`POST /api/ext/tabs/close`，扩展侧执行）：
+   桥只有回环端口、没有反向通道，所以指令搭在索引上报的响应里（与 `dev_reload_at` 同一套路），
+   扩展下一次心跳取走、`chrome.tabs.remove` 执行、结果随下一次上报回传。
+   安全边界写死在两侧：只认**显式 tabId 白名单**（整数、≤500、去重），逐条对照当前索引，
+   对不上的进 `refused` 而不猜；URL 必须仍是 `civitai.com` / `civitai.red`（CDN 子域不认）；
+   索引超过 150 s 未上报直接 `409`；`confirm` 必须是 JSON `true` 才入队，否则只做 dry-run；
+   单槽指令 120 s 未取走即作废。扩展执行前再 `tabs.get` 复核一次 URL，回执只带 tabId 与原因常量。
+   实测：569 个标签页的浏览器，白名单关闭 119 个 C 站模型页，**0 跳过 0 失败**，
+   保留的 6 只与 439 个非 C 站标签页一个没动（剩余 5 个非模型 C 站页面不在索引里，需另行处理）。
+
+## v2.10.0：示例媒体摊进窝根、视频不再静默截断、底模认得出
+
+> 状态：**本地已实现、全量回归通过，并已重打 EXE 做真机验收；尚未提交、未推远端**。
+> 桌面端从 2.9.0 升到这里，是因为工作树含本批未发布改动——同版本号重打会产出不同字节的包
+> （v2.6.32 静默发旧包的同款坑）。
+> 契约见 `docs/example-media-flatten-contract.md`；AI 契约保持 33 工具 / 21 事件不变。
+
+1. **示例媒体摊平进窝根**：帧文件不再住 `<主干>.images/` 子目录，改成与权重同窝同级的
+   `<主干>_image_NN.jpg` / `<主干>_video_NN.mp4`。主干前缀是归属判据（`_SIDE_EXTS` 把全部图片
+   扩展名算附属扩展名，裸名 `image_01.jpg` 在一窝多版本时无法归到某个权重）。序号语义一字未改：
+   同序号的 `image_NN` ↔ `video_NN` 仍是「这张静图就是那条视频的首帧」的唯一依据。
+   命名、归属、新旧形状并读只有一处实现（`example_media.py`），30 多个消费方（详情、瀑布流、
+   封面、补帧、抓帧回传、改名、移动、归档、回收、清理计划、内容索引、资源库、视觉层、AI 投影）
+   全部改为调它，不再各自拼正则。
+   **存量 `.images/` 目录不搬家**（用户 2026-10-29 决定：那些也能用）——读侧两种形状一起认、
+   同序号新形状优先；写侧绝不再建那层目录；重解析点一律不跟随。
+
+2. **摊平是契约变更，不只是改路径**：归档把帧当同一 bundle 一起搬（清单沿用「主干之后的尾巴」，
+   旧清单仍可读）；资源库不再把归得到权重的帧收成员；清理计划与内容索引继续剪掉 `.images/`；
+   回收授权只发给 `.images` **目录**，散在窝里的帧不许被孤儿清单端走。唯一性守卫把帧也算占位
+   ——帧没有 versionId 可判「是不是同一版」，同主干两版本互覆盖只能另开一层。
+
+   顺带改掉一条老的不安全默认：设置页的「清理示例图」以前对历史目录用 `shutil.rmtree`、
+   对新落进窝里的帧用 `os.remove`——**永久删除**。现在两种形状一起走回收站
+   （`_recycle_to_trash` / `posix_compat.trash`），回收失败的项原样保留并如实报
+   `failed`/`failed_names`，界面文案列出「目录 N 个 + 帧 M 张」再要确认。
+
+3. **视频全下 + 截断必须上报**：`video_limit_per_model`（默认 0=不限）取代写死的 3 条上限，
+   磁盘余量闸与单条体积闸不受它影响。被任何一道闸挡掉的条数写进任务行 `postprocess.media`、
+   补帧进度与设置的说明文字，不再出现「9/9 全是视频的示例只落 3 条，界面照样写补帧完成」。
+   跳过与失败分成两本账：落点是链接、余量不足只算跳过，不再同时计一次失败。
+
+4. **底模认得出来**：`baseModel` 进下载历史列（快速路径以前不读快照，导致库里 `base_model` 全空），
+   `model_routing.base_model_family()` 把 C 站 33 种写法归一成家族键（认不出的保留原文+CJK 安全
+   slug，不硬塞一个错的），状态、详情、模型行、AI 投影都带 `base_model_family`；
+   `cft_describe_model` 的 data 与文本投影同时给出原文与家族（判「这只 LoRA 能不能装进某条工作流」
+   不该靠调用方对原文做字符串包含）。真机实测侧车原文「Wan Video 14B i2v 480p」→ `wan2.1`，
+   与「Wan 2.1 i2v」落进同一个家族，能一起筛、一起判可装性，而原文仍保留（i2v/t2v 的差异只有原文分得出）。
+
+5. **modelspec 头部元数据（默认关）**：`modelspec_inject` 打开后收尾往 safetensors 头写
+   `modelspec.*` / `ss_*`（认不出底座就不写 architecture——编一个错的比不写更坏）。
+   **改头 = 改字节**，所以改写前那份哈希同时登记在文件头 `modelspec.original_sha256` 与
+   `<名>.json` 里；体检与 verify 认这枚锚，把「我们自己的改写」报成
+   `sha256_modelspec_annotated`（info）而不是「文件可能损坏」，伪造的锚仍然判 mismatch。
+   第二次改写绝不覆盖已登记的锚。数据段起点保持 8 字节对齐，长度前缀只算头 JSON 自己。
+
+**回归数字**：全量 Python **1923 passed / 8 skipped / 452 subtests**（127.47s；收集 1928 项，
+HEAD `96a7951` 是 1831 passed / 7 skipped、收集 1835 项）。新增 `tests/test_example_media.py`、
+`tests/test_modelspec_meta.py` 两个契约测试文件。浏览器 `.cjs`：`ui_preferences` 356、
+`masonry_carousel` 23、`download_extras` 27、`download_safety` 9、`download_binding` 9、
+`download_failure_ui` 7、`media_similar_ui` 8、`media_duplicates_ui` 7、`page_deps_popup` 12、
+`model_status_ui` 11、`tab_index` 6、`firefox_parity` 31、`extension_batch` 32 全通过；
+`masonry_appearance` 22 项在**干净 HEAD 工作树**里同样约 1/3 概率红（既有 flaky，不是本批引入）。
+`firefox_parity`/`extension_batch` 起先是真红：两个扩展 README 标题还停在 2.7.0 / 1.8.0，
+manifest 已经升到 2.8.0 / 1.9.0 —— 按 manifest 对齐后转绿。
+
+**打包与真机（2026-10-29）**：Web + MCP 两个 spec 重打为 **2.10.0**（CLI 是纯 stdlib 客户端，本批没碰它的代码，
+不重打）。隔离副本六阶段全绿：`preflight isolated=true`、`wait-health version=2.10.0`、
+5 个前端资源与源文件 **SHA-256 逐字节一致**（`app.js` 508020 B / `bc7630552cf6b68c`）、
+MCP `--selftest` 退出 0（core 22 工具、`app: ok version=2.10.0`）、`limits` 1.2MB→413
+`limit_bytes=1048576` + 大体积工具过闸 + SSE 8 接受/第 9 个 429、`config-roundtrip` 翻转后恢复原值。
+`spec` 里补了 `example_media` / `modelspec_meta` 两个 hiddenimport——`modelspec_meta` 只在收尾与体检里
+懒加载，历史上 `vision_api`/`ai_content` 就是这么在打包后才炸 `ImportError` 的。
+
+然后用正式包真下一只模型（`models/2985458` 的 `motion_speed_slider_mmh3_v1.safetensors`，4.1MB）：
+8 条帧全落窝根、没建 `.images`，同窝里 10-28 那批存量的 `..._v1.1.images\` 原样未读未写，
+两版本的帧靠主干前缀各自认领不互抢；`video.added=4 / skipped_cap=0`、
+`history.baseModel="MiniMax H3"`、状态与 `cft_describe_model` 都带 `base_model_family="minimax-h3"`、
+SHA256 校验 `verified`、`modelspec` 那一档没跑（默认关得到证实）。
+明细见 `docs/example-media-flatten-contract.md` §7.2。
 
 ## v9 批次（未发布）：下载与落点基础修复
 

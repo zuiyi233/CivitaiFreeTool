@@ -294,6 +294,38 @@ class IntegrityReportTests(unittest.TestCase):
                 self.assertTrue(any(i["code"] == "hash_unverified" for i in item["issues"]))
 
 
+class WeightWalkShapeTests(unittest.TestCase):
+    """摊平形状下的目录遍历判据：历史 `.images` 照旧剪掉，窝里的帧不算权重、不算残片。"""
+
+    def build(self, root):
+        Path(root, "a.safetensors").write_bytes(b"x")
+        Path(root, "a.images").mkdir()
+        Path(root, "a.images", "hidden.safetensors").write_bytes(b"x")
+        Path(root, "a.images", "old.safetensors.part").write_bytes(b"x")
+        # 新形状：帧就在权重同目录，靠扩展名判定排除，剪目录管不到它们
+        Path(root, "a_image_01.jpg").write_bytes(b"x")
+        Path(root, "a_video_01.mp4").write_bytes(b"x")
+        Path(root, "a.safetensors.part").write_bytes(b"x")
+        # 名字撞了帧格式的真权重必须照样进索引：剔掉它 = 把盘上有的模型报成缺失
+        Path(root, "a_image_02.safetensors").write_bytes(b"x")
+
+    def test_collect_files_ignores_frames_and_legacy_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.build(tmp)
+            files, rejected, truncated = model_integrity.collect_files([tmp], [tmp])
+            names = sorted(os.path.basename(p) for p in files)
+            self.assertEqual(names, ["a.safetensors", "a_image_02.safetensors"])
+            self.assertEqual(rejected, [])
+            self.assertFalse(truncated)
+
+    def test_find_part_files_skips_legacy_images_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.build(tmp)
+            parts = model_integrity.find_part_files([tmp])
+            self.assertEqual([os.path.basename(p["path"]) for p in parts],
+                             ["a.safetensors.part"])
+
+
 class RmFileSafetyTests(unittest.TestCase):
     def test_part_recycle_does_not_touch_final_model_sidecars(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -321,6 +353,66 @@ class RmFileSafetyTests(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual(recycler.call_count, 2)
             self.assertEqual(recycler.call_args.args[0], [sidecar])
+
+
+class ModelSpecHonorTests(unittest.TestCase):
+    """注入过 modelspec 的头 = 我们改过字节，校验侧不许把它报成文件损坏（契约 §5）。"""
+
+    def _annotated(self, tmp):
+        import modelspec_meta
+        p = os.path.join(tmp, "m.safetensors")
+        claim = write_safetensors(p)
+        write_sidecar(p, sha=claim)
+        res = modelspec_meta.annotate(p, {"modelspec.title": "注入一次"})
+        self.assertTrue(res["changed"], res)
+        local = modelspec_meta.sha256_of(p)
+        self.assertNotEqual(local, claim, "改过头必然换哈希，这条前提没了测试就失去意义")
+        entries = {model_integrity.norm_path(p): {"size": os.path.getsize(p),
+                                                 "mtime": int(os.stat(p).st_mtime_ns),
+                                                 "sha256": local, "at": 1}}
+        return p, claim, entries
+
+    def _codes(self, out):
+        return [i.get("code") for i in out["issues"]]
+
+    def test_annotated_header_anchor_clears_the_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p, _claim, entries = self._annotated(tmp)
+            out = model_integrity.inspect_file(p, entries)
+            self.assertEqual(out["hash"]["status"], "match_modelspec", out)
+            self.assertEqual(out["verdict"], "ok", out)
+            self.assertIn("sha256_modelspec_annotated", self._codes(out))
+            self.assertNotIn("redownload", out["actions"])
+            self.assertNotIn("recycle", out["actions"], "把自家改写判成损坏会诱导用户回收真文件")
+
+    def test_forged_anchor_still_reports_mismatch(self):
+        """锚必须和侧车声明对得上才算数：文件自己说的话不能单独当证据。"""
+        import modelspec_meta
+        with tempfile.TemporaryDirectory() as tmp:
+            p, _claim, entries = self._annotated(tmp)
+            header, _n, _ds = modelspec_meta.read_header(p)
+            forged = dict(header["__metadata__"])
+            forged["modelspec.original_sha256"] = "0" * 64
+            write_safetensors(p, header=json.dumps({"__metadata__": forged}).encode("utf-8"))
+            real = model_integrity.norm_path(p)
+            entries[real]["size"] = os.path.getsize(p)          # 伪造后重算新鲜度，
+            entries[real]["mtime"] = int(os.stat(p).st_mtime_ns)  # 别让测试栽在索引过期上
+            out = model_integrity.inspect_file(p, entries)
+            self.assertEqual(out["hash"]["status"], "mismatch", out)
+            self.assertEqual(out["verdict"], "bad", out)
+
+    def test_unannotated_mismatch_is_still_bad(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "m.safetensors")
+            write_safetensors(p)
+            write_sidecar(p, sha="f" * 64)
+            out = model_integrity.inspect_file(p, {
+                model_integrity.norm_path(p): {"size": os.path.getsize(p),
+                                               "mtime": int(os.stat(p).st_mtime_ns),
+                                               "sha256": "a" * 64, "at": 1}})
+            self.assertEqual(out["hash"]["status"], "mismatch", out)
+            self.assertEqual(out["verdict"], "bad", out)
+            self.assertFalse(out["modelspec"]["annotated"])
 
 
 if __name__ == "__main__":

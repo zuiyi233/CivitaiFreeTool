@@ -3,6 +3,9 @@
 
 只读模型文件：分块 SHA256、safetensors 头校验、旧格式 pickle 前缀静态扫描、
 侧车 SHA256 对账与孤儿 .part 检查。不联网、不执行代码、不修改/删除模型文件。
+
+示例媒体摊平（2026-10-29 决策）：帧文件与权重同目录（`<主干>_image_NN.jpg`），命名与归属判据
+一律取自 example_media，本模块不自己拼正则；历史 `<主干>.images/` 目录不迁移，读侧继续认它。
 """
 import hashlib
 import json
@@ -14,7 +17,9 @@ import struct
 import tempfile
 import time
 
+import example_media
 import model_manager
+import modelspec_meta
 from comfy_metadata import WEIGHT_SUFFIXES
 
 INDEX_VERSION = 1
@@ -392,6 +397,16 @@ def _add_file(found, path, seen, roots=None):
     found.append(os.path.normpath(os.path.abspath(path)))
 
 
+def _prune_dirs(dirnames):
+    """模型目录遍历要剪掉的子目录：隐藏目录 + 历史 `<主干>.images`。
+
+    `.images` 是摊平前的示例媒体目录，**存量不迁移**，所以剪目录的规则一条都不能撤：进去走一圈
+    只会把别人的截图当成候选文件、还白付一次遍历。摊平后的帧直接躺在模型目录里，靠 `is_weight_file`
+    的扩展名判定排除，不靠剪目录。"""
+    return [d for d in dirnames
+            if not d.startswith(".") and not example_media.is_legacy_images_dir(d)]
+
+
 def collect_files(paths, roots, max_files=MAX_INDEX_FILES):
     """路径/目录 → 根内权重文件；返回 (files, rejected, truncated)。
 
@@ -424,8 +439,7 @@ def collect_files(paths, roots, max_files=MAX_INDEX_FILES):
             if not os.path.isdir(walk_root):
                 walk_root = real
             for dirpath, dirnames, filenames in os.walk(walk_root, onerror=lambda _e: None):
-                dirnames[:] = [d for d in dirnames
-                               if not d.startswith(".") and not d.lower().endswith(".images")]
+                dirnames[:] = _prune_dirs(dirnames)
                 for filename in filenames:
                     _add_file(files, os.path.join(dirpath, filename), seen, normed_roots)
                     if len(files) >= max_files:
@@ -454,8 +468,7 @@ def find_part_files(roots, active_paths=None, limit=MAX_PART_FILES):
             continue
         seen_roots.add(norm_path(base))
         for dirpath, dirnames, filenames in os.walk(base, onerror=lambda _e: None):
-            dirnames[:] = [d for d in dirnames
-                           if not d.startswith(".") and not d.lower().endswith(".images")]
+            dirnames[:] = _prune_dirs(dirnames)
             for filename in filenames:
                 if not filename.lower().endswith(".part"):
                     continue
@@ -541,12 +554,21 @@ def inspect_file(path, index_entries=None, roots=None):
         issues.append({"severity": "warn", "code": "sidecar", "msg": msg})
     actual = out["index"].get("sha256") or ""
     expected = claim.get("expected") or []
+    annot = modelspec_meta.annotation_of(path) if ext == ".safetensors" else {}
+    out["modelspec"] = annot
     if actual:
         out["hash"]["actual"] = actual
         out["hash"]["expected"] = expected
         if expected:
             if actual in expected:
                 out["hash"]["status"] = "match"
+            elif annot.get("original_sha256") and annot["original_sha256"] in expected:
+                # 我们自己往头部写过 modelspec = 字节确实变了，但变之前那份和 C 站档是对得上的。
+                # 拿盘上这份去对侧车会把"我们的改写"报成文件损坏（契约 §5），所以认头部那枚锚。
+                out["hash"]["status"] = "match_modelspec"
+                issues.append({"severity": "info", "code": "sha256_modelspec_annotated",
+                               "msg": "已注入 modelspec 头部元数据：盘上 SHA256 与 C 站档不同属预期，"
+                                      "改写前那份与侧车一致"})
             else:
                 out["hash"]["status"] = "mismatch"
                 issues.append({"severity": "bad", "code": "sha256_mismatch",
@@ -602,6 +624,23 @@ def _dir_size_limited(path, max_entries=500):
                 continue
             count += 1
     return total, False
+
+
+def _frame_stems(dir_entries):
+    """目录条目里出现过的示例帧主干（小写）。摊平形状下这是「这个主干的示例媒体还在」的唯一证据。
+
+    权重文件不算：`x_image_01.safetensors` 是真权重，名字撞了帧格式而已，不能替它做帧归属。"""
+    out = set()
+    for entry in dir_entries:
+        try:
+            if not entry.is_file(follow_symlinks=False) or is_weight_file(entry.name):
+                continue
+        except OSError:
+            continue
+        parsed = example_media.parse(entry.name)
+        if parsed:
+            out.add(parsed[0].casefold())
+    return out
 
 
 def _cleanup_item(item, with_sha=False):
@@ -742,23 +781,36 @@ def cleanup_plan(rows, entries, roots, part_files=None, max_rows=MAX_CLEANUP_ROW
         weight_bases = {os.path.splitext(entry.name)[0].casefold()
                         for entry in dir_entries
                         if entry.is_file(follow_symlinks=False) and is_weight_file(entry.name)}
+        # 摊平形状给的额外归属证据：同目录里有 `<主干>_image_NN.jpg` 说明这个主干的示例媒体还在，
+        # 此时它的历史 `<主干>.images/` 就是同一个 bundle 的另一半，只回收一半会让序号断掉。
+        frame_stems = _frame_stems(dir_entries)
         for entry in dir_entries:
             if len(orphans) >= max_orphans:
                 limited = True
                 break
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if not entry.name.casefold().endswith(".images") or _is_reparse(entry.path):
+                    if not example_media.is_legacy_images_dir(entry.name) or _is_reparse(entry.path):
                         continue
-                    base = entry.name[:-len(".images")]
-                    if not base or base.casefold() in weight_bases:
+                    base = entry.name[:-len(example_media.LEGACY_DIR_SUFFIX)]
+                    if not base or base.casefold() in weight_bases or base.casefold() in frame_stems:
                         continue
                     size, cut = _dir_size_limited(entry.path)
                     orphans.append({"path": entry.path, "name": entry.name,
-                                    "dir": real_dir, "kind": "images", "suffix": ".images",
+                                    "dir": real_dir, "kind": "images",
+                                    "suffix": example_media.LEGACY_DIR_SUFFIX,
                                     "size": size, "partial_size": bool(cut)})
                     continue
                 if _is_reparse(entry.path) or not entry.is_file(follow_symlinks=False):
+                    continue
+                frame = example_media.parse(entry.name)
+                if frame and not is_weight_file(entry.name):
+                    # 摊平后的示例帧（`<主干>_image_NN.jpg` / `<主干>_video_NN.mp4`）与权重同层。
+                    # 归得到本目录某个权重时它就是那个模型的附属媒体，绝不是孤儿；归不到的**也**
+                    # 不进孤儿清单——改名/归档/搬家中途帧与权重会短暂不同目录，而孤儿行是「可直接
+                    # 回收」的入口，误删示例媒体不可恢复；契约 §7 还要求摊平后孤儿数不得上升。
+                    # 名字撞了帧格式的真权重（`x_image_01.safetensors`）由上面的 is_weight_file
+                    # 保住：它进 weight_bases，走权重那条路，永不被当成帧处理。
                     continue
                 lower = entry.name.casefold()
                 suffix = next((s for s in sorted(SIDECAR_SUFFIXES, key=len, reverse=True)

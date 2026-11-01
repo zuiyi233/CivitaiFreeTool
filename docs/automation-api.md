@@ -247,8 +247,10 @@ AI 复现示例图时不用再手撸元数据解析。没有 info 时给 `hint` 
 
 ### `GET /api/automation/model?path=…`
 单个模型的完整详情（info + 画廊，底层 `get_model_detail` 的 JSON 字符串已解析）+
-该文件/目录的附属文件清单（`.civitai.info`/`.json`/`.preview.png`/`_评论.txt`/`.images`/
-扩展产物）。文件不存在返回 404。
+该文件/目录的附属文件清单（`.civitai.info`/`.json`/`_评论.txt`/封面，以及示例帧与扩展产物）。
+示例帧摊平后与权重同目录（`<主干>_image_NN.jpg` / `<主干>_video_NN.mp4`），存量的
+`<主干>.images/` 目录不搬家、两种形状一起数，账面在 `images` 里（`flat`/`legacy`/`shapes`）。
+文件不存在返回 404。
 
 ### 资源库（ComfyUI output 媒体库）
 
@@ -462,7 +464,8 @@ cover 分头补，既不知道补完没有，也没有一次做完的入口。
 `wait=0` 时立即返回，用 `GET /api/automation/library/op?op=verify` 轮询进度。
 
 ### `POST /api/automation/images/download`
-把模型的示例图批量下载到 `<名>.images/`。参数：`path`、`wait=1`、`timeout`。
+把模型的示例图批量下载到**权重同窝**（`<主干>_image_NN.<ext>` / `<主干>_video_NN.mp4`；摊平后不再建
+`<名>.images/`，但盘上已有旧形状的那一序号算「已有」，不重下）。参数：`path`、`wait=1`、`timeout`。
 后台线程执行（绝不把请求线程挂死），`wait=1` 时轮询进度到 `done>=total` 或超时，
 返回 `{ok, started, state:{total,done,downloaded,failed}, waited_s, timed_out}`。
 `GET /api/automation/images/state?path=…` 同时给出批量下载与后台补帧的进度。
@@ -534,8 +537,9 @@ verification_status`），`verification_status=verified` 时 `sha256_ok` 直接�
 不必为了确认完整性再花几十秒重算；没校验过就保持 `sha256_ok=null`，并在 `hash=1` 又缺期望值时
 附 `sha256_hint` 说明「只给实算值、没有可比对的期望哈希」。
 
-校验项：模型文件存在、体积、SHA256（与任务记录的期望值比对）、
-`.civitai.info` / `.json` / `_评论.txt`、封面、`.images/` 目录与帧数、
+校验项：模型文件存在、体积、SHA256（与任务记录的期望值比对；注入过 modelspec 的文件按头部的
+`modelspec.original_sha256` 比对，见上面的 `modelspec_inject`）、
+`.civitai.info` / `.json` / `_评论.txt`、封面、示例帧数（`images.flat` + `images.legacy`，两种形状一起数）、
 扩展产物 `评论.txt` / `example.json`。
 `path` 是目录时自动挑最大的权重文件当本体。
 
@@ -563,7 +567,8 @@ verification_status`），`verification_status=verified` 时 `sha256_ok` 直接�
 
 允许键：`route_by_type`、`route_model_group`、`comfyui_models_root`、`ask_move_after_download`、`multi_file_download`、
 `download_target_dir`、`download_dir`、`models_dirs`、`site_domain`、`max_images_per_model`、
-`download_cover`、`images_dir_autofill`、`proxy_enabled`、`proxy_address`、`ssl_verify`、
+`video_limit_per_model`、`download_cover`、`images_dir_autofill`、`modelspec_inject`、
+`proxy_enabled`、`proxy_address`、`ssl_verify`、
 `download_name_mode`、`filename_include_version`、`rename_clean_rules`、
 `max_concurrent_downloads`、`download_timeout`、`download_retry`、
 `gen_metadata`、`save_raw_json`、`save_translated_json`、`auto_translate`、
@@ -576,8 +581,22 @@ verification_status`），`verification_status=verified` 时 `sha256_ok` 直接�
 同一条串行补帧链路（同时只 1 个任务、任务内 1 张、已存在即跳过；闸门被占则排进队尾，最多 32 个模型）。
 填 0 = 两处都不补，只留封面。详情里的「下载全部示例图」（`POST /api/automation/images`）按字面意思
 下全部，不受这个值约束。`cft_repair_model` 的 `stages` 取值是
-`metadata|comments|cover|examples|video|replace_old`，其中 `examples` 同步落完才写完成标记
+`metadata|comments|cover|examples|video|replace_old|modelspec`，其中 `examples` 同步落完才写完成标记
 （异步排队会让等待方误判「已补完」，与 `video` 那段同理）。
+
+「已存在即跳过」认**两种形状**（摊平不搬家，2026-10-29）：窝里的 `<主干>_image_NN.*` 和存量
+`<主干>.images/` 里的 `image_NN.*` 都算这一序号已有货，都不会再下一遍；已在盘上的那些也不占
+`max_images_per_model` 的额度（否则旧图把额度吃光，新帧一条也补不进来）。账面在补帧进度的 `quota`
+与任务行的 `postprocess.media.examples.quota` 里：`ready_stills`/`ready_videos`（认到的存量）、
+`kept_*`（本趟要落）、`dropped_*`（被配额挡）。
+
+`video_limit_per_model`（0–200，默认 0=不限）限每个模型最多落几条视频原片。磁盘余量闸与单条体积闸
+不受它影响；被任何一道闸挡掉的条数都会写进任务行，不再静默截断。
+
+`modelspec_inject`（bool，默认关）打开后下载收尾往 safetensors 头写 `modelspec.*` / `ss_*` 元数据。
+**改了头就是改了字节**：文件 SHA256 变化，改写前那份同时登记在头部的 `modelspec.original_sha256` 和
+`<名>.json` 里，`/api/automation/verify` 与模型体检认这枚锚、把「我们自己的改写」报成
+`sha256_modelspec_annotated`（info）而不是损坏；但按哈希去重会把已注入和未注入的两份看成不同文件。
 
 ## 6. 长尾方法
 

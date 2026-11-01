@@ -31,6 +31,8 @@ DEFAULTS = {
     "save_raw_json": True,
     "save_translated_json": True,
     "max_images_per_model": 5,          # 自动补齐示例图时每个模型最多存几张（0=不自动补；手动「下载全部示例图」不受限）
+    "video_limit_per_model": 0,         # 每个模型最多落几条视频原片（0=不限，2026-10-29 起）；磁盘余量闸与单条体积闸不受此影响
+    "modelspec_inject": False,          # 往 safetensors 头写 modelspec/ss_*（默认关：改头=改字节，见 modelspec_meta.py 顶部）
     "proxy_enabled": False,
     "ssl_verify": True,  # TLS 证书验证（代理 MITM 时取消勾选可跳过）
     "proxy_address": "127.0.0.1:7897",
@@ -78,7 +80,7 @@ DEFAULTS = {
     "fetch_deadline_s": 120,            # 单帧在线读取的总时限（秒）：连接+重连+落盘的墙钟上限，不再按块空等
     "gallery_display_width": 1440,      # 显示档最长边（像素）；保存/复制走原图档，不受此值影响
     "gallery_display_quality": 80,      # 显示档 JPEG 质量（40-100）
-    "images_dir_autofill": True,        # 详情打开后后台把 <名>.images/ 补齐（同时只 1 个、可取消、已存在即跳过）
+    "images_dir_autofill": True,        # 详情打开后后台把示例帧补齐到权重同窝（同时只 1 个、可取消、已存在即跳过）
     "model_favorites": [],             # 收藏置顶的本地模型路径
     "model_toolbar_locked": False,
     "onboarding_done": False,
@@ -240,7 +242,7 @@ def normalize_ui_preferences(cfg):
     if cfg.get("download_name_mode", "original") not in ("original", "civitai", "chinese"): cfg["download_name_mode"] = "original"
     cfg["filename_include_version"] = cfg.get("filename_include_version") is True
     if cfg.get("multi_file_download", "ask") not in ("ask", "first", "all"): cfg["multi_file_download"] = "ask"
-    for key,default,lo,hi in [("max_concurrent_downloads",3,1,32),("effects_fps_limit",60,15,360),("gallery_cache_mb",8192,64,65536),("image_max_mb",20,1,2000),("video_max_mb",100,1,4096),("fetch_deadline_s",120,5,3600),("gallery_display_width",1440,256,4096),("gallery_display_quality",80,40,100),("model_list_size",3,1,3),("name_scroll_speed",70,10,240),("name_scroll_start_pause",350,0,5000),("name_scroll_end_pause",250,0,5000),("media_page_size",200,20,500),("max_images_per_model",5,0,200)]:
+    for key,default,lo,hi in [("max_concurrent_downloads",3,1,32),("effects_fps_limit",60,15,360),("gallery_cache_mb",8192,64,65536),("image_max_mb",20,1,2000),("video_max_mb",100,1,4096),("fetch_deadline_s",120,5,3600),("gallery_display_width",1440,256,4096),("gallery_display_quality",80,40,100),("model_list_size",3,1,3),("name_scroll_speed",70,10,240),("name_scroll_start_pause",350,0,5000),("name_scroll_end_pause",250,0,5000),("media_page_size",200,20,500),("max_images_per_model",5,0,200),("video_limit_per_model",0,0,200)]:
         try:value=int(cfg.get(key,default));cfg[key]=0 if key=="effects_fps_limit" and value==0 else max(lo,min(hi,value))
         except (TypeError,ValueError,OverflowError):cfg[key]=default
     cfg['images_dir_autofill']=cfg.get('images_dir_autofill',True) is not False   # 默认开；只有显式 false 才关

@@ -147,6 +147,34 @@ class ModelStatusTests(unittest.TestCase):
         self.assertEqual(item["local"]["source"], "history")
         self.assertTrue(item["history"]["file_exists"])
 
+    def test_history_row_carries_base_model_on_the_fast_path(self):
+        """mid/vid 齐全时不读快照，所以底模必须是历史行的一列，否则新记录 base_model 恒为空。
+
+        真机缺陷（2026-10-29）：刚下完的 1431085 在 /api/model/status 里 local.base_model 是 ""，
+        而侧车明明写着 "Wan Video 14B i2v 480p" —— 底模筛选与同底模比较因此对这条永远失效。"""
+        self.api.model_rows = []
+        self.api.dl = FakeDownloader(history=[{
+            "id": "h1", "status": downloader.ST_DONE, "file_path": str(self.file),
+            "model_id": "101", "version_id": "1001", "modelName": "Demo", "versionName": "v1.0",
+            "baseModel": "Wan Video 14B i2v 480p", "finished_at": 111, "total": 7}])
+        item, _ = self._one([{"model_id": "101", "version_id": "1001"}])
+        self.assertEqual(item["local"]["base_model"], "Wan Video 14B i2v 480p")
+        self.assertEqual(item["local"]["base_model_family"], "wan2.1")
+
+    def test_legacy_history_gets_family_from_snapshot_base_model(self):
+        """老行没有该列时从快照回填，家族键同样要给出。"""
+        self.api.model_rows = []
+        self.api.dl = FakeDownloader(history=[{
+            "id": "legacy-2", "status": downloader.ST_DONE, "file_path": str(self.file),
+            "finished_at": 111}])
+        snapshot = Path(self.api._history_asset("legacy-2", ".json"))
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_text(json.dumps({"id": 101, "name": "Demo", "versionId": 1001,
+                                        "baseModel": "Qwen 2.1"}), encoding="utf-8")
+        item, _ = self._one([{"model_id": "101", "version_id": "1001"}])
+        self.assertEqual(item["local"]["base_model"], "Qwen 2.1")
+        self.assertEqual(item["local"]["base_model_family"], "qwen-image")
+
     def test_done_history_missing_file_is_not_downloaded(self):
         gone = self.models / "gone.safetensors"
         self.api.dl = FakeDownloader(history=[{

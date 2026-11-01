@@ -353,6 +353,34 @@ class ScanTests(LibraryCase):
         self.assertEqual(result["total"], 1)
         self.assertEqual(self.lib.list_items({})["total"], 1)
 
+    def test_flat_example_frames_of_a_weight_are_not_items(self):
+        """摊平后的示例帧（`<主干>_image_NN.jpg`）与权重同目录：属于那个模型，不进资源库。
+
+        一个模型带 5 图 3 视频，收进来就是 8 条「看着像创作产物」的条目，还要各付一次元数据
+        解析与海报生成。归不到权重的帧（本体被删/改名后留下的）照旧收：藏着不管等于把垃圾
+        留在盘上还不报告。"""
+        self.make("nest/demo.safetensors", b"weight")
+        self.make("nest/demo_image_01.jpg")
+        self.make("nest/demo_image_02.webp")
+        self.make("nest/demo_video_01.mp4")
+        self.make("nest/demo.preview.png")            # 具名封面：不是帧形状，仍然入库（历史行为）
+        self.make("loose/orphan_image_01.jpg")        # 同目录没有 `orphan.<权重>`
+        self.make("keep/clip_video_01.jpg")           # 没有同名 clip 权重：用户自己的产物
+        self.make("keep/clip.mp4")                    # 视频本体是媒体，不算权重
+        result = self.scan()
+        self.assertEqual(self.rel({"limit": 500}), [
+            "keep/clip.mp4", "keep/clip_video_01.jpg", "loose/orphan_image_01.jpg",
+            "nest/demo.preview.png"])
+        self.assertEqual(result["total"], 4)
+
+    def test_legacy_images_dir_still_skipped_after_flatten(self):
+        """历史 `<主干>.images/` 目录不迁移，剪目录这条判据一条都不能撤。"""
+        self.make("nest/demo.safetensors", b"weight")
+        self.make("nest/demo.images/image_01.jpg")
+        self.make("nest/keep.png")
+        self.scan()
+        self.assertEqual(self.rel({"limit": 500}), ["nest/keep.png"])
+
     def test_newly_excluded_dir_marks_existing_rows_missing(self):
         self.make("skipme/a.png")
         self.scan()

@@ -5,7 +5,9 @@ import re
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-from comfy_metadata import PARSER_REVISION, extract_prompts
+from comfy_metadata import PARSER_REVISION, WEIGHT_SUFFIXES, extract_prompts
+
+import example_media
 
 # 兼容旧引用（剪贴板阈值等）。静帧/视频的实际体积上限请看 static_limit_bytes / video_limit_bytes。
 LIMIT = 25 * 1024 * 1024
@@ -191,12 +193,93 @@ def is_reparse_path(path):
 
     `os.path.islink()` 对 junction 一律返回 False（Python 3.12 实测），而 `mklink /J` 不需要管理员权限
     就能造出来：`<名>.images` 做成指向别处的 junction 时，realpath 的「同层」校验照样通过，写盘就会
-    落到一个和模型无关的目录。所以守卫必须看 FILE_ATTRIBUTE_REPARSE_POINT，不能只信 islink。"""
+    落到一个和模型无关的目录。所以守卫必须看 FILE_ATTRIBUTE_REPARSE_POINT，不能只信 islink。
+
+    摊平（2026-10-29）之后示例帧不再住在 `<主干>.images/` 里，而是直接躺在权重同目录，那条老事故的
+    等价攻击换成两种：**整个窝**被做成指向别处的 junction，或帧目标**文件自己**是指向别处的链接。
+    「目标必须落在 `<主干>.images` 里」这条目录名判据没了载体，改由 frame_write_reason 用
+    「目标目录 == 权重所在目录」+「文件名证明属于这个权重」两条同时把住，一条都不许省。"""
     try:
         st=os.stat(path,follow_symlinks=False)
     except (OSError,ValueError):
         return False
     return bool(getattr(st,'st_file_attributes',0)&0x400)
+
+
+# 允许落盘的示例帧扩展名白名单（取自 example_media，与命名事实源同源）：
+# **白名单而不是黑名单**——摊平后帧名与权重名共用一个目录，`a_image_01.safetensors` 既是合法权重名、
+# 又长得像 `a` 的一号帧；`a_image_01.json` 同样能被主干规则认下来，而它是另一个 bundle 的侧车。
+# 只放行图片/视频扩展名，就把「把 JPEG 字节写进模型或侧车」整类事故一次性堵死。
+FRAME_WRITE_EXTS = frozenset(example_media.IMAGE_EXTS) | frozenset(example_media.VIDEO_EXTS)
+_WEIGHT_EXTS = frozenset(WEIGHT_SUFFIXES)
+
+
+def frame_write_reason(model_path, target, kind=""):
+    """示例帧能不能落在这个路径上；返回拒绝原因，**空串表示可以写**。
+
+    摊平后这是「写示例媒体」唯一一条落点守卫，等强度替代旧的两层判据（重解析点 + 同层目录），
+    并一并挡住新形状带来的撞车面：
+
+    1. 目录：目标目录必须**解析到权重自己所在的那个目录**，且权重目录、目标目录、目标文件三处
+       都不是重解析点。只比 realpath 不够——窝本身是 junction 时两边 realpath 一样，写出去却落在
+       模型根之外，所以重解析点要逐个显式拒绝（`os.path.islink` 认不出 junction，见 is_reparse_path）。
+    2. 名字：必须能被 `example_media.parse` 认出来，且主干与权重主干**逐字相等**。裸名
+       `image_01.jpg`、别人的 `<别人>_image_01.jpg`、前缀碰巧包住的 `myimage_01.jpg` 全部拒绝，
+       写入侧从此造不出归属不明的帧。
+    3. 扩展名：只认图片/视频白名单（FRAME_WRITE_EXTS），权重与侧车扩展名一律拒绝。
+
+    守卫只管**最终目标**：`.tmp` 中转文件由 open_exclusive_tmp 的独占创建与 video_thumb 自己的
+    重解析点检查负责（`a_image_01.jpg.tmp` 本来也过不了第 2 条的主干规则）。
+    """
+    p = str(model_path or "")
+    t = str(target or "")
+    if not p or not t:
+        return "缺少权重路径或帧目标路径"
+    stem = example_media.stem_of(p)
+    if not stem:
+        return "权重主干为空，无法确定帧归属"
+    name = os.path.basename(t)
+    if not name or ":" in name or name in (".", ".."):
+        # 带冒号 = NTFS 备用数据流：写进去是往别的文件里塞字节，本守卫只认普通文件名。
+        return "帧目标文件名无效：%s" % name[:120]
+    parsed = example_media.parse(name)
+    if not parsed:
+        return "目标文件名不是示例帧命名（应为 <主干>_image_NN / <主干>_video_NN.<扩展名>）"
+    frame_stem, frame_kind, _idx = parsed
+    if frame_stem != stem:
+        return "帧主干与权重主干不一致：%s ≠ %s" % (frame_stem, stem)
+    if kind and frame_kind != str(kind).lower():
+        return "帧种类不符：%s ≠ %s" % (frame_kind, kind)
+    ext = os.path.splitext(name)[1].lower()
+    if not ext:
+        return "帧目标没有扩展名"
+    if ext in _WEIGHT_EXTS:
+        # 摊平后帧名与权重名共用一个目录：这条分支挡的就是「把首帧字节写进一个真模型」。
+        return "帧目标是模型权重扩展名，绝不覆盖权重文件：%s" % ext
+    if ext not in FRAME_WRITE_EXTS:
+        return "帧目标扩展名不在示例媒体白名单内（侧车文件也不许被帧覆盖）：%s" % ext
+    weight_dir = os.path.dirname(os.path.abspath(p))
+    target_dir = os.path.dirname(os.path.abspath(t))
+    for path in (weight_dir, target_dir, t):
+        if is_reparse_path(path) or os.path.islink(path):
+            return "路径是符号链接/junction，已拒绝：%s" % (
+                os.path.basename(str(path).rstrip("\\/")) or str(path))
+    if not os.path.isdir(weight_dir):
+        return "权重所在目录不存在：%s" % os.path.basename(weight_dir)
+    if not os.path.isdir(target_dir):
+        return "帧目标目录不存在（摊平后不建子目录，也不许写进历史 .images）"
+    # 比 normcase 后的 realpath：Windows 路径大小写不敏感，调用方从库里取回的路径可能换了大小写，
+    # 直接 != 会把合法落点判成越界。
+    if os.path.normcase(os.path.realpath(target_dir)) != os.path.normcase(os.path.realpath(weight_dir)):
+        return "帧目标不在权重所在目录"
+    if os.path.isdir(t):
+        return "帧目标本身是目录"
+    return ""
+
+
+def is_frame_write_target(model_path, target, kind=""):
+    """frame_write_reason 的布尔版，给只需要「能写/不能写」的调用点（同 _fill_dir_writable 口径）。"""
+    return not frame_write_reason(model_path, target, kind)
 
 
 def open_exclusive_tmp(path):

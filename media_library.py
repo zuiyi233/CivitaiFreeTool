@@ -4,6 +4,10 @@
 契约出处：docs/media-library-contract.md §3（表结构与类 API，schema v3 加手动合集）、§4（扫描管线）、
 §5.1/§5.3（返回形状，参数分面见 §15.2.5）。
 本文件只管「数据」：缩略图生成、RPC 封装在 webui.py，元数据解析在 media_meta.py。
+
+示例媒体摊平（2026-10-29 决策）：`<主干>_image_NN.jpg` / `<主干>_video_NN.mp4` 与权重同目录，
+属于那个模型的附属示例媒体，**不进资源库**（判据见 is_owned_frame）；历史 `<主干>.images/` 目录
+仍然整目录跳过。两条规则叠加 = 新旧两种形状都不会变成库条目。
 """
 import contextlib
 import hashlib
@@ -14,16 +18,22 @@ import sqlite3
 import time
 
 import config
+import example_media
+from comfy_metadata import WEIGHT_SUFFIXES
 
 DB_NAME = "media_library.db"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv")
 KINDS = {"image": IMAGE_EXTS, "video": VIDEO_EXTS}
+# 权重扩展名（comfy_metadata 是唯一事实源）：判断一帧示例媒体归属于哪个模型时用它在同目录找本体。
+_WEIGHT_EXTS = frozenset(WEIGHT_SUFFIXES)
 
 # 建库时特性探测的结果（本环境 sqlite 3.49 有 FTS5，但降级路径必须始终可用）
 FTS_AVAILABLE = True
 
-# 目录跳过规则（§4.1）：以 . 开头 / 这些固定名字 / 以 .images 结尾
+# 目录跳过规则（§4.1）：以 . 开头 / 这些固定名字 / 以 .images 结尾（历史示例媒体目录，存量不迁移）。
+# 摊平后（2026-10-29）示例帧改成 `<主干>_image_NN.jpg` 直接躺在模型目录里，剪目录管不到它们，
+# 由 _walk 里的「同目录有权重本体」判定跳过，见 is_owned_frame。
 SKIP_DIR_NAMES = ("__pycache__", "node_modules")
 
 POSTER_DIR_NAME = "media_posters"
@@ -270,6 +280,31 @@ def root_id(root_abs):
 
 def _ext_of(filename):
     return os.path.splitext(filename)[1].lower()
+
+
+def _weight_stem_of(entries):
+    """一个目录里的权重主干集合（小写）——示例帧的归属锚点。"""
+    out = set()
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        if _ext_of(entry.name) in _WEIGHT_EXTS:
+            out.add(os.path.splitext(entry.name)[0].casefold())
+    return out
+
+
+def is_owned_frame(name, weight_stems):
+    """`<主干>_image_NN.jpg` 这类摊平后的示例帧：同目录有同名权重本体时它属于那个模型。
+
+    为什么必须跳过：一个模型带 5 图 3 视频，收进库就是 8 条「看起来像创作产物」的条目，
+    既重复展示又要付一次元数据解析与海报生成，还会把「资源库总数」这种数字灌满噪声。
+    为什么只在**归得到权重**时跳过：权重被删/归档后剩下的帧是真的无主媒体，
+    库里看得见它们，用户才有的放矢地清理；藏着不管等于把垃圾留在盘上还不报告。"""
+    parsed = example_media.parse(name)
+    return bool(parsed and parsed[0].casefold() in (weight_stems or ()))
 
 
 def _like_escape(text):
@@ -557,7 +592,7 @@ class MediaLibrary(object):
             return True
         if name in SKIP_DIR_NAMES:
             return True
-        if name.lower().endswith(".images"):
+        if example_media.is_legacy_images_dir(name):
             return True
         return any(rel_dir == d or rel_dir.startswith(d + "/") for d in excl)
 
@@ -589,6 +624,8 @@ class MediaLibrary(object):
                 errors.add("无法读取目录：%s（%s）" % (dirpath, getattr(exc, "strerror", "") or exc))
                 continue
             listed_dirs.add(rel_dir)
+            # 摊平后的示例帧与权重同层，剪目录管不到它们：先按本目录的权重主干备好归属表。
+            weight_stems = _weight_stem_of(entries)
             for dentry in entries:
                 if cancel and cancel():
                     return None                  # 文件边界退出（§4.4）
@@ -606,6 +643,8 @@ class MediaLibrary(object):
                 ext = _ext_of(name)
                 if ext not in _EXT_KIND:
                     continue
+                if is_owned_frame(name, weight_stems):
+                    continue                     # 模型的示例帧/示例视频，不是独立资源条目
                 try:
                     st = dentry.stat(follow_symlinks=False)
                 except FileNotFoundError:

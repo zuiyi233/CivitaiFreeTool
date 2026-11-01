@@ -9,6 +9,7 @@ import pytest
 from PIL import Image, PngImagePlugin
 
 import vision_api
+import example_media
 
 
 # --------------------------------------------------------------------------- helpers
@@ -277,6 +278,193 @@ def test_model_vision_bad_paths(tmp_path):
     result = vision_api.model_vision(api, str(missing))
     assert result["ok"] is False
     assert {"ok", "code", "msg"} <= set(result)
+
+
+# ------------------------------------------------ 示例帧摊平（新形状 + 历史形状并存）
+# 2026-10-29 的契约变更：帧从 `<主干>.images/` 子目录搬进模型窝，名字带 `<主干>_` 前缀；
+# 用户**决定不搬存量**，所以读侧必须同时认两种形状，且同序号时新形状优先。
+# 序号尾部 `image_%02d` / `video_%02d` 一字未改 —— 「同序号 = 这张静图就是那条视频的首帧」
+# 这条约定（docs/media-gallery-contract.md §0）是本模块认领帧的唯一依据。
+
+MP4_URL = "https://image.civitai.com/x/original=true/68089393.mp4"
+
+
+def flat_fixture(tmp_path, stem="demo"):
+    """窝里直接放 `<stem>_image_01.jpg` + `<stem>_video_01.mp4`（新形状）。"""
+    model = tmp_path / (stem + ".safetensors")
+    model.write_bytes(b"weights")
+    poster = make_image(tmp_path / (stem + "_image_01.jpg"), (40, 30), (8, 8, 90))
+    video = tmp_path / (stem + "_video_01.mp4")
+    video.write_bytes(b"fake-mp4-bytes")
+    return str(model), poster, str(video)
+
+
+def legacy_fixture(tmp_path, stem="demo"):
+    """历史形状：`<stem>.images/image_01.jpg` + `video_01.mp4`。"""
+    model = tmp_path / (stem + ".safetensors")
+    model.write_bytes(b"weights")
+    folder = tmp_path / (stem + ".images")
+    folder.mkdir(exist_ok=True)
+    poster = make_image(folder / "image_01.jpg", (40, 30), (8, 8, 90))
+    video = folder / "video_01.mp4"
+    video.write_bytes(b"fake-mp4-bytes")
+    return str(model), str(poster), str(video)
+
+
+def test_find_local_frame_prefers_flat_and_still_reads_legacy(tmp_path):
+    model, flat_poster, flat_video = flat_fixture(tmp_path)
+    assert vision_api._find_local_video(model, 0) == flat_video
+    assert vision_api._find_local_poster(model, 0) == flat_poster
+
+    # 同序号两边都有 → 只报新的（与 example_media.collect 同口径，否则详情里同一帧出两次）
+    legacy_model, legacy_poster, legacy_video = legacy_fixture(tmp_path)
+    assert legacy_model == model
+    assert vision_api._find_local_video(model, 0) == flat_video
+    assert vision_api._find_local_poster(model, 0) == flat_poster
+
+    # 摊平只影响新下载的模型：存量的 `.images/` 不搬家，去掉新文件后必须还能读到旧形状，
+    # 否则「图明明在盘上，详情却整片空白」比改动前更糟。
+    os.unlink(flat_video)
+    os.unlink(flat_poster)
+    assert vision_api._find_local_video(model, 0) == legacy_video
+    assert vision_api._find_local_poster(model, 0) == legacy_poster
+    assert vision_api._find_local_video(model, 1) == ""
+    assert vision_api._find_local_poster(model, None) == ""
+
+
+def test_flat_frame_index_requires_stem_and_legacy_dir(tmp_path):
+    assert vision_api._frame_index_of("demo_video_02.mp4", "demo", "video") == 1
+    assert vision_api._frame_index_of("demo_image_02.jpg", "demo", "image") == 1
+    # 一窝多权重：邻居的帧绝不认领（旧实现的 re.search(r"video_(\\d+)") 会把它当自己 2 号视频）
+    assert vision_api._frame_index_of("neighbor_video_02.mp4", "demo", "video") == -1
+    assert vision_api._frame_index_of("neighbor_image_02.jpg", "demo", "image") == -1
+    # 种类也不能串：视频的序号不许喂给静帧判据
+    assert vision_api._frame_index_of("demo_video_02.mp4", "demo", "image") == -1
+    # 裸名只剩历史形状：靠父目录 `<主干>.images` 定归属
+    assert vision_api._frame_index_of(str(tmp_path / "demo.images" / "video_03.mp4"),
+                                     "demo", "video") == 2
+    assert vision_api._frame_index_of(str(tmp_path / "demo.images" / "video_03.mp4"),
+                                     "other", "video") == -1
+    # 裸名直接躺在窝根 = 从来不存在这种形状，不认领
+    assert vision_api._frame_index_of(str(tmp_path / "video_03.mp4"), "demo", "video") == -1
+    # 远程直链里没有任何帧序号线索，不许拿 URL 里的数字猜
+    assert vision_api._frame_index_of(MP4_URL, "demo", "video") == -1
+    # file URI 要先解回路径再判（Windows 反斜杠与百分号编码都实测过）
+    from urllib.parse import quote
+    uri = "file:///" + quote(str(tmp_path / "demo_video_05.mp4").replace("\\", "/"))
+    assert vision_api._frame_index_of(uri, "demo", "video") == 4
+
+
+def test_video_index_refuses_foreign_weight(tmp_path):
+    model, _poster, _video = flat_fixture(tmp_path)
+    foreign = tmp_path / "neighbor_video_02.mp4"
+    foreign.write_bytes(b"x")
+    cover = {"type": "video", "url": foreign.as_uri()}
+    assert vision_api._video_index(cover, fallback=7, stem="demo") == 7
+    own = {"type": "video", "url": (tmp_path / "demo_video_02.mp4").as_uri()}
+    assert vision_api._video_index(own, fallback=7, stem="demo") == 1
+
+
+def test_match_info_entry_uses_stem_scoped_frame_index(tmp_path):
+    model, poster, _video = flat_fixture(tmp_path)
+    images = [{"url": "https://example.test/a.png"}, {"url": MP4_URL}]
+    assert vision_api._match_info_entry({"local_path": poster}, images, "demo")[1] == 0
+    foreign = make_image(tmp_path / "neighbor_image_01.jpg", (20, 20), (1, 1, 1))
+    assert vision_api._match_info_entry({"local_path": foreign}, images, "demo") == ({}, -1)
+
+
+def test_local_frame_lookup_refuses_reparse_points(tmp_path, monkeypatch):
+    """读侧也绝不跟随 junction：`<主干>.images` 被做成指向别处的链接时返回空，而不是别人的文件。
+
+    判据本身只有 `example_media` 一份（查 FILE_ATTRIBUTE_REPARSE_POINT——`os.path.islink()`
+    对 Windows junction 实测返回 False，看不出问题）；这条用例钉的是**本模块真的调了它**，
+    而不是把断言写成一个永远成立的 isfile。"""
+    model, poster, video = legacy_fixture(tmp_path)
+    monkeypatch.setattr(vision_api, "_is_reparse_path",
+                        lambda path: os.path.basename(os.path.dirname(str(path))) == "demo.images")
+    assert vision_api._find_local_poster(model, 0) == ""
+    assert vision_api._find_local_video(model, 0) == ""
+
+    monkeypatch.setattr(vision_api, "_is_reparse_path", lambda path: str(path) == poster)
+    assert vision_api._find_local_poster(model, 0) == ""
+    assert vision_api._find_local_video(model, 0) == video
+
+
+def test_cover_is_video_never_guesses_still_from_missing_type():
+    # 真实库 479 条 images[] 的 type 字段 100% 缺失、107 条实为 .mp4（media-gallery-contract §0）
+    assert vision_api._cover_is_video({"url": MP4_URL}) is True
+    # type 也不可信：说自己是 image 而源是 mp4 时仍然判视频
+    assert vision_api._cover_is_video({"type": "image", "url": MP4_URL}) is True
+    assert vision_api._cover_is_video({"type": "video", "url": "https://x/a.jpg"}) is True
+    assert vision_api._cover_is_video({"local_path": "L:\\lib\\lora\\demo_video_01.mp4"}) is True
+    assert vision_api._cover_is_video({"poster": "data:video/mp4;base64,QUJD"}) is True
+    assert vision_api._cover_is_video({"url": "https://x/a.png"}) is False
+    # info 侧的 type 也算真信号（cover 只是位置信息时）
+    assert vision_api._cover_is_video({"url": "https://x/a"}, {"type": "video"}) is True
+
+
+def test_model_vision_flat_video_item_paths_and_inline(tmp_path):
+    model, poster, video = flat_fixture(tmp_path)
+    info = {"name": "Flat", "type": "LORA",
+            "images": [{"url": MP4_URL, "type": "video"}]}
+    covers = [{"type": "video", "url": MP4_URL, "orig_url": MP4_URL, "poster": ""}]
+    api = FakeApi(model_info=info, covers=covers)
+
+    paths = vision_api.model_vision(api, model, delivery="paths")
+    assert paths["ok"] is True and len(paths["items"]) == 1
+    item = paths["items"][0]
+    assert item["is_video"] is True
+    assert item["path"] == video          # 视频项的 path 就是本地原片，不是空串
+
+    inline = vision_api.model_vision(api, model, delivery="inline")
+    assert inline["ok"] is True and len(inline["items"]) == 1
+    got = inline["items"][0]
+    assert got["is_video"] is True and got["source"] == "poster"
+    assert got["path"] == video           # 字节来自首帧，path 仍指原片（与 gallery_vision 同口径）
+    assert got["poster_path"] == poster   # 静帧归属另存一份，不丢
+    assert got["image"]["mime"] == "image/jpeg"
+    # mp4 绝不进图片管线：唯一一次取字节是本盘的 jpg，没有一次远程请求
+    assert api.cover_calls == []
+
+    # 摊平后 webui 的详情真形状：url = 本地 file URI，local_path = 窝里的 mp4，poster 可为空
+    nest_cover = [{"type": "video", "url": (tmp_path / "demo_video_01.mp4").as_uri(),
+                   "local_path": video, "local": True, "poster": "", "orig_url": MP4_URL}]
+    nest_api = FakeApi(model_info=info, covers=nest_cover)
+    got = vision_api.model_vision(nest_api, model, delivery="paths")["items"][0]
+    assert got["path"] == video and got["is_video"] is True
+    assert got["url"] == MP4_URL          # 远程直链仍然带着，供离线/在线兜底
+    inline = vision_api.model_vision(nest_api, model)["items"][0]
+    assert inline["path"] == video and inline["poster_path"] == poster
+
+
+def test_model_vision_legacy_video_item_still_resolves(tmp_path):
+    model, poster, video = legacy_fixture(tmp_path, stem="old")
+    info = {"name": "Old", "type": "LORA", "images": [{"url": MP4_URL, "type": "video"}]}
+    covers = [{"url": MP4_URL, "orig_url": MP4_URL}]   # 老 info 连 type 都没有
+    api = FakeApi(model_info=info, covers=covers)
+    result = vision_api.model_vision(api, model, delivery="paths")
+    assert result["ok"] is True and len(result["items"]) == 1
+    item = result["items"][0]
+    assert item["is_video"] is True      # 缺 type 也按扩展名判视频，不再当静帧
+    assert item["path"] == video
+    inline = vision_api.model_vision(api, model)
+    assert inline["items"][0]["poster_path"] == poster
+
+
+def test_model_vision_remote_mp4_never_becomes_a_still(tmp_path):
+    model, _poster, _video = flat_fixture(tmp_path)
+    info = {"name": "Flat", "type": "LORA", "images": [{"url": MP4_URL},
+                                                       {"url": "https://example.test/a.png"}]}
+    covers = [{"url": MP4_URL, "poster": ""},
+              {"url": "https://example.test/a.png"}]
+    still = make_image(tmp_path / "flat.png", (30, 20), (9, 9, 9))
+    api = FakeApi(model_info=info, covers=covers,
+                  remote={"https://example.test/a.png": data_url(still)})
+    result = vision_api.model_vision(api, model, delivery="paths")
+    assert result["ok"] is True
+    assert [i["is_video"] for i in result["items"]] == [True, False]
+    stills = [i for i in result["items"] if not i["is_video"]]
+    assert all(i.get("url") != MP4_URL for i in stills)
 
 
 # --------------------------------------------------------------------- gallery vision

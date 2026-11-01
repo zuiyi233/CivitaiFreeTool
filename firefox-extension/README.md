@@ -1,4 +1,4 @@
-# CivitaiFreeTool 扩展 1.8.0 · Firefox
+# CivitaiFreeTool 扩展 1.9.1 · Firefox
 
 ## 安装 / 更新
 本 ZIP 未签名：打开 about:debugging → 此 Firefox → 临时载入附加组件，选择 manifest.json。重启后需再次临时加载；永久安装需 Mozilla 签名。
@@ -79,6 +79,7 @@ Firefox 版没有 content script，所以状态出现在**弹层与逐标签工�
 | 任务行「打开目录」（桌面只接受已登记路径） | 有 | 有 |
 | 页面历史「看过但未下载」 | 有 | 有 |
 | 标签页索引上报（`POST /api/ext/tabs`，供本机 Agent 搜索） | 有 | 有（同一份 `lib/tab-index.js`，逐字节相同） |
+| 按名单关闭 C 站标签页（`POST /api/ext/tabs/close`，tabId 白名单 + 复核 URL） | 有 | 有（同一份 `lib/tab-index.js`；`tabs.remove` 需 `tabs` 权限，已申请） |
 | 任务完成通知（`notifications`） | 有 | 没有（不申请通知权限） |
 
 **评论与详情图归档只在 Chrome 版有，而且要求你在那个浏览器里已经登录 C 站**：这些内容站点只给登录态数据，扩展从不代你登录、也不读取你的 Cookie。想在 Firefox 里拿到同类内容是无解的，请改用 Chrome 或 Edge 版扩展。

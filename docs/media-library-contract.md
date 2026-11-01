@@ -205,6 +205,9 @@ def scan(self, roots, exclude=(), progress=None, cancel=None):
 
 规则（照抄）：
 1. `root_id = sha1(normcase(abspath(root)))[:16]`。跳过目录：名字以 `.` 开头、`__pycache__`、`node_modules`、`.images` 结尾、用户 `exclude` 命中（自身及子目录）。
+   摊平后（2026-10-29）还多一条：**同目录有同名权重本体的 `<主干>_image_NN.*` / `<主干>_video_NN.*` 不进库**
+   （`media_library.is_owned_frame`）——它们是那个模型的附属示例媒体，收进来就是把库灌满噪声条目。
+   归不到权重（本体被删/归档后剩下的）的帧是真的无主媒体，照旧入库，用户才看得见该清的东西。
 2. 单次 walk 收集 `(relpath, abspath, size, mtime)`；同一遍记录**见过的目录集合** `seen_dirs` 与 `listed_dirs`。
 3. 对账：
    - 新文件 → 解析元数据入库（`added_at=now`, `meta_mtime=now`）。

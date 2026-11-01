@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from PIL import Image
-import config,image_gallery,webui
+import config,example_media,image_gallery,webui
 
 
 class FakeResp:
@@ -154,7 +154,12 @@ class CapBytesTests(unittest.TestCase):
         self.assertEqual(webui._fetch_deadline_s({'fetch_deadline_s':0}),120)
 
 class FillDirWritableTests(unittest.TestCase):
+    """落盘守卫的判据面。2.9.x 摊平后帧直接躺在窝里，旧守卫（`_fill_dir_writable`：目标必须是
+    与模型同层的那层 `.images` 子目录）在窝里恒真，等价判据换成 `_fill_root_writable`（查目录本身）
+    加逐项目的 `_is_reparse_path(dest)`。两条都要守住同一个事故：字节写到模型目录之外。"""
+
     def test_plain_and_existing_checks(self):
+        # 老守卫仍被两个遗留调用点用着（set_model_cover 的封面目标目录），不跟着摊平一起删，所以这里继续钉。
         with TemporaryDirectory() as d:
             model=write_model(d)
             self.assertTrue(webui._fill_dir_writable(os.path.join(d,'m.images'),model))            # 首次补帧目录还不存在
@@ -163,30 +168,105 @@ class FillDirWritableTests(unittest.TestCase):
             self.assertFalse(webui._fill_dir_writable(os.path.join(d,'elsewhere','m.images'),model))# 不在模型同层
 
     def test_symlink_or_junction_outside_is_rejected(self):
-        # 注意：Python 的 os.path.islink 对 Windows junction 返回 False，拒绝靠的是「realpath 必须落在模型同层」这一支。
-        # 所以夹具把外部目录放在**另一个** TemporaryDirectory（模型目录之外），与线上威胁模型一致。
+        # 历史事故：`<名>.images` 被做成指向别处的 junction，旧的「目标与模型同层」realpath 校验照样通过，
+        # 补帧字节就写到模型目录之外去了。摊平后没有那层子目录，等价攻击是**窝目录自己**被换成链接。
+        # 注意 Python 的 os.path.islink 对 Windows junction 恒为 False，拒绝靠的是 `_is_reparse_path` 这一支。
+        # 夹具把真身放在**另一个** TemporaryDirectory（模型目录之外），与线上威胁模型一致。
         with TemporaryDirectory() as d,TemporaryDirectory() as out:
-            model=write_model(d)
             external=Path(out)/'archive';external.mkdir();(external/'marker.txt').write_text('keep',encoding='utf-8')
-            link=os.path.join(d,'m.images')
+            write_model(str(external),images=[{'url':U0}])                     # 权重真身在模型目录之外
+            link=os.path.join(d,'nest')
             if not make_dir_link(link,str(external)):self.skipTest('本机无法创建符号链接/junction')
-            self.assertFalse(webui._fill_dir_writable(link,model))
+            model=os.path.join(link,'m.safetensors')                           # 经链接访问，文件确实"在"
+            self.assertTrue(os.path.isfile(model))
+            self.assertFalse(webui._fill_root_writable(os.path.dirname(model)))
             r=make_api()._start_images_autofill(model)
             self.assertFalse(r['started']);self.assertIn('已拒绝',r['reason'])
-            self.assertEqual([p.name for p in external.iterdir()],['marker.txt'])                   # 目标目录零写入
+            self.assertEqual(sorted(p.name for p in external.iterdir()),['m.civitai.info','m.safetensors','marker.txt'])
+
+    def test_frame_target_that_is_a_link_is_not_followed(self):
+        # 目录守卫放行之后还剩一个洞：攻击者在摊平后的帧名（`<主干>_image_01.png`）上预置一根指向别处的
+        # 链接。落点就在权重旁边、目录本身没问题，只能靠逐项的 `_is_reparse_path(dest)` 拦住。
+        with TemporaryDirectory() as d,TemporaryDirectory() as out:
+            external=Path(out)/'archive';external.mkdir();(external/'marker.txt').write_text('keep',encoding='utf-8')
+            model=write_model(d,images=[{'url':U0}]); base=os.path.splitext(model)[0]
+            dest=webui._frame_file(base,'image',1,'.png')
+            self.assertEqual(os.path.dirname(dest),os.path.abspath(d),'帧落点必须就在权重所在目录')
+            planted=False
+            try:
+                os.symlink(str(external/'payload.png'),dest);planted=True      # 首选：目标文件本身是软链
+            except (OSError,SystemError):
+                planted=make_dir_link(dest,str(external))                       # 普通权限下退化成同名 junction
+            if not planted:self.skipTest('本机无法创建符号链接/junction')
+            def write_somewhere(url,dst,**kw):Path(dst).write_bytes(b'img');return True
+            with patch.object(webui,'_download_image_limited',Mock(side_effect=write_somewhere)) as dl,\
+                 patch.object(webui.shutil,'disk_usage',return_value=Mock(free=10**12)):
+                stats=webui._images_fill_run(model,[('image',U0,dest)],{})
+            dl.assert_not_called();self.assertEqual(stats['downloaded'],0)
+            self.assertEqual([p.name for p in external.iterdir()],['marker.txt'],'被拒时绝不能往链接指向的目录写')
+            self.assertEqual(webui._fill_pending_targets([('image',U0,dest)]),[],'链接不算待办，别反复撞它')
+
+    def test_legacy_images_junction_is_neither_read_nor_written(self):
+        # 存量库里 `<主干>.images` 可能正是当年那起事故留下的 junction。写入侧不再产出这层目录，
+        # 但读取侧（example_media.collect）必须继续不跟随它，否则别处的图片会被当成这个权重的帧。
+        with TemporaryDirectory() as d,TemporaryDirectory() as out:
+            external=Path(out)/'archive';external.mkdir()
+            (external/'image_01.jpg').write_bytes(textured_jpeg())
+            model=write_model(d,images=[{'url':U0}]); base=os.path.splitext(model)[0]
+            if not make_dir_link(os.path.join(d,'m.images'),str(external)):self.skipTest('本机无法创建符号链接/junction')
+            self.assertEqual(example_media.collect(model),[],'历史目录是重解析点时一律不跟随')
+            def fake_img(url,dst,**kw):Path(dst).write_bytes(b'img');return True
+            with patch.object(webui,'_download_image_limited',side_effect=fake_img),\
+                 patch.object(webui.shutil,'disk_usage',return_value=Mock(free=10**12)):
+                stats=webui._images_fill_run(model,[('image',U0,webui._frame_file(base,'image',1,'.png'))],{})
+            self.assertEqual(stats['downloaded'],1,stats)
+            self.assertEqual([p.name for p in external.iterdir()],['image_01.jpg'],'外部目录零写入')
+            self.assertTrue(os.path.isfile(os.path.join(d,'m_image_01.png')),'新帧只能落在窝里')
+
 
 class FillTargetsTests(unittest.TestCase):
     def test_naming_and_video_split(self):
+        # 命名与落点是契约本体，所以这里写**字面文件名**而不是再调一次 frame_name：
+        # 摊平后 `<主干>_image_NN.<ext>` / `<主干>_video_NN.<ext>` 必须就在权重所在目录（2.9.x 起没有
+        # `<主干>.images/` 这一层），主干前缀是「一窝多版本」时的唯一归属判据。
         with TemporaryDirectory() as d:
             base=os.path.join(d,'m')
             images=[{'url':U0},{'url':V1,'imageUrl':POSTER1},{'url':'https://image.civitai.com/a/h3/original=true/f3.webp?token=x'}]
             t=webui._images_fill_targets(base,images)
-            self.assertEqual(t,[('image',U0,os.path.join(base+'.images','image_01.png')),
-                                ('image',POSTER1,os.path.join(base+'.images','image_02.jpg')),
-                                ('video',V1,os.path.join(base+'.images','video_02.mp4')),
-                                ('image','https://image.civitai.com/a/h3/original=true/f3.webp?token=x',os.path.join(base+'.images','image_03.webp'))])
+            self.assertEqual(t,[('image',U0,os.path.join(d,'m_image_01.png')),
+                                ('image',POSTER1,os.path.join(d,'m_image_02.jpg')),
+                                ('video',V1,os.path.join(d,'m_video_02.mp4')),
+                                ('image','https://image.civitai.com/a/h3/original=true/f3.webp?token=x',os.path.join(d,'m_image_03.webp'))])
+            self.assertEqual({os.path.dirname(dest) for _,_,dest in t},
+                             {os.path.dirname(os.path.abspath(base))},'全部与权重同窝，不建子目录')
             self.assertNotIn('video',[k for k,_,_ in webui._images_fill_targets(base,images,want_videos=False)])
             self.assertEqual(webui._images_fill_targets(base,[None,'x',{'url':None},{}]),[])  # 脏条目不抛错
+
+    def test_quota_accounts_for_every_dropped_item(self):
+        """配额拦下的条数必须进账：9 条全是视频的示例只落 3 条时，界面/任务行要能看到「6 条被配额挡了」。
+
+        真机起因（模型 1431085，侧车 9/9 全 video）：老实现把 `_VIDEO_LIMIT_PER_MODEL=3` 写死且
+        什么都不报，用户只能靠翻目录发现少了一半多。计数与清单同一趟循环算，别再写第二份。"""
+        with TemporaryDirectory() as d:
+            base=os.path.join(d,'m')
+            images=[{'url':'https://image.civitai.com/a/h%d/original=true/c%d.mp4'%(i,i)} for i in range(1,10)]
+            q={}
+            t=webui._images_fill_targets(base,images,video_limit=3,image_limit=5,want_posters=False,quota=q)
+            self.assertEqual(q['total'],9)
+            self.assertEqual((q['videos'],q['kept_videos'],q['dropped_videos']),(9,3,6),q)
+            self.assertEqual(len([x for x in t if x[0]=='video']),3)
+            self.assertEqual(q['stills'],0,'全视频示例且关首帧时不该有静帧需求')
+
+    def test_zero_video_limit_means_unlimited(self):
+        """video_limit=0 是「不限」，不是「一条都不落」——两处的口径必须一致。"""
+        with TemporaryDirectory() as d:
+            base=os.path.join(d,'m')
+            images=[{'url':'https://image.civitai.com/a/h%d/original=true/c%d.mp4'%(i,i)} for i in range(1,10)]
+            q={}
+            t=webui._images_fill_targets(base,images,video_limit=0,want_posters=False,quota=q)
+            self.assertEqual(q['kept_videos'],9,q)
+            self.assertEqual(q['dropped_videos'],0,q)
+            self.assertEqual(len([x for x in t if x[0]=='video']),9)
 
     def test_mp4_without_type_never_stored_as_jpg(self):
         # 旧实现只按 type=='video' 判 → mp4 原片会被存成 image_XX.jpg，这是本次修复的核心回归点
@@ -204,20 +284,32 @@ class FillTargetsTests(unittest.TestCase):
         # want_posters 默认跟 video_thumb.available() 走，测试必须显式给定：同一行断言在带 native
         # DLL 的机器上与不带它的机器上会得出不同结论（门禁曾因此在 Windows 上转红）。
         with TemporaryDirectory() as d:
-            base=os.path.join(d,'m');out=os.path.join(base+'.images')
+            base=os.path.join(d,'m');poster=os.path.join(d,'m_image_01.jpg')   # 摊平：首帧就在权重旁边
             tier='https://image.civitai.com/a/h1/width=%d/clip1.mp4'%webui._POSTER_VIDEO_TIER_W
             t=webui._images_fill_targets(base,[{'url':V1}],want_posters=True)
             self.assertEqual([k for k,_,_ in t],['video','poster'])
             self.assertEqual(t[1][1],tier,'本地没有原片时首帧取小视频档，不等整片')
-            self.assertEqual(t[1][2],os.path.join(out,'image_01.jpg'))
+            self.assertEqual(t[1][2],poster)
             self.assertFalse(any(k=='image' and u==V1 for k,u,_ in t))
             self.assertEqual([(k,s) for k,s,_ in webui._images_fill_targets(
                 base,[{'url':V1}],want_videos=False,want_posters=True)],[('poster',tier)],
                 '首帧不依赖本次是否落原片')
-            Path(out).mkdir();(Path(out)/'video_01.mp4').write_bytes(b'f'*4096)
+            # 原片已在盘上（新形状 `<主干>_video_01.mp4`）→ 零网络，直接拿它取帧
+            new_video=webui._local_video_file(base,1,'.mp4')
+            self.assertEqual(new_video,os.path.join(d,'m_video_01.mp4'))
+            Path(new_video).write_bytes(b'f'*4096)
             self.assertEqual([(k,s) for k,s,_ in webui._images_fill_targets(
                 base,[{'url':V1}],want_videos=False,want_posters=True)],
-                [('poster',os.path.join(out,'video_01.mp4'))],'原片已在盘上就用本地文件，零网络')
+                [('poster',new_video)],'原片已在盘上就用本地文件，零网络')
+        # 存量不搬家仍可用：历史形状（`<主干>.images/video_01.mp4`）里的原片也必须被认出来，
+        # 否则老模型的每一条视频都要为「本地明明有片」再白跑一趟小视频档。
+        with TemporaryDirectory() as d:
+            base=os.path.join(d,'m')
+            legacy=os.path.join(base+'.images','video_01.mp4')
+            Path(legacy).parent.mkdir();Path(legacy).write_bytes(b'f'*4096)
+            self.assertEqual([(k,s) for k,s,_ in webui._images_fill_targets(
+                base,[{'url':V1}],want_videos=False,want_posters=True)],
+                [('poster',legacy)],'历史子目录里的原片仍要作为零网络的取帧来源')
 
     def test_imageurl_pointing_at_mp4_is_never_a_picture_target(self):
         """info 里 imageUrl 也指 .mp4 的条目：它不是首帧静图。
@@ -284,8 +376,10 @@ class FillRunTests(unittest.TestCase):
                  patch.object(webui.shutil,'disk_usage',return_value=Mock(free=10**12)):
                 stats=webui._images_fill_run(model,targets,{'image_max_mb':20,'video_max_mb':100},state=state)
             self.assertEqual((stats['downloaded'],stats['failed'],stats['skipped']),(3,0,0))
-            for name in ('image_01.png','image_02.jpg','video_02.mp4'):
-                self.assertTrue(os.path.isfile(os.path.join(d,'m.images',name)),name)
+            # 摊平后帧就在窝里、名字带主干前缀；`.images` 那一层不许再被建出来
+            for name in ('m_image_01.png','m_image_02.jpg','m_video_02.mp4'):
+                self.assertTrue(os.path.isfile(os.path.join(d,name)),name)
+            self.assertFalse(os.path.exists(os.path.join(d,'m.images')),'写入侧不得再产出 <主干>.images/')
             self.assertEqual(state['done'],3)
             # 幂等：全部已落盘 -> pending 为空，再跑零下载
             pending=webui._fill_pending_targets(targets)
@@ -296,14 +390,14 @@ class FillRunTests(unittest.TestCase):
             model=write_model(d)
             cancel=threading.Event();cancel.set()
             with patch.object(webui,'_download_image_limited',Mock()) as dl:
-                stats=webui._images_fill_run(model,[('image',U0,os.path.join(d,'m.images','image_01.png'))],{},state=None,cancel=cancel)
+                stats=webui._images_fill_run(model,[('image',U0,webui._frame_file(os.path.splitext(model)[0],'image',1,'.png'))],{},state=None,cancel=cancel)
             self.assertEqual(stats['downloaded'],0);self.assertIn('已取消',stats['msg']);dl.assert_not_called()
 
     def test_total_deadline_stops_remaining(self):
         with TemporaryDirectory() as d:
             model=write_model(d)
             with patch.object(webui,'_download_image_limited',Mock()) as dl:
-                stats=webui._images_fill_run(model,[('image',U0,os.path.join(d,'m.images','image_01.png'))],{},deadline_s=0)
+                stats=webui._images_fill_run(model,[('image',U0,webui._frame_file(os.path.splitext(model)[0],'image',1,'.png'))],{},deadline_s=0)
             self.assertIn('超出总时限',stats['msg']);dl.assert_not_called()
 
     def test_poster_skipped_when_its_video_never_landed(self):
@@ -311,8 +405,9 @@ class FillRunTests(unittest.TestCase):
         # 绝不能再记一次「失败」——一次下载故障被计成两个坏消息，界面还会把它说成"本机取不到首帧"。
         with TemporaryDirectory() as d:
             model=write_model(d); base=os.path.splitext(model)[0]
-            mp4=os.path.join(base+'.images','video_01.mp4')
-            targets=[('video',V1,mp4),('poster',mp4,os.path.join(base+'.images','image_01.jpg'))]
+            mp4=webui._local_video_file(base,1,'.mp4')
+            targets=[('video',V1,mp4),('poster',mp4,webui._frame_file(base,'image',1,'.jpg'))]
+            self.assertEqual(os.path.dirname(mp4),os.path.dirname(targets[1][2]),'原片与首帧必须同窝')
             with patch.object(webui,'_download_video',return_value=False) as dv,\
                  patch('video_thumb.first_frame',return_value=False) as ff,\
                  patch.object(webui.shutil,'disk_usage',return_value=Mock(free=10**12)):
@@ -325,10 +420,10 @@ class FillRunTests(unittest.TestCase):
         # 有帧成、有帧没成：只报「补帧完成」等于把没落成的瞒下来，界面得能把坏消息说全。
         with TemporaryDirectory() as d:
             model=write_model(d); base=os.path.splitext(model)[0]
-            targets=[('image',U0,os.path.join(base+'.images','image_01.png')),
-                     ('image',U1,os.path.join(base+'.images','image_02.png'))]
+            targets=[('image',U0,webui._frame_file(base,'image',1,'.png')),
+                     ('image',U1,webui._frame_file(base,'image',2,'.png'))]
             def half(url,dest,**kw):
-                Path(dest).parent.mkdir(exist_ok=True);Path(dest).write_bytes(b'img');return url==U0
+                Path(dest).write_bytes(b'img');return url==U0
             with patch.object(webui,'_download_image_limited',side_effect=half),\
                  patch.object(webui.shutil,'disk_usage',return_value=Mock(free=10**12)):
                 stats=webui._images_fill_run(model,targets,{})
@@ -344,11 +439,15 @@ class FillRunTests(unittest.TestCase):
             ok,note=webui._fill_free_space_ok('X:/',{},'image');self.assertFalse(ok);self.assertIn('跳过',note)
         with TemporaryDirectory() as d:
             model=write_model(d)
+            dest=example_media.frame_path(model,'image',1,'.png')          # 清单一律按新的落点口径构造
+            self.assertEqual(dest,os.path.join(d,'m_image_01.png'))
             with patch.object(webui.shutil,'disk_usage',return_value=Mock(free=1024)),patch.object(webui,'_download_image_limited',Mock()) as dl:
-                stats=webui._images_fill_run(model,[('image',U0,os.path.join(d,'m.images','image_01.png'))],{})
+                stats=webui._images_fill_run(model,[('image',U0,dest)],{})
             self.assertEqual((stats['skipped'],stats['downloaded']),(1,0));self.assertIn('磁盘剩余',stats['msg']);dl.assert_not_called()
 
     def test_junction_out_dir_rejected_with_zero_external_writes(self):
+        # 遗留形状的一条：搬家工具/老版本残留可能把 `<主干>.images` 做成 junction，清单里仍可能出现
+        # 指向它的旧落点。摊平后的目录守卫查的是**目标目录本身**，所以这种旧路径同样被拒。
         with TemporaryDirectory() as d,TemporaryDirectory() as out:
             model=write_model(d)
             external=Path(out)/'archive';external.mkdir()
@@ -357,6 +456,36 @@ class FillRunTests(unittest.TestCase):
                 stats=webui._images_fill_run(model,[('image',U0,os.path.join(d,'m.images','image_01.png'))],{})
             self.assertEqual(stats['downloaded'],0);self.assertIn('已跳过',stats['msg'])
             self.assertEqual(list(external.iterdir()),[]);dl.assert_not_called()
+            # 新形状的等价攻击（窝目录本身是 junction）见 FillDirWritableTests.test_symlink_or_junction_outside_is_rejected
+
+    def test_link_at_dest_is_skipped_not_failed(self):
+        """跳过和失败是两本账：一项被挡不该同时算成两条坏消息。
+
+        旧实现在这里 skipped+1 之后又落到循环尾的 failed+1，于是「失败 N 帧」把用户引向
+        一个根本不存在的网络问题，而真正的跳过原因（落点是链接）一个字都没露出来。"""
+        with TemporaryDirectory() as d:
+            model=write_model(d);base=os.path.splitext(model)[0]
+            dest=webui._frame_file(base,'image',1,'.png')
+            def only_dest(p):return os.path.normcase(os.path.abspath(str(p)))==os.path.normcase(dest)
+            with patch.object(webui,'_is_reparse_path',side_effect=only_dest),\
+                 patch.object(webui,'_download_image_limited',Mock()) as dl:
+                stats=webui._images_fill_run(model,[('image',U0,dest)],{})
+            self.assertEqual((stats['downloaded'],stats['skipped'],stats['failed']),(0,1,0),stats)
+            dl.assert_not_called()
+            self.assertTrue(stats['msg'],'跳过原因必须写出来，界面不能停在「补帧完成」')
+            self.assertNotIn('完成',stats['msg'])
+
+    def test_free_space_skip_is_skipped_not_failed(self):
+        with TemporaryDirectory() as d:
+            model=write_model(d);base=os.path.splitext(model)[0]
+            dest=webui._frame_file(base,'image',1,'.png')
+            with patch.object(webui.shutil,'disk_usage',return_value=Mock(free=1024)),\
+                 patch.object(webui,'_download_image_limited',Mock()) as dl:
+                stats=webui._images_fill_run(model,[('image',U0,dest)],{})
+            self.assertEqual((stats['downloaded'],stats['skipped'],stats['failed']),(0,1,0),stats)
+            dl.assert_not_called()
+            self.assertTrue(stats['msg'],stats)
+
 
 class AutofillGateTests(unittest.TestCase):
     def test_switch_off_never_starts_thread(self):
@@ -374,9 +503,12 @@ class AutofillGateTests(unittest.TestCase):
             api._storage_migrating=True
             r=api._start_images_autofill(model);self.assertIn('迁移',r['reason'])
             api._storage_migrating=False
-            # 本地已齐 → 不起线程（幂等：重复打开详情零成本）
+            # 本地已齐 → 不起线程（幂等：重复打开详情零成本）。摊平后「已齐」按窝里的
+            # `<主干>_image_NN.*` 判；历史 `.images/` 里的帧由读取端负责看见（example_media.collect，
+            # 见 CoversMultiTests），补帧这一侧只按当前落点口径决定是否再跑。
             model2=write_model(d,name='m2',images=[{'url':U0}])
-            imgs=Path(d)/'m2.images';imgs.mkdir();(imgs/'image_01.png').write_bytes(b'x'*40)
+            (Path(d)/'m2_image_01.png').write_bytes(b'x'*40)
+            self.assertFalse(os.path.isdir(os.path.join(d,'m2.images')))
             with patch.object(webui.threading,'Thread',side_effect=AssertionError('本地已齐不得起线程')):
                 r=api._start_images_autofill(model2)
             self.assertFalse(r['started']);self.assertIn('已齐全',r['reason'])
@@ -400,7 +532,7 @@ class AutofillGateTests(unittest.TestCase):
                 r4=api._start_images_autofill(m1);self.assertFalse(r4['started']);self.assertIn('已在进行',r4['reason'])
                 # worker 收尾：finished + 闸门自动交给排队里的下一个模型（批量下载不能只补第一个）
                 job=reg['jobs'][key]
-                api._images_autofill_worker(key,job,[('image',U0,os.path.join(d,'a.images','image_01.png'))])
+                api._images_autofill_worker(key,job,[('image',U0,webui._frame_file(os.path.join(d,'a'),'image',1,'.png'))])
                 self.assertTrue(job['finished'])
                 key2=os.path.normcase(os.path.abspath(m2))
                 self.assertEqual(reg['current'],key2,'前一个跑完必须接手队尾那个')
@@ -409,7 +541,7 @@ class AutofillGateTests(unittest.TestCase):
                 st=json.loads(api.get_images_autofill_state(m1))
                 self.assertFalse(st['running']);self.assertEqual(st['msg'],'补帧完成')   # 状态可查、任务已收尾
                 # 队尾也收尾后，闸门才允许第三次起
-                api._images_autofill_worker(key2,reg['jobs'][key2],[('image',U1,os.path.join(d,'b.images','image_01.png'))])
+                api._images_autofill_worker(key2,reg['jobs'][key2],[('image',U1,webui._frame_file(os.path.join(d,'b'),'image',1,'.png'))])
                 r5=api._start_images_autofill(m1)
                 self.assertTrue(r5['started']);self.assertEqual(thread.start.call_count,3)     # 任务结束后闸门释放
 
@@ -433,12 +565,31 @@ class DownloadAllImagesTests(unittest.TestCase):
         with TemporaryDirectory() as d,TemporaryDirectory() as out:
             model=write_model(d,images=[])
             self.assertIn('no images in info',json.loads(api.download_all_images(model))['msg'])
-            model2=write_model(d,'m2',[{'url':U0}])
+            # 摊平后的等价攻击：没有 `<名>.images` 那层子目录可做 junction，攻击面是**权重所在目录自己**
+            # 被换成指向别处的链接（`os.path.islink` 对 junction 恒为 False，靠的是 `_is_reparse_path`）。
+            external=Path(out)/'archive';external.mkdir()
+            write_model(str(external),'m2',[{'url':U0}])
+            link=os.path.join(d,'nest')
+            if not make_dir_link(link,str(external)):self.skipTest('本机无法创建符号链接/junction')
+            r=json.loads(api.download_all_images(os.path.join(link,'m2.safetensors')))
+            self.assertFalse(r['ok']);self.assertIn('已拒绝',r['msg'])
+            self.assertEqual(sorted(p.name for p in external.iterdir()),['m2.civitai.info','m2.safetensors'],
+                             '被拒时外部目录零写入')
+        # 历史形状残留（`<名>.images` 是 junction）：手动「下载全部示例图」照常在窝里写新帧，
+        # 既不能跟随那根链接，也不能因为旧目录不可用就整个功能失效（存量不搬家仍可用）。
+        with TemporaryDirectory() as d,TemporaryDirectory() as out:
+            model=write_model(d,'m2',[{'url':U0}])
             external=Path(out)/'archive';external.mkdir()
             if not make_dir_link(os.path.join(d,'m2.images'),str(external)):self.skipTest('本机无法创建符号链接/junction')
-            r=json.loads(api.download_all_images(model2))
-            self.assertFalse(r['ok']);self.assertIn('已拒绝',r['msg'])
-            self.assertEqual(list(external.iterdir()),[])
+            def fake_img(url,dest,**kw):Path(dest).write_bytes(b'img');return True
+            with patch.object(webui,'_download_image_limited',side_effect=fake_img),\
+                 patch.object(webui,'_download_video',Mock()),\
+                 patch.object(webui.shutil,'disk_usage',return_value=Mock(free=10**12)):
+                r=json.loads(api.download_all_images(model))
+            self.assertTrue(r['ok'],r)
+            self.assertEqual(r['downloaded'],1)
+            self.assertTrue((Path(d)/'m2_image_01.png').is_file(),'新帧落在窝里')
+            self.assertEqual(list(external.iterdir()),[],'旧的 junction 一律不跟随')
 
     def test_happy_then_idempotent(self):
         api=make_api()
@@ -454,13 +605,17 @@ class DownloadAllImagesTests(unittest.TestCase):
                 r=json.loads(api.download_all_images(model))
             self.assertTrue(r['ok']);self.assertEqual((r['downloaded'],r['existing']),(3,0))
             self.assertEqual(sorted(calls),sorted([('image',20*MB),('image',20*MB),('video',100*MB)]))
-            for name in ('image_01.png','image_02.jpg','video_02.mp4'):
-                self.assertTrue((Path(d)/'m.images'/name).is_file(),name)
+            # 帧与权重同窝、名字带主干前缀（归属判据），`.images` 那一层不再被创建
+            for name in ('m_image_01.png','m_image_02.jpg','m_video_02.mp4'):
+                self.assertTrue((Path(d)/name).is_file(),name)
+            self.assertFalse((Path(d)/'m.images').exists())
+            self.assertEqual(r['dir'],os.path.abspath(d),'返回的目录就是权重所在目录')
             self.assertEqual(json.loads(api.get_img_dl_state())['done'],3)
             with patch.object(webui,'_download_image_limited',side_effect=AssertionError('已存在不得重下')),\
                  patch.object(webui,'_download_video',side_effect=AssertionError('已存在不得重下')):
                 r2=json.loads(api.download_all_images(model))
             self.assertTrue(r2['ok']);self.assertEqual((r2['downloaded'],r2['existing']),(0,3))  # 已存在单独计，不虚报新下载
+
 
 class CoversMultiTests(unittest.TestCase):
     def frames(self,api,d,images,size=220,n=3,name='m'):
@@ -578,6 +733,9 @@ class DetailAndBridgeTests(unittest.TestCase):
         vids=[c for c in covers if c.get('type')=='video']
         self.assertEqual(len(vids),1,covers)
         self.assertTrue(vids[0]['url'].startswith('file:///'),vids[0]['url'])
+        self.assertTrue((vids[0].get('local_path') or '').endswith('video_01.mp4'),
+                        '视频项必须带本地绝对路径：cft_describe_model 的 path 只读 local_path，'
+                        '缺了它 AI 侧就只拿到 path:"" 和一条看不出是视频的条目')
         self.assertTrue(vids[0]['poster'].startswith('data:image/jpeg;base64,'),'首帧静图要跟着视频项一起出')
         self.assertEqual(len(covers),1,'首帧静图不许再立一张独立静帧封面（同一份字节出两次）')
 
@@ -662,19 +820,41 @@ class GuiDownloadCapTests(unittest.TestCase):
 
 class SetModelCoverGuardTests(unittest.TestCase):
     # finding #2：设为封面写进用户模型目录，必须走补帧引入的 可写/重解析点 守卫
-    def test_rejects_junction_images_dir(self):
+    def test_rejects_junction_model_dir(self):
+        """摊平后的等价攻击是**窝目录自己**被换成链接：`.images` 那层挡箭牌没了，守卫要照拦。
+
+        这条以前拿 `m.images` 当 junction 来测，摊平后封面根本不再往那层写，测试于是变成
+        「PIL 解不开假字节所以失败」——守卫一次也没被走到，红绿都不说明问题。"""
+        api=make_api();api.cfg={}
+        with TemporaryDirectory() as d,TemporaryDirectory() as out:
+            external=Path(out)/'archive';external.mkdir()
+            write_model(str(external))                       # 权重真身在模型目录之外
+            link=os.path.join(d,'nest')
+            if not make_dir_link(link,str(external)):self.skipTest('本机无法创建符号链接/junction')
+            model=os.path.join(link,'m.safetensors')
+            written=[]
+            def fake_dl(url,dest,**kw):written.append(dest);Path(dest).write_bytes(b'cover');return True
+            with patch.object(webui,'_download_image',side_effect=fake_dl):
+                r=api.set_model_cover(model,'',img_url=U0)
+            self.assertFalse(r['ok'])
+            self.assertIn('已拒绝',r['msg'],r)
+            self.assertEqual(written,[],'守卫必须在下载前拦住，一次请求都不该发出去')
+            self.assertEqual(sorted(p.name for p in external.iterdir()),
+                             ['m.civitai.info','m.safetensors'],'外部目录零写入')
+
+    def test_legacy_images_junction_gets_zero_writes(self):
+        """当年那起事故留下的 `m.images` junction 仍然一处都不许写：封面现在落窝里，
+        旧目录不参与，但「不跟随链接」这条不能因为形状变了就松掉。"""
         api=make_api();api.cfg={}
         with TemporaryDirectory() as d,TemporaryDirectory() as out:
             model=write_model(d)
             external=Path(out)/'archive';external.mkdir();(external/'marker.txt').write_text('keep',encoding='utf-8')
-            idir=os.path.join(d,'m.images')
-            if not make_dir_link(idir,str(external)):self.skipTest('本机无法创建符号链接/junction')
+            if not make_dir_link(os.path.join(d,'m.images'),str(external)):self.skipTest('本机无法创建符号链接/junction')
             def fake_dl(url,dest,**kw):Path(dest).write_bytes(b'cover');return True
-            # 本地无图 + 在线 URL → 旧实现会顺着 junction 把封面写到模型目录之外
             with patch.object(webui,'_download_image',side_effect=fake_dl):
                 r=api.set_model_cover(model,'',img_url=U0)
-            self.assertFalse(r['ok'])
-            self.assertEqual([p.name for p in external.iterdir()],['marker.txt'],'守卫必须在下载前拦住，外部目录零写入')
+            self.assertFalse(r['ok'],'假字节过不了像素校验，绝不能报成成功')
+            self.assertEqual([p.name for p in external.iterdir()],['marker.txt'],'历史 junction 目录零写入')
 
     def test_normal_local_cover_still_succeeds(self):
         api=make_api();api.cfg={}
@@ -894,8 +1074,9 @@ class SaveModelVideoPosterTests(unittest.TestCase):
             model=write_model(d,'m',[{'url':V1}])
             r=api.save_model_video_poster(model,0,'data:image/jpeg;base64,'+self._b64())
             self.assertTrue(r['ok'],r)
-            dest=Path(d)/'m.images'/'image_01.jpg'
+            dest=Path(d)/'m_image_01.jpg'          # 摊平：与补帧同一个约定名，就在权重旁边
             self.assertTrue(dest.is_file(),'必须落在与补帧同名的约定路径上')
+            self.assertFalse((Path(d)/'m.images').exists(),'写入侧不得再产出 <主干>.images/')
             items=json.loads(api.get_covers_multi([model],size=220,n=3))[model]
             video=[f for f in items if len(f)>1 and f[1]][-1]
             self.assertTrue(video[2].startswith('data:image/jpeg;base64,'),'回传一次后详情/瀑布流就该出本地首帧')
@@ -903,6 +1084,13 @@ class SaveModelVideoPosterTests(unittest.TestCase):
             before=dest.read_bytes()
             r2=api.save_model_video_poster(model,0,'data:image/jpeg;base64,'+self._b64())
             self.assertTrue(r2['ok'],r2);self.assertEqual(dest.read_bytes(),before)
+            # 存量不搬家仍可用：只有历史 `<主干>.images/image_01.jpg` 的老模型，详情照样把它当首帧读出来
+            old=write_model(d,'old',[{'url':V1}])
+            legacy=Path(d)/'old.images';legacy.mkdir()
+            Image.new('RGB',(60,40),'red').save(legacy/'image_01.jpg')
+            items_old=json.loads(api.get_covers_multi([old],size=220,n=3))[old]
+            video_old=[f for f in items_old if len(f)>1 and f[1]][-1]
+            self.assertTrue(video_old[2].startswith('data:image/jpeg;base64,'),'历史形状的首帧必须仍被读出来')
 
     def test_solid_color_capture_is_rejected(self):
         # 画布在解码出画面之前 drawImage 不报错，端出来是一张纯黑（实测 4307B 单色图）。
@@ -914,19 +1102,32 @@ class SaveModelVideoPosterTests(unittest.TestCase):
             r=api.save_model_video_poster(model,0,'data:image/jpeg;base64,'+self._b64(flat=True))
             self.assertFalse(r['ok'],r)
             self.assertIn('纯色',r['msg'])
-            self.assertFalse((Path(d)/'m.images'/'image_01.jpg').exists(),'纯色帧一个字节都不该写进模型目录')
+            self.assertFalse((Path(d)/'m_image_01.jpg').exists(),'纯色帧一个字节都不该写进模型目录')
+            self.assertFalse((Path(d)/'m.images').exists(),'也绝不许为它新建历史子目录')
 
     def test_solid_color_left_by_older_build_is_replaced(self):
         # 已经写坏的历史文件：来一张真像素就该覆盖，否则「不覆盖」这条幂等守卫把用户锁死在黑图上。
         api=make_api()
         with TemporaryDirectory() as d:
             model=write_model(d,'m',[{'url':V1}])
-            dest=Path(d)/'m.images';dest.mkdir()
-            dest.joinpath('image_01.jpg').write_bytes(jpeg())   # jpeg() 是纯色图：正是旧版留下的那种坏文件
-            before=(dest/'image_01.jpg').read_bytes()
+            dest=Path(d)/'m_image_01.jpg'
+            dest.write_bytes(jpeg())   # jpeg() 是纯色图：正是旧版留下的那种坏文件
+            before=dest.read_bytes()
             r=api.save_model_video_poster(model,0,'data:image/jpeg;base64,'+self._b64())
             self.assertTrue(r['ok'],r)
-            self.assertNotEqual((dest/'image_01.jpg').read_bytes(),before,'纯色旧图必须被真像素换掉')
+            self.assertNotEqual(dest.read_bytes(),before,'纯色旧图必须被真像素换掉')
+        # 存量形状里的坏首帧（旧版本写在 `<主干>.images/image_01.jpg`）同样不能被当成「已有画面」，
+        # 新落点写好之后 collect 按序号只回新形状那一条，用户看到的就不再是那块黑。
+        api=make_api()
+        with TemporaryDirectory() as d:
+            model=write_model(d,'m',[{'url':V1}])
+            legacy=Path(d)/'m.images';legacy.mkdir();(legacy/'image_01.jpg').write_bytes(jpeg())
+            r=api.save_model_video_poster(model,0,'data:image/jpeg;base64,'+self._b64())
+            self.assertTrue(r['ok'],r)
+            self.assertTrue((Path(d)/'m_image_01.jpg').is_file())
+            got=example_media.collect(model,kinds=(example_media.IMAGE,))
+            self.assertEqual([os.path.basename(p) for p,_,_ in got],['m_image_01.jpg'],
+                             '同序号新旧并存时新形状赢，纯色旧图不能再出现在详情里')
 
     def test_rejects_non_video_index_and_bad_bytes(self):
         api=make_api()
@@ -938,17 +1139,44 @@ class SaveModelVideoPosterTests(unittest.TestCase):
             self.assertFalse(api.save_model_video_poster(model,1,'')['ok'])
             self.assertFalse(api.save_model_video_poster(os.path.join(d,'nope.safetensors'),1,self._b64())['ok'])
             self.assertFalse((Path(d)/'m.images').exists(),'静帧/越界/坏数据都不该建出目录')
+            self.assertEqual([p.name for p in Path(d).glob('m_image_*')],[],'没收下的帧一个字节都不该落进窝')
 
-    def test_junction_images_dir_rejected_with_zero_external_writes(self):
+    def test_junction_frame_dir_rejected_with_zero_external_writes(self):
+        # 摊平后 `<名>.images` 不再是落点，等价攻击是**权重所在目录自己**是 junction（旧名
+        # test_junction_images_dir_rejected_with_zero_external_writes 钉的那件事挪到这里）。
         api=make_api()
-        with TemporaryDirectory() as d:
-            external=Path(d)/'external';external.mkdir()
-            model=write_model(d,'m',[{'url':V1}])
-            link=Path(d)/'m.images'
-            if not make_dir_link(str(link),str(external)):self.skipTest('本机无法创建符号链接/junction')
+        with TemporaryDirectory() as d,TemporaryDirectory() as out:
+            external=Path(out)/'archive';external.mkdir();(external/'marker.txt').write_text('keep',encoding='utf-8')
+            write_model(str(external),'m',[{'url':V1}])
+            link=os.path.join(d,'nest')
+            if not make_dir_link(link,str(external)):self.skipTest('本机无法创建符号链接/junction')
+            model=os.path.join(link,'m.safetensors')
+            self.assertTrue(os.path.isfile(model))
             r=api.save_model_video_poster(model,0,'data:image/jpeg;base64,'+self._b64())
             self.assertFalse(r['ok'],r)
-            self.assertEqual(list(external.iterdir()),[],'被拒时绝不能往链接指向的目录写任何东西')
+            self.assertIn('已拒绝',r['msg'])
+            self.assertEqual(sorted(p.name for p in external.iterdir()),
+                             ['m.civitai.info','m.safetensors','marker.txt'],
+                             '被拒时绝不能往链接指向的目录写任何东西')
+
+    def test_junction_frame_target_is_rejected_with_zero_external_writes(self):
+        # 目录守卫放行后还剩目标这一关：`<主干>_image_01.jpg` 这个名字被预置成指向别处的链接时，
+        # 抓帧回传必须拒收，而不是把 JPEG 写进链接那头。
+        api=make_api()
+        with TemporaryDirectory() as d,TemporaryDirectory() as out:
+            external=Path(out)/'archive';external.mkdir();(external/'marker.txt').write_text('keep',encoding='utf-8')
+            model=write_model(d,'m',[{'url':V1}])
+            dest=webui._frame_file(os.path.splitext(model)[0],'image',1,'.jpg')
+            planted=False
+            try:
+                os.symlink(str(external/'payload.jpg'),dest);planted=True
+            except (OSError,SystemError):
+                planted=make_dir_link(dest,str(external))
+            if not planted:self.skipTest('本机无法创建符号链接/junction')
+            r=api.save_model_video_poster(model,0,'data:image/jpeg;base64,'+self._b64())
+            self.assertFalse(r['ok'],r)
+            self.assertEqual([p.name for p in external.iterdir()],['marker.txt'],'被拒时绝不能往链接指向的目录写任何东西')
+
 
 class VideoPosterFillTests(unittest.TestCase):
     """真实库 107 个视频帧的 imageUrl 实测 100% 为空 —— 首帧只能由程序从本地原片里取。
@@ -964,7 +1192,9 @@ class VideoPosterFillTests(unittest.TestCase):
             base=os.path.join(d,'m.safetensors')[:-len('.safetensors')]
             t=self._targets(base,[{'url':V1}],want_posters=True)
             kinds=[(k,os.path.basename(dest)) for k,_src,dest in t]
-            self.assertEqual(kinds,[('video','video_01.mp4'),('poster','image_01.jpg')],t)
+            # 摊平后的名字自带主干前缀（归属判据），序号尾部一字未改
+            self.assertEqual(kinds,[('video','m_video_01.mp4'),('poster','m_image_01.jpg')],t)
+            self.assertTrue(all(os.path.dirname(dest)==os.path.dirname(os.path.abspath(base)) for _,_,dest in t),t)
             self.assertEqual(t[1][1],'https://image.civitai.com/a/h1/width=%d/clip1.mp4'%webui._POSTER_VIDEO_TIER_W,
                              '本地没有原片时，首帧自己取小视频档，不引用这批的 video 目标')
             self.assertEqual([k for k,_,_ in webui._fill_pending_targets(t)],['poster','video'],
@@ -981,45 +1211,60 @@ class VideoPosterFillTests(unittest.TestCase):
         # 存量：原片早就在盘上、没有首帧 → 清单里要有 poster 项，且 _fill_pending_targets 认为它待办（零网络）
         with TemporaryDirectory() as d:
             base=os.path.join(d,'m')
-            idir=Path(d)/'m.images';idir.mkdir();(idir/'video_01.mp4').write_bytes(b'f'*4096)
+            new_video=webui._local_video_file(base,1,'.mp4')       # 新形状：<主干>_video_01.mp4，就在窝里
+            self.assertEqual(new_video,os.path.join(d,'m_video_01.mp4'))
+            Path(new_video).write_bytes(b'f'*4096)
             t=self._targets(base,[{'url':V1}],want_videos=False,want_posters=True)
             self.assertEqual([k for k,_s,_dst in t],['poster'],t)
+            self.assertEqual(t[0][1],new_video,'原片按新形状在窝里就被零网络取用')
             self.assertEqual([k for k,_s,_dst in webui._fill_pending_targets(t)],['poster'])
-            (idir/'image_01.jpg').write_bytes(b'x'*2048)
+            poster=webui._frame_file(base,'image',1,'.jpg')
+            self.assertEqual(poster,os.path.join(d,'m_image_01.jpg'))
+            Path(poster).write_bytes(b'x'*2048)
             self.assertEqual(webui._fill_pending_targets(self._targets(base,[{'url':V1}],want_videos=False,want_posters=True)),[],
                              '已有首帧就不再排，重复打开详情零成本')
+        # 同一条判据对**历史形状**的原片也要成立（用户决定不搬家，读侧两种形状都认）
+        with TemporaryDirectory() as d:
+            base=os.path.join(d,'m')
+            legacy=os.path.join(base+'.images','video_01.mp4')
+            Path(legacy).parent.mkdir();Path(legacy).write_bytes(b'f'*4096)
+            t=self._targets(base,[{'url':V1}],want_videos=False,want_posters=True)
+            self.assertEqual([(k,s,dst) for k,s,dst in t],[('poster',legacy,os.path.join(d,'m_image_01.jpg'))],t)
+            self.assertEqual([k for k,_s,_dst in webui._fill_pending_targets(t)],['poster'],
+                             '存量的原片 + 窝里还没有首帧 → 仍然要排一次零网络取帧')
 
     def test_run_calls_helper_and_counts_it(self):
         with TemporaryDirectory() as d:
-            base=os.path.join(d,'m');idir=Path(d)/'m.images';idir.mkdir()
-            vdir=idir/'video_01.mp4';vdir.write_bytes(b'f'*4096)
-            poster=idir/'image_01.jpg'
+            base=os.path.join(d,'m');vdir=webui._local_video_file(base,1,'.mp4')
+            Path(vdir).write_bytes(b'f'*4096)
+            poster=webui._frame_file(base,'image',1,'.jpg')
             def fake(src,dst,max_size=640,**kw):
                 Path(dst).write_bytes(b'\xff\xd8fakejpeg');return True
             with patch.object(webui,'_fill_free_space_ok',return_value=(True,'')),\
                  patch('video_thumb.first_frame',side_effect=fake):
                 stats=webui._images_fill_run(os.path.join(d,'m.safetensors'),
                                              [('poster',str(vdir),str(poster))],{})
-            self.assertEqual(stats['downloaded'],1,stats);self.assertTrue(poster.is_file())
+            self.assertEqual(stats['downloaded'],1,stats);self.assertTrue(Path(poster).is_file())
 
     def test_run_survives_helper_failure(self):
         with TemporaryDirectory() as d:
-            base=os.path.join(d,'m');idir=Path(d)/'m.images';idir.mkdir()
-            vdir=idir/'video_01.mp4';vdir.write_bytes(b'f'*4096)
+            base=os.path.join(d,'m');vdir=webui._local_video_file(base,1,'.mp4')
+            Path(vdir).write_bytes(b'f'*4096)
+            poster=webui._frame_file(base,'image',1,'.jpg')
             with patch.object(webui,'_fill_free_space_ok',return_value=(True,'')),\
                  patch('video_thumb.first_frame',return_value=False),\
                  patch('video_thumb.last_error',return_value='外壳没有缩略图提供程序'):
                 stats=webui._images_fill_run(os.path.join(d,'m.safetensors'),
-                                             [('poster',str(vdir),str(idir/'image_01.jpg'))],{})
+                                             [('poster',str(vdir),str(poster))],{})
             self.assertEqual((stats['downloaded'],stats['failed']),(0,1),stats)
-            self.assertFalse((idir/'image_01.jpg').exists())
+            self.assertFalse(Path(poster).exists())
             self.assertIn('外壳',stats['msg'],stats['msg'])
 
     def test_run_fetches_small_video_tier_then_deletes_it(self):
         # 远程首帧三步：取 width=460 的小视频档 → 外壳出帧 → 参考片即删。
-        # 参考片必须落在我们自己的数据目录：模型目录里只该出现成品 image_XX.jpg，不该留下半个视频。
+        # 参考片必须落在我们自己的数据目录：模型目录里只该出现成品 `<主干>_image_NN.jpg`，不该留下半个视频。
         with TemporaryDirectory() as d:
-            idir=Path(d)/'m.images';idir.mkdir();poster=idir/'image_01.jpg'
+            base=os.path.join(d,'m');poster=webui._frame_file(base,'image',1,'.jpg')
             appdir=Path(d)/'app';appdir.mkdir()
             tier=webui._civitai_thumb_url(V1,webui._POSTER_VIDEO_TIER_W)
             seen={}
@@ -1028,7 +1273,7 @@ class VideoPosterFillTests(unittest.TestCase):
             def fake_frame(src,dst,max_size=640,**kw):
                 seen['src']=src
                 self.assertTrue(Path(src).is_file(),'取帧时参考片必须还在盘上')
-                self.assertFalse(str(src).startswith(str(idir)),'参考片不许写进模型目录')
+                self.assertFalse(str(src).startswith(str(Path(d)/'m.images')),'参考片不许写进模型目录')
                 Path(dst).write_bytes(b'\xff\xd8jpeg');return True
             with patch.object(webui.config,'APP_DIR',str(appdir)),\
                  patch.object(webui,'_download_video',side_effect=fake_dl),\
@@ -1038,8 +1283,10 @@ class VideoPosterFillTests(unittest.TestCase):
             self.assertEqual(stats['downloaded'],1,stats)
             self.assertEqual(seen['url'],tier)
             self.assertTrue(str(seen['dest']).startswith(str(appdir)),seen['dest'])
-            self.assertEqual([p.name for p in idir.iterdir()],['image_01.jpg'],
+            self.assertEqual([p.name for p in Path(d).glob('m_image_*')],['m_image_01.jpg'],
                              '模型目录里只留首帧，参考片不能残留')
+            self.assertEqual([p.name for p in Path(d).glob('*.mp4')],[],'窝里也不许留下半个视频')
+            self.assertFalse((Path(d)/'m.images').exists(),'不再建 <主干>.images 子目录')
             self.assertEqual(list(appdir.rglob('*.mp4')),[],'取完即删，数据目录里不留残条')
 
     def test_run_overwrites_solid_color_poster_but_keeps_a_good_one(self):
@@ -1047,10 +1294,10 @@ class VideoPosterFillTests(unittest.TestCase):
         # 记跳过而不是失败：排队之后、执行之前前端可能刚抓回一张好图，这时候覆盖就是抢走用户已经看到的画面。
         webui._flat_poster_needs_repair.repair_seen.clear()
         with TemporaryDirectory() as d:
-            idir=Path(d)/'m.images';idir.mkdir()
+            base=os.path.join(d,'m')
             clip=Path(d)/'clip.mp4';clip.write_bytes(b'f'*2048)
-            bad=idir/'image_01.jpg';bad.write_bytes(jpeg())
-            good=idir/'image_02.jpg';good.write_bytes(textured_jpeg())
+            bad=Path(webui._frame_file(base,'image',1,'.jpg'));bad.write_bytes(jpeg())
+            good=Path(webui._frame_file(base,'image',2,'.jpg'));good.write_bytes(textured_jpeg())
             before=good.read_bytes()
             seen=[]
             def fake_frame(src,dst,max_size=640,overwrite=False):
@@ -1067,7 +1314,7 @@ class VideoPosterFillTests(unittest.TestCase):
     def test_run_skips_poster_when_reference_fetch_fails(self):
         # 参考片没取到 = 这一帧留到下次，记跳过而不是失败（一次网络抖动不该说成两个坏消息）
         with TemporaryDirectory() as d:
-            idir=Path(d)/'m.images';idir.mkdir();poster=idir/'image_01.jpg'
+            poster=Path(webui._frame_file(os.path.join(d,'m'),'image',1,'.jpg'))
             with patch.object(webui.config,'APP_DIR',str(Path(d)/'app')),\
                  patch.object(webui,'_download_video',return_value=False) as dl,\
                  patch.object(webui,'_fill_free_space_ok',return_value=(True,'')),\
@@ -1081,12 +1328,15 @@ class VideoPosterFillTests(unittest.TestCase):
     def test_video_bytes_progress_reaches_the_row(self):
         # done 只在整片落盘后才加一；一条原片实测 8.9~19MB，中途不报字节就等于"卡住"（用户报的现象）
         with TemporaryDirectory() as d:
-            dest=str(Path(d)/'m.images/video_01.mp4');state={}
+            # 清单里的落点一律由生产侧的构造器给出（摊平后就在窝里），别在测试里手抄形状
+            dest=webui._local_video_file(os.path.join(d,'m'),1,'.mp4')
+            self.assertEqual(dest,os.path.join(d,'m_video_01.mp4'))
+            state={}
             def feed(url,dl_dest,**kw):
                 cb=kw.get('progress')
                 self.assertTrue(callable(cb),'下载器没拿到进度回调')
                 for got in (262144,1048576,3145728):cb(got)
-                Path(dl_dest).parent.mkdir(exist_ok=True);Path(dl_dest).write_bytes(b'v'*2048);return True
+                Path(dl_dest).write_bytes(b'v'*2048);return True
             with patch.object(webui,'_download_video',side_effect=feed),\
                  patch.object(webui,'_fill_free_space_ok',return_value=(True,'')):
                 webui._images_fill_run(str(Path(d)/'m.safetensors'),[('video',V1,dest)],{},state=state)
@@ -1097,8 +1347,8 @@ class MediaRootsForBridgeTests(unittest.TestCase):
     """/api/media 的允许目录必须含模型库根——浏览器兜底模式的本地视频全靠它。
 
     实测配置：media_roots 为空、models_dirs 四个根。白名单只给资源库根时，
-    <名>.images/video_XX.mp4 一律 403：症状与「file:/// 被 Chromium 拒载」一模一样，
-    只是错从浏览器侧挪到服务端侧，只看前者的验收会绿着漏掉这一条。"""
+    窝里的 `<主干>_video_NN.mp4`（以及存量 `<名>.images/video_NN.mp4`）一律 403：症状与
+    「file:/// 被 Chromium 拒载」一模一样，只是错从浏览器侧挪到服务端侧，只看前者的验收会绿着漏掉这一条。"""
 
     def test_model_roots_are_merged(self):
         with TemporaryDirectory() as d:

@@ -21,7 +21,7 @@ TASKS_COMPACT_FIELDS = ",".join((
     "id", "filename", "status", "progress", "error", "downloaded", "total",
     "dest_dir", "routed_dir", "route_reason", "hash_mismatch",
     "expected_sha256", "actual_sha256", "verification_status",
-    "postprocess_errors", "model_id", "version_id", "modelName", "versionName",
+    "postprocess_errors", "model_id", "version_id", "modelName", "versionName", "baseModel",
     "created_at", "finished_at",
 ))
 
@@ -515,6 +515,12 @@ def _describe_model(dispatch_fn, api, ctx, args, t0):
     words = info.get("trainedWords") or info.get("trained_words") or info.get("trigger_words") or []
     if words:
         lines.append("触发词: " + ", ".join(str(w) for w in words[:20]))
+    import model_routing
+    # raw baseModel 是 C 站原文（"Wan Video 14B i2v 480p"），家族键才是能比对的那一份：
+    # 调用方判「这只 LoRA 能不能装进 Wan 2.1 的工作流」不能靠对原文做字符串包含。
+    family = model_routing.base_model_family(info.get("baseModel") or "")
+    if family:
+        lines.append("底模家族: " + family)
     for i, c in enumerate(top):
         bits = [str(c.get("local_path") or c.get("url") or c.get("orig_url") or "")]
         if args.get("include_prompts", True) and c.get("prompt"):
@@ -523,8 +529,10 @@ def _describe_model(dispatch_fn, api, ctx, args, t0):
     if not covers:
         lines.append("没有本地封面或示例图；可先 cft_verify_model 或 cft_repair_model。")
     data = {"path": path, "model": info.get("name") or "", "type": info.get("type") or "",
-            "base_model": info.get("baseModel") or "", "trigger_words": words[:20],
-            "images": [{"label": "#%d" % (i + 1), "path": c.get("local_path") or "",
+            "base_model": info.get("baseModel") or "", "base_model_family": family,
+            "trigger_words": words[:20],
+            "images": [{"label": "#%d" % (i + 1), "media_type": c.get("type") or "image",
+                        "path": c.get("local_path") or "",
                         "url": c.get("url") or c.get("orig_url") or "",
                         "prompt": (c.get("prompt") or "")[:800] if args.get("include_prompts", True) else ""}
                        for i, c in enumerate(top)],

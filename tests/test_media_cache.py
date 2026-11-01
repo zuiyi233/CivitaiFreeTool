@@ -91,6 +91,27 @@ class CachePlanTests(unittest.TestCase):
         self.assertNotIn("a.images", names)
         self.assertNotIn("e.images", names)
 
+    def test_orphan_images_dirs_never_reports_flat_frames(self):
+        """摊平后的帧是散在模型目录里的文件：一条都不进孤儿清单（回收授权按这份结果发）。
+
+        历史 `<名>.images/` 目录继续照找；但「有主」的判据要认新形状给的两点证据——同名权重本体
+        还在（模型根被加进媒体根时，只按图片/视频扩展名找同名的话，活模型的示例目录会被判成孤儿，
+        用户一键回收就等于删掉自己的首帧与原片），以及同主干的摊平帧还在（只搬走一半会劈断
+        `image_NN ↔ video_NN` 的序号对应）。"""
+        self.write("nest/demo.safetensors", b"w")
+        self.write("nest/demo_image_01.jpg")
+        self.write("nest/demo_video_01.mp4")
+        self.write("nest/demo.images/legacy.jpg")           # 有权重本体 → 有主
+        self.write("half/ghost_image_02.jpg")               # 归不到权重，但也不算孤儿
+        self.write("half/ghost.images/legacy.jpg")           # 同主干的摊平帧还在 → 同一个 bundle
+        self.write("gone/trash.images/legacy.jpg")           # 什么都不剩 → 真孤儿
+        os.makedirs(os.path.join(self.media, "gone", "emptydir"))
+        raw = media_cache.orphan_images_dirs([self.media], [".png", ".mp4", ".jpg"])
+        names = sorted(item["name"] for item in raw["dirs"])
+        self.assertEqual(names, ["trash.images"])
+        paths = [item["path"] for item in raw["dirs"]]
+        self.assertFalse([p for p in paths if not p.casefold().endswith(".images")])
+
     def test_allowed_items_maps_plan_paths(self):
         plan = {"orphans": {
             "posters": [{"path": os.path.join(self.data, "media_posters", "x.jpg")}],
@@ -102,6 +123,18 @@ class CachePlanTests(unittest.TestCase):
         shown = media_cache.plan_paths(plan)
         self.assertEqual(sorted(os.path.normcase(p) for p in shown.values()),
                          sorted(allowed))
+
+    def test_plan_index_refuses_frames_in_the_images_group(self):
+        """回收授权只发给历史 `.images` **目录**：清单里混进摊平帧也一律不放行。"""
+        plan = {"orphans": {
+            "images": [{"path": os.path.join(self.media, "out", "a_image_01.jpg")},
+                       {"path": os.path.join(self.media, "out", "a_video_01.mp4")},
+                       {"path": os.path.join(self.media, "out", "a.images")},
+                       {"path": os.path.join(self.media, "out", "sub")}],
+        }}
+        allowed = media_cache.allowed_items(plan)
+        self.assertEqual(list(allowed.values()), ["images"])
+        self.assertEqual(list(allowed), [os.path.normcase(os.path.join(self.media, "out", "a.images"))])
 
 
 class MediaCacheApiTests(unittest.TestCase):

@@ -602,6 +602,9 @@ class Downloader:
                 ((task.info or {}).get("manual_binding") or {}).get('actual_sha256') == task.actual_sha256 and task.actual_sha256 else None,
             "modelName": (task.info or {}).get("modelName", ""),
             "versionName": (task.info or {}).get("versionName", ""),
+            # 底模：状态查询在 model_id/version_id 齐全时走快路径、不读 history_assets 快照，
+            # 所以它必须是历史行的一列，不能只指望快照回填（否则新记录 base_model 恒为空）
+            "baseModel": (task.info or {}).get("baseModel") or previous.get("baseModel") or "",
             # C 站身份：模型库扫描未必覆盖历史落点（文件被移出模型根/改名），扩展的下载状态
             # 需要靠这两列把「历史里下过」与「页面上这个版本」对上。老历史缺列时由
             # webui._status_history_meta 从 history_assets 快照回填。

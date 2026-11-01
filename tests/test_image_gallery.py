@@ -1,4 +1,4 @@
-import sys,unittest,json,base64
+import sys,unittest,json,base64,os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch,Mock
@@ -125,5 +125,111 @@ class ClipboardDibTests(unittest.TestCase):
     def test_invalid_or_oversized_input_rejected(self):
         with self.assertRaises(Exception):image_gallery.clipboard_dib(b'not an image')
         with self.assertRaises(ValueError):image_gallery.clipboard_dib(b'x'*(image_gallery.LIMIT+1))
+
+class FrameWriteGuardTests(unittest.TestCase):
+    """摊平后示例帧的落盘守卫：目标必须落在权重自己目录里，且文件名证明它就属于这个权重。
+
+    历史事故记录在 image_gallery.is_reparse_path：`<名>.images` 被做成指向别处的 junction 时，
+    realpath 的「同层」校验照样通过，写盘跑到模型目录之外。摊平（2026-10-29）后帧直接躺在窝里，
+    等价攻击换成两种——**整个窝是 junction**、**帧目标文件自己是指向别处的链接**——都必须被
+    同一条守卫挡住；而「名字像帧但主干不是它」这一类必须一并拒绝，否则归属又变回靠猜。"""
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.nest = self.root / "checkpoints"
+        self.nest.mkdir()
+        self.model = self.nest / "a.safetensors"
+        self.model.write_bytes(b"model")
+        self.other = self.nest / "b.safetensors"
+        self.other.write_bytes(b"model")
+
+    def reason(self, target, kind=""):
+        return image_gallery.frame_write_reason(str(self.model), str(target), kind)
+
+    def make_junction(self, link, target):
+        import subprocess
+        if os.name != "nt":
+            self.skipTest("仅 Windows 支持 junction 语义")
+        proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                              capture_output=True, text=True)
+        if proc.returncode != 0 or not os.path.exists(str(link)):
+            self.skipTest("当前环境不允许创建 junction")
+
+    def test_own_frame_in_nest_is_allowed(self):
+        self.assertEqual(self.reason(self.nest / "a_image_01.jpg"), "")
+        self.assertEqual(self.reason(self.nest / "a_video_02.mp4"), "")
+        self.assertTrue(image_gallery.is_frame_write_target(str(self.model), str(self.nest / "a_image_03.webp")))
+
+    def test_bare_foreign_and_trick_names_rejected(self):
+        for name in ("image_01.jpg",                      # 裸名：归属不到任何权重（正是加前缀的理由）
+                     "b_image_01.jpg",                    # 别的权重的帧
+                     "xa_image_01.jpg",                   # 前缀碰巧包住 a
+                     "a_image_1.jpg",                     # 序号必须两位起
+                     "a_image_01.txt",                    # 帧名 + 侧车扩展名：另一个 bundle 的侧车
+                     "a_image_01.safetensors",            # 摊平后帧名与权重名同目录，绝不许覆盖权重
+                     "a_image_01.jpg.tmp"):                # .tmp 不是最终目标名
+            self.assertNotEqual(self.reason(self.nest / name), "", name)
+        # 两条最容易出事的拒绝必须给得出原因（UI 要能把「为什么不落盘」讲清楚）
+        self.assertIn("权重", self.reason(self.nest / "a_image_01.safetensors"))
+        self.assertIn("主干", self.reason(self.nest / "b_image_01.jpg"))
+
+    def test_kind_mismatch_rejected(self):
+        self.assertNotEqual(self.reason(self.nest / "a_image_01.mp4", "video"), "")
+        self.assertNotEqual(self.reason(self.nest / "a_video_01.mp4", "image"), "")
+        self.assertEqual(self.reason(self.nest / "a_image_01.jpg", "image"), "")
+
+    def test_outside_the_weight_dir_rejected(self):
+        # 历史形状目录不再是写入落点：写入侧永不该再往 `.images` 里放东西
+        legacy = self.nest / "a.images"
+        legacy.mkdir()
+        self.assertNotEqual(self.reason(legacy / "a_image_01.jpg"), "")
+        sub = self.nest / "sub"
+        sub.mkdir()
+        self.assertNotEqual(self.reason(sub / "a_image_01.jpg"), "")
+        elsewhere = self.root / "a_image_01.jpg"
+        self.assertNotEqual(self.reason(elsewhere), "")
+
+    def test_junction_nest_rejected_even_though_islink_says_no(self):
+        """整个窝是指向别处的 junction：realpath 两边一致，只有重解析点属性能看出来。"""
+        real = self.root / "real"
+        real.mkdir()
+        (real / "a.safetensors").write_bytes(b"model")
+        link = self.root / "link"
+        self.make_junction(link, real)
+        wrapped = link / "a.safetensors"
+        self.assertFalse(os.path.islink(str(link)))          # 守卫前提：islink 认不出 junction
+        self.assertTrue(image_gallery.is_reparse_path(str(link)))
+        self.assertNotEqual(image_gallery.frame_write_reason(str(wrapped), str(link / "a_image_01.jpg")), "")
+
+    def test_symlink_or_junction_target_rejected(self):
+        external = self.root / "outside.jpg"
+        external.write_bytes(b"victim")
+        target = self.nest / "a_image_01.jpg"
+        try:
+            os.symlink(str(external), str(target), target_is_directory=False)
+        except (OSError, NotImplementedError):
+            self.skipTest("本机不允许创建符号链接")
+        self.assertTrue(image_gallery.is_reparse_path(str(target)) or os.path.islink(str(target)))
+        self.assertNotEqual(self.reason(target), "")
+
+    def test_reparse_target_file_rejected_without_privilege(self):
+        """同上判据的可跑版本：无符号链接权限的机器上用打桩把目标文件报成重解析点。
+
+        帧目标文件自己是指向别处的链接时，realpath 的目录比对照样相等，只能靠这一条分支拦住，
+        否则「写首帧」会把字节顺着链接送到模型目录之外（与历史 `.images` junction 事故同一形态）。"""
+        target = self.nest / "a_image_01.jpg"
+        target.write_bytes(b"placeholder")
+        real = image_gallery.is_reparse_path
+        with patch.object(image_gallery, "is_reparse_path",
+                          lambda p: True if os.path.normcase(str(p)) == os.path.normcase(str(target)) else real(p)):
+            self.assertNotEqual(self.reason(target), "")
+        self.assertEqual(self.reason(self.nest / "a_image_02.jpg"), "")
+
+    def test_missing_directories_are_rejected_not_created(self):
+        gone = self.root / "nope" / "a_image_01.jpg"
+        self.assertNotEqual(image_gallery.frame_write_reason(str(self.root / "absent.safetensors"), str(gone)), "")
+
 
 if __name__=='__main__':unittest.main()

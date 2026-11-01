@@ -48,6 +48,9 @@ CIVITAI_FILE_TYPES = (
 # 真正的权重文件 = 可以当「主模型」下载的类型（Civitai 对 Config/Archive/Workflow 也打 primary，
 # 所以 pick_file 必须先用这个白名单过滤，不能只看 primary）。
 WEIGHT_FILE_TYPES = ("model", "prunedmodel", "diffusionmodel", "unet")
+# 真权重扩展名。files[].type 由作者手填，实测会被标错（2986532 的 284MB 权重标成 Other），
+# 所以「用户已点名这一个文件」时只能按扩展名判，不能按类型判。
+WEIGHT_FILE_SUFFIXES = ('.safetensors', '.ckpt', '.pt', '.pth', '.bin', '.gguf', '.onnx', '.sft')
 # 附件：既不可下载也不能当主模型（negative 单独说明见下）。
 ATTACHMENT_FILE_TYPES = ("trainingdata", "traindata", "config", "archive", "image",
                          "workflow", "inpaintmask", "template", "other")
@@ -65,6 +68,11 @@ DOWNLOADABLE_FILE_TYPES = WEIGHT_FILE_TYPES + (
 def normalize_file_type(file):
     """files[].type → 归一化形式（'Text Encoder'/'text_encoder'/'ControlNet' → textencoder/controlnet）"""
     return re.sub(r"[\s_-]", "", str((file or {}).get("type", "Model"))).lower()
+
+
+def has_weight_suffix(file):
+    """文件名是否落在真权重扩展名上（只看名字，与 files[].type 无关）。"""
+    return str((file or {}).get("name", "")).lower().endswith(WEIGHT_FILE_SUFFIXES)
 
 
 def _pickable_file_items(files):
@@ -462,14 +470,27 @@ class CivitaiAPI:
             return rest
         raise CivitaiError("该版本只有负面嵌入/训练集/配置/工作流等附件，没有主模型文件，已取消下载")
 
-    def model_files(self, version):
+    def model_files(self, version, explicit_file_id=None):
         """Only downloadable model variants, not training archives / config attachments.
 
         包含项与排除项都用显式的 files[].type 集合（归一化后比对），不再靠「扩展名恰好在 weights 里」
         兜住已知类型；扩展名兜底只保留给**未来新增/未知类型**（见 test_diffusion_models_and_future_weight_types_not_dropped），
         这样已知类型不会因为后缀冷门（.gguf/.onnx/.sft…）而漏掉可下载文件。
+
+        explicit_file_id 非空 = 调用方（用户点选、扩展或 AI 工具）已经把文件钉死了。这时类型不再说了算，
+        改由扩展名判：实测 Civitai 会把真权重标成 type=Other（模型 2986532 的 284MB .safetensors，
+        primary=true），按类型过滤会永远判成「该版本没有可下载的模型权重文件」。
+        只认权重扩展名，所以点名的 .zip/.json 附件仍然一律拒绝；不点名时的判据逐字不变。
         """
-        weights = {'.safetensors', '.ckpt', '.pt', '.pth', '.bin', '.gguf', '.onnx', '.sft'}
+        if explicit_file_id is not None:
+            named = [f for f in (version or {}).get("files", [])
+                     if isinstance(f, dict) and str(f.get("id")) == str(explicit_file_id)]
+            if not named:
+                raise CivitaiError('指定文件不属于这个版本，未退回下载主文件')
+            if not has_weight_suffix(named[0]):
+                raise CivitaiError('指定文件不是权重文件（类型 %s，文件名 %s），已拒绝下载附件'
+                                   % (named[0].get("type") or "未标注", named[0].get("name") or ""))
+            return named
         def downloadable(f):
             kind = normalize_file_type(f)
             if kind in ATTACHMENT_FILE_TYPES:
@@ -477,7 +498,7 @@ class CivitaiAPI:
             if kind in DOWNLOADABLE_FILE_TYPES:
                 return True
             # 未知/未来类型：仍然按扩展名放行，不缩小既有的可下载范围
-            return "." + str(f.get('name', '')).rsplit('.', 1)[-1].lower() in weights
+            return has_weight_suffix(f)
         candidates = [f for f in version.get("files", []) if isinstance(f, dict) and
                       f.get('name') and downloadable(f)]
         if not candidates:

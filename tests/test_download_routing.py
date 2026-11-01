@@ -22,6 +22,7 @@ import automation_api
 import civitai_api
 import config
 import downloader
+import example_media
 import model_routing
 import webui
 
@@ -959,16 +960,28 @@ def test_sidecars_and_preview_follow_the_routed_dir(tmp_path):
         assert os.path.isfile(base + suffix), suffix       # 本体与全部附属文件在同一嵌套目录
     assert [str(p) for p in Path(root).rglob("*.civitai.info")] == [base + ".civitai.info"]
     assert [str(p) for p in Path(root).rglob("*_评论.txt")] == [base + "_评论.txt"]
-    # <名>.images/ 必须与模型同层（同 tests/test_images_autofill.py 的同层校验口径）
+    # 摊平后示例帧也跟着分流目录走：就在权重所在的那一层（窝）里，名字带主干前缀，
+    # 不再产出 `<名>.images/` 那一层（同 tests/test_images_autofill.py 的落点口径）。
     img_base = os.path.splitext(model)[0]
-    assert webui._fill_dir_writable(img_base + ".images", model) is True
+    assert webui._fill_root_writable(bundle) is True
     targets = webui._images_fill_targets(img_base, [{"url": IMG}])
-    assert targets and all(os.path.dirname(dest) == img_base + ".images" for _, _, dest in targets)
+    assert targets and all(os.path.dirname(dest) == bundle for _, _, dest in targets), targets
+    assert [os.path.basename(dest) for _, _, dest in targets] == ["demo_image_01.png"], targets
     assert os.path.dirname(img_base) == bundle
+    assert [str(p) for p in Path(root).rglob("*.images")] == [], "收尾链路不得再产出 <名>.images 目录"
+    # 存量不搬家仍可用：窝里那层历史的 `<主干>.images/` 必须照样被读出来
+    legacy = Path(bundle) / "demo.images"
+    legacy.mkdir()
+    (legacy / "image_02.png").write_bytes(b"x" * 40)
+    assert [os.path.basename(p) for p, _k, _i in example_media.collect(model)] == ["image_02.png"]
 
 
-def test_images_dir_is_created_inside_the_bundle(tmp_path):
-    """补帧的 <名>.images/ 必须落在嵌套目录里与模型同层（真实 _start_images_autofill 链路）。"""
+def test_frames_land_beside_the_weight_with_no_images_dir(tmp_path):
+    """补帧必须落在**窝根**（与权重同级），且不再建 `<名>.images/` 那一层（2.9.x 摊平，契约 §1）。
+
+    这条取代旧的 `test_images_dir_is_created_inside_the_bundle`：那时判的是「`.images` 目录要开在
+    嵌套目录里」，现在判的是相反的一面——一个 `.images` 都不许出现，帧名自带主干前缀躺在权重旁边。
+    窝的层级仍然由分流决定（同 tests/test_model_routing.py），摊平不改落点目录。"""
     root = comfy_root(tmp_path, "checkpoints")
     bundle = os.path.join(root, "checkpoints", "demo")
     os.makedirs(bundle)
@@ -986,14 +999,21 @@ def test_images_dir_is_created_inside_the_bundle(tmp_path):
     with patch.object(webui, "_images_fill_run", side_effect=fake_run):
         r = a._start_images_autofill(model, "test")
         assert r.get("started") is True, r
-        assert r["dir"] == os.path.join(bundle, "demo.images")
+        assert r["dir"] == bundle, r                      # 报告的就是权重所在目录
         for _ in range(100):
             if written:
                 break
             time.sleep(0.05)
     assert written, written
-    assert all(w.startswith(os.path.join(bundle, "demo.images")) for w in written), written
-    assert not list(Path(root).glob("demo.images"))         # 绝不在 models 根或类型目录旁边
+    assert all(w.startswith(bundle + os.sep) for w in written), written
+    assert [os.path.basename(w) for w in written] == ["demo_image_01.png"], written
+    assert not os.path.isdir(os.path.join(bundle, "demo.images")), "写入侧不得再产出 <主干>.images/"
+    assert [str(p) for p in Path(root).rglob("*.images")] == [], "整个分流目录树下都不该多出这一层"
+    # 存量不搬家仍可用：历史 `.images/` 里的帧照样被这个窝的读取端认领
+    legacy = Path(bundle) / "demo.images"
+    legacy.mkdir()
+    (legacy / "image_02.png").write_bytes(b"x" * 40)
+    assert [os.path.basename(p) for p, _k, _i in example_media.collect(model)] == ["image_02.png"]
 
 
 # ---------------------------------------------------------------- 可见性（roots / _target_allowed）
@@ -1160,17 +1180,32 @@ def test_enqueue_blocks_low_disk_space(tmp_path):
 
 
 def test_enqueue_blocks_too_long_path(tmp_path):
+    """总路径预算按**摊平后的帧名**算：`<主干>_image_01.jpg` 躺在窝里，比权重名长，是这批路径里最长的一条。
+
+    夹具不再手调魔数：目录长度由新形状的帧名反推，卡在「权重本身正好压线合法（259）、加上帧名溢出一格」
+    这一档——拦下来的理由只能是示例帧，把形状改回去（或将来再改名字）都会让这条用例自己报错。"""
+    limit = 259                                          # _download_placement_check 里的 MAX_PATH 预算
+    stem = os.path.splitext(CKPT_FILE["name"])[0]
+    weight = CKPT_FILE["name"]
+    frame = example_media.frame_name(stem, example_media.IMAGE, 1, ".jpg")   # 摊平后的最长路径名
+    assert len(frame) > len(weight), (frame, weight)      # 帧名确实是这条预算里最重的一项
+    target_dir_len = limit - len(frame)                   # join 再加一个分隔符 → 帧路径正好 limit+1
     long_dir = tmp_path
-    while len(str(long_dir)) < 210:
+    while len(str(long_dir)) + 21 <= target_dir_len - 2:  # 每段 20 字符 + 一个分隔符，留一段收尾
         long_dir = long_dir / ("d" * 20)
         long_dir.mkdir()
-    need = 235 - len(str(long_dir)) - 1
-    if need > 0:
-        long_dir = long_dir / ("d" * need)
-        long_dir.mkdir()
+    need = target_dir_len - len(str(long_dir)) - 1
+    assert need >= 1, (need, str(long_dir))               # 临时根目录本身就有 240+ 字符的话夹具做不出来
+    long_dir = long_dir / ("d" * need)
+    long_dir.mkdir()
+    assert len(str(long_dir)) == target_dir_len, (len(str(long_dir)), target_dir_len)
     a = make_app(tmp_path, download_dir=str(long_dir))
+    # 预算口的两个参照点：权重压线合法、帧名溢出一格（都按同一套 utf-16 单位算）
+    assert a._path_utf16_len(os.path.join(str(long_dir), weight)) == limit
+    assert a._path_utf16_len(os.path.join(str(long_dir), frame)) == limit + 1
     item, task = enqueue(a)
     assert not item["ok"] and "路径过长" in item["msg"]
+    assert str(limit + 1) in item["msg"], item["msg"]      # 报的就是那条最长的帧路径
     assert task is None
 
 
@@ -1302,3 +1337,70 @@ def test_same_filename_different_version_not_skipped(tmp_path):
     assert item.get("skipped") is not True and item["ok"] is True
     assert task is not None
     assert str(task.info["version_id"]) == "123"
+
+
+# -------------------------------------------------- 点名文件（fileId）的判据与失败留痕
+
+OTHER_WEIGHT_FILE = {"id": 3274897, "name": "wushu_h3_v8_final_fp16.safetensors", "type": "Other",
+                     "sizeKB": 291269, "primary": True,
+                     "downloadUrl": "https://civitai.com/api/download/models/123?fileId=3274897",
+                     "hashes": {"SHA256": "7" * 64}}
+CONFIG_JSON_FILE = {"id": 3274896, "name": "Minimaxh3_workflow.json", "type": "Config", "sizeKB": 203,
+                    "downloadUrl": "https://civitai.com/api/download/models/123?fileId=3274896",
+                    "hashes": {"SHA256": "6" * 64}}
+
+
+def mislabeled_version():
+    """模型 2986532 / v8.0 的真实形状：284MB 权重被作者标成 type=Other，同版本还挂一个 Config。"""
+    return {"id": 123, "name": "v8.0", "baseModel": "MiniMax H3", "modelId": 456,
+            "files": copy_files([OTHER_WEIGHT_FILE, CONFIG_JSON_FILE])}
+
+
+def test_named_weight_mislabelled_as_other_enters_queue(tmp_path):
+    """URL 点名 fileId 的真权重必须能入队：按类型过滤时这只模型整批 117 里唯一下不动。"""
+    a = make_app(tmp_path)
+    a.api.get_model_version = Mock(return_value=mislabeled_version())
+    item = a._enqueue_one("https://civitai.red/models/456?modelVersionId=123&fileId=3274897")
+    assert item["ok"] is True, item
+    assert item.get("task_id"), item
+    task = a.dl.add_task.call_args.args[0]
+    assert "wushu_h3_v8_final_fp16" in task.filename
+
+
+def test_named_config_attachment_is_refused(tmp_path):
+    """点名附件仍一律拒绝：放行只看真权重扩展名，不放宽「把 json 当模型下」。"""
+    a = make_app(tmp_path)
+    a.api.get_model_version = Mock(return_value=mislabeled_version())
+    item = a._enqueue_one("https://civitai.red/models/456?modelVersionId=123&fileId=3274896")
+    assert item["ok"] is False, item
+    assert "不是权重文件" in item["msg"], item
+    a.dl.add_task.assert_not_called()
+
+
+def _wait_parse_state(a, timeout_s=2.0):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline and not a._parse_state.get("finished"):
+        time.sleep(0.02)
+    return a._parse_state
+
+
+def test_async_submit_failure_reaches_error_log(tmp_path):
+    """dl_submit_url 先回 started:true，后台 ok:false 若不留痕就永远没人知道（2986532 的现场）。"""
+    a = make_app(tmp_path)
+    a._enqueue_one = Mock(return_value={"url": "u", "ok": False,
+                                        "msg": "该版本没有可下载的模型权重文件，未自动下载附件"})
+    assert a.dl_enqueue_url("https://civitai.red/models/456?fileId=3274897") == {"started": True}
+    state = _wait_parse_state(a)
+    assert state["finished"] is True and state["items"][0]["ok"] is False
+    where, detail = a.log_error.call_args.args
+    assert where == "download_submit", where
+    assert "没有可下载的模型权重文件" in detail and "fileId=3274897" in detail
+
+
+def test_cancelled_file_choice_is_not_logged_as_error(tmp_path):
+    """用户主动取消文件选择不是故障，不该污染 error.log。"""
+    a = make_app(tmp_path)
+    a._enqueue_one = Mock(return_value={"url": "u", "ok": False, "cancelled": True, "msg": "已取消文件下载"})
+    a.dl_enqueue_url("https://civitai.red/models/456")
+    assert _wait_parse_state(a)["finished"] is True
+    a.log_error.assert_not_called()

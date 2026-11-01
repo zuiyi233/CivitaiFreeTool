@@ -58,7 +58,7 @@ class FakeApi:
                                      "trainedWords": ["demo"]},
                 "covers": [{"b64": _png_b64(), "local": True,
                             "local_path": getattr(self, "cover_path", path),
-                            "prompt": "a cat", "negative": "bad"}]}
+                            "prompt": "a cat", "negative": "bad"}] + getattr(self, "extra_covers", [])}
 
     def lib_list(self, flt_json):
         flt = json.loads(flt_json)
@@ -213,6 +213,40 @@ class AiHttpTest(unittest.TestCase):
         self.assertEqual(body["data"]["model"], "Demo")
         self.assertTrue(body["content"][0]["text"].startswith("模型:"))
         self.assertNotIn("b64", json.dumps(body["data"]))
+
+    def test_describe_model_carries_base_model_family(self):
+        """AI 判「这只 LoRA 能不能装进某条工作流」要看家族键，不是对 C 站原文做包含匹配。
+
+        真机起因（模型 1431085）：底模原文是 "Wan Video 14B i2v 480p"，i2v/t2v 的差异在家族里
+        抹平成 wan2.1，而原文每次写法都不一样 —— 只给原文等于让每个调用方各自再猜一遍。"""
+        st, body = self.call("/api/automation/tool", "POST",
+                             body={"name": "cft_describe_model",
+                                   "arguments": {"path": str(self.model_path)}})
+        self.assertEqual(st, 200)
+        self.assertEqual(body["data"]["base_model"], "PonyXL", "原文必须留着：判可装性靠它")
+        self.assertEqual(body["data"]["base_model_family"], "pony")
+        self.assertIn("底模家族: pony", body["content"][0]["text"],
+                      "只读文本的调用方也必须拿得到家族")
+
+    def test_describe_model_reports_local_video(self):
+        """视频项必须同时给出本地路径与 media_type。
+
+        真机缺陷（2026-10-29，模型 1431085 示例图 9/9 全是视频）：详情只给视频条目发
+        `url`（file:/// 串）不发 `local_path`，而投影的 `path` 只读 local_path，于是 AI 拿到的
+        是一串 `path: ""` + 一个看不出是视频的条目，只能把 mp4 当静帧去读。"""
+        self.api.extra_covers = [{"type": "video",
+                                  "url": "file:///D:/m.demo_video_01.mp4",
+                                  "local": True, "local_path": "D:/m.demo_video_01.mp4",
+                                  "poster": "", "prompt": "", "negative": "",
+                                  "orig_url": "https://image.civitai.com/x/y/original=true/z.mp4"}]
+        st, body = self.call("/api/automation/tool", "POST",
+                             body={"name": "cft_describe_model",
+                                   "arguments": {"path": str(self.model_path)}})
+        self.assertEqual(st, 200)
+        imgs = body["data"]["images"]
+        self.assertEqual([i["media_type"] for i in imgs], ["image", "video"])
+        self.assertEqual(imgs[1]["path"], "D:/m.demo_video_01.mp4")
+        self.assertTrue(imgs[1]["url"].startswith("file:///"))
 
     def test_model_and_gallery_mode_text_strip_media(self):
         st, body = self.call("/api/automation/model",

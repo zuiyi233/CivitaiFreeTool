@@ -178,11 +178,27 @@ def find_cover(model_path):
 
 
 def rename_model_bundle(model_path, destination):
-    """Rename model, all recognized sidecars and .images as one rollback-capable bundle."""
+    """Rename model, all recognized sidecars, its flat example frames and .images as one bundle."""
     src_base = os.path.splitext(model_path)[0]
     dst_base = os.path.splitext(destination)[0]
     pairs = [(model_path, destination)] + [(src_base + suffix, dst_base + suffix)
              for suffix in _SIDE_EXTS + (".images",) if os.path.lexists(src_base + suffix)]
+    # 摊平后的示例帧（`<主干>_image_NN.*` / `<主干>_video_NN.*`）与权重同窝、不在任何子目录里，
+    # 上面那串「主干+后缀」拼不出它们：不收进来，改名会把示例图丢在旧名上，序号配对随之断掉。
+    # include_legacy=False：老形状是 `<主干>.images` 整目录，上面已经按 sidecar 一起搬过了，
+    # 这里再碰一遍会对同一个文件排两次改名（第一次成功后第二次的源路径已不存在）。
+    import example_media
+    src_stem = os.path.basename(src_base)
+    dst_stem = os.path.basename(dst_base)
+    dst_dir = os.path.dirname(os.path.abspath(destination))
+    for fp, kind, idx in example_media.collect(model_path, include_legacy=False):
+        ext = os.path.splitext(fp)[1]
+        if idx >= 0:
+            new = os.path.join(dst_dir, example_media.frame_name(dst_stem, kind, idx + 1, ext))
+        else:
+            new = os.path.join(dst_dir, os.path.basename(fp).replace(src_stem, dst_stem, 1))
+        if not os.path.lexists(new):
+            pairs.append((fp, new))
     if any(os.path.lexists(dst) for src, dst in pairs):
         return False, ["目标存在同名模型或附属文件/图片文件夹，未改名"]
     changed = []
@@ -472,6 +488,20 @@ def organize_model(model_path, models_root, dry_run=True, log_cb=None, rules=Non
                     moved_sides.append(os.path.basename(side))
                 except Exception as e:
                     msgs.append("附属文件移动失败: %s (%s)" % (os.path.basename(side), e))
+        # 摊平后的示例帧与权重同窝、名字是 `<主干>_image_NN.*`，`base_src + ext` 拼不出它们；
+        # 不在这里一起搬，模型换了窝而示例图留在原地，序号配对与归属守卫双双失效。
+        import example_media
+        for fp, kind, idx in example_media.collect(model_path, include_legacy=False):
+            ext = os.path.splitext(fp)[1]
+            new_name_fp = (example_media.frame_name(os.path.basename(new_base), kind, idx + 1, ext)
+                           if idx >= 0
+                           else os.path.basename(fp).replace(os.path.basename(base_src),
+                                                             os.path.basename(new_base), 1))
+            try:
+                shutil.move(fp, os.path.join(dest_dir, new_name_fp))
+                moved_sides.append(os.path.basename(fp))
+            except Exception as e:
+                msgs.append("示例图移动失败: %s (%s)" % (os.path.basename(fp), e))
         msgs.append("已移动: %s" % new_name)
         _log_move({"time": __import__("time").strftime("%Y-%m-%d %H:%M:%S"),
                    "src": model_path, "dest": dest, "mode": mode,

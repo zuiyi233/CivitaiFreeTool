@@ -155,9 +155,37 @@ class HelperTests(unittest.TestCase):
             (root / "x.images" / "hidden.safetensors").write_bytes(b"x")
             (root / ".cache").mkdir()
             (root / ".cache" / "dot.safetensors").write_bytes(b"x")
+            # 摊平形状：示例帧就躺在模型目录里，靠权重扩展名白名单排除（剪目录管不到它们）
+            (root / "a_image_01.jpg").write_bytes(b"x")
+            (root / "a_video_01.mp4").write_bytes(b"x")
+            # 名字撞了帧格式的真权重必须照样进索引：剔掉它就是「盘上有、却说缺」，还会劝用户重下
+            (root / "a_image_02.safetensors").write_bytes(b"x")
             index = model_deps.build_walk_index([d])
             names = sorted(e["name"] for e in index["entries"])
-            self.assertEqual(names, ["a.safetensors"])
+            self.assertEqual(names, ["a.safetensors", "a_image_02.safetensors"])
+            hit = model_deps.match_ref(index, "a_image_01.jpg")
+            self.assertFalse(hit["local"])                     # 帧不是模型，永远命中不了
+
+    def test_example_frame_and_weight_lookalike(self):
+        self.assertTrue(model_deps.is_example_frame("demo_image_01.jpg"))
+        self.assertTrue(model_deps.is_example_frame("demo_video_01.mp4"))
+        self.assertFalse(model_deps.is_example_frame("demo_image_01.safetensors"))  # 真权重
+        self.assertFalse(model_deps.is_example_frame("image_01.jpg"))               # 裸名归不上属
+        self.assertFalse(model_deps.is_example_frame("demo.jpg"))
+        self.assertFalse(model_deps.is_model_ref("demo_image_01.jpg"))   # 帧不当依赖引用
+        self.assertTrue(model_deps.is_model_ref("demo_image_01.safetensors"))
+        self.assertTrue(model_deps.is_model_ref("demo.safetensors"))
+
+    def test_media_refs_drops_flat_frames_keeps_weights(self):
+        """库行的引用清单里混进示例帧（摊平后帧与媒体同目录，前端有可能把它当资源名传上来）：
+        过滤掉，否则依赖面板会把它报成「缺失的模型」并给出一键重下。"""
+        row = {
+            "checkpoint": "ck.safetensors",
+            "loras_json": json.dumps(["lora_a.safetensors", "lora_a_image_01.jpg"]),
+            "models_json": json.dumps(["clip_video_01.mp4", "vae.safetensors"]),
+        }
+        self.assertEqual(model_deps.media_refs(row),
+                         ["ck.safetensors", "lora_a.safetensors", "vae.safetensors"])
 
     def test_match_refs_keeps_input_order_and_length(self):
         got = model_deps.match_refs(model_deps.empty_index(), ["", "a.safetensors", "  "])

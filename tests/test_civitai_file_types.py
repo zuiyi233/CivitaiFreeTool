@@ -213,5 +213,50 @@ class ModelFilesSelectionTests(unittest.TestCase):
                     CivitaiAPI().model_files({"files": [f("only.zip", attach, True)]})
 
 
+class ExplicitFileIdTests(unittest.TestCase):
+    """已点名（URL/工具带 fileId）时按扩展名放行：Civitai 会把真权重标成 type=Other。
+
+    实测现场 = 模型 2986532 的 v8.0：284MB 的 wushu_h3_v8_final_fp16.safetensors 标 Other 且 primary，
+    同版本另有一个 Config 的 .json。按类型过滤时整只模型下不动，且异步提交静默失败。
+    """
+
+    VERSION = {"files": [
+        {"id": 3274897, "name": "wushu_h3_v8_final_fp16.safetensors", "type": "Other",
+         "sizeKB": 291269, "primary": True},
+        {"id": 3274896, "name": "workflow.json", "type": "Config", "sizeKB": 203},
+    ]}
+
+    def test_named_weight_with_attachment_type_is_allowed(self):
+        got = CivitaiAPI().model_files(self.VERSION, explicit_file_id=3274897)
+        self.assertEqual([g["name"] for g in got], ["wushu_h3_v8_final_fp16.safetensors"])
+
+    def test_string_and_int_file_id_are_equivalent(self):
+        for fid in (3274897, "3274897"):
+            with self.subTest(file_id=fid):
+                self.assertEqual(len(CivitaiAPI().model_files(self.VERSION, explicit_file_id=fid)), 1)
+
+    def test_named_attachment_is_still_refused(self):
+        """点名也不放行附件：扩展名不在真权重集合里就一律拒绝，绝不把 zip/json 当模型"""
+        with self.assertRaises(CivitaiError) as ctx:
+            CivitaiAPI().model_files(self.VERSION, explicit_file_id=3274896)
+        self.assertIn("不是权重文件", str(ctx.exception))
+        zip_version = {"files": [f("pack.zip", "Other")]}
+        with self.assertRaises(CivitaiError) as ctx:
+            CivitaiAPI().model_files(zip_version, explicit_file_id=1)
+        self.assertIn("不是权重文件", str(ctx.exception))
+
+    def test_unknown_file_id_keeps_existing_message(self):
+        with self.assertRaises(CivitaiError) as ctx:
+            CivitaiAPI().model_files(self.VERSION, explicit_file_id=999)
+        self.assertEqual(str(ctx.exception), "指定文件不属于这个版本，未退回下载主文件")
+
+    def test_without_named_id_the_weight_is_still_excluded(self):
+        """不点名时判据逐字不变：type=Other 仍是附件，只有附件的版本继续 fail-closed"""
+        with self.assertRaises(CivitaiError):
+            CivitaiAPI().model_files({"files": [f("misc.zip", "Other", True)]})
+        with self.assertRaises(CivitaiError):
+            CivitaiAPI().pick_file({"files": [f("w.safetensors", "Other", True)]})
+
+
 if __name__ == "__main__":
     unittest.main()

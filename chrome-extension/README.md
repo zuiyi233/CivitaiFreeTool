@@ -1,4 +1,4 @@
-# CivitaiFreeTool 扩展 2.7.0 · Chrome / Edge
+# CivitaiFreeTool 扩展 2.8.1 · Chrome / Edge
 
 ## 安装 / 更新
 **首次安装**：把 ZIP 解压到一个你会长期保留的固定位置（"全部提取"出来的目录名固定是 `CivitaiFreeTool-ChromeExtension`，不带版本号）。打开 `chrome://extensions`，右上角启用「开发者模式」→「加载已解压的扩展程序」→ 选中该目录。
@@ -25,6 +25,13 @@
 ## 标签页索引（给本机 Agent 用）
 
 后台在标签页创建/更新/关闭/移动/切换后去抖 1.2s、每分钟心跳一次，把打开的 **C 站模型页**标题、URL、模型/版本 ID 以只读索引推到本机桥 `POST /api/ext/tabs`。桌面端 `GET /api/ext/tabs` 与只读工具 `cft_browser_tabs` 可搜索这份索引，Agent 找到后可直接用 `cft_download_model` 下载，不需要模拟键鼠。索引只在内存、只含模型页，不读页面正文、Cookie、API Key 或非 C 站页面；普通网页来源会被桥拒绝。随索引上报的 `ext_version` 用于诊断版本不匹配。需要含该路由的 CFT（v2.7.0+）。
+
+**按名单关闭标签页**（2.8.1 起）：桌面端 `POST /api/ext/tabs/close` 可以让你把一批已下完的
+C 站模型页关掉。安全边界在两侧都写死——桥只收**显式 tabId 白名单**（整数、≤500、去重），
+逐条对照当前索引，URL 必须是 `civitai.com` / `civitai.red`（CDN 子域不认），索引过期直接拒绝，
+`confirm` 必须是 `true` 才入队，否则只做 dry-run；扩展执行前还会逐个 `tabs.get` 复核 URL，
+不在名单里的标签页一概不碰。回执只带 tabId 与原因常量（`gone` / `not_civitai` / `remove_failed`），
+不含标题和 URL。这条通道**只认模型页**：搜索页/榜单页不在索引里，给不了 tabId。
 
 ## 开发态（免打包）
 

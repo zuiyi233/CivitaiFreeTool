@@ -72,6 +72,14 @@ and never talks to any host other than the hard-coded `127.0.0.1:47531`.
 > 历史状态为 `done` 但 `file_path` 已不存在：不算已下载，附 `history.file_exists=false` 与
 > `reason`，让界面能说「有下载历史，但文件已不在」。
 
+> **与 modelspec 注入的关系（`modelspec_inject`，默认关）**：往 safetensors 头写元数据会改变文件
+> SHA256。历史行的 `expected_sha256` 仍是 C 站那份（校验发生在注入之前，`actual_sha256` 也是注入前的
+> 实算值），所以本接口的身份判定与扩展端 `example.json` 里的 `fileInfo.hashes` 一样**不受影响**；
+> 受影响的是**事后重算**的内容哈希索引——`model_integrity` 认头部的 `modelspec.original_sha256` 锚，
+> 报 `sha256_modelspec_annotated`（info）而不是「文件损坏」。扩展侧不需要为此改任何逻辑，
+> 但如果将来要把「盘上实算哈希」回传给状态接口做内容命中，必须带上这枚锚，否则已注入的模型会集体
+> 掉成 `not_downloaded`。见 `docs/example-media-flatten-contract.md` §5。
+
 ## 4. 桥接口 `POST /api/model/status`
 
 随 CFT **v2.7.0** 提供。更旧的桌面端没有这个路由，扩展会显示「桌面端版本过旧」并继续允许普通发送，不会把 404 当成“未下载”。

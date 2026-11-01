@@ -283,8 +283,9 @@ def page_alive(max_silence=8.0):
 AUTOMATION_CONFIG_KEYS = (
     "route_by_type", "route_model_group", "comfyui_models_root", "ask_move_after_download",
     "multi_file_download", "download_target_dir", "download_dir",
-    "models_dirs", "site_domain", "max_images_per_model", "download_cover",
+    "models_dirs", "site_domain", "max_images_per_model", "video_limit_per_model", "download_cover",
     "images_dir_autofill",   # 决定「要不要往模型同目录写示例图」，AI 面必须能一键停
+    "modelspec_inject",      # 默认关：开了会重写 safetensors 头（改字节 → 双哈希登记，见 modelspec_meta）
     "proxy_enabled", "proxy_address", "ssl_verify",
     # 影响文件名/目录名与批量吞吐：自动化脚本常需要显式固定这些
     "download_name_mode", "filename_include_version", "rename_clean_rules",
@@ -849,6 +850,142 @@ def search_tab_index(query="", limit=50, include_discarded=False, window_id=None
     return out
 
 
+# ---- 关闭标签页（扩展执行；桌面端只发指令）----
+# 指令为什么搭在索引上报的响应里：桥只有回环端口、没有反向通道，扩展本来就每分钟上报一次索引，
+# 响应回一条指令最省事，也和 dev_reload_at 同一套路。扩展执行前会再用 chrome.tabs.get 复核 URL。
+TAB_CLOSE_MAX_IDS = 500
+TAB_CLOSE_MAX_BYTES = 64 * 1024
+TAB_CLOSE_MAX_RESULT_ITEMS = 500
+TAB_CLOSE_TTL_S = 120.0
+
+# 关闭只认站点根：www.civitai.com / civitai.red 这类页面。image/delivery 等 CDN 子域不算。
+_TAB_CLOSE_HOST_RE = re.compile(r"^(www\.)?civitai\.(com|red)$", re.I)
+
+_TAB_CLOSE = {"seq": 0, "cmd": None}
+_TAB_CLOSE_LOCK = threading.Lock()
+
+
+def _tab_close_url_ok(url):
+    try:
+        u = urlsplit(str(url or ""))
+        port = u.port
+    except (TypeError, ValueError):
+        return False
+    return (u.scheme in ("http", "https") and port is None
+            and not u.username and not u.password
+            and bool(u.hostname) and bool(_TAB_CLOSE_HOST_RE.match(u.hostname)))
+
+
+def plan_tab_close(tab_ids, rows, confirm=False):
+    """把显式 tabId 名单核成「将关闭 / 拒绝」两张表（纯函数，便于单测）。
+
+    只认索引里确实存在的 tabId，且该行 URL 仍是 C 站站点；索引侧已校验过一次，这里不信上游。
+    未知 id / 非 C 站 / 非法值一律进 refused，绝不按「大概是谁」替用户关页面。
+    """
+    if not isinstance(tab_ids, list) or not tab_ids:
+        raise ValueError("tab_ids 必须是非空数组")
+    if len(tab_ids) > TAB_CLOSE_MAX_IDS:
+        raise ValueError("tab_ids 超过上限 %d" % TAB_CLOSE_MAX_IDS)
+    by_id = {row.get("tabId"): row for row in rows or []
+             if isinstance(row, dict) and isinstance(row.get("tabId"), int)}
+    will, refused, seen = [], [], set()
+    for raw in tab_ids:
+        tid = _tab_int(raw, minimum=1)
+        if tid is None:
+            refused.append({"tabId": str(raw)[:20], "reason": "bad_tab_id"})
+            continue
+        if tid in seen:
+            continue
+        seen.add(tid)
+        row = by_id.get(tid)
+        if row is None:
+            refused.append({"tabId": tid, "reason": "not_in_index"})
+            continue
+        if not _tab_close_url_ok(row.get("url")):
+            refused.append({"tabId": tid, "reason": "not_civitai"})
+            continue
+        will.append({key: row.get(key) for key in ("tabId", "windowId", "modelId", "title", "url")})
+    return {"will_close": will, "refused": refused, "count": len(will), "confirm": confirm is True}
+
+
+def queue_tab_close(will_close):
+    """入队一条关闭指令（单槽：新指令替换旧指令，避免历史指令在扩展迟到上报时突然生效）。"""
+    at = time.time()
+    with _TAB_CLOSE_LOCK:
+        _TAB_CLOSE["seq"] = int(_TAB_CLOSE.get("seq") or 0) + 1
+        _TAB_CLOSE["cmd"] = {"id": _TAB_CLOSE["seq"], "at": at, "rows": list(will_close)}
+        return _TAB_CLOSE["seq"], at
+
+
+def take_tab_close_command():
+    """扩展每次上报时取一次；同一指令只发一次，否则已关掉的 id 会在下一轮反复失败。"""
+    now = time.time()
+    with _TAB_CLOSE_LOCK:
+        cmd = _TAB_CLOSE.get("cmd")
+        if not cmd:
+            return None
+        if now - cmd["at"] > TAB_CLOSE_TTL_S:
+            _TAB_CLOSE["cmd"] = None
+            return None
+        if cmd.get("sent_at"):
+            return None
+        cmd["sent_at"] = now
+        return {"id": cmd["id"], "count": len(cmd["rows"]),
+                "tab_ids": [row["tabId"] for row in cmd["rows"]]}
+
+
+def _close_result_items(raw):
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw[:TAB_CLOSE_MAX_RESULT_ITEMS]:
+        if isinstance(item, dict):
+            tid = _tab_int(item.get("tabId"), minimum=1)
+            if tid is not None:
+                out.append({"tabId": tid, "reason": str(item.get("reason") or "")[:40]})
+        else:
+            tid = _tab_int(item, minimum=1)
+            if tid is not None:
+                out.append(tid)
+    return out
+
+
+def record_tab_close_result(payload):
+    """扩展回传执行结果；只认当前指令的 id，形状不对就丢弃（宁可显示 pending，也不编结果）。"""
+    if not isinstance(payload, dict):
+        return False
+    cid = _tab_int(payload.get("id"), minimum=1)
+    with _TAB_CLOSE_LOCK:
+        cmd = _TAB_CLOSE.get("cmd")
+        if not cmd or cid is None or cid != cmd["id"]:
+            return False
+        cmd["result"] = {
+            "id": cid, "at": time.time(),
+            "closed": _close_result_items(payload.get("closed")),
+            "skipped": _close_result_items(payload.get("skipped")),
+            "failed": _close_result_items(payload.get("failed")),
+        }
+        return True
+
+
+def tab_close_state(command_id=None):
+    """指令状态：pending（还没被取走）/ sent（扩展已取走，等回执）/ done / expired。"""
+    now = time.time()
+    with _TAB_CLOSE_LOCK:
+        cmd = _TAB_CLOSE.get("cmd")
+        if not cmd:
+            return {"ok": True, "command": None, "hint": "没有待执行的关闭指令"}
+        if command_id is not None and _tab_int(command_id, minimum=1) != cmd["id"]:
+            return {"ok": True, "command": None, "hint": "指令 id 不匹配（可能已过期或被新指令替换）"}
+        age = round(now - cmd["at"], 1)
+        state = "done" if cmd.get("result") else ("sent" if cmd.get("sent_at") else "pending")
+        if not cmd.get("result") and age > TAB_CLOSE_TTL_S:
+            state = "expired"
+        return {"ok": True, "command": {"id": cmd["id"], "at": cmd["at"], "age_s": age,
+                                        "state": state, "count": len(cmd["rows"]),
+                                        "result": cmd.get("result")}}
+
+
 def tab_index_status():
     snap = tab_index_snapshot()
     age_s = max(0.0, time.time() - snap["at"]) if snap["at"] else None
@@ -990,6 +1127,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._automation_sse(origin)
         if path == "/api/ext/tabs":
             return self._handle_ext_tabs_get(origin)
+        if path == "/api/ext/tabs/close":
+            return self._handle_ext_tabs_close_state(origin)
         if path == "/api/ext/dev/state":
             return self._handle_ext_dev_state(origin)
         if path.startswith("/api/automation"):
@@ -1614,12 +1753,75 @@ class _Handler(BaseHTTPRequestHandler):
             result = store_tab_index(data, origin)
         except ValueError as e:
             return self._json(400, {"ok": False, "msg": str(e)}, origin)
+        record_tab_close_result(data.get("command_result"))
         with _EXT_DEV_LOCK:
             _EXT_DEV["pushed_at"] = time.time()
             reload_at = _EXT_DEV["reload_at"]
         if reload_at:
             result["dev_reload_at"] = reload_at
+        cmd = take_tab_close_command()
+        if cmd:
+            result["tab_close"] = cmd
         return self._json(200, result, origin)
+
+    def _handle_ext_tabs_close(self, origin):
+        """POST /api/ext/tabs/close：按显式 tabId 关闭 C 站标签页，默认 dry-run。
+
+        关掉的是用户正开着的页面，所以这里只做「核对 + 排指令」，绝不按模型名/标题猜：
+        · tab_ids 必须是显式整数名单（上限 500），逐条对照当前索引，对不上的进 refused；
+        · URL 必须仍是 civitai.com / civitai.red 站点根（CDN 子域不认）；
+        · confirm 必须是 JSON true 才入队，其余一律只回「将会关哪些」；
+        · 真执行在扩展里（chrome.tabs.remove），执行前还会再复核一次 URL。
+        """
+        if origin and not _EXT_ORIGIN_RE.match(origin):
+            return self._json(403, {"ok": False, "msg": "只接受浏览器扩展来源"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > TAB_CLOSE_MAX_BYTES:
+            self._drain_rejected_body(length, TAB_CLOSE_MAX_BYTES)
+            return self._json(413, {"ok": False, "msg": "关闭请求过大",
+                                    "limit_bytes": TAB_CLOSE_MAX_BYTES}, origin)
+        try:
+            raw = self.rfile.read(length) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict):
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        snap = tab_index_snapshot()
+        age_s = max(0.0, time.time() - snap["at"]) if snap["at"] else None
+        if not snap["at"] or (age_s is not None and age_s > TAB_INDEX_STALE_S):
+            return self._json(409, {
+                "ok": False, "msg": "标签页索引已过期，先等扩展下一次上报（≤1 分钟）",
+                "age_s": round(age_s, 1) if age_s is not None else None}, origin)
+        try:
+            plan = plan_tab_close(data.get("tab_ids"), snap["rows"], confirm=data.get("confirm") is True)
+        except ValueError as e:
+            return self._json(400, {"ok": False, "msg": str(e)}, origin)
+        out = {"ok": True, "dry_run": not plan["confirm"], "count": plan["count"],
+               "will_close": plan["will_close"], "refused": plan["refused"]}
+        if not plan["confirm"]:
+            out["hint"] = "这是 dry-run：核对 will_close 后带 confirm:true 再调一次才会真的关闭"
+            return self._json(200, out, origin)
+        if not plan["count"]:
+            out["hint"] = "没有可关闭的标签页（全部被拒绝），未入队"
+            return self._json(200, out, origin)
+        cmd_id, at = queue_tab_close(plan["will_close"])
+        out.update({"dry_run": False, "queued": plan["count"], "command_id": cmd_id, "queued_at": at,
+                    "hint": "扩展下一次索引上报（≤1 分钟）时执行；"
+                            "GET /api/ext/tabs/close?command_id=%d 查结果" % cmd_id})
+        return self._json(200, out, origin)
+
+    def _handle_ext_tabs_close_state(self, origin):
+        """GET /api/ext/tabs/close：查关闭指令状态与回执（只读）。"""
+        try:
+            query = urllib.parse.parse_qs(urlsplit(self.path).query)
+        except Exception:
+            query = {}
+        command_id = (query.get("command_id") or [""])[0]
+        return self._json(200, tab_close_state(command_id or None), origin)
 
     def _handle_ext_dev_state(self, origin):
         """开发态：扩展与重载标记的只读状态。"""
@@ -1716,6 +1918,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._automation(origin, "POST")
         if path == "/api/ext/tabs":
             return self._handle_ext_tabs(origin)
+        if path == "/api/ext/tabs/close":
+            return self._handle_ext_tabs_close(origin)
         if path == "/api/ext/dev/reload":
             return self._handle_ext_dev_reload(origin)
         if path == "/api/model/status":

@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, unquote
 
 import ai_contract
 import ai_tools
+import example_media
 import openapi_projection
 import webhook_dispatch
 
@@ -224,6 +225,71 @@ def _find_task(api, task_id):
     return None
 
 
+def _countable_frame_rows(rows):
+    """`example_media.collect()` 的行 → 真的能算「一张示例图/一条示例视频」的那些行。
+
+    collect 判的是**归属**：整个 `<主干>.images/` 目录按定义就属于这个权重，所以手工丢进去的
+    `notes.txt` 也会被当成一帧带回来（`_kind_by_ext` 认不出视频就归 image）。verify 的
+    `images.count` 回答的是「示例图补齐了几张」，把文本文件算成一张图就又回到 silently wrong
+    那一类，所以这里按媒体扩展名再过一道。`.tmp` 同一条规则挡掉：写到一半的
+    `demo_image_09.tmp` 名字完全合法，但盘上没有成品（旧实现也是排除 `.tmp` 的）。"""
+    exts = set(example_media.IMAGE_EXTS) | set(example_media.VIDEO_EXTS)
+    return [r for r in rows
+            if os.path.splitext(str(r[0] or ""))[1].lower() in exts]
+
+
+def _example_media_report(model_dir, filename):
+    """示例帧的账面：新旧两种形状各几条、一共几条、是在哪种形状上看到的。
+
+    为什么必须两种一起数（2026-10-29 摊平 + 用户决定**不搬存量**）：帧从 `<主干>.images/`
+    子目录搬进模型窝，改名 `<主干>_image_NN.jpg` / `<主干>_video_NN.mp4`，而老库里的
+    `.images/` 原地留着。旧实现只数 `<主干>.images/`，于是新下好的模型在 verify 里
+    `images.exists=false / count=0`，「示例图没补齐」这句话就变成假报——AI 会照着它去
+    `cft_repair_model` 再下一遍，用户看到的却是盘上明明有图。
+    计数口径也从「目录里除 .tmp 以外的所有文件」换成 `example_media.collect()` 认得出的
+    **帧**（同序号新形状优先，只算一条；再按媒体扩展名过一道，见 `_countable_frame_rows`）。
+    返回的 `exists/count` 两个键名不变（老调用方还在读），新增的一律是附加键。"""
+    out = {"exists": False, "count": 0, "flat": 0, "legacy": 0,
+           "shapes": [], "kinds": {"image": 0, "video": 0},
+           "legacy_dir": "", "note": ""}
+    if not filename:
+        out["note"] = "没有模型文件名，无从判定示例帧归属"
+        return out
+    if not model_dir or not os.path.isdir(model_dir):
+        out["note"] = "落点目录不存在，示例帧按 0 计"
+        return out
+    model_path = os.path.join(model_dir, filename)
+    legacy_dir = example_media.legacy_dir_for(model_path)
+    # 一次 collect 就够：它已经按 (kind, 序号) 把「新旧同序号」合成一条（新形状赢），
+    # 剩下的按来源目录分流即可 —— 数两次会把窝目录 listdir 两遍，verify 在批量收尾里
+    # 是每个任务都要跑的。
+    rows = _countable_frame_rows(example_media.collect(model_path))
+    flat_rows = [r for r in rows
+                 if os.path.normcase(os.path.dirname(str(r[0]))) != os.path.normcase(legacy_dir)]
+    legacy_rows = len(rows) - len(flat_rows)
+    out["flat"] = len(flat_rows)
+    out["legacy"] = legacy_rows
+    out["count"] = len(rows)
+    out["exists"] = bool(rows)
+    for _p, kind, _i in rows:
+        out["kinds"][kind] = out["kinds"].get(kind, 0) + 1
+    shapes = []
+    if flat_rows:
+        shapes.append("flat")
+    if legacy_rows:
+        shapes.append("legacy")
+    out["shapes"] = shapes
+    out["legacy_dir"] = legacy_dir if os.path.isdir(legacy_dir) else ""
+    if shapes == ["flat", "legacy"]:
+        out["note"] = ("新旧两种形状同时存在：同序号只算新形状那一条（%d 新 / %d 旧），"
+                       "旧目录里的重复帧是存量未搬走的痕迹" % (out["flat"], out["legacy"]))
+    elif shapes == ["legacy"]:
+        out["note"] = "示例帧还在历史 `<主干>.images/` 里（摊平前下载的存量，读侧照常认）"
+    elif not shapes:
+        out["note"] = "盘上没有该权重的示例帧（info 里有不代表已落盘）"
+    return out
+
+
 def _verify_dir(path, filename, expected_sha256="", do_hash=False, expect=None):
     """校验落点：文件存在/大小/哈希 + 附属文件清单（只读，不移动任何东西）。
 
@@ -231,6 +297,7 @@ def _verify_dir(path, filename, expected_sha256="", do_hash=False, expect=None):
     分开的原因（实测踩到）：没配 API Key 时评论文件本就不会写、metadata_format=civitai 时
     不会写 .json，把它们算进 `ok` 会让每一次 verify 都假失败，AI 只能靠猜。
     `expect` 是调用方按当前配置/任务算出的「应当存在」的后缀列表。
+    `images` 是示例帧的账面，新旧两种形状一起数（见 `_example_media_report`）。
     """
     expected_missing = []
     out = {"ok": False, "bundle_ok": False, "dir": path or "", "filename": filename or "",
@@ -238,7 +305,7 @@ def _verify_dir(path, filename, expected_sha256="", do_hash=False, expect=None):
            "sha256": "", "sha256_ok": None, "preview": "",
            "sidecars": {"found": [], "missing": [], "expected_missing": expected_missing},
            "artifacts": {"found": [], "missing": []},
-           "images": {"exists": False, "count": 0}}
+           "images": _example_media_report(path, filename)}
     if not path or not os.path.isdir(path):
         out["error"] = "落点目录不存在"
         return out
@@ -271,14 +338,8 @@ def _verify_dir(path, filename, expected_sha256="", do_hash=False, expect=None):
         out["preview"] = next((stem + s for s in PREVIEW_SUFFIXES if stem + s in names), "")
         out["sidecars"]["missing"] += [] if out["preview"] else [stem + ".preview.png|.mp4"]
         expected_missing.extend(stem + s for s in (expect or []) if stem + s not in names)
-        img_dir = stem + ".images"
-        out["images"]["exists"] = img_dir in names and os.path.isdir(os.path.join(path, img_dir))
-        if out["images"]["exists"]:
-            try:
-                out["images"]["count"] = len([n for n in os.listdir(os.path.join(path, img_dir))
-                                              if not n.endswith(".tmp")])
-            except OSError:
-                pass
+        # 示例帧不在这里数：只数 `<主干>.images/` 会把摊平后躺在窝里的 `<主干>_image_NN.jpg`
+        # 看成 0 张（`_example_media_report` 一并数两种形状，并在 shapes 里说清看到哪种）。
     for name in ARCHIVE_ARTIFACTS:
         if os.path.isfile(os.path.join(path, name)):
             out["artifacts"]["found"].append(name)
@@ -419,7 +480,9 @@ def _manifest(api, ctx):
             {"method": "GET", "path": "/api/automation/verify",
              "params": {"task_id": "str?", "path": "str?", "hash": "0|1"},
              "desc": "校验模型文件/哈希/附属文件（视频封面也算封面）；ok=模型文件本身可用，"
-                     "bundle_ok=配置要求写的附属文件齐全，sidecars.expected_missing 列出缺哪些"},
+                     "bundle_ok=配置要求写的附属文件齐全，sidecars.expected_missing 列出缺哪些，"
+                     "images 数示例帧（窝里 `<名>_image_NN` / `<名>_video_NN` 与存量 `<名>.images/` "
+                     "一起数，shapes 说明看到哪种形状）"},
             {"method": "GET", "path": "/api/automation/config", "desc": "全量配置（密钥打码）+ 数据目录"},
             {"method": "POST", "path": "/api/automation/config", "params": {"config": "object"},
              "desc": "白名单配置写入"},
@@ -467,7 +530,8 @@ def _manifest(api, ctx):
              "desc": "触发资源库扫描；wait=1 轮询到 running=false 或超时"},
             {"method": "POST", "path": "/api/automation/images/download",
              "params": {"path": "str", "wait": "0|1", "timeout": "s"},
-             "desc": "批量下载示例图到 <名>.images/（异步启动，可等待）"},
+             "desc": "批量下载示例图到模型窝（<名>_image_NN.<ext> / <名>_video_NN.mp4，与权重同级；"
+                     "存量 <名>.images/ 仍可读不重写）（异步启动，可等待）"},
             {"method": "GET", "path": "/api/automation/images/state", "params": {"path": "str?"},
              "desc": "示例图下载 / 补帧进度"},
             {"method": "POST", "path": "/api/automation/workflow/analyze",
@@ -1825,8 +1889,17 @@ _CONFIG_HINTS = {
     "translate_filename": ("bool", "", "下载时把模型名翻成中文作文件名"),
     "max_images_per_model": ("int", [0, 200], "自动补齐示例图时每个模型最多存几张（0=不自动补；"
                                              "详情里的「下载全部示例图」不受此限）"),
-    "images_dir_autofill": ("bool", "", "自动补齐 <名>.images/ 示例图的总开关（下载完成与打开详情两处都受它控制）"),
+    "video_limit_per_model": ("int", [0, 200], "每个模型最多落几条视频原片（0=不限，默认不限）。"
+                                               "磁盘余量闸与单条体积闸不受此项影响；被挡掉的条数会写进"
+                                               "任务行 postprocess.media 与补帧进度"),
+    "images_dir_autofill": ("bool", "", "自动补齐示例帧（`<名>_image_NN.jpg` / `<名>_video_NN.mp4`，"
+                                        "与权重同窝；存量的 `<名>.images/` 只读不重写）的总开关，"
+                                        "下载完成与打开详情两处都受它控制。键名沿用历史，别再改名"),
     "metadata_format": ("enum", ["sd", "civitai", "both"], "生成的元数据格式"),
+    "modelspec_inject": ("bool", "", "下载收尾时往 safetensors 头写 modelspec/ss_* 元数据（默认关）。"
+                                      "改了头就是改了字节：文件 SHA256 会变，改写前那份登记在头部 "
+                                      "modelspec.original_sha256 与 <名>.json 里，校验侧认这枚锚、"
+                                      "不报损坏；但按哈希去重会把已注入和未注入的两份认成不同文件"),
     "target_env": ("enum", ["", "webui", "comfyui"], "整理目标环境"),
     "organize_mode": ("enum", ["manual", "civitai", "rules"], "整理分类模式"),
     "onboarding_done": ("bool", "", "首次使用引导是否已完成"),
@@ -2264,7 +2337,12 @@ def _library_op_state(api, ctx, query):
 
 
 def _images_download(api, ctx, body):
-    """批量下载示例图到 <名>.images/；默认异步启动 + 轮询，绝不把请求线程挂死。"""
+    """批量下载示例图到模型窝（`<名>_image_NN.<ext>` / `<名>_video_NN.mp4`，与权重同级）；
+    默认异步启动 + 轮询，绝不把请求线程挂死。
+
+    摊平前这里写的是「下载到 `<名>.images/`」——文案就是契约（AI 照着它判断该去哪儿看图），
+    所以形状一改必须同步：存量那批 `<名>.images/` 不搬家、读侧照旧认，但**新写的帧一律落窝里**，
+    命名与归属只在 `example_media` 一份。落盘后有多少条、是哪种形状，看 `/verify` 的 `images`。"""
     import threading
     b = body or {}
     path = str(b.get("path") or "").strip()

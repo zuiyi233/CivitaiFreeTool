@@ -2,6 +2,10 @@
 """模型归档：把权重与已知侧车移到独立归档根，保留可核对清单与恢复能力。
 
 只移动、不改名、不覆盖、不删除；计划只读，执行需调用方先拿到用户确认。
+
+示例媒体摊平（2026-10-29 用户决策）之后，帧文件与权重同目录（`<主干>_image_NN.jpg` /
+`<主干>_video_NN.mp4`），归档必须把它们当同一个 bundle 一起搬走——只搬权重等于把示例图
+丢在原地变成孤儿。历史形状 `<主干>.images/` 目录**不迁移**，所以读侧继续认它、一起搬走。
 """
 import json
 import os
@@ -9,6 +13,7 @@ import re
 import shutil
 import time
 
+import example_media
 import model_manager
 
 MANIFEST_VERSION = 1
@@ -16,7 +21,7 @@ MAX_PLAN_ITEMS = 200
 MAX_MANIFEST_ITEMS = 5000
 MAX_SIDECARS = 80
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-_SIDE_SUFFIXES = tuple(model_manager._SIDE_EXTS) + (".images",)
+_SIDE_SUFFIXES = tuple(model_manager._SIDE_EXTS) + (example_media.LEGACY_DIR_SUFFIX,)
 
 
 def _text(value, limit=4000):
@@ -86,14 +91,94 @@ def _root_labels(roots):
     return labels
 
 
+def frame_suffixes(model_path):
+    """摊平形状：权重同目录里属于它的示例帧，返回 [(绝对路径, 「主干之后那一段」)]。
+
+    清单历史上只存「后缀字符串」，恢复时按 `<归档主干>+后缀` 反推路径；摊平的帧同样以主干开头、
+    同样与权重同目录，所以 `_image_01.jpg` 这种「主干之后的尾巴」正好能沿用这套机制，不必给
+    清单加新字段（旧清单因此仍然可读，新清单在旧代码里也只是少几条附属，不会误删）。
+
+    这里刻意不用 `example_media.collect()`：collect 会把重解析点条目**静默跳过**，而归档必须
+    「宁可拒绝整批也不悄悄漏掉一个文件」——链接帧交给 `_check_sidecar` 判成拒绝。
+    也刻意不收权重扩展名的文件：`<主干>_image_01.safetensors` 这种名字撞了帧格式的**真权重**
+    有自己的归档记录，把它当附属搬走等于替别人做了决定。"""
+    p = str(model_path or "")
+    stem = example_media.stem_of(p)
+    if not stem:
+        return []
+    folder = os.path.dirname(os.path.abspath(p)) or "."
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        if not example_media.is_frame_of(name, stem):
+            continue
+        full = os.path.join(folder, name)
+        if _is_weight(full):
+            continue
+        # 只认示例媒体扩展名：`a_image_01.exe` 这种怪值不是帧，收进清单后 `manifest_suffix_ok`
+        # 又把它丢掉，结果就是「文件搬走了、清单忘了」——半个 bundle 都恢复不了。
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in example_media.IMAGE_EXTS and ext not in example_media.VIDEO_EXTS:
+            continue
+        out.append((full, name[len(stem):]))
+    return out
+
+
+def _folder_weight_stems(model_path):
+    """权重所在目录里的权重主干集合（小写）——判断一帧示例媒体归谁用。"""
+    folder = os.path.dirname(os.path.abspath(str(model_path or ""))) or "."
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return set()
+    return {os.path.splitext(n)[0].casefold() for n in names if _is_weight(os.path.join(folder, n))}
+
+
 def sidecar_sources(model_path):
     base = os.path.splitext(str(model_path))[0]
+    stem = example_media.stem_of(model_path)
+    weight_stems = _folder_weight_stems(model_path)
     out = []
     for suffix in _SIDE_SUFFIXES:
         candidate = base + suffix
-        if os.path.lexists(candidate):
-            out.append({"path": candidate, "suffix": suffix})
+        if not os.path.lexists(candidate):
+            continue
+        # `_SIDE_EXTS` 里含全部图片扩展名（历史上那是 find_cover 的具名封面 `<主干>.jpg`）。摊平之后
+        # 这个名字会撞上别人的帧：权重 `x_image_01.safetensors` 的「同名图片」`x_image_01.jpg`
+        # 其实归 `x.safetensors`，照着后缀表搬走就是偷别人的示例媒体。
+        # 判据要收窄到三条同时成立：媒体扩展名 + 认得出帧命名 + 那个主干在本目录**真有**权重。
+        # 少一条都会误伤：`.json`/`.txt` 侧车与 `<主干>.images` 目录必须照搬，本目录没有 `x` 权重时
+        # `x_image_01.jpg` 也只能当成 `x_image_01` 自己的封面。
+        name = os.path.basename(candidate)
+        if (suffix in example_media.IMAGE_EXTS or suffix in example_media.VIDEO_EXTS):
+            parsed = example_media.parse(name)
+            if parsed and parsed[0] != stem and parsed[0].casefold() in weight_stems:
+                continue
+        out.append({"path": candidate, "suffix": suffix})
+    for path, suffix in frame_suffixes(model_path):
+        out.append({"path": path, "suffix": suffix})
     return out
+
+
+def manifest_suffix_ok(text):
+    """清单里的附属名是否仍可用于恢复：固定后缀表 + 摊平帧的尾巴（`_image_01.jpg`）。"""
+    if not text:
+        return False
+    if text in _SIDE_SUFFIXES:
+        return True
+    # 帧的尾巴一定以 `_` 开头（`<主干>` 之后那一段）；不带 `_` 前缀的整名（`a_image_01.jpg`）
+    # 会被主干规则误认成尾巴，恢复时拼出 `a` + `a_image_01.jpg` 这种谁也不属于的路径。
+    if not text.startswith("_"):
+        return False
+    # 只认「真的带媒体扩展名」的帧尾巴：`parse` 只看主干，扩展名这里自己把一道，
+    # 清单里的怪值（`_video_99.exe`）就不会把恢复路径指向一个谁也没写过的文件。
+    ext = os.path.splitext(text)[1].lower()
+    if ext not in example_media.IMAGE_EXTS and ext not in example_media.VIDEO_EXTS:
+        return False
+    return bool(example_media.parse("cft-probe" + text))
 
 
 def _hash_for(path, size, mtime_ns, hashes):
@@ -114,7 +199,7 @@ def _hash_for(path, size, mtime_ns, hashes):
 def _check_sidecar(src):
     if _is_reparse(src):
         return "附属文件是符号链接或 junction"
-    if src.casefold().endswith(".images"):
+    if example_media.is_legacy_images_dir(src):
         return "" if os.path.isdir(src) else "图片缓存不是目录"
     return "" if os.path.isfile(src) else "附属文件不存在或不是普通文件"
 
@@ -250,7 +335,7 @@ def _clean_entry(raw):
     sidecars = []
     for suffix in raw.get("sidecars") or []:
         text = _text(suffix, 40)
-        if text and text in _SIDE_SUFFIXES and text not in sidecars:
+        if text and manifest_suffix_ok(text) and text not in sidecars:
             sidecars.append(text)
         if len(sidecars) >= MAX_SIDECARS:
             break
@@ -419,7 +504,7 @@ def _restore_problem(entry):
     if os.path.lexists(entry["path"]):
         return "原位置已有同名文件"
     for archived_side, original_side in _restore_pairs(entry)[1:]:
-        if archived_side.casefold().endswith(".images"):
+        if example_media.is_legacy_images_dir(archived_side):
             if _is_reparse(archived_side) or not os.path.isdir(archived_side):
                 return "归档附属目录缺失：%s" % os.path.basename(archived_side)
         elif _is_reparse(archived_side) or not os.path.isfile(archived_side):

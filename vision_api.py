@@ -6,7 +6,7 @@ never raises.  Image bytes are only produced when ``delivery="inline"``; the
 ``paths`` mode only inspects local state and returns paths/URLs plus metadata.
 
 The module only depends on Pillow, the stdlib and the existing local modules
-(``ai_content`` / ``ai_contract`` / ``image_gallery``).  It intentionally does
+(``ai_content`` / ``ai_contract`` / ``example_media`` / ``image_gallery``).  It intentionally does
 not import ``automation_api`` or ``webui``.
 """
 from __future__ import annotations
@@ -24,12 +24,15 @@ from PIL import Image, ImageDraw, ImageFont
 
 import ai_content
 import ai_contract
+import example_media
 import image_gallery
 
 LIMITS = ai_contract.LIMITS
 
 VIDEO_EXTS = (".mp4", ".webm", ".mov", ".mkv", ".avi")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+POSTER_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+"""视频首帧静图的扩展名探测顺序（与历史实现一致；`.gif`/`.bmp` 不是补帧会写的形状）。"""
 _LANCZOS = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
 
 
@@ -343,7 +346,179 @@ def _entry_nsfw(entry):
     return False
 
 
-def _match_info_entry(cover, images):
+# ------------------------------------------------------------------ example frames
+# 示例帧的命名与归属只在 `example_media` 一份（2026-10-29 摊平：帧从 `<主干>.images/` 子目录
+# 搬进模型窝，名字带 `<主干>_` 前缀；`image_%02d` / `video_%02d` 的**尾部序号一字未改**，
+# 所以「同序号 = 这张静图就是那条视频的首帧」这条约定照旧成立）。
+# 本模块只读盘不写盘，但新旧两种形状必须同时认：用户决定不搬存量，只认新形状会让
+# 老模型的详情整片空白——「图在盘上却看不见」比改动前更糟。
+
+
+def _frame_head(value):
+    """URL / file URI / 本地路径 → (文件名, 父目录名)，兼容反斜杠、百分号编码与查询串。"""
+    text = str(value or "").strip()
+    if not text:
+        return "", ""
+    work = _file_uri_to_path(text) or text
+    if "://" in work:
+        try:
+            work = urlsplit(work).path or work
+        except ValueError:
+            pass
+    work = work.replace("\\", "/").rstrip("/")
+    name = work.rsplit("/", 1)[-1]
+    parent = work.rsplit("/", 1)[0].rsplit("/", 1)[-1] if "/" in work else ""
+    return name, parent
+
+
+def _frame_index_of(value, stem=None, kind=None):
+    """示例帧的 URL/路径 → info images[] 的 0 基序号；不是本权重认识的帧返回 -1。
+
+    三条判据，缺一不可：
+    1. 带主干前缀的新形状 `demo_video_02.mp4` → 前缀必须与 `stem` **逐字相等**，
+       否则一窝里邻居的帧会被本模型认领（`demo` 拿 `邻居_video_02` 当自己 2 号视频）；
+       名字确实是「某个权重的帧」但主干不是本模型时直接否掉，**不再**退回裸名规则。
+    2. 裸名 `image_02` / `video_02` 只剩历史形状，它的归属靠父目录 `<主干>.images`
+       判定——目录名就是摊平之前唯一的归属锚点，目录对不上同样不认领。
+    3. 远程直链（`.../original=true/68089393.mp4`）里没有任何帧序号线索，返回 -1，
+       由调用方退回 info 的位置序号，不许拿 URL 里的数字猜。"""
+    name, parent = _frame_head(value)
+    if not name:
+        return -1
+    got_kind = example_media.kind_of(name)
+    if got_kind:
+        if kind and got_kind != kind:
+            return -1
+        if stem:
+            return example_media.frame_index(name, stem)
+        return example_media.frame_index(name)
+    if kind and not name.lower().startswith(kind.lower() + "_"):
+        return -1
+    index = example_media.legacy_frame_index(name)
+    if index < 0:
+        return -1
+    if stem:
+        owner = (stem + example_media.LEGACY_DIR_SUFFIX).casefold()
+        return index if parent.casefold() == owner else -1
+    return index if example_media.is_legacy_images_dir(parent) else -1
+
+
+def _is_reparse_path(path):
+    """`example_media` 那一份重解析点判据（历史事故：`<主干>.images` 被做成指向别处的 junction，
+    realpath 的「同层」校验照样通过，于是读到/写到的其实是别的库；`os.path.islink()` 对 Windows
+    junction 实测返回 False，查的必须是 `FILE_ATTRIBUTE_REPARSE_POINT`）。
+    判据不复制第二份；万一 example_media 把这条收进公开 API，改这里一行就行。"""
+    check = getattr(example_media, "_is_reparse", None)
+    if callable(check):
+        return bool(check(path))
+    try:
+        return bool(os.path.islink(path))   # 降级：看不出 junction，只是不让整条视觉链路崩
+    except OSError:
+        return True
+
+
+def _is_local_file(path):
+    """盘上真的有这个文件，且它不是重解析点。"""
+    if not path:
+        return False
+    try:
+        if _is_reparse_path(path):
+            return False
+        return bool(os.path.isfile(path))
+    except OSError:
+        return False
+
+
+def _is_local_dir(path):
+    if not path:
+        return False
+    try:
+        if _is_reparse_path(path):
+            return False
+        return bool(os.path.isdir(path))
+    except OSError:
+        return False
+
+
+def _find_local_frame(model_path, kind, index, exts):
+    """权重路径 + 种类 + 0 基序号 → 盘上的真实帧路径；没有返回 ''。
+
+    **新形状优先**（窝内 `<主干>_image_NN.<ext>`），再回历史形状
+    （`<主干>.images/image_NN.<ext>`）：同一序号两边都有时只报新的，与
+    `example_media.collect()` 同口径，否则补帧写新读旧会看花。
+    序号 +1 之后交给 `example_media.frame_name` 补零，本模块不再拼 `%02d`。"""
+    try:
+        number = int(index)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if number < 0:
+        return ""
+    stem = example_media.stem_of(model_path)
+    if not stem:
+        return ""
+    folder = os.path.dirname(os.path.abspath(str(model_path))) or "."
+    for ext in exts:
+        candidate = os.path.join(folder, example_media.frame_name(stem, kind, number + 1, ext))
+        if _is_local_file(candidate):
+            return candidate
+    legacy_dir = example_media.legacy_dir_for(model_path)
+    if _is_local_dir(legacy_dir):
+        for ext in exts:
+            candidate = os.path.join(legacy_dir, "%s_%02d%s" % (kind, number + 1, ext))
+            if _is_local_file(candidate):
+                return candidate
+    return ""
+
+
+def _local_video_for(model_path, index, cover):
+    """视频项的本地原片绝对路径：按序号在本权重的帧里找，找不到才认 cover 自带的路径。
+
+    `cover["local_path"]` 是详情侧（webui）为本模型算好的落点，权威到可以直接用，
+    不需要再从名字反推归属；远程 https 与 `data:` 串在 `_is_local_file` 那一关自然出局。"""
+    found = _find_local_video(model_path, index)
+    if found:
+        return found
+    for value in (cover.get("local_path"), cover.get("url"), cover.get("orig_url")):
+        text = str(value or "")
+        if not text or not _is_video_source(text):
+            continue
+        resolved = _file_uri_to_path(text) or text
+        if _is_local_file(resolved):
+            return resolved
+    return ""
+
+
+def _cover_is_video(cover, matched=None):
+    """这条封面/示例项到底是不是视频：C 站 `type` 优先，扩展名与 `data:` 前缀兜底。
+
+    「字段缺失就当静帧」是这次要修的老毛病——真实库 479 条 images[] 的 `type` 100% 缺失，
+    其中 107 条（22.3%）url 尾缀是 `.mp4`，v2.6.28 之前按非 video 兜底把 mp4 交给 `<img>`，
+    就是「一张图要 1 分钟甚至 5 分钟」的主因（docs/media-gallery-contract.md §0）。
+    反过来也**不许**只信 `type`：`type=='image'` 而源是 `.mp4` 时仍判视频。"""
+    for source in (cover, matched):
+        if isinstance(source, dict) and str(source.get("type") or "").strip().lower() == "video":
+            return True
+    values = []
+    for source in (cover, matched):
+        if isinstance(source, dict):
+            values.extend(source.get(key) for key in ("url", "orig_url", "local_path",
+                                                       "imageUrl", "poster", "preview", "path"))
+    return any(_is_video_source(value) for value in values)
+
+
+def _first_http_url(cover, *keys):
+    """cover 上第一个真正的 http(s) 直链。
+
+    摊平/本地优先之后 webui 会把 `url` 换成本地 file URI，远程串退到 `orig_url`；
+    只读 `url` 就把回源地址整个丢了（§0 的「poster 空着给前端占位」也要求远程串可见）。"""
+    for key in (keys or ("url", "orig_url")):
+        value = cover.get(key)
+        if isinstance(value, str) and value.startswith(("http://", "https://")):
+            return value
+    return ""
+
+
+def _match_info_entry(cover, images, stem=None):
     """Return (info image entry, index) matching a detail cover."""
     if not isinstance(images, list) or not images:
         return {}, -1
@@ -358,43 +533,33 @@ def _match_info_entry(cover, images):
             return image, index
     local = cover.get("local_path")
     if local:
-        match = re.search(r"image_(\d+)[.]", os.path.basename(str(local)), re.I)
-        if match:
-            index = int(match.group(1)) - 1
-            if 0 <= index < len(images) and isinstance(images[index], dict):
-                return images[index], index
+        index = _frame_index_of(local, stem, example_media.IMAGE)
+        if 0 <= index < len(images) and isinstance(images[index], dict):
+            return images[index], index
     return {}, -1
 
 
-def _video_index(cover, fallback=-1):
-    for value in (cover.get("url"), cover.get("orig_url"), cover.get("local_path")):
-        match = re.search(r"video_(\d+)", str(value or ""), re.I)
-        if match:
-            return int(match.group(1)) - 1
+def _video_index(cover, fallback=-1, stem=None):
+    """视频 cover → info images[] 的 0 基序号；认不出返回 ``fallback``。
+
+    旧实现是 `re.search(r"video_(\\d+)")`：摊平之前帧住在 `<主干>.images/` 里，目录本身就是
+    归属，宽匹配不会出事。摊平之后 `<主干>_video_NN.mp4` 和**同窝别的权重的帧**平级躺在
+    一起，宽匹配会把 `邻居_video_02.mp4` 当成本模型的 2 号视频，于是视频项的 path 指向
+    别人的文件、poster 也对错行。认领规则统一走 `_frame_index_of`（主干逐字相等才认）。"""
+    for value in (cover.get("url"), cover.get("orig_url"),
+                  cover.get("local_path"), cover.get("path")):
+        index = _frame_index_of(value, stem, example_media.VIDEO)
+        if index >= 0:
+            return index
     return fallback
 
 
 def _find_local_poster(model_path, index):
-    if index is None or index < 0:
-        return ""
-    base = os.path.splitext(model_path)[0]
-    folder = base + ".images"
-    for ext in (".jpg", ".jpeg", ".png", ".webp"):
-        candidate = os.path.join(folder, "image_%02d%s" % (int(index) + 1, ext))
-        if os.path.isfile(candidate):
-            return candidate
-    return ""
+    return _find_local_frame(model_path, example_media.IMAGE, index, POSTER_EXTS)
 
 
 def _find_local_video(model_path, index):
-    if index is None or index < 0:
-        return ""
-    folder = os.path.splitext(model_path)[0] + ".images"
-    for ext in VIDEO_EXTS:
-        candidate = os.path.join(folder, "video_%02d%s" % (int(index) + 1, ext))
-        if os.path.isfile(candidate):
-            return candidate
-    return ""
+    return _find_local_frame(model_path, example_media.VIDEO, index, VIDEO_EXTS)
 
 
 def _params_from_meta(meta):
@@ -506,7 +671,7 @@ def _compose_model_text(meta, subject, include_prompts):
 def _info_cover(image):
     """Normalise an ``_info_images`` entry into the cover shape used below."""
     out = dict(image)
-    is_video = str(image.get("type") or "").lower() == "video" or _is_video_source(image.get("url"))
+    is_video = _cover_is_video(image)
     out["type"] = "video" if is_video else "image"
     poster = image.get("imageUrl") or image.get("poster")
     if _is_video_source(poster):
@@ -575,6 +740,7 @@ def _model_vision(api, path, limit_images, max_side, delivery, include_prompts, 
             covers = []
 
     subject = _model_subject(path, info, detail)
+    stem = example_media.stem_of(path)
     model_nsfw = bool(safe and _entry_nsfw(info))
     items = []
     omitted = 0
@@ -595,28 +761,30 @@ def _model_vision(api, path, limit_images, max_side, delivery, include_prompts, 
             notes.append("跳过无效封面 #%d" % (index + 1))
             continue
 
-        matched, matched_index = _match_info_entry(cover, info_images)
+        matched, matched_index = _match_info_entry(cover, info_images, stem)
         if safe and (model_nsfw or _entry_nsfw(cover) or _entry_nsfw(matched)):
             omitted += 1
             notes.append("safe=true，跳过 NSFW 图片 #%d" % (index + 1))
             continue
 
-        is_video = (str(cover.get("type") or "").lower() == "video"
-                    or _is_video_source(cover.get("url"))
-                    or _is_video_source(cover.get("orig_url"))
-                    or _is_video_source(cover.get("local_path")))
+        is_video = _cover_is_video(cover, matched)
         label = "#%d" % (len(items) + 1)
         meta, text, _prompt, _negative = _cover_meta(cover, info, subject, include_prompts)
+        # 序号只算一次：paths 分支要它找原片，inline 分支要它找首帧，两处各算就会漂一位。
+        vidx = _video_index(cover, matched_index if matched_index >= 0 else index, stem)
 
         try:
             if is_video:
                 if mode == "paths":
-                    vidx = _video_index(cover, matched_index if matched_index >= 0 else index)
-                    media_path = _find_local_video(path, vidx) or _file_uri_to_path(cover.get("url"))
-                    url = cover.get("url") if str(cover.get("url") or "").startswith(("http://", "https://")) else ""
+                    media_path = _local_video_for(path, vidx, cover)
+                    # 远程直链从 url / orig_url 里挑：本地已落盘时 webui 把 url 换成了 file URI，
+                    # 只看 url 会让「本地+远程」这条项把远程地址整个丢掉（静帧分支本来就会给
+                    # orig_url 兜底，视频分支少这一步就是 AI 只能看到本地路径、无法回源）。
+                    url = _first_http_url(cover)
                     text = text + " | video poster" if text else "video poster"
                     item = {
-                        "id": _first(cover.get("image_id"), cover.get("id"), url or media_path or index + 1),
+                        "id": _first(cover.get("image_id"), cover.get("id"),
+                                     os.path.basename(media_path) or url or index + 1),
                         "label": label, "text": text, "meta": meta,
                         "path": media_path or "", "source": "poster", "is_video": True,
                     }
@@ -630,7 +798,7 @@ def _model_vision(api, path, limit_images, max_side, delivery, include_prompts, 
                 raw = None
                 poster_path = ""
                 if isinstance(poster, str) and poster and not _is_video_source(poster):
-                    if os.path.isfile(poster):
+                    if _is_local_file(poster):
                         poster_path = poster
                         raw = _read_file(poster)
                     elif poster.startswith(("http://", "https://")):
@@ -640,7 +808,6 @@ def _model_vision(api, path, limit_images, max_side, delivery, include_prompts, 
                     else:
                         raw = _bytes_from_value(poster)
                 if not raw:
-                    vidx = _video_index(cover, matched_index if matched_index >= 0 else index)
                     poster_path = _find_local_poster(path, vidx)
                     if poster_path:
                         raw = _read_file(poster_path)
@@ -656,11 +823,17 @@ def _model_vision(api, path, limit_images, max_side, delivery, include_prompts, 
                 total_bytes = _check_image_budget(prepared, total_bytes)
                 meta["is_video"] = True
                 text = text + " | video poster" if text else "video poster"
+                # `path` 给**原片**（与 gallery_vision 的视频项同口径：path 是这条媒体本身，
+                # `source="poster"` 才说明返回的字节是首帧）。2026-10-29 的验收就是栽在
+                # 「视频项的 path 是空串/是 poster」上：AI 拿 path 去 cft_verify_model 会误报
+                # 文件不存在。静帧那一侧另存进 poster_path，字节归属不丢。
+                media_path = _local_video_for(path, vidx, cover)
                 item = {
                     "id": _first(cover.get("image_id"), cover.get("id"),
-                                 os.path.basename(poster_path) or index + 1),
+                                 os.path.basename(media_path or poster_path) or index + 1),
                     "label": label, "text": text, "meta": meta, "image": prepared,
-                    "path": poster_path or "", "source": "poster", "is_video": True,
+                    "path": media_path or poster_path or "", "source": "poster",
+                    "is_video": True, "poster_path": poster_path or "",
                 }
                 items.append(item)
                 continue
@@ -671,12 +844,9 @@ def _model_vision(api, path, limit_images, max_side, delivery, include_prompts, 
                 if _is_image_path(value) and not _is_video_source(value):
                     local_path = str(value)
                     break
-            url = ""
-            for key in ("url", "orig_url"):
-                value = cover.get(key)
-                if isinstance(value, str) and value.startswith(("http://", "https://")):
-                    url = value
-                    break
+            url = _first_http_url(cover)
+            # 走到这里 `_cover_is_video` 已经排掉了一切 mp4 线索，所以静帧项的 url 绝不可能是
+            # 视频直链（§2.3：远程 .mp4 不再作为「图片条目」出现），不必在这里再判一遍。
 
             if mode == "paths":
                 media_path = local_path or _file_uri_to_path(cover.get("url")) or ""
