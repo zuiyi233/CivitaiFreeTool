@@ -101,7 +101,8 @@ webui 侧用 `getattr` 防御式注册（`webui.py:972-975` 是既有模板）�
    这一步让 `importJson` 第一次有了调用方，也是「删掉扩展再重新加载」能自动回血的那条路。
 6. **对老桌面端（<2.10.2）逐字节保持今天的行为**：新端点回 404 时，回落到既有 `mirrorFile` 写
    `_civitai_archive_history.json` 的旧通道，不报错、不静默丢。能力探测用 404，不用版本号
-   （`MIN_APP_VERSION` 保持 `2.6.25`，动它会把下载链路一起卡到新版本上）。
+   （`MIN_CFT_BRIDGE_VERSION` 保持 `2.6.25`，动它会把下载链路一起卡到新版本上；
+   桌面 AI 接口的门槛是另一份 `ai_contract.MIN_APP_VERSION`，两者语义不同，别一起改）。
 7. **一次性救回存量**：桌面首次创建 `ext_archive_history.json` 且为空时，扫归档根（`archive_root` 回落
    `download_dir`）里已存在的 `_civitai_archive_history.json`，按第 3 节的幂等规则导入一次并记日志。
    磁盘上那份镜像实测只有 1 条，但它是今天唯一的存档副本，不能继续当只写不读的垃圾。

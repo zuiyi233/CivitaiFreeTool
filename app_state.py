@@ -41,10 +41,8 @@ STATE_FILES = (
     ("smart_albums.json", "智能相册", "dict"),
     ("ext_archive_history.json", "扩展归档历史", "list"),
 )
-OPTIONAL_FILES = (
-    ("model_hash_index.json", "内容哈希索引", "dict"),
-    ("media_posters", "资源库海报缓存", "dir"),
-)
+# model_hash_index.json 与 media_posters 不在这里：它们按 include_hash_index / include_posters
+# 开关单独打包（体积上限与符号链接检查在 _backup/_restore 里），audit() 不覆盖。
 
 
 def app_dir():

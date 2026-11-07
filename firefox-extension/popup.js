@@ -657,9 +657,9 @@ function updateCurrentMeta() {
 // 连接指示只认真正的 CFT：CftTabs.cftHealth 校验 ok + app 标识 + 最低版本，别把端口上的别的服务当成本机软件
 function showConnection() {
   const el = $('connection'), st = cftState, v = st.version ? 'v' + st.version : '';
-  const min = CT.MIN_APP_VERSION || '2.6.25';
+  const min = CT.MIN_CFT_BRIDGE_VERSION || '';
   const text = st.reason === 'ok' ? `CFT 已连接${v ? ' · ' + v : ''}`
-    : st.reason === 'too-old' ? `CFT 版本过旧${v ? ' · ' + v : ''}（需 ≥ v${min}）`
+    : st.reason === 'too-old' ? `CFT 版本过旧${v ? ' · ' + v : ''}${min ? `（需 ≥ v${min}）` : ''}`
     : st.reason === 'not-cft' ? `127.0.0.1:47531 上是别的服务${v ? ' · ' + v : ''}`
     : st.reason === 'connecting' ? '连接中…' : '未检测到 CFT';
   // Firefox 版没有归档，所以"版本过旧/未打开"的建议里不许提归档降级（那句在这儿做不到）
@@ -677,7 +677,7 @@ async function health() {
   try {
     const r = await fetch(BRIDGE + '/api/health', {signal: c.signal});
     const json = r.ok ? await r.json().catch(() => null) : null;
-    st = typeof CT.cftHealth === 'function' ? CT.cftHealth(json, CT.MIN_APP_VERSION)
+    st = typeof CT.cftHealth === 'function' ? CT.cftHealth(json, CT.MIN_CFT_BRIDGE_VERSION)
       : (json && json.ok === true ? {ok: true, reason: 'ok', version: String(json.version || '')} : {ok: false, reason: 'offline', version: ''});
   } catch (_) { st = {ok: false, reason: 'offline', version: ''}; }
   finally { clearTimeout(timer); }

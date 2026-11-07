@@ -1,0 +1,62 @@
+#!/bin/sh
+# 符号地图的提交前触发器。
+#
+# 每台机器要装一次（钩子不随 clone 自动生效）：
+#     git config core.hooksPath .githooks
+#
+# 做三件事：
+#   1) 跑 python scripts/symbol-map.py --write 重新生成 docs/symbol-map.md 与 AGENTS.md 摘要块；
+#      镜像硬漂移（判据是 sync/subset 的那几组）时 --write 退 1，提交被拦下。
+#   2) 自动暂存 docs/symbol-map.md（纯生成物，人工改了也会被覆盖，不需要 diff 审议）。
+#   3) 摘要块内容变化时拦住提交：块是要进必读提示词的，得让人看一眼再手动 git add AGENTS.md，
+#      避免把 AGENTS.md 里别的改动顺手 stage 进去。
+set -u
+
+cd "$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+GEN="scripts/symbol-map.py"
+if [ ! -f "$GEN" ]; then
+    echo "pre-commit: 找不到 $GEN，跳过符号地图校验"
+    exit 0
+fi
+
+PY=""
+for cand in python python3 py; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        PY="$cand"
+        break
+    fi
+done
+if [ -z "$PY" ]; then
+    echo "pre-commit: 没找到 python，无法校验符号地图。请手工跑 scripts/symbol-map.py --verify"
+    exit 1
+fi
+
+block_id() {
+    if [ -f AGENTS.md ]; then
+        sed -n '/SYMBOL-MAP:BEGIN/,/SYMBOL-MAP:END/p' AGENTS.md | git hash-object --stdin
+    else
+        echo "no-agents-file"
+    fi
+}
+
+BEFORE=$(block_id)
+if ! "$PY" "$GEN" --write; then
+    echo ""
+    echo "pre-commit: 符号地图 --write 报错（多半是手工镜像漂移）。按上面的组号回源码对齐，"
+    echo "            或刻意要保留差异就把 MIRRORS 里该组改成 expect=\"pinned\" 并记录取值。"
+    echo "            确实要跳过：git commit --no-verify"
+    exit 1
+fi
+AFTER=$(block_id)
+
+git add -- docs/symbol-map.md
+
+if [ "$BEFORE" != "$AFTER" ]; then
+    echo ""
+    echo "pre-commit: AGENTS.md 的 SYMBOL-MAP 摘要块内容有变化（已重新生成，但未暂存）。"
+    echo "            看一眼 diff 后手动 git add AGENTS.md 再提交。"
+    git diff -- docs/symbol-map.md --stat >/dev/null 2>&1
+    exit 1
+fi
+
+exit 0

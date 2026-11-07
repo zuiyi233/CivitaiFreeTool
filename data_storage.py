@@ -10,8 +10,9 @@ import time
 LOCK = threading.RLock()
 RECORD_NAME = 'data_location.json'
 JSON_NAMES = ('user_config.json','download_tasks.json','download_history.json','model_updates.json',
-              'update_whitelist.json','todo_downloads.json','organize_log.json','browser_queue.json',
-              'ext_archive_history.json')
+              'update_whitelist.json','update_journal.json','analyzed_workflows.json',
+              'todo_downloads.json','organize_log.json','model_archive.json',
+              'smart_albums.json','ext_archive_history.json')
 DATA_NAMES = tuple(name+suffix for name in JSON_NAMES for suffix in ('','.bak')) + ('history_assets','detail_thumb_cache','gallery_cache','error.log')
 
 def global_record_path():

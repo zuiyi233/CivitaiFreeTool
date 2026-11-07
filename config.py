@@ -62,6 +62,8 @@ DEFAULTS = {
     "recovery_last_at": 0,
     # 模型归档根：空=未启用；归档只移动模型与已知侧车，清单在 model_archive.json
     "archive_dir": "",
+    # 扩展归档根（浏览器扩展下载落地的根，webui._archive_root 用）：与上面的 archive_dir 是两个不同用途的目录
+    "archive_root": "",
     # 出站 webhook（AI 事件推送）：默认关；secret 本机保存但所有接口回显打码
     "webhook_enabled": False,
     "webhook_url": "",
@@ -142,7 +144,7 @@ DEFAULTS = {
     "exit_when_page_closed": False,     # 浏览器模式：关闭页面后自动退出（有任务在下载时不退）
     "close_action": "exit",             # 点窗口关闭按钮：exit 退出（默认）/ minimize 最小化到任务栏
     "webview_disable_gpu": False,       # 禁用 WebView2 GPU 加速（软件渲染；默认关。软渲染会让氛围动画吃满 CPU）
-    "default_page": "models",           # 启动默认页（download/dlmanager/models/library/reverse/settings）
+    "default_page": "models",           # 启动默认页；合法取值就是 web/index.html 的 data-page 集合（符号地图 §1.1 M10）
     # 浏览器扩展九个开关的权威副本（chrome.storage.local 只是缓存），校验见 EXT_CONFIG_DEFAULTS
     "ext_config": {},
 }
@@ -278,6 +280,7 @@ def normalize_ui_preferences(cfg):
     try:cfg["recovery_last_at"]=max(0,int(cfg.get("recovery_last_at") or 0))
     except (TypeError,ValueError,OverflowError):cfg["recovery_last_at"]=0
     cfg["archive_dir"]=str(cfg.get("archive_dir") or "").strip()[:1000]
+    cfg["archive_root"]=str(cfg.get("archive_root") or "").strip()[:1000]
 
 
 # —— 浏览器扩展的九个开关（docs/ext-state-contract.md §2）——

@@ -217,6 +217,7 @@ python -m venv .venv
 ## 测试、贡献与维护
 
 - 后端/桥服务回归与隔离前端测试位于 `tests/`；需要真实窗口的改动另做原生检查。
+- 改常量/端口/表名/事件名前先看[符号地图](docs/symbol-map.md)（`AGENTS.md` 里有它的摘要块）：它列出每个单源的出处、真实引用方和手工镜像的一致性结论。生成器 `python scripts/symbol-map.py --write`，提交前钩子会自动跑；**钩子每台机器要装一次** `git config core.hooksPath .githooks`，JS 侧真解析还需要 `npm install typescript@5 --prefix .tools --no-save`（缺失时自动降级并在表里标注）。
 - GitHub Actions 的状态以实际运行结果为准，版本号/本地测试通过不等于远端 CI 已通过。
 - 修复后发布包含 EXE、Windows ZIP、源码 ZIP、两款扩展和 SHA256 的完整附件，见 [发布流程](docs/RELEASING.md)。
 - 感谢 [guanhaisen](https://github.com/guanhaisen)、[LckHot](https://github.com/LckHot) 等社区贡献；本次 [Fork 检查](docs/FORKS.md) 说明哪些分支存在独立变更及检查范围。

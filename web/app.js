@@ -5253,7 +5253,7 @@ const SETTING_FIELDS = [
   ["界面", "ui_corners", "控件圆角", "select", [["theme", "跟随主题"], ["square", "直角"], ["soft", "轻圆角"], ["rounded", "柔和圆角"]]],
   ["界面", "rename_menu_default", "改名默认动作", "select", [["custom", "自定义改名"], ["rename_c", "文件名改成C站名"], ["localize", "文件名翻中文"]]],
   ["界面", "confirm_buttons_flip", "确认弹窗按钮翻转", "bool"],
-  ["界面", "default_page", "启动默认页", "select", [["models", "模型管理"], ["library", "资源库"], ["download", "批量下载"], ["dlmanager", "下载管理"], ["reverse", "反向解析"], ["workflow", "工作流分析"], ["settings", "设置"]]],
+  ["界面", "default_page", "启动默认页", "select", [["models", "模型管理"], ["library", "资源库"], ["download", "批量下载"], ["dlmanager", "下载管理"], ["reverse", "反向解析"], ["updates", "检查更新"], ["workflow", "工作流分析"], ["settings", "设置"]]],
   ["界面", "default_view", "模型默认视图", "select", [["waterfall", "瀑布流"], ["list", "列表"]]],
   ["界面", "zebra_rows", "模型列表斑马纹", "bool"],
   ["界面", "ambient_bg", "顶部氛围动态背景", "bool"],
