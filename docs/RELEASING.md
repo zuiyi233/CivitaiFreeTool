@@ -21,3 +21,9 @@
 10. 发布后逐项核对，别把“脚本退出 0”当成完成：Release 的 `tag/draft/published_at/target_commitish` 与资产数、远端重新下载的 `SHA256SUMS.txt` 与本地逐字节一致、目标仓库上这次提交的 Actions 是否真的跑过。**fork 的 push 事件不产生工作流运行**（推 130 个提交后运行数仍是 0，同期主仓库 220 次），要核对就 `gh workflow run tests --repo <owner>/<name> --ref main` 手动触发一次；工作流只跑 `test_browser_bridge`（43 项），绿灯不等于全量门禁，全量仍是本机 `python -m pytest tests test_browser_bridge.py -q`（2026-10-24 为 1410 passed / 7 skipped / 409 subtests，以实际输出为准）。不能拿主仓库的历史绿灯代替发布仓库的结果。
 
 认证使用环境变量或 Git Credential Manager，认证信息不写日志、源码、清单或聊天。Firefox 包未签名，仅支持临时加载；永久安装需要 Mozilla 签名。
+
+## 项目说明与首页
+
+应用功能变化时同步维护根 README.md 与 docs/index.html；不要在首页叠加旧版本教程。历史细节放 CHANGELOG.md 和 docs/releases/。首页截图由 scripts/capture_public_docs.cjs 使用隔离示例生成，不能发布用户模型、凭据和个人路径。docs/ 通过 main 分支 GitHub Pages 发布；提交后核对 Pages 构建和线上内容。仅文档变更不重打或覆盖已发布的应用二进制附件。
+
+本机发布目录遵循 `发布\v<版本号>`：`CivitaiFreeToolWeb-<版本号>.exe`、`CivitaiFreeTool-EXE-v<版本号>.zip`、`CivitaiFreeTool-ChromeExtension-v<版本号>.zip`、`CivitaiFreeTool-FirefoxExtension-v<版本号>.zip`。保留旧版本目录。

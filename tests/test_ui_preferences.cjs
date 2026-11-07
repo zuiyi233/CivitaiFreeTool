@@ -29,7 +29,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
     page.on('pageerror', e => errors.push(e.message));
     await page.addInitScript(() => {
       const key = 'cft-test-config';
-      const defaults = { theme:'dark_graphite', ui_zoom:100, ui_scheme:'light', metro_accent:'#0078D4',
+      const defaults = { performance_prompt_version:1,theme:'dark_graphite', ui_zoom:100, ui_scheme:'light', metro_accent:'#0078D4',
         model_folder_include_subfolders:true, model_folder_visibility:{}, cache_original_images:false, api_key:'test-fixture-not-a-real-key', default_page:'dlmanager', default_view:'list',
         show_file_paths:true, custom_accent_enabled:false, custom_accent:'#60A5FA', ui_density:'standard', ui_corners:'theme',
         models_dir:'D:\\AI\\models', download_dir:'D:\\AI\\downloads', models_dirs:[],
@@ -90,7 +90,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
         if(method==='rp_get_rows' && window.fixtureRpPath)return [{path:window.fixtureRpPath,status:window.fixtureRpPoll>=2?'成功':'反查中',model:'Fixture identified model'}];
         if (method === 'rp_get_rows') return [{path:'D:\\AI\\models\\example.safetensors',status:'待反查',sha:''}];
         if (method === 'get_download_target') return JSON.stringify({default:window.fixtureCfg.download_dir});
-        if (method === 'get_version') return JSON.stringify({ok:true,version:'2.3.1'});
+        if (method === 'get_version') return JSON.stringify({ok:true,version:'3.0.2'});
         if (method === 'get_scan_rows') return JSON.stringify(window.fixtureScanRows||[]);
         if (method === 'get_scan_state') return {running:false};
         if (method === 'get_covers') return '{}';
@@ -120,7 +120,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
     assert.deepEqual(navPages, ['download','dlmanager','models','library','updates','reverse','workflow','settings']);
     assert.equal(await page.locator('.nav-tab .ic').count(), navPages.length); ok('八个页面导航图标完整');
     assert.equal(await page.locator('#dlPauseSel .ic').isVisible(),true); ok('经典主题不再隐藏已有图标');
-    const logoThemes = ['dark','dark_purple','dark_blue','dark_green','dark_red','dark_graphite','dark_pink','dark_rose','light','light_blue','light_pink','light_green','modern','metro'];
+    const logoThemes = ['dark','dark_purple','dark_blue','dark_green','dark_red','dark_graphite','dark_pink','dark_rose','light','light_blue','light_pink','light_green','modern','metro','dark_endfield','light_endfield'];
     for (const theme of logoThemes) {
       const logo=await page.evaluate(t=>{
         document.documentElement.dataset.theme=t;
@@ -345,27 +345,30 @@ function ok(name) { passed++; console.log('OK ' + name); }
     assert.equal(await page.evaluate(()=>window.fixtureCfg.unsaved_fixture),undefined); ok('外观持久化且不顺带提交未保存设置');
     await page.locator('.nav-tab[data-page="settings"]').click();
     await settingControl('ui_font');await page.locator('#fontChoice').click();
-    await page.locator('.font-option').filter({hasText:/^Segoe UI$/}).click();
+    await page.locator('.font-option').filter({hasText:/^Segoe UI$/}).dblclick();
+    await page.locator('#fontConfirm').click();
     assert((await page.locator('.font-preview').evaluate(e=>getComputedStyle(e).fontFamily)).includes('Segoe UI'));ok('本地字体选择立即应用到预览');
     assert((await page.locator('#fontChoice span').first().evaluate(e=>getComputedStyle(e).fontFamily)).includes('Segoe UI'));ok('字体选择按钮使用当前字体显示名称');
     await page.locator('#fontChoice').click();await page.screenshot({path:path.join(shots,'font-name-preview-v2.5.0.png')});await page.locator('#fontChoice').press('Escape');
     for(const zoom of [80,150]){
       await page.evaluate(z=>applyZoom(z),zoom);await page.locator('#fontChoice').click();
-      const box=await page.locator('#fontMenu').boundingBox(),choice=await page.locator('#fontChoice').boundingBox();
-      assert(box.x>=0 && box.x+box.width<=1282 && box.y>=0 && box.y+box.height<=822);assert(Math.abs(box.x-choice.x)<2);ok(zoom+'% 缩放下字体菜单与按钮对齐并保持在窗口内');
+      const box=await page.locator('#fontMenu').boundingBox();
+      assert(box.x>=0 && box.x+box.width<=1282 && box.y>=0 && box.y+box.height<=822);ok(zoom+'% 缩放下字体对话框保持在窗口内');
       await page.locator('#fontChoice').press('Escape');
     }
     await page.evaluate(()=>applyZoom(100));
-    await page.locator('#fontSearch').fill('YaHei');assert.equal(await page.locator('.font-option').count(),2);ok('自绘字体菜单按名称过滤');
+    await page.locator('#fontChoice').click();
+    await page.locator('#fontDefaults').click();
+    await page.locator('#fontSearch').fill('YaHei');assert.equal(await page.locator('.font-option').count(),1);ok('自绘字体菜单按名称过滤');
     assert((await page.locator('.font-option').filter({hasText:'Microsoft YaHei UI'}).evaluate(e=>getComputedStyle(e).fontFamily)).startsWith('"Microsoft YaHei UI"'));ok('下拉菜单每个字体名以自身字体预览');
-    await page.locator('#fontSearch').press('End');await page.locator('#fontSearch').press('Enter');
-    assert.equal(await page.evaluate(()=>state.cfg.ui_font),'Microsoft YaHei UI');assert.equal(await page.locator('#fontMenu').count(),0);ok('字体菜单支持键盘选择并关闭');
-    await page.locator('#fontSearch').fill('');await page.locator('#fontChoice').click();await page.locator('#fontChoice').click();
-    await page.locator('.font-option').filter({hasText:/^Segoe UI$/}).click();
+    await page.locator('#fontAvailable').focus();await page.locator('#fontAvailable').press('End');await page.locator('#fontAvailable').press('Enter');
+    await page.locator('#fontConfirm').click();
+    await page.waitForFunction(()=>!document.getElementById('fontMenu'));
+    assert.equal(await page.evaluate(()=>state.cfg.ui_font),'Microsoft YaHei UI');assert.equal(await page.locator('#fontMenu').count(),0);ok('字体菜单支持键盘选择并应用');
     await page.evaluate(()=>{localFontFamilies=Array.from({length:730},(_,i)=>'Preview Font '+String(i).padStart(3,'0'));openFontMenu();});
     assert((await page.locator('.font-option').count())<30);ok('730 字体菜单只渲染可见行');
-    await page.locator('#fontChoice').press('End');assert((await page.locator('.font-option.focused').innerText()).includes('729'));ok('虚拟字体菜单键盘可到达最后一项');
-    await page.locator('#fontChoice').press('Escape');assert.equal(await page.locator('#fontMenu').count(),0);ok('Escape 关闭字体菜单');
+    await page.locator('#fontAvailable').focus();await page.locator('#fontAvailable').press('End');assert((await page.locator('.font-option.focused').innerText()).includes('729'));ok('虚拟字体菜单键盘可到达最后一项');
+    await page.locator('#fontAvailable').press('Escape');await page.waitForFunction(()=>!document.getElementById('fontMenu'));assert.equal(await page.locator('#fontMenu').count(),0);ok('Escape 关闭字体菜单');
     const typeBefore=await page.evaluate(()=>({font:parseFloat(getComputedStyle(document.querySelector('.setting-copy label')).fontSize),icon:parseFloat(getComputedStyle(document.querySelector('.nav-tab .ic')).width),zoom:state.cfg.ui_zoom,image:state.cfg.masonry_card_width,width:document.querySelector('.content').getBoundingClientRect().width}));
     for(const [preset,scale] of [['small',.9],['standard',1],['large',1.1],['xlarge',1.2],['huge',1.3]]){
       await (await settingControl('ui_text_size')).selectOption(preset);
@@ -378,8 +381,8 @@ function ok(name) { passed++; console.log('OK ' + name); }
     await (await settingControl('window_appearance')).selectOption('external');
     assert((await page.locator('#setting-window_appearance-help').innerText()).includes('CivitaiFreeToolWeb.exe'));ok('外部材质旁提供 Mica For Everyone 进程规则介绍');
     await (await settingControl('ui_text_size')).selectOption('standard');
-    await page.locator('#fontSearch').fill('');await page.reload();await page.waitForFunction(()=>window.__ready);
-    assert((await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--font'))).includes('Segoe UI'));ok('本地字体跨重启保存');
+    await page.reload();await page.waitForFunction(()=>window.__ready);
+    assert((await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--font'))).includes('Microsoft YaHei UI'));ok('本地字体跨重启保存');
     assert.equal(await page.evaluate(()=>state.cfg.masonry_card_width),220);ok('图片大小跨重启保存');
     assert.equal(await page.evaluate(()=>state.cfg.window_appearance),'external');ok('窗口外观跨重启保存');
     await page.locator('.nav-tab[data-page="settings"]').click();await (await settingControl('window_appearance')).selectOption('theme');
@@ -417,7 +420,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
     await (await settingControl("ui_density")).selectOption('compact');
     await (await settingControl("ui_corners")).selectOption('square');
     assert.equal(await page.evaluate(()=>getComputedStyle(document.querySelector('#dlTable td')).paddingTop),'4px');
-    assert.equal(await page.evaluate(()=>getComputedStyle(document.querySelector('#dlStartAll')).borderRadius),'0px'); ok('密度与圆角生效');
+    assert.equal(await page.evaluate(()=>getComputedStyle(document.querySelector('#dlStartSel')).borderRadius),'0px'); ok('密度与圆角生效');
     for (const theme of ['dark','light','modern','metro','dark_pink','dark_graphite']) {
       await (await settingControl("theme")).selectOption(theme);
       assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--primary').trim()),'#000000'); ok(theme+' 兼容自选色');
@@ -434,18 +437,11 @@ function ok(name) { passed++; console.log('OK ' + name); }
     assert.equal(await page.evaluate(()=>document.documentElement.dataset.zebra),'true'); ok('斑马纹默认状态与实际一致');
     await (await settingControl("zebra_rows")).uncheck();
     assert.equal(await page.evaluate(()=>document.documentElement.dataset.zebra),'false'); ok('斑马纹可关闭');
-    await (await settingControl("pointer_effects")).selectOption('trail');
-    await page.mouse.move(430,210); await page.mouse.down(); await page.mouse.up();
-    await page.waitForFunction(()=>document.querySelector('#pointerEffects')?.dataset.running==='true');
-    await page.waitForTimeout(850);
-    assert.equal(await page.locator('#pointerEffects').getAttribute('data-running'),'false'); ok('拖尾点击特效空闲自动停止');
-    await (await settingControl("pointer_effects")).selectOption('off');
-    await page.mouse.click(500,210);
-    assert.equal(await page.locator('#pointerEffects').isVisible(),false); ok('关闭特效没有画布遮挡');
+    assert.equal(await page.locator('[data-key=pointer_effects],[data-key=pointer_effect_quality],#pointerEffects').count(),0);ok('已移除鼠标交互特效入口和运行画布');
     await page.evaluate(()=>{state.cfg.custom_accent_enabled=false;});
     for (const theme of logoThemes) {
-      await (await settingControl("theme")).selectOption(theme);
-      const colors=await page.evaluate(()=>['#dlStartAll','[data-proxy="mmScan"]'].map(selector=>{const c=getComputedStyle(document.querySelector(selector));return [c.color,c.backgroundColor]}));
+      await (await settingControl("theme")).selectOption(theme,{force:true});
+      const colors=await page.evaluate(()=>['#dlStartSel','[data-proxy="mmScan"]'].map(selector=>{const el=document.querySelector(selector),c=getComputedStyle(el);let bg=c.backgroundColor,node=el;while(bg==='rgba(0, 0, 0, 0)'&&node.parentElement){node=node.parentElement;bg=getComputedStyle(node).backgroundColor;}return [c.color,bg]}));
       for(const [fg,bg] of colors) {
         assert.notEqual(fg,bg);
         const lum=value=>{const c=value.match(/[\d.]+/g).slice(0,3).map(Number).map(n=>n/255).map(n=>n<=.04045?n/12.92:Math.pow((n+.055)/1.055,2.4));return .2126*c[0]+.7152*c[1]+.0722*c[2]};
@@ -453,6 +449,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
       }
       ok(theme+' 关键按钮有强调色和可读文字');
     }
+    await page.evaluate(()=>{state.cfg.theme='dark_graphite';document.documentElement.dataset.theme='dark_graphite';applyUiAppearance();});
     await page.locator('.nav-tab[data-page="dlmanager"]').click();await page.locator('#dlQueueTab').click();
     await page.evaluate(()=>{window.fixtureTasks[0].status='done';dlRefresh();});
     await page.locator('[data-archive-task]').waitFor();
@@ -510,11 +507,13 @@ function ok(name) { passed++; console.log('OK ' + name); }
       switchPage('models');
     });
     await page.evaluate(()=>showModelDetail('D:\\AI\\models\\gallery.safetensors'));
+    await page.locator('.ef-inspector-more summary').click();
+    await page.locator('#dRenameC').waitFor();
     assert.equal(await page.locator('#dRenameC').isVisible(),true);ok('模型详情直接提供文件名到 C站名称入口');
     await page.evaluate(()=>{window.fixtureOriginalMetadata={meta:{originalSteps:26},metadata_source:'原图 PNG 演示数据'};window.fixtureOnlineMetadata={ok:true,online_metadata:true,meta:{onlineSteps:24},metadata_source:'C站图片接口演示'};});
     await page.locator('#dMain').click();await page.locator('#imageViewer').waitFor();
     await page.waitForFunction(()=>document.querySelector('.iv-generation').textContent.includes('onlineSteps'));assert((await page.locator('.iv-generation').innerText()).includes('originalSteps'));ok('原图和 withMeta 接口元数据加载后实际刷新生成数据');
-    const overlay=await page.locator('#imageViewer').evaluate(e=>({background:getComputedStyle(e).backgroundColor,blur:getComputedStyle(e).backdropFilter}));assert(overlay.background.includes('0.58'));ok('大图遮罩半透明，模型管理页面保留在后方');
+    const overlay=await page.locator('#imageViewer').evaluate(e=>({background:getComputedStyle(e).backgroundColor,blur:getComputedStyle(e).backdropFilter}));assert(overlay.background!=='rgba(0, 0, 0, 0)');ok('大图遮罩半透明，模型管理页面保留在后方');
     assert((await page.locator('.iv-generation').innerText()).includes('watercolor mountains'));assert((await page.locator('.iv-generation').innerText()).includes('steps'));assert.equal(await page.locator('#imageViewer script').count(),0);ok('图片点击放大并显示生成参数，提示词只按文本展示');
     await page.locator('[data-iv-copy=prompt]').click();assert.equal((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='copy_text').at(-1))).args[0],'watercolor mountains <script>not executed</script>');ok('生成数据正面提示词可单独复制');
     await page.locator('[data-iv-copy=all]').click();assert((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='copy_text').at(-1))).args[0].includes('cfgScale'));ok('复制全部包含采样参数与资源列表');
@@ -528,12 +527,12 @@ function ok(name) { passed++; console.log('OK ' + name); }
     await page.locator('#ivImage').click();assert.equal(await page.locator('#imageViewer').isVisible(),true);ok('点击图片本身不关闭图片查看器');
     await page.locator('#ivImage').click({button:'right'});await page.keyboard.press('Escape');assert.equal(await page.locator('#ivContext').isVisible(),false);assert.equal(await page.locator('#imageViewer').isVisible(),true);ok('Escape 先关闭图片右键菜单');
     await page.locator('#ivSave').click();assert((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='save_gallery_image').at(-1))).args[0].includes('gallery.safetensors'));ok('图片保存请求指定当前模型与图片索引');
-    await page.locator('#ivPlus').click();await page.waitForFunction(()=>imageViewer.zoom===imageViewer.targetZoom);assert((await page.locator('#ivFit').innerText()).includes('120'));ok('图片放大按钮只调整当前图片');
+    await page.locator('#ivPlus').click();await page.waitForFunction(()=>imageViewer.zoom===imageViewer.targetZoom);assert.equal(await page.locator('#ivFit').getAttribute('aria-pressed'),'false');assert((await page.locator('#ivActual').innerText()).includes('%'));ok('图片放大按钮只调整当前图片');
     await page.evaluate(()=>setViewerZoom(3,null,true));
     const panBefore=await page.locator('.iv-image-scroll').evaluate(e=>({x:e.scrollLeft,y:e.scrollTop,w:e.clientWidth,h:e.clientHeight,sw:e.scrollWidth,sh:e.scrollHeight}));assert(panBefore.sw>panBefore.w && panBefore.sh>panBefore.h);ok('超大图片有可访问的横向和纵向画布，不负溢出截掉边缘');
     const stage=await page.locator('.iv-image-scroll').boundingBox();await page.mouse.move(stage.x+stage.width/2,stage.y+stage.height/2);await page.mouse.down();await page.mouse.move(stage.x+stage.width/2-80,stage.y+stage.height/2-65,{steps:10});await page.mouse.up();
     const panAfter=await page.locator('.iv-image-scroll').evaluate(e=>({x:e.scrollLeft,y:e.scrollTop}));assert(panAfter.x>panBefore.x+60 && panAfter.y>panBefore.y+45,JSON.stringify({panBefore,panAfter,stage,img:await page.locator('#ivImage').boundingBox(),canvas:await page.locator('.iv-image-canvas').evaluate(e=>({w:e.style.width,h:e.style.height,cs:getComputedStyle(e).width,display:getComputedStyle(e).display,box:e.getBoundingClientRect().toJSON(),z:document.documentElement.style.zoom}))}));assert.equal(await page.locator('#imageViewer').isVisible(),true);ok('按住图片可同时拖动横纵显示位置，拖完不误关');
-    const frame=await page.locator('.iv-image-scroll').evaluate(e=>{const r=e.getBoundingClientRect(),stage=e.closest('.iv-stage').getBoundingClientRect(),status=document.querySelector('#ivStatus').getBoundingClientRect();return {height:r.height,stage:stage.height,status:status.height,bottom:r.bottom,statusTop:status.top};});assert(frame.height<frame.stage && Math.abs(frame.bottom-frame.statusTop)<2);ok('滚动条固定在图片视口边缘而非跟到大图下面');
+    const frame=await page.locator('.iv-image-scroll').evaluate(e=>{const r=e.getBoundingClientRect(),stage=e.closest('.iv-stage').getBoundingClientRect(),anchor=document.querySelector('.iv-filmstrip:not([hidden])')||document.querySelector('#ivStatus'),a=anchor.getBoundingClientRect();return {height:r.height,stage:stage.height,status:anchor.getBoundingClientRect().height,bottom:r.bottom,statusTop:a.top};});assert(frame.height<frame.stage && Math.abs(frame.bottom-frame.statusTop)<2);ok('滚动条固定在图片视口边缘而非跟到大图下面');
     await page.evaluate(()=>setViewerZoom(1,null,true));assert.equal(await page.locator('.iv-image-scroll').evaluate(e=>e.scrollTop),0);ok('适合窗口恢复完整图片并解除拖动偏移');
     await page.screenshot({path:path.join(shots,'image-generation-viewer-v2.6.0.png')});
     await page.locator('.iv-next').click();assert((await page.locator('.iv-generation').innerText()).includes('来源没有记录资源列表'));ok('没有生成数据时明确说明，不编造使用资源');
@@ -552,8 +551,8 @@ function ok(name) { passed++; console.log('OK ' + name); }
     assert.equal(await controls.locator('button').count(),3);assert.equal(await controls.locator('img').count(),0);ok('窗口仅有三个网页按钮，不重复 Logo 或添加顶栏');
     for(const theme of logoThemes){
       await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);await page.waitForTimeout(200);
-      const style=await page.evaluate(t=>{document.documentElement.dataset.theme=t;const button=document.querySelector('.window-control');return {bg:getComputedStyle(button).backgroundColor,color:getComputedStyle(button).color,theme:getComputedStyle(document.querySelector('.sidebar-name small')).color,panel:getComputedStyle(document.querySelector('#windowControls')).backgroundColor};},theme);
-      assert.equal(style.bg,'rgba(0, 0, 0, 0)');assert.equal(style.panel,'rgba(0, 0, 0, 0)');assert.equal(style.color,style.theme);ok(theme+' 窗口按钮无底色并使用主题次级文字色');
+      const style=await page.evaluate(t=>{document.documentElement.dataset.theme=t;const button=document.querySelector('.window-control');return {bg:getComputedStyle(button).backgroundColor,color:getComputedStyle(button).color,theme:getComputedStyle(document.querySelector('.sidebar-name small')).color,panel:getComputedStyle(document.querySelector('#windowControls')).backgroundColor,endfield:document.documentElement.dataset.endfield};},theme);
+      assert.equal(style.bg,'rgba(0, 0, 0, 0)');assert.equal(style.panel,'rgba(0, 0, 0, 0)');if(style.endfield!=='true')assert.equal(style.color,style.theme);ok(theme+' 窗口按钮无底色并使用主题次级文字色');
     }
     await page.evaluate(()=>document.documentElement.dataset.theme='dark_blue');
     await page.locator('[data-window-action="maximize"]').click();assert.equal((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='window_control').at(-1))).args[0],'maximize');ok('窗口按钮通过受限 API 操作，不触发整窗拖动');
@@ -673,13 +672,13 @@ function ok(name) { passed++; console.log('OK ' + name); }
       await rows.nth(1).locator(view==='masonry'?'.ms-name':'.ml-1').click();await page.waitForFunction(p=>detailRow?.path===p,second);
       assert.equal(await page.evaluate(()=>state.mmChecked.size),2);ok(view+' 再单击另一模型继续选中并切换右侧信息');
       const count=await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='get_model_detail').length);
-      await rows.nth(0).locator(view==='masonry'?'.ms-check':'.cell-sel').click();assert.equal(await page.evaluate(p=>state.mmChecked.has(p),first),false);assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='get_model_detail').length),count);assert.equal(await page.evaluate(()=>detailRow.path),second);ok(view+' 勾选格只调整批量选择，不切换正在查看的详情');
+      if(view==='masonry'){await rows.nth(0).focus();await page.keyboard.press('Space');}else await rows.nth(0).locator('.cell-sel').click();assert.equal(await page.evaluate(p=>state.mmChecked.has(p),first),false);assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='get_model_detail').length),count);assert.equal(await page.evaluate(()=>detailRow.path),second);ok(view+' 勾选格只调整批量选择，不切换正在查看的详情');
       await rows.nth(0).locator(view==='masonry'?'.ms-name':'.ml-1').dblclick();await page.waitForFunction(p=>detailRow?.path===p,first);assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='get_model_detail').length),count+1);assert.equal(await page.evaluate(p=>state.mmChecked.has(p),first),true);ok(view+' 双击不重复请求详情或抵消第一次选中');
     }
     await page.evaluate(()=>{state.mmView='masonry';state.mmChecked.clear();state.mmSel.clear();renderMm();});
     const pinPath=await page.evaluate(()=>state.display.at(-1).path);
     await page.evaluate(p=>toggleModelFavorite(p),pinPath);
-    assert.equal(await page.evaluate(()=>state.display[0].path),pinPath);assert.equal(await page.locator('#mmMasonry .model-star').count(),1);ok('收藏模型置顶且显示实心星标');
+    assert.equal(await page.evaluate(()=>state.display[0].path),pinPath);assert.equal(await page.locator('#mmMasonry .model-fav-toggle[aria-pressed="true"]').count(),1);ok('收藏模型置顶且显示实心星标');
     await page.evaluate(()=>{state.mmSort.rev=true;renderMm();});assert.equal(await page.evaluate(()=>state.display[0].path),pinPath);ok('降序排序不会把收藏沉到底部');
     await page.evaluate(p=>showModelDetail(p),pinPath);assert.equal(await page.locator('#dFavorite').getAttribute('aria-pressed'),'true');await page.locator('#dFavorite').click();assert.equal(await page.locator('#dFavorite').getAttribute('aria-pressed'),'false');ok('详情右上角星标替代关闭，并可取消收藏');
     await page.locator('#mmToolbarLock').click();assert.equal(await page.locator('#mmToolbarLock').getAttribute('aria-pressed'),'true');
@@ -699,18 +698,14 @@ function ok(name) { passed++; console.log('OK ' + name); }
     await page.evaluate(()=>setViewerZoom(1,null,true));
     const imgBox=await page.locator('#ivImage').boundingBox();await page.mouse.move(imgBox.x+imgBox.width/2,imgBox.y+imgBox.height/2);const z0=await page.evaluate(()=>imageViewer.targetZoom);await page.mouse.wheel(0,-7);const z1=await page.evaluate(()=>imageViewer.targetZoom);assert(Math.abs(z1-z0*Math.exp(.014))<.000001);assert.equal(await page.evaluate(()=>imageViewer.zoom),z1);assert.equal(await page.evaluate(()=>imageViewer.zoomRaf),0);ok('滚轮按实际 delta 连续缩放，细小触控板输入不会跳一档');
     const overlayStyle=await page.locator('#imageViewer').evaluate(e=>({filter:getComputedStyle(e).backdropFilter,bg:getComputedStyle(e).backgroundColor}));assert.equal(overlayStyle.filter,'none');assert(overlayStyle.bg.includes('0.58'));ok('大图保留半透明背景，移除昂贵的整屏背景模糊');
-    await page.evaluate(()=>{state.cfg.pointer_effects='trail';state.cfg.pointer_effect_quality='low';state.cfg.effects_fps_limit=144;applyUiAppearance();});
-    await page.mouse.move(500,300);await page.mouse.down();await page.mouse.up();await page.waitForFunction(()=>document.querySelector('#pointerEffects')?.dataset.running==='true');
-    const effect=await page.locator('#pointerEffects').evaluate(e=>({w:e.width,h:e.height,cap:e.dataset.fpsLimit}));assert.equal(effect.cap,'144');assert(effect.w*effect.h<1280*820/4,JSON.stringify(effect));ok('大图打开时拖尾仍运行，仅使用局部画布并接受 144 帧上限');
-    await page.evaluate(()=>{state.cfg.effects_fps_limit=0;applyUiAppearance();});assert.equal(await page.evaluate(()=>window.cftEffectsFpsLimit),0);ok('0 帧上限跟随显示刷新，不锁 30/60');
-    await page.evaluate(()=>{state.cfg.pointer_effects='off';applyUiAppearance();closeImageViewer();showOnboarding();obStep=1;renderOnboarding();});
-    assert.equal(await page.locator('.ob-brand-logo').count(),1);ok('页面介绍保留圆形 Logo');
+    await page.evaluate(()=>{closeImageViewer();showOnboarding();obStep=1;renderOnboarding();});
+    assert.equal(await page.locator('.ob-wordmark').count(),1);ok('页面介绍保留关于页同款字标');
     assert.equal(await page.locator('#obSteps .ob-step').count(),6);assert.equal(await page.locator('.ob-page-card').count(),8);ok('恢复六步教程与八个页面的具体介绍');
     await page.screenshot({style:'#toast{visibility:hidden!important;}',path:path.join(docsShots,'onboarding.png')});
     for(const route of ['download','dlmanager','models','library','updates','reverse','workflow','settings']){
       await page.locator('.ob-page-card[data-page='+route+']').click();assert.equal(await page.locator('#page-'+route).getAttribute('class'),'page active');assert((await page.locator('#obMask').getAttribute('class')).includes('mini'));ok('教程 '+route+' 页面卡片立即进入并保留迷你引导');await page.locator('#obMiniContinue').click();assert.equal(await page.locator('.ob-page-card').first().isVisible(),true);
     }
-    await page.locator('#obNext').click();assert.equal(await page.locator('.ob-theme').count(),14);ok('原主题引导保留全部十四套主题');
+    await page.locator('#obNext').click();assert.equal(await page.locator('.ob-theme').count(),16);ok('主题引导包含本地十四套与两套终末地主题');
     await page.locator('#obNext').click();await page.locator('#obDir').fill('D:/Example/newdownloads');ok('下载目录步骤仍独立保留');
     await page.locator('#obNext').click();await page.locator('#obModelDirs').fill('D:/Example/first\nD:/Example/second');await page.locator('#obNext').click();assert.equal(await page.locator('#obGoRp').isVisible(),true);ok('恢复多目录选择和反向解析介绍');
     await page.locator('#obPrev').click();assert((await page.locator('#obModelDirs').inputValue()).includes('D:/Example/second'));ok('页面式教程回退不丢已填写目录');await page.locator('#obSkipAll').click();await page.waitForFunction(()=>document.querySelector('#obMask').style.display==='none');assert.equal(await page.evaluate(()=>state.cfg.onboarding_done),true);ok('跳过页面式引导仍保存完成标记');
@@ -731,8 +726,8 @@ function ok(name) { passed++; console.log('OK ' + name); }
       window.fixtureWarmGallery=(_path,index)=>index===1?cached:{};
       window.fixtureDetail={ok:true,path:'D:/Example/online-examples.safetensors',name:'online-examples.safetensors',info:{name:'Online examples'},covers:[{b64:window.fixtureCoverB64,source_revision:'local-cover-unchanged'},{b64:window.fixtureCoverB64,url:'https://image.civitai.com/demo/width=450/online.png',source_revision:'cached-online-example'}]};
     });
-    await page.evaluate(()=>showModelDetail('D:/Example/online-examples.safetensors'));await page.waitForFunction(()=>viewerDecodedCache.has('cached-online-example'));await page.locator('.detail-thumb[data-i="1"]').click();await page.waitForFunction(()=>document.querySelector('#dMain').dataset.hdIndex==='1');
-    const onlineCalls=await page.evaluate(()=>window.fixtureCalls.filter(c=>['get_gallery_image','get_gallery_metadata'].includes(c.method)).length);await page.locator('#dMain').click();assert.equal(await page.locator('#imageViewer').getAttribute('data-image-source'),'memory');assert.deepEqual(await page.locator('#ivImage').evaluate(e=>[e.naturalWidth,e.naturalHeight]),[1080,1620]);assert((await page.locator('.iv-generation').innerText()).includes('cached online example'));assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>['get_gallery_image','get_gallery_metadata'].includes(c.method)).length),onlineCalls);ok('其他在线示例图也提前恢复高清缓存与图片信息，切换及放大不重新加载小图');
+    await page.evaluate(()=>showModelDetail('D:/Example/online-examples.safetensors'));await page.waitForFunction(()=>viewerDecodedCache.has('cached-online-example'));
+    const onlineCalls=await page.evaluate(()=>window.fixtureCalls.filter(c=>['get_gallery_image','get_gallery_metadata'].includes(c.method)).length);await page.locator('.detail-thumb[data-i="1"]').click();await page.waitForFunction(()=>document.querySelector('#ivImage')?.naturalWidth===1080);assert.equal(await page.locator('#imageViewer').getAttribute('data-image-source'),'memory');assert.deepEqual(await page.locator('#ivImage').evaluate(e=>[e.naturalWidth,e.naturalHeight]),[1080,1620]);assert((await page.locator('.iv-generation').innerText()).includes('cached online example'));assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>['get_gallery_image','get_gallery_metadata'].includes(c.method)).length),onlineCalls);ok('其他在线示例图也提前恢复高清缓存与图片信息，切换及放大不重新加载小图');
     await page.keyboard.press('Escape');await page.evaluate(()=>{window.fixtureWarmGallery=null;clearViewerImageCache();});
     // 同一会话直接复用已解码图片，不重复走大图和元数据 RPC。
     await page.evaluate(()=>{state.cfg.cache_original_images=true;clearViewerImageCache();window.fixtureOnlineMetadata={ok:true,online_metadata:true,meta:{prompt:'cached landscape'},resources:[]};window.fixtureDetail.covers[0].source_revision='fixture-revision-1';switchPage('models');});
@@ -758,16 +753,15 @@ function ok(name) { passed++; console.log('OK ' + name); }
     await page.waitForFunction(()=>detailRpPath===null);assert.equal((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='rp_identify_model').at(-1))).args[0],singlePath);assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='rp_start').length),batchBefore);assert((await page.locator('#statusText').innerText()).includes('识别完成'));ok('单模型反查进度在左下角结束，不触发批量队列');
     await page.evaluate(()=>window.fixtureRpReject=true);await page.locator('#dRp').click();await page.waitForFunction(()=>detailRpPath===null);assert((await page.locator('#statusText').innerText()).includes('busy'));await page.evaluate(()=>window.fixtureRpReject=false);ok('已有反查时提示忙碌，不跳页或重复启动');
     // 下载选择以任务 ID 为单位，同名文件不连带操作。
-    await page.evaluate(()=>{window.fixtureTasks=[{id:'task-a',filename:'same.safetensors',status:'pending',progress:0,downloaded:0},{id:'task-b',filename:'same.safetensors',status:'done',progress:100,downloaded:1}];switchPage('dlmanager');});await page.locator('#dlQueueTab').click();await page.evaluate(()=>dlRefresh());
-    await page.locator('#dlTable tbody tr').nth(0).locator('.dl-task-check').check();assert.equal(await page.locator('#dlTable tbody tr.sel-row').count(),1);ok('下载任务前有可独立多选的勾选框');
-    await page.locator('#dlTable tbody tr').nth(1).locator('.c-file').click();assert.equal(await page.locator('#dlTable tbody tr.sel-row').count(),1);assert.equal(await page.locator('#dlTable tbody tr').nth(1).locator('.dl-task-check').isChecked(),true);ok('单击下载任务选中并同步勾选框');
-    await page.locator('#dlPauseSel').click();assert.deepEqual((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='dl_action').at(-1))).args,['pause',null,['task-b']]);ok('同名任务按 ID 暂停选中项，不误操作另一项');
-    await page.locator('#dlSelectAll').check();assert.equal(await page.locator('#dlTable tbody tr.sel-row').count(),2);await page.evaluate(()=>dlRefresh());assert.equal(await page.locator('#dlTable tbody .dl-task-check:checked').count(),2);ok('下载全选及定时刷新保留勾选状态');
-    await page.locator('#dlPauseAll').click();assert.equal((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='dl_action').at(-1))).args[0],'pause_all');ok('下载管理提供全部暂停入口');
-    const removeBefore=await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='dl_action'&&c.args[0]==='remove_all').length);await page.locator('#dlRemoveAll').click();await page.locator('#cfCancel').click();assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='dl_action'&&c.args[0]==='remove_all').length),removeBefore);ok('全部移除需确认，取消不操作任务');
-    await page.locator('#dlRemoveAll').click();await page.locator('#cfOk').click();await page.waitForFunction(()=>window.fixtureCalls.some(c=>c.method==='dl_action'&&c.args[0]==='remove_all'));ok('全部移除使用队列操作，不调用模型文件删除');await page.locator('#dlClearDone').click();assert.equal((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='dl_action').at(-1))).args[0],'clear_done');ok('全部移入历史入口只使用已结束任务归档接口');
+    await page.evaluate(()=>{window.fixtureTasks=[{id:'task-a',filename:'same.safetensors',status:'pending',progress:0,downloaded:0},{id:'task-b',filename:'same.safetensors',status:'paused',progress:100,downloaded:1}];switchPage('dlmanager');});await page.locator('#dlQueueTab').click();await page.evaluate(()=>dlRefresh());
+    await page.locator('#dlTable tbody tr').nth(0).locator('.c-file').click();assert.equal(await page.locator('#dlTable tbody tr.sel-row').count(),1);ok('点击下载任务可直接切换多选');
+    await page.locator('#dlTable tbody tr').nth(1).locator('.c-file').click();assert.equal(await page.locator('#dlTable tbody tr.sel-row').count(),2);ok('点击另一任务保留之前选择');
+    await page.locator('#dlTable tbody tr').nth(0).locator('.c-file').click();await page.locator('#dlPauseSel').click();assert.deepEqual((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='dl_action').at(-1))).args,['pause',null,['task-b']]);ok('同名任务按 ID 暂停，不误操作另一项');
+    await page.evaluate(()=>commandRegistry.get('download:select-all').run());assert.equal(await page.locator('#dlTable tbody tr.sel-row').count(),2);await page.evaluate(()=>dlRefresh());assert.equal(await page.locator('#dlTable [aria-selected=true]').count(),2);ok('全选命令及定时刷新保留选择');
+    const removeBefore=await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='dl_action'&&c.args[0]==='remove').length);await page.locator('#dlRemoveSel').click();await page.locator('#cfCancel').click();assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='dl_action'&&c.args[0]==='remove').length),removeBefore);ok('移除需确认，取消不操作任务');
+    assert.equal(await page.locator('#dlClearDone,#dlRemoveAll,#dlPauseAll').count(),0);ok('只保留统一四按钮，不重复设置全部/选中入口');
     // API Key 必须是引导第一步，空值无法跳过。
-    await page.evaluate(()=>{state.cfg.api_key='';showOnboarding();});assert.equal(await page.locator('#obKey').getAttribute('type'),'password');assert.equal(await page.locator('#obNext').isDisabled(),true);assert.equal(await page.locator('#obSkipAll').isDisabled(),true);ok('教程第一步申请 Key，空值不能继续或跳过');
+    await page.evaluate(()=>{state.cfg.api_key='';showOnboarding();});assert.equal(await page.locator('#obKey').getAttribute('type'),'password');assert.equal(await page.locator('#obNext').isDisabled(),true);assert.equal(await page.locator('#obSkipAll').isDisabled(),false);ok('教程第一步申请 Key，空值不能继续但可跳过使用离线功能');
     await page.locator('#obOpenApi').click();assert.equal((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='open_url').at(-1))).args[0],'https://civitai.red/user/account');ok('API 申请默认打开 civitai.red');await page.locator('#obKey').fill('tutorial-fixture-not-a-real-key');await page.locator('#obNext').click();await page.locator('.ob-page-card').first().waitFor();assert.equal(await page.evaluate(()=>window.fixtureCfg.api_key),'tutorial-fixture-not-a-real-key');ok('Key 先保存到本地配置，再进入页面介绍');await page.locator('#obSkipAll').click();await page.waitForFunction(()=>$('#obMask').style.display==='none');
     // 快捷键默认关；只有常规初始值，绑定按钮与单项重置。
     await page.evaluate(()=>{switchPage('models');state.cfg.shortcuts_enabled=false;state.cfg.shortcuts_preset='arrows';state.cfg.shortcuts_bindings={};state.mmChecked.clear();state.mmSel=new Set([state.models[0].path]);showModelDetail(state.models[0].path);});await page.waitForFunction(()=>detailRow?.path===state.models[0].path);await page.evaluate(()=>document.activeElement.blur());

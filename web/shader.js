@@ -91,11 +91,10 @@
   const uBgBottom = gl.getUniformLocation(prog, "u_bg_bottom");
   const uFlow = gl.getUniformLocation(prog, "u_flow");
 
-  // 暗色判断：dark 以及全部 dark_* 扩展主题
+  // 仅终末地亮/暗模式。
   function isDark() {
     const t = document.documentElement.dataset.theme || "";
-    return t === "dark" || t.indexOf("dark_") === 0 ||
-      (t === "metro" && document.documentElement.dataset.scheme === "dark");
+    return t === "dark_endfield";
   }
 
   function hexToRgb(hex) {
@@ -138,7 +137,7 @@
   // 主题切换（data-theme 属性变化）时实时更新背景色
   new MutationObserver(applyTheme).observe(document.documentElement, {
     attributes: true,
-    attributeFilter: ["data-theme", "data-scheme", "style"],
+    attributeFilter: ["data-theme", "style"],
   });
 
   function resize() {
@@ -154,23 +153,16 @@
   window.addEventListener("resize", resize);
   resize();
 
-  let rafId = 0, lastDraw = 0;
+  let rafId = 0, lastDraw = 0, running=false;
   function draw(ts) {
-    // Metro 主题：保持背景纯色（不做 GPU 绘制，但保留循环以便切回时恢复）
-    if ((document.documentElement.dataset.theme || "") === "metro") { rafId = requestAnimationFrame(draw); return; }
-    // 窗口最小化/切后台、或氛围背景被关掉时，跳过绘制（软渲染下全屏动画很吃 CPU，跳过立刻凉）
-    const hidden = document.hidden || canvas.style.display === "none" || canvas.offsetParent === null;
-    const cap=Number(window.cftEffectsFpsLimit ?? 60);
-    if (!hidden && !document.getElementById("imageViewer") && (!cap || ts-lastDraw >= 1000/cap-.5)) {
-      lastDraw=ts;
-      gl.uniform1f(uTime, ts * 0.001);
-      gl.uniform2f(uRes, canvas.width, canvas.height);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    }
-    rafId = requestAnimationFrame(draw);
+    rafId=0;if(!running)return;
+    const cap=window.CFTMotion?.effectiveFps(Number(window.cftEffectsFpsLimit ?? 60))??Number(window.cftEffectsFpsLimit ?? 60);
+    if(!cap||ts-lastDraw>=1000/cap-.5){lastDraw=ts;gl.uniform1f(uTime,ts*.001);gl.uniform2f(uRes,canvas.width,canvas.height);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);}
+    rafId=requestAnimationFrame(draw);
   }
-  function startLoop() { if (!rafId) rafId = requestAnimationFrame(draw); }
-  function stopLoop() { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } }
-  document.addEventListener("visibilitychange", () => { (document.hidden ? stopLoop : startLoop)(); });
-  if (!document.hidden) startLoop();
+  function syncLoop(){running=!document.hidden&&!window.CFTMotion?.reduced()&&!window.CFTMotion?.paused()&&canvas.offsetParent!==null&&getComputedStyle(canvas).display!=='none'&&!document.getElementById('imageViewer');if(!running&&rafId){cancelAnimationFrame(rafId);rafId=0;}if(running&&!rafId)rafId=requestAnimationFrame(draw);canvas.dataset.loopRunning=String(running);}
+  window.addEventListener('cft:activity-changed',syncLoop);document.addEventListener('visibilitychange',syncLoop);window.addEventListener('cft:window-moving',syncLoop);window.addEventListener('cft:config-saved',syncLoop);window.addEventListener('cft:page-changed',syncLoop);
+  new MutationObserver(syncLoop).observe(canvas,{attributes:true,attributeFilter:['style']});
+  new MutationObserver(syncLoop).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme','data-ui-animations']});
+  new MutationObserver(syncLoop).observe(document.body,{attributes:true,attributeFilter:['class'],childList:true});syncLoop();
 })();

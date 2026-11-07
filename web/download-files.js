@@ -5,7 +5,7 @@ window.CftDownloadFiles = (() => {
   function close() {
     if (!current) return;
     if (current._aiOff) current._aiOff();
-    current.dialog.remove();
+    if(window.CFTModalMotion)CFTModalMotion.remove(current.dialog);else current.dialog.remove();
     document.removeEventListener('keydown', current.keydown, true);
     current = null;
     if (lastFocus?.isConnected) lastFocus.focus();

@@ -13,7 +13,7 @@ import config
 
 class AppearanceConfigTests(unittest.TestCase):
     def test_new_themes_round_trip(self):
-        for theme in ("dark_graphite", "dark_pink", "dark_rose"):
+        for theme in ("dark_endfield", "light_endfield"):
             with self.subTest(theme=theme), tempfile.TemporaryDirectory() as tmp:
                 with patch.object(config, "CONFIG_PATH", os.path.join(tmp, "config.json")), patch.object(config, "_import_legacy"):
                     cfg = copy.deepcopy(config.DEFAULTS)
@@ -49,6 +49,54 @@ class AppearanceConfigTests(unittest.TestCase):
         self.assertEqual(config.DEFAULTS['folder_picker_folded'],[])
         self.assertEqual(config.DEFAULTS['ui_font'],'')
         self.assertEqual(config.DEFAULTS['masonry_card_width'],220)
+
+    def test_all_shipped_themes_and_legacy_migration(self):
+        self.assertEqual(len(config.THEMES), 16)
+        self.assertIn('dark_endfield', config.THEMES)
+        self.assertIn('light_endfield', config.THEMES)
+        self.assertEqual(config.DEFAULTS['theme'], 'dark')
+        cases = [('dark_rose', {}, 'dark_rose'), ('light_blue', {}, 'light_blue'),
+                 ('modern', {}, 'modern'), ('metro', {}, 'metro'),
+                 ('unknown', {}, 'dark'), ('', {'dark_mode': False}, 'light')]
+        for old, extras, expected in cases:
+            with self.subTest(old=old, extras=extras):
+                cfg = dict(theme=old, download_hud_theme='light_glass', keep='unchanged', **extras)
+                config.normalize_theme_preferences(cfg)
+                self.assertEqual(cfg['theme'], expected)
+                self.assertEqual(cfg['download_hud_theme'], 'follow')
+                self.assertEqual(cfg['keep'], 'unchanged')
+        legacy = dict(theme='metro', ui_scheme='dark', dark_mode=True,
+                      metro_accent='#123456', download_hud_theme='dark_purple')
+        config.normalize_theme_preferences(legacy)
+        self.assertEqual(legacy['theme'], 'metro')
+        self.assertEqual(legacy['download_hud_theme'], 'dark_purple')
+        self.assertEqual(legacy['ui_scheme'], 'dark')
+        self.assertTrue(legacy['dark_mode'])
+        self.assertEqual(legacy['metro_accent'], '#123456')
+
+    def test_save_keeps_theme_and_normalizes_hud(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = os.path.join(tmp, 'config.json')
+            cfg = {'theme':'light_pink', 'download_hud_theme':'dark_glass', 'ui_scheme':'dark', 'keep':42}
+            before = dict(cfg)
+            with patch.object(config, 'CONFIG_PATH', file):
+                self.assertTrue(config.save(cfg))
+            self.assertEqual(cfg, before)
+            with open(file, encoding='utf-8') as source:
+                saved = json.load(source)
+            self.assertEqual(saved['theme'], 'light_pink')
+            self.assertEqual(saved['download_hud_theme'], 'follow')
+            self.assertEqual(saved['ui_scheme'], 'dark')
+            self.assertEqual(saved['keep'], 42)
+
+    def test_native_theme_registry_covers_all_themes(self):
+        import ui
+        self.assertEqual(set(ui.THEMES), set(config.THEMES))
+        self.assertEqual(set(ui.THEME_LABELS), set(config.THEMES))
+        self.assertEqual(ui.DARK['primary'], '#ffef01')
+        self.assertEqual(ui.LIGHT['primary'], '#ffef01')
+        self.assertIs(ui.THEMES['light_pink'], ui.LIGHT)
+        self.assertIs(ui.THEMES['dark_rose'], ui.DARK)
 
 
 if __name__ == "__main__":
