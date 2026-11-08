@@ -33,6 +33,8 @@ html body .page-title { font-size: calc(21px * var(--type-scale, 1)); font-weigh
 html body .btn { border-radius: 6px; box-shadow: none; }
 html body .btn:hover { box-shadow: none; }
 html body .ms-card { border-radius: 8px; box-shadow: none; }
+/* 瀑布流卡片离屏时跳过布局/绘制；固定列模式（模型管理）自己会关掉这条。 */
+html body #mmMasonry > .ms-card { content-visibility: auto; contain-intrinsic-size: auto 260px; }
 html body .ms-card:hover { transform: none; box-shadow: 0 0 0 1px var(--border); }
 html body .ms-card.checked { box-shadow: 0 0 0 1px var(--primary); }
 /* 模型详情右侧抽屉：窄窗口时覆盖内容，宽窗口为浏览区留出位置。 */
@@ -102,6 +104,17 @@ html body .download-tabs .btn:not(.active) { color: var(--text-dim); background:
 .download-tabs .btn.active::after { color: inherit; opacity: .8; }
 .download-tabs button[data-count]::after { content: attr(data-count); font-size: calc(11px * var(--type-scale, 1)); color: var(--text-dim); }
 .download-retention { margin-left: auto; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); }
+/* 下载管理：卡片锁成一屏，任务表在自身容器里滚动。
+   未锁高度时 344 行会把整页撑到 2.6 万像素，sticky 表头跟着整页一起滚走，
+   横向滚动条也被推到底部不可达；这里把滚动权收回 table-wrap。 */
+html body #page-dlmanager.active { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
+html body #page-dlmanager > .card { flex: 1 1 auto; min-height: 0; height: auto; }
+html body #dlQueuePanel:not([hidden]), html body #dlHistoryPanel:not([hidden]) { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+html body #dlQueuePanel > .table-wrap, html body #dlHistoryPanel > .table-wrap { flex: 1 1 auto; min-height: 90px; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+html body #dlQueuePanel > .table-wrap::-webkit-scrollbar, html body #dlHistoryPanel > .table-wrap::-webkit-scrollbar { width: 10px; height: 10px; }
+html body #dlQueuePanel > .table-wrap::-webkit-scrollbar-thumb, html body #dlHistoryPanel > .table-wrap::-webkit-scrollbar-thumb { border-width: 2px; border-radius: 5px; }
+html:not([data-endfield=true]) body #dlQueuePanel > .table-wrap > table > thead th, html:not([data-endfield=true]) body #dlHistoryPanel > .table-wrap > table > thead th { box-shadow: 0 1px 0 var(--border), 0 8px 14px -10px rgba(0, 0, 0, .5); }
+html body #dlInfo:empty { display: none; }
 .history-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
 .history-toolbar .input { flex: 1; min-width: 160px; }
 #dlHistoryCount, .history-pagination { color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1)); }

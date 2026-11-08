@@ -17,7 +17,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.1"
+APP_VERSION = "2.13.2"
 
 from functools import wraps
 
@@ -3672,7 +3672,11 @@ class Api:
                 # width/height 不用在这里重复：下面 `c.update(image_gallery.generation(image, ...))`
                 # 会把 info 的 width/height/image_id 一并挂上（image_gallery.py:289），
                 # read_bytes 的防上采样就靠那个值。曾在此手动补一份，属重复实现。
+                # 磁盘已有这一档就内联给前端，第一屏不再回源；未命中交给前端 get_cover_b64
+                # 正常补图并落盘（这里不再重复排后台入盘，否则同一帧会被取两次）。
+                cached_thumb = self._url_thumb_b64(u, _DETAIL_THUMB_W)
                 covers.append({"type": "image", "url": u,
+                               "thumb": ("data:image/jpeg;base64," + cached_thumb) if cached_thumb else "",
                                "prompt": (img.get("meta") or {}).get("prompt") or "",
                                "negative": (img.get("meta") or {}).get("negativePrompt") or "",
                                "orig_url": img.get("url") or ""})

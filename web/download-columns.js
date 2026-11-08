@@ -22,7 +22,7 @@ function bindPersistedTableColumns(tableId, defaults, skipColumns=[], key=null) 
     if(stretch){
       const available=Math.max(0,table.parentElement.clientWidth);
       // Default layout fits the viewport; explicitly dragged widths remain respected.
-      if(["rpTable","dlHistoryTable"].includes(tableId) && !Object.keys(saved).length && available>0 && total>available){
+      if(["rpTable","dlHistoryTable","dlTable"].includes(tableId) && !Object.keys(saved).length && available>0 && total>available){
         const mins=widths.map((_,i)=>skipColumns.includes(i)?defaults[i]*scale:60), minimum=mins.reduce((a,b)=>a+b,0);
         if(available>=minimum){const factor=(available-minimum)/Math.max(1,total-minimum);widths.forEach((w,i)=>widths[i]=mins[i]+(w-mins[i])*factor);total=available;}
       }
@@ -55,7 +55,7 @@ function bindPersistedTableColumns(tableId, defaults, skipColumns=[], key=null) 
       drag={x:e.clientX,width:th.getBoundingClientRect().width/zoom,zoom};
       if(stretch&&i===flexColumn)flexColumn=i===primaryFlex?otherFlex:primaryFlex;handle.setPointerCapture(e.pointerId);th.classList.add('resizing');
     });
-    handle.addEventListener('pointermove',e=>{if(!drag)return;e.preventDefault();saved[i]=Math.max(60,Math.min(2000,drag.width+(e.clientX-drag.x)/drag.zoom));apply();});
+    handle.addEventListener('pointermove',e=>{if(!drag)return;e.preventDefault();saved[i]=Math.max(60,Math.min(2000,drag.width+(e.clientX-drag.x)/drag.zoom));if(!drag.frame)drag.frame=requestAnimationFrame(()=>{drag&&(drag.frame=0);apply();});});
     const end=()=>{if(drag){drag=null;th.classList.remove('resizing');save();}};
     handle.addEventListener('pointerup',end);handle.addEventListener('pointercancel',end);
     handle.addEventListener('dblclick',e=>{e.preventDefault();e.stopPropagation();delete saved[i];save();apply();});
@@ -63,8 +63,14 @@ function bindPersistedTableColumns(tableId, defaults, skipColumns=[], key=null) 
   });
   new MutationObserver(apply).observe(table,{attributes:true,attributeFilter:['data-has-errors']});
   new MutationObserver(apply).observe(document.documentElement,{attributes:true,attributeFilter:['style']});
-  let resizeFrame=0;
-  const onResize=()=>{if(!resizeFrame)resizeFrame=requestAnimationFrame(()=>{resizeFrame=0;apply();});};
+  // 窗口拖动时 ResizeObserver 每帧都来一次；每次都量 clientWidth 再回写整表宽高
+  // 会让 344 行跟着反复重排，正是「拖窗口要愣一下才铺满」的来源。这里最多 8 次/秒。
+  let applyTimer=0,lastApply=0;
+  const onResize=()=>{
+    const now=performance.now(),wait=120-(now-lastApply);
+    if(wait<=0){lastApply=now;apply();}
+    else if(!applyTimer)applyTimer=setTimeout(()=>{applyTimer=0;lastApply=performance.now();apply();},wait);
+  };
   if(stretch)new ResizeObserver(onResize).observe(table.parentElement);
   apply();
 }

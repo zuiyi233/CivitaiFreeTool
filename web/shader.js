@@ -140,7 +140,8 @@
     attributeFilter: ["data-theme", "style"],
   });
 
-  function resize() {
+  let nativeResizing = false, pendingResize = false, resizeFrame = 0;
+  function resizeNow() {
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
@@ -150,13 +151,28 @@
       gl.viewport(0, 0, w, h);
     }
   }
+  function resize() {
+    // 原生拖动/缩放期间每帧重建 WebGL 后备缓冲（极致档 dpr=2，动辄 2500×1500）
+    // 是拖窗口卡顿的大头；缩放中沿用旧缓冲由 CSS 拉伸，松手后一次性重建。
+    if (nativeResizing) { pendingResize = true; return; }
+    if (resizeFrame) return;
+    resizeFrame = requestAnimationFrame(() => { resizeFrame = 0; resizeNow(); });
+  }
   window.addEventListener("resize", resize);
+  window.addEventListener("cft:window-moving", (event) => {
+    const moving = !!event.detail?.moving;
+    if (moving) { nativeResizing = true; return; }
+    nativeResizing = false;
+    if (pendingResize) { pendingResize = false; resize(); }
+  });
   resize();
 
   let rafId = 0, lastDraw = 0, running=false;
   function draw(ts) {
     rafId=0;if(!running)return;
-    const cap=window.CFTMotion?.effectiveFps(Number(window.cftEffectsFpsLimit ?? 60))??Number(window.cftEffectsFpsLimit ?? 60);
+    const base=window.CFTMotion?.effectiveFps(Number(window.cftEffectsFpsLimit ?? 60))??Number(window.cftEffectsFpsLimit ?? 60);
+    // 极致档默认不锁帧；拖窗/缩放期间压到 30，让合成器把帧预算留给布局，松手立即恢复。
+    const cap=nativeResizing?Math.min(base||30,30):base;
     if(!cap||ts-lastDraw>=1000/cap-.5){lastDraw=ts;gl.uniform1f(uTime,ts*.001);gl.uniform2f(uRes,canvas.width,canvas.height);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);}
     rafId=requestAnimationFrame(draw);
   }

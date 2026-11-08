@@ -106,14 +106,14 @@
 .cover-hover-preview img { display: block; width: 100%; height: auto; max-height: calc(55vh - 14px); object-fit: contain; border-radius: 5px; }
 .wf-file-preview { width: 38px; height: 44px; object-fit: cover; border-radius: 5px; flex: none; }
 html body #dlTable th,html body #dlTable td { width: auto !important; }
-html body #dlTable th { position: relative; padding-right: 14px; }
+html body #dlTable th { position: sticky; padding-right: 14px; }
 .dl-col-resize { position:absolute; right:0; top:0; height:100%; width:9px; cursor:col-resize; touch-action:none; z-index:5; }
 .dl-col-resize::after { content:'';position:absolute;right:3px;top:20%;height:60%;width:1px;background:var(--border); }
 .dl-col-resize:hover::after, #dlTable th.resizing .dl-col-resize::after { width:2px;background:var(--primary); }
 #dlTable th.resizing { background:var(--surface2);user-select:none; }
 html body #dlHistoryTable,html body #updTable,html body #rpTable { table-layout:fixed; }
 html body #dlHistoryTable th,html body #dlHistoryTable td,html body #updTable th,html body #updTable td,html body #rpTable th,html body #rpTable td { width:auto!important; }
-html body #dlHistoryTable th,html body #updTable th,html body #rpTable th { position:relative;padding-right:14px; }
+html body #dlHistoryTable th,html body #updTable th,html body #rpTable th { position:sticky;padding-right:14px; }
 .wf-view-switch { display:flex;gap:5px;margin-left:auto; }
 #page-workflow .wf-graph-section { margin-bottom:18px;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface); }
 .wf-graph-toolbar { display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px;border-bottom:1px solid var(--border); }

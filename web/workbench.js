@@ -409,7 +409,7 @@ function renderDownloadHistory() {
   const rows = visibleHistory.filter(row => [row.filename, row.modelName, row.dest_dir, status[row.status], row.error].join(" ").toLowerCase().includes(q));
   const pages = Math.max(1, Math.ceil(rows.length / 100));
   historyPage = Math.max(1, Math.min(historyPage, pages));
-  const signature=JSON.stringify([historyPage,q,rows,!!window.CFTDownloadPresentation,window.CFTDownloadPresentation?.groupSignature()]);
+  const signature=JSON.stringify([historyPage,q,rows,!!window.CFTDownloadPresentation,document.documentElement.dataset.endfield==='true',window.CFTDownloadPresentation?.groupSignature()]);
   if(signature===historyRenderSignature&&$("#dlHistoryTable tbody").children.length)return;
   historyRenderSignature=signature;
   const renderHistoryRow = row =>
@@ -702,8 +702,15 @@ function initializeWorkbench() {
   });
 }
 document.addEventListener("DOMContentLoaded", initializeWorkbench);
+let layoutResizeFrame = 0;
 window.addEventListener("resize", () => {
-  const z = Number(document.documentElement.style.zoom) || 1;
-  document.documentElement.dataset.compactLayout = window.innerWidth / z < 1080 ? "true" : "false";
-  document.documentElement.dataset.narrowLayout = window.innerWidth / z < 760 ? "true" : "false";
+  if (layoutResizeFrame) return;
+  layoutResizeFrame = requestAnimationFrame(() => {
+    layoutResizeFrame = 0;
+    const z = Number(document.documentElement.style.zoom) || 1;
+    const compact = window.innerWidth / z < 1080 ? "true" : "false";
+    const narrow = window.innerWidth / z < 760 ? "true" : "false";
+    if (document.documentElement.dataset.compactLayout !== compact) document.documentElement.dataset.compactLayout = compact;
+    if (document.documentElement.dataset.narrowLayout !== narrow) document.documentElement.dataset.narrowLayout = narrow;
+  });
 });

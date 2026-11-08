@@ -1,6 +1,17 @@
 .ef-transfer-material,.ef-transfer-result{display:none}
 /* One continuous terrain scene: the workspace never paints a second rectangular page. */
 .ef-transfer-tabs,.ef-transfer-kicker,.ef-transfer-code,.ef-transfer-symbol,.ef-transfer-empty,.ef-url-heading,.ef-url-order,.ef-url-source,.ef-acquisition-art{display:none}
+/* 非终末地主题：这些节点是脚本为终末地布局无条件注入/搬移的，必须全部退回原样。
+   曾经 <small> 副标、重复的「添加下载」书签、选中提示与底部工具条都漏进普通主题，
+   顶栏出现「任务列表TRANSFER QUEUE」这种中英混排、桌面悬浮窗也被搬走。 */
+html:not([data-endfield=true]) .ef-transfer-head,
+html:not([data-endfield=true]) .ef-acquisition-workspace,
+html:not([data-endfield=true]) .ef-acquisition-editor { display:contents }
+html:not([data-endfield=true]) .ef-transfer-bookmark small,
+html:not([data-endfield=true]) .ef-transfer-selection-hint,
+html:not([data-endfield=true]) .ef-transfer-note { display:none }
+html:not([data-endfield=true]) .ef-transfer-symbol { display:none !important }
+html:not([data-endfield=true]) .download-tabs>.ef-transfer-bookmark:not(#dlQueueTab):not(#dlHistoryTab) { display:none }
 html[data-endfield=true] :is(#page-download,#page-dlmanager){--transfer-face:#262d2b;--transfer-ink:#f1f3ec;--transfer-dim:#d0d8cd;--transfer-line:#c6d4c326;min-width:0}
 html[data-endfield=true] body :is(#page-download,#page-dlmanager)>.card{display:flex;flex-direction:column;gap:0;isolation:isolate;position:relative;min-width:0;width:100%;min-height:calc(100dvh - 40px);padding:0;border:0;background:transparent;box-shadow:none;overflow:visible}
 html[data-endfield=true] body #page-dlmanager>.card{height:calc(100dvh - 40px);min-height:390px}

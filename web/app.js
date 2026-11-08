@@ -328,7 +328,7 @@ function switchPage(name) {
   if (name === "library") libScanIfNeeded();
   if (name === "download") refreshDlTarget();
   if (name === "updates") renderUpdatesPage();
-  if (name === "dlmanager" && typeof refreshDownloadHistory === "function") refreshDownloadHistory();
+  if (name === "dlmanager") { if (typeof dlRefresh === "function") dlRefresh(); if (typeof refreshDownloadHistory === "function") refreshDownloadHistory(); }
   window.dispatchEvent(new CustomEvent("cft:page-changed",{detail:{page:name}}));
 }
 let navWheelDelta=0,navWheelLast=0,navWheelDirection=0,navWheelEventAt=0;
@@ -1173,7 +1173,7 @@ function dlToggleSort(key) {
   state.dlSort = { key, dir: current.key === key && current.dir !== -1 ? -1 : 1 };
   dlRefresh();
 }
-let dlDragging=false,dlRefreshRequest=0;
+let dlDragging=false,dlRefreshRequest=0,dlRenderSig="";
 async function dlRefresh() {
   if(dlDragging)return;
   pollCfgRev();
@@ -1182,13 +1182,20 @@ async function dlRefresh() {
     const tasks = await api.call("get_tasks");
     if(request!==dlRefreshRequest||dlDragging)return;
     state.dlTasks = tasks || [];
-    $("#dlTable").dataset.hasErrors=state.dlTasks.some(t=>t.error||(t.postprocess_errors||[]).length)?"true":"false";
+    const hasErrors=state.dlTasks.some(t=>t.error||(t.postprocess_errors||[]).length)?"true":"false";
+    if($("#dlTable").dataset.hasErrors!==hasErrors)$("#dlTable").dataset.hasErrors=hasErrors;
     const removeCompleted=$("#dlRemoveCompleted");
     if(removeCompleted)removeCompleted.disabled=!state.dlTasks.some(t=>t.status==="done");
-    const tbody = $("#dlTable tbody");
-    const selPaths = new Set(Array.from(tbody.querySelectorAll("tr.sel-row")).map((tr) => tr.dataset.taskId));
     const preparedTasks=window.CFTDownloadPresentation?.prepareTasks(state.dlTasks)||state.dlTasks;
     const presentedTasks=dlSortTasks(preparedTasks);
+    // 每秒轮询不必重建 344 行：请求数据没变就跳过整表 HTML 解析与 DOM 比对。
+    // 任务页不在前台时也不碰表格，只维护状态/计数/弹窗；回到页面时签名已不同就会补渲染。
+    const endfield=document.documentElement.dataset.endfield==="true";
+    const renderSig=(state.dlSort?.key||"status")+":"+(state.dlSort?.dir||1)+":"+(endfield?1:0)+":"+presentedTasks.map(t=>[t.id,t.status,t.hash_mismatch?1:0,t.manual_binding?1:0,(Number(t.progress)||0).toFixed(1),Math.round(Number(t.speed)||0),Number(t.downloaded)||0,Number(t.total)||0,t.filename||"",t.dest_dir||"",t.routed_dir||"",t.error||"",(t.postprocess_errors||[]).map(e=>(e.stage||"")+":"+(e.error||"")).join("|"),t.visibility_warning||""].join("\u0001")).join("\u0002");
+    const pageActive=!!document.getElementById("page-dlmanager")?.classList.contains("active");
+    if(pageActive&&(renderSig!==dlRenderSig||endfield)){
+    const tbody = $("#dlTable tbody");
+    const selPaths = new Set(Array.from(tbody.querySelectorAll("tr.sel-row")).map((tr) => tr.dataset.taskId));
     const rowsHtml = presentedTasks.map((t) => {
       const st = t.hash_mismatch ? (t.manual_binding ? "已关联 · 校验不一致" : "已下载 · 校验不一致") : { pending: "等待中", downloading: "下载中", retrying: "等待重试", done: "已完成", paused: "已暂停", error: "失败", canceled: "已取消" }[t.status] || t.status;
       const prog = Math.max(0,Math.min(100,t.status === "done" ? 100 : Number(t.progress)||0)).toFixed(1) + "%";
@@ -1227,7 +1234,7 @@ async function dlRefresh() {
       const destCell = "<td class='c-dest cell-dest' data-task='" + esc(t.id) + "' title='" + esc(destTip) + "'><button type='button' class='dest-picker' aria-label='保存到 " + esc(destLeaf) + "'>" + _icon("folder") + "<span>" + esc(destLeaf) + "</span>" + _icon("chevron-down") + "</button>" + (destFull ? (routed ? " <span class='dest-def'>分流</span>" : "") : " <span class='dest-def'>默认</span>") + "</td>";
       const efProgress=Math.max(0,Math.min(100,t.status==='done'?100:Number(t.progress)||0));
       return '<tr data-ef-progress="'+efProgress+'" data-ef-complete="'+String(t.status==='done'&&!t.hash_mismatch)+'" data-ef-status="'+esc(t.status)+'" style="--ef-progress:'+efProgress+'%" data-task-id="'+esc(t.id)+'" tabindex="0" aria-selected="'+String(selPaths.has(t.id))+'" data-fn="' + esc(t.filename) + '" class="' + (selPaths.has(t.id) ? "sel-row" : "") + '">' +
-        '<td class="dl-check-col"><span class="dl-check-controls"><button type="button" class="dl-drag-handle" draggable="true" aria-label="拖动调整下载顺序" data-tip="拖动排序：前面的等待任务优先，不中断当前下载">'+ '<svg class="ic dl-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.7"/><circle cx="16" cy="6" r="1.7"/><circle cx="8" cy="12" r="1.7"/><circle cx="16" cy="12" r="1.7"/><circle cx="8" cy="18" r="1.7"/><circle cx="16" cy="18" r="1.7"/></svg>' +'</button><input type="checkbox" class="dl-task-check" aria-label="选择下载任务 ' + esc(t.filename) + '"'+(selPaths.has(t.id)?' checked':'')+'/></span></td>' + "<td class='c-thumb'>" + thumb + "</td><td class='c-file'><div>" + esc(t.filename) + "</div>" +
+        '<td class="dl-check-col"><span class="dl-check-controls"><button type="button" class="dl-drag-handle" draggable="true" aria-label="拖动调整下载顺序" data-tip="拖动排序：前面的等待任务优先，不中断当前下载">'+ '<svg class="ic dl-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.7"/><circle cx="16" cy="6" r="1.7"/><circle cx="8" cy="12" r="1.7"/><circle cx="16" cy="12" r="1.7"/><circle cx="8" cy="18" r="1.7"/><circle cx="16" cy="18" r="1.7"/></svg>' +'</button>'+(endfield?'':'<input type="checkbox" class="dl-task-check" aria-label="选择下载任务 ' + esc(t.filename) + '"'+(selPaths.has(t.id)?' checked':'')+'/>')+'</span></td>' + "<td class='c-thumb'>" + thumb + "</td><td class='c-file'><div>" + esc(t.filename) + "</div>" +
         (effFull ? '<div class="file-subpath" title="' + esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + '">' +
           esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + "</div>" : "") +
         "</td>" + destCell + "<td class='dl-task-status' data-ef-state='" + esc(t.hash_mismatch ? "error" : t.status) + "'>" + esc(st) + ppBadge + visBadge + (t.hash_mismatch && !t.manual_binding ? '<button type="button" class="btn btn-tiny" data-bind-download="' + esc(t.id) + '" data-tip="仅关联已保存的 C站信息，不修改文件、不代表通过校验">' + _icon('file') + '关联模型信息</button>' : '') + (["done", "error", "canceled"].includes(t.status) ? '<button class="btn btn-tiny task-archive" data-archive-task="' + esc(t.id) + '">' + _icon("clock") + '移入历史</button>' : "") + "</td><td>" + esc(prog) + "</td>" +
@@ -1237,6 +1244,8 @@ async function dlRefresh() {
     syncDlSelection();
     dlSyncSortHeader();
     loadDlThumbs(state.dlTasks || []);
+    dlRenderSig=renderSig;
+    }
     if (typeof updateDownloadQueueCount === "function") updateDownloadQueueCount();
     // 下载受限（Early Access/付费）→ 弹窗选择
     maybeAskRestricted(tasks || []);
@@ -3952,6 +3961,7 @@ async function showModelDetail(path, historyId = "") {
   detailImgLocalPath = null;
   const mainB64 = covers.find((c) => c.b64);
   const firstVideo = (covers.length && covers[0] && covers[0].type === "video") ? covers[0] : null;   // 首个示例是视频时主图直接渲染 <video>
+  const firstThumb = (!firstVideo && !mainB64 && covers[0]) ? (covers[0].thumb || "") : "";   // 远程首图已有磁盘缩略档：别先给占位再补
   detailImgLocalPath = (mainB64 && mainB64.local && d.path) ? d.path : null;
   detailImgIdx = 0;
   const panel = $("#detailPanel");
@@ -3969,13 +3979,17 @@ async function showModelDetail(path, historyId = "") {
       ? '<video class="detail-main-img" id="dMain" controls preload="metadata" title="放大观看视频（播放器自带全屏）" src="' + esc(_playableMediaUri(firstVideo.url)) + '" poster="' + esc(firstVideo.poster || "") + '"></video>'
       : mainB64
         ? '<img class="detail-main-img" id="dMain" src="data:image/jpeg;base64,' + mainB64.b64 + '"/>'
-        : covers.length?'<img class="detail-main-img" id="dMain" data-empty="true" alt="示例图片"/>':'<div class="detail-main-img dt-empty" id="dMain">' + _icon("image", "ic-lg") + '<span>暂无封面</span></div>') +
+        : firstThumb
+          ? '<img class="detail-main-img" id="dMain" src="' + esc(firstThumb) + '"/>'
+          : covers.length?'<img class="detail-main-img" id="dMain" data-empty="true" alt="示例图片"/>':'<div class="detail-main-img dt-empty" id="dMain">' + _icon("image", "ic-lg") + '<span>暂无封面</span></div>') +
     '<div class="detail-thumbs">' + covers.map((c, i) =>
       c.type === "video"
         ? '<span class="detail-thumb-box"><img class="detail-thumb' + (i === 0 ? " on" : "") + '" data-i="' + i + '" data-url="' + esc(c.poster || "") + '" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/><i class="thumb-video-badge" aria-hidden="true">▶</i></span>'
         : (c.b64
             ? '<img class="detail-thumb' + (i === 0 ? " on" : "") + '" data-i="' + i + '" src="data:image/jpeg;base64,' + c.b64 + '"/>'
-            : '<img class="detail-thumb" data-i="' + i + '" data-url="' + esc(c.url || "") + '" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/>')
+            : c.thumb
+              ? '<img class="detail-thumb' + (i === 0 ? " on" : "") + '" data-i="' + i + '" src="' + esc(c.thumb) + '"/>'
+              : '<img class="detail-thumb" data-i="' + i + '" data-url="' + esc(c.url || "") + '" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/>')
     ).join("") + "</div></div>" +
     '<div class="detail-right">' +
     '<div class="detail-title">' + esc(info.name || d.name || "-") + "</div>" +
@@ -4043,16 +4057,21 @@ async function showModelDetail(path, historyId = "") {
   }
   // 自动加载所有 URL 缩略图（避免空占位）；视频项取首帧图（poster），绝不把 mp4 直链当图片请求
   covers.forEach((c, i) => {
-    const thumbUrl = c.type === "video" ? (c.poster || "") : (c.url || "");
-    // poster 现在可能是 data:（磁盘已有首帧，后端直接给帧字节）。get_cover_b64 只认 http(s)、对 data: 返回空串，
-    // 走下面的 RPC 会把这张本来有图的缩略图整个 remove 掉——本地已有帧就直接当 src 用，不发 RPC。
-    if (!c.b64 && /^data:/i.test(thumbUrl)) {
+    if (c.b64) return;
+    // 后端已把磁盘缓存的那一档内联成 data:（c.thumb / 视频 poster）；
+    // get_cover_b64 只认 http(s)，对 data: 返回空串，走 RPC 反而会把本来有图的缩略图整个删除。
+    const thumbSrc = c.type === "video" ? (c.poster || "") : (c.thumb || c.url || "");
+    if (/^data:/i.test(thumbSrc)) {
       const th = panel.querySelector('.detail-thumb[data-i="' + i + '"]');
-      if (th) th.src = thumbUrl;
+      if (th) th.src = thumbSrc;
+      const main = $("#dMain");
+      if (main?.tagName === "IMG" && detailImgIdx === i && main.dataset.empty) {
+        main.src = thumbSrc; main.style.opacity = "1"; delete main.dataset.empty;
+      }
       return;
     }
-    if (!c.b64 && thumbUrl) {
-      api.call("get_cover_b64", thumbUrl).then((b64) => {
+    if (thumbSrc) {
+      api.call("get_cover_b64", thumbSrc).then((b64) => {
         if (generation !== detailGeneration) return;
         if (!b64) {
           // 加载失败：移除该占位缩略图
@@ -4120,6 +4139,8 @@ async function showModelDetail(path, historyId = "") {
     if(!current())return;
     if(warm){image.src=warm.url;image.dataset.hdIndex=String(i);image.style.opacity='1';delete image.dataset.empty;return;}
     if(c.b64){image.src='data:image/jpeg;base64,'+c.b64;delete image.dataset.empty;}
+    // 后端内联的磁盘缩略档：先秒开，再看画廊高清缓存能否替换
+    else if(/^data:/i.test(c.thumb||'')){image.src=c.thumb;delete image.dataset.empty;}
     // data: 直接当 src：get_cover_b64 只认 http(s)，把 data: 喂进去只会拿到空串
     else if(/^data:/i.test(c.url||'')){image.src=c.url;delete image.dataset.empty;}
     else if(c.url){

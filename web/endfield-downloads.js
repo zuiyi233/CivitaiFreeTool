@@ -22,13 +22,40 @@
  const acquirePrimary=document.createElement('div');acquirePrimary.className='rd-actions ef-transfer-primary';acquireActions.append(acquirePrimary);acquirePrimary.append(document.querySelector('#btnParse'));
  const queueActions=document.querySelector('#dlQueueActions');queueActions.classList.add('ef-transfer-toolbar');queueActions.setAttribute('aria-label','选中下载任务的操作');
  const selectionHint=document.createElement('span');selectionHint.className='ef-transfer-selection-hint';selectionHint.textContent='点击任务选择，可多选 · 右键快捷操作';queueActions.append(selectionHint);
- const utilities=document.createElement('footer');utilities.id='dlQueueUtilities';utilities.className='ef-transfer-footer';utilities.innerHTML='<span class="ef-transfer-note">完成后自动归档 · 任务按点击切换选择，拖动左侧手柄排序</span><div class="ef-transfer-actions-main"></div>';queue.append(utilities);utilities.lastElementChild.append(document.querySelector('#dlShowHud'));
+ const utilities=document.createElement('footer');utilities.id='dlQueueUtilities';utilities.className='ef-transfer-footer';utilities.innerHTML='<span class="ef-transfer-note">完成后自动归档 · 任务按点击切换选择，拖动左侧手柄排序</span><div class="ef-transfer-actions-main"></div>';queue.append(utilities);
+ const hud=document.querySelector('#dlShowHud');
+ const removeCompleted=document.getElementById('dlRemoveCompleted');
+ const removeCompletedHome=removeCompleted?.parentElement;
+ const selectAll=document.getElementById('dlSelectAll');
+ const selectAllHome=selectAll?.parentElement;
+ const fileHead=table.querySelector('thead .c-file'),destHead=table.querySelector('thead .c-dest');
+ const setHeadText=(th,text)=>{if(!th)return;const node=[...th.childNodes].find(n=>n.nodeType===3);if(node){if(node.textContent!==text)node.textContent=text;}else th.insertBefore(document.createTextNode(text),th.firstChild);};
+ function syncThemeChrome(){
+  const ef=active();
+  const hudTarget=ef?utilities.lastElementChild:manager.querySelector('.download-tabs');
+  if(hud&&hudTarget&&hud.parentElement!==hudTarget)hudTarget.append(hud);
+  // 终末地主题完成任务会自动归档，「移除已完成」与四按钮设计重复；离开主题要原样放回。
+  if(removeCompleted){
+   if(ef){removeCompleted.remove();}
+   else if(removeCompletedHome&&removeCompleted.parentElement!==removeCompletedHome)removeCompletedHome.append(removeCompleted);
+  }
+  // 终末地任务行点击即选，没有勾选框；先摘掉全选框，离开主题时放回。
+  if(selectAll){
+   if(ef){selectAll.remove();}
+   else if(selectAllHome&&selectAll.parentElement!==selectAllHome)selectAllHome.append(selectAll);
+  }
+  setHeadText(fileHead,ef?'模型信息':'文件名');setHeadText(destHead,ef?'保存位置':'保存到');
+  // 行内勾选框由 dlRefresh 按主题决定是否渲染；切主题后立即摘掉/补回，别等下一秒轮询。
+  if(ef)document.querySelectorAll('#dlTable tbody .dl-task-check').forEach(el=>el.remove());
+  if(typeof dlRefresh==='function')dlRefresh();
+ }
+ syncThemeChrome();
  const inputHead=document.createElement('div');inputHead.className='ef-url-heading';inputHead.setAttribute('aria-hidden','true');inputHead.innerHTML='<span>序号</span><span>模型链接 / 一行一条</span><span>操作</span>';urls.before(inputHead);
  const workspace=document.createElement('div');workspace.className='ef-acquisition-workspace';const editor=document.createElement('section');editor.className='ef-acquisition-editor';editor.setAttribute('aria-label','添加模型链接');const art=document.createElement('aside');art.className='ef-acquisition-art';art.setAttribute('aria-hidden','true');art.innerHTML='<span class="ef-acquisition-art-code">CFT / ACQUISITION</span><img src="about-wordmark.svg" alt=""><svg viewBox="0 0 240 240"><path d="m120 14 94 54v108l-94 54-94-54V68Zm0 0v108m94-54-94 54-94-54m94 54v108M64 166l56 32 56-32M64 139l56 32 56-32"/><path class="ef-acquisition-arrow" d="M95 66h50v55h28l-53 57-53-57h28Z"/></svg><span>MODEL RESOURCE TERMINAL<br>模型、元数据与封面，一并归档。</span>';
  add.querySelector('.ef-transfer-tabs').after(workspace);workspace.append(editor,art);
  for(const el of [add.querySelector('.hint'),document.querySelector('#dlTargetRow'),inputHead,urls,document.querySelector('#parseLog')])editor.append(el);
  const empty=document.createElement('div');empty.className='ef-transfer-empty';empty.innerHTML=icon('queue')+'<h3>当前没有进行中的下载</h3><p>已完成的模型会按日期与批次保存在下载历史中。</p><button class="btn" type="button" data-transfer-view="add">添加模型链接</button>';table.parentElement.after(empty);
- const info=document.querySelector('#dlInfo');info.classList.add('ef-transfer-selection');table.querySelector('thead .c-file').childNodes[0].textContent='模型信息';table.querySelector('thead .c-dest').childNodes[0].textContent='保存位置';
+ const info=document.querySelector('#dlInfo');info.classList.add('ef-transfer-selection');
  const records=new Map(),collapsedGroups=new Set();let pending=0;
  const completionTiming={blue:650,gold:900,check:780,hold:220,leave:420};
  const staged=['flood','gold','check','hold','leaving','archiving'];
@@ -84,7 +111,7 @@
  }
  function schedule(){if(!pending)pending=requestAnimationFrame(update);}
  for(const node of [table.querySelector('tbody'),urls])new MutationObserver(schedule).observe(node,{childList:true,subtree:true,characterData:true});
- urls.addEventListener('input',schedule);table.addEventListener('change',schedule);table.addEventListener('click',schedule);new MutationObserver(schedule).observe(root,{attributes:true,attributeFilter:['data-endfield']});
+ urls.addEventListener('input',schedule);table.addEventListener('change',schedule);table.addEventListener('click',schedule);new MutationObserver(()=>{syncThemeChrome();schedule();}).observe(root,{attributes:true,attributeFilter:['data-endfield']});
  document.addEventListener('click',e=>{for(const menu of document.querySelectorAll('.ef-transfer-more[open]'))if(!menu.contains(e.target)||e.target.closest('.ef-transfer-menu>button'))menu.open=false;const batch=e.target.closest('[data-history-batch]');if(batch)toggleBatch(batch);const bookmark=e.target.closest('.ef-transfer-bookmark');if(bookmark)revealTransfer(bookmark);});
 
  const foldMotions=new Map();
