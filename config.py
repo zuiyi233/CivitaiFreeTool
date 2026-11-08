@@ -45,7 +45,8 @@ DEFAULTS = {
     "download_dir": os.path.join(INSTALL_DIR, "downloads", "models"),
     "models_dir": os.path.join(INSTALL_DIR, "downloads", "models"),
     "models_dirs": [],               # 多模型目录（每行一个；WebUI 与 ComfyUI 分开时都填）
-    "max_concurrent_downloads": 3,
+    "max_concurrent_downloads": 5,
+    "download_connections_per_file": 4,   # 单文件分段并发数（1–8）；总数受全局 64 连接预算约束
     "download_name_mode": "original",    # original / civitai / chinese
     "filename_include_version": False,   # 模型名字-原始版本号.后缀
     "multi_file_download": "ask",       # ask / first / all；无人操作 10 秒默认第一个
@@ -371,7 +372,7 @@ def normalize_ui_preferences(cfg):
     if cfg.get("download_name_mode", "original") not in ("original", "civitai", "chinese"): cfg["download_name_mode"] = "original"
     cfg["filename_include_version"] = cfg.get("filename_include_version") is True
     if cfg.get("multi_file_download", "ask") not in ("ask", "first", "all"): cfg["multi_file_download"] = "ask"
-    for key,default,lo,hi in [("model_grid_size",220,100,500),("model_page_size",60,12,240),("model_glow_opacity",100,0,100),("max_concurrent_downloads",3,1,32),("effects_fps_limit",60,15,360),("gallery_cache_mb",8192,64,65536),("image_max_mb",20,1,2000),("video_max_mb",100,1,4096),("fetch_deadline_s",120,5,3600),("gallery_display_width",1440,256,4096),("gallery_display_quality",80,40,100),("model_list_size",3,1,3),("name_scroll_speed",70,10,240),("name_scroll_start_pause",350,0,5000),("name_scroll_end_pause",250,0,5000),("media_page_size",200,20,500),("max_images_per_model",5,0,200),("video_limit_per_model",0,0,200)]:
+    for key,default,lo,hi in [("model_grid_size",220,100,500),("model_page_size",60,12,240),("model_glow_opacity",100,0,100),("max_concurrent_downloads",5,1,32),("download_connections_per_file",4,1,8),("effects_fps_limit",60,15,360),("gallery_cache_mb",8192,64,65536),("image_max_mb",20,1,2000),("video_max_mb",100,1,4096),("fetch_deadline_s",120,5,3600),("gallery_display_width",1440,256,4096),("gallery_display_quality",80,40,100),("model_list_size",3,1,3),("name_scroll_speed",70,10,240),("name_scroll_start_pause",350,0,5000),("name_scroll_end_pause",250,0,5000),("media_page_size",200,20,500),("max_images_per_model",5,0,200),("video_limit_per_model",0,0,200)]:
         try:value=int(cfg.get(key,default));cfg[key]=0 if key=="effects_fps_limit" and value==0 else max(lo,min(hi,value))
         except (TypeError,ValueError,OverflowError):cfg[key]=default
     cfg['show_fps']=cfg.get('show_fps') is True

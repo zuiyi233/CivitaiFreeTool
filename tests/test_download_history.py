@@ -19,7 +19,10 @@ class DownloadHistoryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.patches = [patch.object(config, "TASKS_PATH", str(self.root / "tasks.json")),
                         patch.object(config, "HISTORY_PATH", str(self.root / "history.json")),
-                        patch.object(downloader.Downloader, "_ensure_workers")]
+                        patch.object(downloader.Downloader, "_ensure_workers"),
+                        # 合并落盘由后台线程负责；这些用例显式调用 save_tasks，
+                        # 不需要后台线程在临时目录清理时抢写同一个文件。
+                        patch.object(downloader.Downloader, "_persist_loop", lambda self: None)]
         for p in self.patches:
             p.start()
         self.dl = downloader.Downloader({"max_concurrent_downloads": 1})
@@ -41,8 +44,10 @@ class DownloadHistoryTests(unittest.TestCase):
     def test_auto_save_enqueue_and_completion(self):
         task = self.task()
         self.dl.add_task(task)
+        self.assertTrue(self.dl.save_tasks())   # 落盘已改为 0.8s 合并；测试在这里显式刷一次
         self.assertEqual(config.load_tasks()[0]["id"], task.id)
         self.finish(task)
+        self.dl.save_tasks()
         other = downloader.Downloader({})
         other.load_tasks(resume=False)
         self.assertEqual(other.tasks[0].id, task.id)
@@ -83,6 +88,7 @@ class DownloadHistoryTests(unittest.TestCase):
         model.write_bytes(b"fixture")
         self.dl.add_task(task)
         self.dl.remove_task(task)
+        self.dl.save_tasks()
         self.assertEqual(config.load_tasks(), [])
         self.assertEqual(config.load_history()[0]["status"], downloader.ST_CANCELED)
         self.assertTrue(model.exists())
@@ -93,6 +99,7 @@ class DownloadHistoryTests(unittest.TestCase):
             task.error = "fixture error"
             self.dl.add_task(task)
             self.finish(task, status)
+        self.dl.save_tasks()
         other = downloader.Downloader({})
         other.load_tasks(resume=False)
         self.assertEqual(len(other.tasks), 2)
@@ -118,6 +125,7 @@ class DownloadHistoryTests(unittest.TestCase):
         self.finish(task, downloader.ST_ERROR)
         self.dl.retry_task(task)
         self.finish(task)
+        self.dl.save_tasks()
         self.assertEqual(len(config.load_history()), 1)
         self.assertEqual(config.load_history()[0]["status"], downloader.ST_DONE)
 
@@ -164,11 +172,33 @@ class DownloadHistoryTests(unittest.TestCase):
         self.assertEqual(len(config.load_history()), 1)
         self.assertEqual(len(config.load_tasks()), 1)
 
+    def test_large_metadata_moves_to_sidecar_and_hydrates(self):
+        """任务表只留恢复/展示字段；meta 等大块元数据必须在 sidecar，且重启后能补回内存。"""
+        task = downloader.DownloadTask(
+            "https://example.invalid/download?signature=fixture", str(self.root), "big.safetensors",
+            info={"modelName": "Big", "meta": {"info": {"description": "x" * 100000}},
+                  "postprocess": {"done": True}})
+        task.status = downloader.ST_PAUSED
+        self.dl.add_task(task)
+        self.dl.pause_task(task)
+        self.assertTrue(self.dl.save_tasks())
+        row = config.load_tasks()[0]
+        self.assertNotIn("meta", row["info"])
+        self.assertNotIn("postprocess", row["info"])
+        sidecar = downloader.Downloader._task_info_sidecar_path(task.id)
+        self.assertTrue(os.path.isfile(sidecar))
+        other = downloader.Downloader({})
+        other.load_tasks(resume=False)
+        restored = next(t for t in other.tasks if t.id == task.id)
+        self.assertEqual(restored.info["meta"]["info"]["description"], "x" * 100000)
+        self.assertTrue(restored.info["postprocess"]["done"])
+
     def test_web_api_restores_without_bridge_or_download(self):
         import webui
         task = self.task()
         self.dl.add_task(task)
         self.finish(task)
+        self.dl.save_tasks()
         with patch.object(config, "load", return_value={}), patch.object(webui.Api, "_new_api"), \
              patch.object(webui.Api, "_load_updates", return_value={}), \
              patch.object(webui.browser_bridge, "start"), patch.object(webui.browser_bridge, "set_api"), \
@@ -186,6 +216,7 @@ class DownloadHistoryTests(unittest.TestCase):
         task.verification_status = "verified"
         self.dl.add_task(task)
         self.finish(task)
+        self.dl.save_tasks()
         with patch.object(config, "load", return_value={}), patch.object(webui.Api, "_new_api"), \
              patch.object(webui.Api, "_load_updates", return_value={}), \
              patch.object(webui.browser_bridge, "start"), patch.object(webui.browser_bridge, "set_api"), \

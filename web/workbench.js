@@ -90,7 +90,7 @@ function settingCategory(key, oldGroup) {
   return ({ "基本": "general", "下载": "download", "界面": "appearance", "网络": "network", "翻译": "translation", "归档": "general" })[oldGroup] || "advanced";
 }
 // Fallback for older/sparse configs as well as the isolated preview. Keep in sync with config.DEFAULTS.
-const SETTING_NUMBER_DEFAULTS=Object.freeze({max_concurrent_downloads:3,download_timeout:300,download_retry:5,hash_threads:4,name_scroll_speed:70,name_scroll_start_pause:350,name_scroll_end_pause:250,window_wait_seconds:30,effects_fps_limit:60,gallery_cache_mb:1024});
+const SETTING_NUMBER_DEFAULTS=Object.freeze({max_concurrent_downloads:5,download_connections_per_file:4,download_timeout:300,download_retry:5,hash_threads:4,name_scroll_speed:70,name_scroll_start_pause:350,name_scroll_end_pause:250,window_wait_seconds:30,effects_fps_limit:60,gallery_cache_mb:1024});
 function settingRow(key, label, type, opts, tip) {
   const value = state.cfg[key] ?? ({...SETTING_NUMBER_DEFAULTS,ui_text_size:"standard",window_appearance:"theme",performance_profile:"custom",ui_animations:true,pause_effects_while_dragging:true})[key];
   const numberDefault=SETTING_NUMBER_DEFAULTS[key];

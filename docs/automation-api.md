@@ -570,7 +570,7 @@ verification_status`），`verification_status=verified` 时 `sha256_ok` 直接�
 `video_limit_per_model`、`download_cover`、`images_dir_autofill`、`modelspec_inject`、
 `proxy_enabled`、`proxy_address`、`ssl_verify`、
 `download_name_mode`、`filename_include_version`、`rename_clean_rules`、
-`max_concurrent_downloads`、`download_timeout`、`download_retry`、
+`max_concurrent_downloads`、`download_connections_per_file`、`download_timeout`、`download_retry`、
 `gen_metadata`、`save_raw_json`、`save_translated_json`、`auto_translate`、
 `target_env`、`organize_mode`、`archive_root`、`onboarding_done`、`auto_guides`。
 

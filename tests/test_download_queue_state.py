@@ -85,8 +85,10 @@ class DownloadQueueStateTests(unittest.TestCase):
             self.assertEqual(len({downloader.DownloadTask('fixture','','same').id for _ in range(30)}),30)
 
     def test_concurrent_setting_is_bounded(self):
-        for value,expected in [(0,1),(99,32),('bad',3)]:
+        for value,expected in [(0,1),(99,32),('bad',5)]:
             cfg={'max_concurrent_downloads':value};config.normalize_ui_preferences(cfg);self.assertEqual(cfg['max_concurrent_downloads'],expected)
+        for value,expected in [(0,1),(99,8),('bad',4)]:
+            cfg={'download_connections_per_file':value};config.normalize_ui_preferences(cfg);self.assertEqual(cfg['download_connections_per_file'],expected)
 
 
 if __name__=='__main__':unittest.main()

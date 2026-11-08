@@ -953,6 +953,12 @@ def execute_tool(name, arguments, api, ctx, dispatch_fn):
                 data["connectivity"] = _dispatch(dispatch_fn, api, ctx, "GET", "/api/automation/connectivity")[1]
             if source in ("storage", "all"):
                 data["storage"] = _dispatch(dispatch_fn, api, ctx, "GET", "/api/automation/storage")[1]
+                queue_stats = getattr(api, "download_queue_stats", None)
+                if callable(queue_stats):
+                    try:
+                        data["download_queue"] = queue_stats()
+                    except Exception as e:
+                        data["download_queue"] = {"ok": False, "msg": str(e)[:160]}
             if source in ("extension", "all"):
                 data["extension"] = _dispatch(dispatch_fn, api, ctx, "GET", "/api/automation/extension")[1]
             return _ok(name, data, t0=t0)

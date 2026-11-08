@@ -6,6 +6,7 @@ import json
 import copy
 import math
 import os
+import queue
 import re
 import shutil
 import sys
@@ -16,7 +17,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 
 from functools import wraps
 
@@ -964,6 +965,10 @@ class Api:
         self.cfg = config.load()
         self.api = self._new_api()
         self.dl = downloader.Downloader(self.cfg, on_update=self._on_dl_update)
+        # 批量入队与下载线程解耦：桥/扩展一次提交几百条 URL 时，不能每条起一个线程。
+        self._enqueue_queue = queue.Queue(maxsize=2000)
+        self._enqueue_workers = []
+        self._enqueue_lock = threading.Lock()
         # 浏览器桥：Chrome 扩展一键下载当前页面（127.0.0.1 本地 HTTP，静默失败）
         # from_bridge 版要多收一个 caps（能力协商：对面能不能吃 bundle 令牌决定要不要分流）
         browser_bridge.set_download_handler(self.dl_submit_url_from_bridge)
@@ -3014,7 +3019,7 @@ class Api:
         result = self.dl.drop_history(ordered)
         assets = 0
         for key in result.get("removed") or []:
-            for suffix in (".json", ".jpg"):
+            for suffix in (".json", ".jpg", ".task.json"):
                 path = self._history_asset(key, suffix)
                 try:
                     if os.path.isfile(path):
@@ -3305,6 +3310,7 @@ class Api:
                         self.dl.retry_task(t)
                     else:
                         self.dl.resume_task(t)
+            self.dl._ensure_workers()
         elif action in ("pause_all", "remove_all"):
             for t in list(self.dl.tasks):
                 if action == "pause_all":self.dl.pause_task(t)
@@ -4921,6 +4927,8 @@ class Api:
             task = downloader.DownloadTask(
                 url=dl_url, dest_dir=dest_dir, filename=base_name + src_ext,
                 expected_sha256=hashes.get("SHA256") or "", info=info)
+            if size_known and size_bytes:
+                task.total = int(size_bytes)
             self._prefetch_task_cover(task)
             self.dl.add_task(task)
             ok_msg = "已加入队列: %s" % (base_name + src_ext)
@@ -4944,29 +4952,98 @@ class Api:
             item["msg"] = str(e)[:200]
         return item
 
+    def _ensure_enqueue_runtime(self):
+        # 测试/旧调用方可能用 Api.__new__ 绕过 __init__：队列按需补齐。
+        if getattr(self, "_enqueue_queue", None) is None:
+            self._enqueue_queue = queue.Queue(maxsize=2000)
+            self._enqueue_workers = []
+            self._enqueue_lock = threading.Lock()
+
+    def _ensure_enqueue_workers(self):
+        self._ensure_enqueue_runtime()
+        with self._enqueue_lock:
+            if self._enqueue_workers:
+                return
+            worker = threading.Thread(target=self._enqueue_worker, daemon=True,
+                                      name="cft-enqueue")
+            worker.start()
+            self._enqueue_workers.append(worker)
+
+    def _enqueue_worker(self):
+        while True:
+            job = self._enqueue_queue.get()
+            try:
+                if job is None:
+                    return
+                url, dest_subdir, allow_route, state = job
+                try:
+                    item = self._enqueue_one(url, dest_subdir=dest_subdir, allow_route=allow_route)
+                except Exception as e:
+                    item = {"url": url, "ok": False, "msg": str(e)[:200]}
+                state["items"].append(item)
+                state["done"] += 1
+                state["finished"] = True
+                state["running"] = False
+                if not item.get("ok") and not item.get("cancelled"):
+                    self.log_error("download_submit", "入队失败：%s | %s" % (
+                        str(item.get("msg") or "未知原因")[:200], str(url)[:200]))
+            finally:
+                self._enqueue_queue.task_done()
+
+    def download_queue_stats(self):
+        self._ensure_enqueue_runtime()
+        dl = getattr(self, "dl", None)
+        try:
+            task_bytes = os.path.getsize(config.TASKS_PATH)
+        except OSError:
+            task_bytes = 0
+        workers = [w for w in getattr(dl, "_workers", []) or [] if w.is_alive()]
+        persist_event = getattr(dl, "_persist_event", None)
+        last_persist = float(getattr(dl, "_last_persist", 0) or 0)
+        stats = {
+            "enqueue_depth": self._enqueue_queue.qsize(),
+            "enqueue_workers": len([w for w in self._enqueue_workers if w.is_alive()]),
+            "download_workers": len(workers),
+            "active_downloads": len(getattr(dl, "_active_ids", ()) or ()),
+            "thread_count": threading.active_count(),
+            "task_file_bytes": task_bytes,
+            "persist_dirty": bool(persist_event.is_set()) if persist_event is not None else False,
+            "persist_age_s": round(time.monotonic() - last_persist, 1) if last_persist else None,
+            "persistence_error": str(getattr(dl, "persistence_error", "") or ""),
+        }
+        if dl is not None:
+            try:
+                stats.update({
+                    "max_files": dl._max_active_downloads(),
+                    "connections_per_file": dl._connections_per_file(),
+                    "connection_limit": dl._connection_limit(),
+                    "connections_active": int(getattr(dl, "_conn_active", 0) or 0),
+                })
+            except Exception:
+                pass
+        return stats
+
     @requires_civitai_key("dict")
     def dl_enqueue_url(self, url, dest_subdir="", allow_route=True):
-        """强制解析单条 URL 并入队（忽略付费状态，用于「仍要下载」，后台执行）
+        """把 URL 投递到有界入队队列（忽略付费状态；后台逐条解析入队）。
 
+        这里不再每条 URL 起一个线程：扩展列表批量一次几十上百条时，线程会与
+        save_tasks 的写锁互相拖死；队列把并发度固定为 1，深度可观测。
         allow_route=False 只给「声明收不住 bundle 令牌」的桥请求用（见 dl_submit_url_from_bridge）；
         桌面自身入口保持默认 True，照常分流。
         """
         state = {"running": True, "total": 1, "done": 0, "items": [], "finished": False}
         self._parse_state = state
-
-        def work():
-            item = self._enqueue_one(url, dest_subdir=dest_subdir, allow_route=allow_route)
-            state["items"].append(item)
-            state["done"] += 1
-            state["finished"] = True
-            state["running"] = False
-            # 调用方拿到的是 started:true，没人再回头读 state：后台失败不写 error.log 就是静默腐烂
-            #（实测模型 2986532 的权重被判附件，提交后队列与历史零痕迹，只能靠对账磁盘才发现）
-            if not item.get("ok") and not item.get("cancelled"):
-                self.log_error("download_submit", "入队失败：%s | %s" % (
-                    str(item.get("msg") or "未知原因")[:200], str(url)[:200]))
-
-        threading.Thread(target=work, daemon=True).start()
+        self._ensure_enqueue_runtime()
+        try:
+            self._enqueue_queue.put_nowait((url, dest_subdir, allow_route, state))
+        except queue.Full:
+            state.update({"running": False, "finished": True,
+                          "items": [{"url": url, "ok": False,
+                                     "msg": "入队队列已满（2000 条），请等当前批次解析完再提交"}]})
+            return {"started": False, "busy": True,
+                    "msg": "入队队列已满（2000 条），请等当前批次解析完再提交"}
+        self._ensure_enqueue_workers()
         return {"started": True}
 
     @requires_civitai_key("dict")
@@ -4990,7 +5067,7 @@ class Api:
         result = self.dl_enqueue_url(url, dest_subdir)
         if result.get("started"): self._notify_ext_download_started()
         return {"ok": bool(result.get("started")), "started": bool(result.get("started")),
-                "msg": "已提交解析，请在 CivitaiFreeTool 下载管理选择文件或查看结果"}
+                "msg": result.get("msg") or "已提交解析，请在 CivitaiFreeTool 下载管理选择文件或查看结果"}
 
     @requires_civitai_key("dict")
     def dl_submit_url_from_bridge(self, url, dest_subdir="", caps=None):
@@ -5015,12 +5092,12 @@ class Api:
             result = self.dl_enqueue_url(url, dest_subdir, allow_route=False)
             if result.get("started"): self._notify_ext_download_started()
             return {"ok": bool(result.get("started")), "started": bool(result.get("started")),
-                    "msg": "已提交解析，请在 CivitaiFreeTool 下载管理选择文件或查看结果"}
+                    "msg": result.get("msg") or "已提交解析，请在 CivitaiFreeTool 下载管理选择文件或查看结果"}
         if not (dest_subdir or "").strip():
             result = self.dl_enqueue_url(url, dest_subdir, allow_route=True)
             if result.get("started"): self._notify_ext_download_started()
             return {"ok": bool(result.get("started")), "started": bool(result.get("started")),
-                    "msg": "已提交解析，请在 CivitaiFreeTool 下载管理选择文件或查看结果"}
+                    "msg": result.get("msg") or "已提交解析，请在 CivitaiFreeTool 下载管理选择文件或查看结果"}
         try: self.api.resolve_url(url)
         except Exception: return {"ok": False, "msg": "不是有效的 Civitai 模型链接"}
         item = self.dl_enqueue_url_sync(url, dest_subdir, allow_route=True)

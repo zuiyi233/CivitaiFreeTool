@@ -4,18 +4,27 @@ import hashlib
 import json
 import os
 import queue
+import re
 import tempfile
 import threading
 import time
 import uuid
 import urllib.error
 import urllib.request
+import weakref
 from collections import OrderedDict
 
 import civitai_api
 import config
 
 CHUNK = 256 * 1024
+SEGMENT_MIN_BYTES = 8 * 1024 * 1024
+SEGMENT_MAX_CONNECTIONS = 8
+
+# 任务表只留恢复/展示必需字段；这些大块元数据放 history_assets/<id>.task.json 侧车。
+# 实测 309 条任务里 meta 一项占 2.5/3.8 MB，每次全量重写会把 UI 线程拖死。
+_TASK_INFO_SIDECAR_KEYS = ("meta", "postprocess", "comments_archive",
+                           "postprocess_errors", "postprocess_repair")
 
 ST_PENDING = "pending"
 ST_DOWNLOADING = "downloading"
@@ -28,6 +37,8 @@ ST_CANCELED = "canceled"
 
 class DownloadTask:
     def __init__(self, url, dest_dir, filename, expected_sha256="", info=None):
+        self._info_sidecar_saved = False
+        self._info_sidecar_hash = ""
         self.url = url
         self.dest_dir = dest_dir
         self.filename = filename
@@ -63,6 +74,16 @@ class DownloadTask:
             "status": self.status, "downloaded": self.downloaded, "total": self.total,
         }
 
+    def to_storage_dict(self):
+        """任务表只留恢复/展示必需字段；大元数据在 history_assets/<sha>.task.json 侧车。"""
+        d = self.to_dict()
+        if self._info_sidecar_saved:
+            info = dict(d.get("info") or {})
+            for key in _TASK_INFO_SIDECAR_KEYS:
+                info.pop(key, None)
+            d["info"] = info
+        return d
+
     @classmethod
     def from_dict(cls, d):
         t = cls(d.get("url", ""), d.get("dest_dir", ""), d.get("filename", ""),
@@ -92,7 +113,10 @@ class DownloadTask:
 
 
 class Downloader:
+    _instances = weakref.WeakSet()
+
     def __init__(self, cfg, on_update=None):
+        Downloader._instances.add(self)
         self.cfg = cfg
         self.on_update = on_update          # callable(task)
         self.tasks = []                     # list[DownloadTask]
@@ -107,6 +131,16 @@ class Downloader:
         self._active_paths = {}         # Keep occupied paths even after an active task is removed.
         self._persist_lock = threading.Lock()
         self._last_persist = 0.0
+        # 分段下载的全局连接预算：所有任务共用，避免并发连接数超过代理承受能力。
+        self._conn_lock = threading.Lock()
+        self._conn_active = 0
+        # 合并落盘：入队/状态变化只置脏，由单个后台线程每 0.8s 合并写一次。
+        # 批量入队时绝不能每条任务都全量重写任务文件，否则写锁会把 UI 线程拖死。
+        self._persist_event = threading.Event()
+        self._persist_stop = threading.Event()
+        self._persist_thread = threading.Thread(target=self._persist_loop, daemon=True,
+                                                name="cft-persist")
+        self._persist_thread.start()
         self._loaded = False
         self.history = {str(row["id"]): row for row in config.load_history()
                         if isinstance(row, dict) and row.get("id")}
@@ -275,8 +309,17 @@ class Downloader:
             if os.path.islink(path):
                 task.partial_cleanup_error = '临时文件是链接，未删除'
                 return False
+            removed = False
             if os.path.isfile(path):
                 os.unlink(path)
+                removed = True
+            for segment in self._segment_paths(path):
+                try:
+                    os.unlink(segment)
+                    removed = True
+                except OSError:
+                    pass
+            if removed:
                 try:
                     if os.path.isfile(path + ".meta"):
                         os.unlink(path + ".meta")
@@ -410,10 +453,10 @@ class Downloader:
         except OSError:
             pass
 
-    @staticmethod
-    def _retire_partial(tmp, reason):
-        """把不能安全续传的 .part 改名留档（不删除），并清掉 meta。"""
+    def _retire_partial(self, tmp, reason):
+        """把不能安全续传的 .part（以及分段文件）改名留档（不删除），并清掉 meta。"""
         stale = ""
+        self._retire_segments(tmp)
         try:
             if os.path.exists(tmp):
                 stale = tmp + ".stale-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
@@ -461,9 +504,11 @@ class Downloader:
         task.status = ST_ERROR
         if err:
             task.error = "断点文件与远端不一致（%s），且无法保留旧临时文件：%s" % (reason, err)
-        else:
+        elif stale:
             task.error = ("RESUME_RESTART: %s；旧临时文件保留为 %s，本次从 0 重新下载"
                           % (reason, os.path.basename(stale)))
+        else:
+            task.error = "RESUME_RESTART: %s；本次从 0 重新下载" % reason
         self._notify(task)
 
     def pause_task(self, task):
@@ -529,13 +574,111 @@ class Downloader:
             for identity in done:self._pause_events.pop(identity,None);self._cancel_events.pop(identity,None)
         return self.save_tasks()
 
+    def _request_persist(self):
+        self._persist_event.set()
+
+    def close(self):
+        """停止合并落盘线程（测试/切换数据目录时调用；下载线程不受影响）。"""
+        self._persist_stop.set()
+        self._persist_event.set()
+        thread = getattr(self, "_persist_thread", None)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2)
+
+    @classmethod
+    def close_all(cls):
+        for instance in list(cls._instances):
+            try:
+                instance.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _task_info_sidecar_path(task_id):
+        # 放在任务表同目录的 history_assets 下：数据目录迁移/备份已经覆盖这个目录。
+        base = os.path.dirname(os.path.abspath(config.TASKS_PATH))
+        return os.path.join(base, "history_assets",
+                            hashlib.sha256(str(task_id).encode("utf-8")).hexdigest() + ".task.json")
+
+    def _sync_task_info_sidecars(self, tasks):
+        """先把大元数据落侧车，成功后才允许任务表瘦身；失败时该任务保留完整 info。"""
+        for task in tasks:
+            info = task.info if isinstance(task.info, dict) else {}
+            payload = {key: info[key] for key in _TASK_INFO_SIDECAR_KEYS if key in info}
+            if not payload:
+                task._info_sidecar_saved = False
+                continue
+            try:
+                encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+            except Exception:
+                # 元数据可能正被下载线程补写；这次不瘦身，下次落盘再试。
+                task._info_sidecar_saved = False
+                continue
+            digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            if task._info_sidecar_saved and task._info_sidecar_hash == digest:
+                continue
+            path = self._task_info_sidecar_path(task.id)
+            temp = None
+            try:
+                folder = os.path.dirname(path)
+                os.makedirs(folder, exist_ok=True)
+                fd, temp = tempfile.mkstemp(dir=folder, prefix=".cft-task-info-", suffix=".tmp")
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(encoded)
+                os.replace(temp, path)
+                temp = None
+            except OSError:
+                task._info_sidecar_saved = False
+                continue
+            finally:
+                if temp and os.path.exists(temp):
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        pass
+            task._info_sidecar_saved = True
+            task._info_sidecar_hash = digest
+
+    def _hydrate_task_info(self, task):
+        """升级后第一次加载：把瘦身任务表缺的元数据从侧车补回内存。"""
+        info = task.info if isinstance(task.info, dict) else {}
+        if any(key in info for key in _TASK_INFO_SIDECAR_KEYS):
+            return
+        try:
+            with open(self._task_info_sidecar_path(task.id), "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        for key in _TASK_INFO_SIDECAR_KEYS:
+            if key in payload:
+                info[key] = payload[key]
+        task.info = info
+        task._info_sidecar_saved = True
+
+    def _persist_loop(self):
+        while not self._persist_stop.is_set():
+            if not self._persist_event.wait(0.8):
+                continue
+            self._persist_event.clear()
+            if self._persist_stop.is_set():
+                return
+            try:
+                self.save_tasks()
+            except Exception:
+                pass
+
     def save_tasks(self):
         # 先取得写锁再快照，防止较旧的快照晚写覆盖较新任务状态。
         with self._persist_lock:
             with self._lock:
                 for task in self.tasks:
                     self._record_history(task)
-                data = [t.to_dict() for t in self.tasks]
+                tasks = list(self.tasks)
+            self._sync_task_info_sidecars(tasks)
+            with self._lock:
+                data = [t.to_storage_dict() for t in self.tasks]
                 history = list(self.history.values())
             ok_tasks = config.save_tasks(data)
             ok_history = config.save_history(history)
@@ -558,6 +701,7 @@ class Downloader:
             if t.id in seen:
                 continue
             seen.add(t.id)
+            self._hydrate_task_info(t)
             if t.status in (ST_DOWNLOADING, ST_RETRYING) or (not resume and t.status == ST_PENDING):
                 t.status = ST_PAUSED
             with self._lock:
@@ -641,8 +785,38 @@ class Downloader:
         self.save_tasks()
 
     # ---------- 内部 ----------
+    def _max_active_downloads(self):
+        try:
+            return max(1, min(32, int(self.cfg.get("max_concurrent_downloads", 5))))
+        except (TypeError, ValueError, OverflowError):
+            return 5
+
+    def _connections_per_file(self):
+        try:
+            return max(1, min(8, int(self.cfg.get("download_connections_per_file", 4))))
+        except (TypeError, ValueError, OverflowError):
+            return 4
+
+    def _connection_limit(self):
+        # 全局连接预算：5 个文件 × 4 连接 = 20；上限 64，避免 200 条任务时打爆代理。
+        return max(4, min(64, self._max_active_downloads() * self._connections_per_file()))
+
+    def _acquire_connection(self, pause_ev, cancel_ev):
+        while True:
+            if cancel_ev.is_set() or pause_ev.is_set():
+                return False
+            with self._conn_lock:
+                if self._conn_active < self._connection_limit():
+                    self._conn_active += 1
+                    return True
+            time.sleep(0.05)
+
+    def _release_connection(self):
+        with self._conn_lock:
+            self._conn_active = max(0, self._conn_active - 1)
+
     def _ensure_workers(self):
-        n = max(1, min(32, int(self.cfg.get("max_concurrent_downloads", 3))))
+        n = self._max_active_downloads()
         with self._lock:
             need = n - len([w for w in self._workers if w.is_alive()])
         for _ in range(max(0, need)):
@@ -658,7 +832,7 @@ class Downloader:
         with self._lock:
             self._record_history(task)
         if task.status != ST_DOWNLOADING or time.monotonic() - self._last_persist >= 5:
-            self.save_tasks()
+            self._request_persist()
         if self.on_update:
             try:
                 self.on_update(task)
@@ -723,7 +897,7 @@ class Downloader:
             # Claim the next ordered task atomically; queue items only wake workers.
             limited=False
             with self._lock:
-                limit=max(1,min(32,int(self.cfg.get("max_concurrent_downloads",3))))
+                limit=self._max_active_downloads()
                 if len(self._active_ids)>=limit:
                     self._queue.put(task);limited=True
                 else:
@@ -844,6 +1018,283 @@ class Downloader:
                       % (attempts, (task.error or "")[:120]))
         self._notify(task)
 
+    # ---------- 分段下载（一个文件多连接） ----------
+    @staticmethod
+    def _segment_path(tmp, index):
+        return "%s.seg%d" % (tmp, index)
+
+    @staticmethod
+    def _segment_paths(tmp):
+        """只认 <tmp>.seg<数字>，绝不误删同目录的其他文件。"""
+        folder, base = os.path.split(tmp)
+        prefix = base + ".seg"
+        try:
+            names = os.listdir(folder or ".")
+        except OSError:
+            return []
+        out = []
+        for name in names:
+            if name.startswith(prefix) and name[len(prefix):].isdigit():
+                out.append(os.path.join(folder, name))
+        out.sort(key=lambda path: int(path.rsplit(".seg", 1)[1]))
+        return out
+
+    @staticmethod
+    def _segment_plan(meta):
+        """校验分段清单必须从 0 连续覆盖到 total-1；不合法就整单重来。"""
+        try:
+            total = int(meta.get("total") or 0)
+        except (TypeError, ValueError):
+            return None
+        if total <= 0:
+            return None
+        ranges = meta.get("ranges")
+        if not isinstance(ranges, list) or len(ranges) < 2:
+            return None
+        out, cursor = [], 0
+        for item in ranges:
+            try:
+                start, end = int(item[0]), int(item[1])
+            except (TypeError, ValueError, IndexError):
+                return None
+            if start != cursor or end < start or end >= total:
+                return None
+            out.append((start, end))
+            cursor = end + 1
+        return (total, out) if cursor == total else None
+
+    def _download_headers(self, extra=None):
+        headers = {"User-Agent": "Mozilla/5.0 (CivitaiFreeTool)"}
+        if self.cfg.get("api_key"):
+            headers["Authorization"] = "Bearer " + self.cfg["api_key"]
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _open_download(self, task, headers):
+        req = urllib.request.Request(task.url, headers=headers)
+        opener = civitai_api.build_opener(
+            self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
+            self.cfg.get("ssl_verify", True),
+        )
+        return opener.open(req, timeout=int(self.cfg.get("download_timeout", 300)))
+
+    def _retire_segments(self, tmp):
+        """不能安全续传的分段改名留档，绝不直接删用户可能想排查的内容。"""
+        stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+        for path in self._segment_paths(tmp):
+            try:
+                os.replace(path, path + ".stale-" + stamp)
+            except OSError:
+                pass
+
+    def _download_segmented(self, task, tmp, meta_path, plan, pause_ev, cancel_ev):
+        """一个文件 N 个 Range 连接并发下载；断点、暂停、取消、哈希与合并都在这里闭环。"""
+        total, ranges = plan
+        task.total = total
+        task._partial_path = os.path.abspath(tmp)
+        existing = []
+        for index, (start, end) in enumerate(ranges):
+            expected = end - start + 1
+            path = self._segment_path(tmp, index)
+            try:
+                size = os.path.getsize(path) if os.path.isfile(path) else 0
+            except OSError:
+                size = 0
+            if size > expected:
+                self._retire_segments(tmp)
+                self._resume_restart(task, tmp, "分段临时文件比计划更大")
+                return
+            existing.append(size)
+        task.downloaded = sum(existing)
+        task.progress = min(100.0, task.downloaded * 100.0 / total) if total else 0.0
+        self._notify(task)
+
+        stats_lock = threading.Lock()
+        stats = {"at": time.time(), "bytes": task.downloaded}
+        failures, flags = [], {"restart": False, "unsupported": False}
+
+        def account(delta):
+            now = time.time()
+            with stats_lock:
+                task.downloaded += delta
+                should_notify = now - stats["at"] >= 0.5
+                if should_notify:
+                    task.speed = (task.downloaded - stats["bytes"]) / max(0.001, now - stats["at"])
+                    stats["at"], stats["bytes"] = now, task.downloaded
+                    if total:
+                        task.progress = min(100.0, task.downloaded * 100.0 / total)
+            if should_notify:
+                self._notify(task)
+
+        def run(index):
+            start, end = ranges[index]
+            expected = end - start + 1
+            path = self._segment_path(tmp, index)
+            have = existing[index]
+            if have >= expected:
+                return
+            if not self._acquire_connection(pause_ev, cancel_ev):
+                return
+            try:
+                try:
+                    resp = self._open_download(task, self._download_headers(
+                        {"Range": "bytes=%d-%d" % (start + have, end)}))
+                except urllib.error.HTTPError as e:
+                    if e.code == 416:
+                        flags["restart"] = True
+                        failures.append("HTTP 416：分段范围已失效")
+                    else:
+                        failures.append("HTTP %d: %s" % (e.code, e.reason))
+                    return
+                with resp:
+                    if resp.status == 200:
+                        flags["unsupported"] = True
+                        failures.append("服务器未按分段范围返回（HTTP 200）")
+                        return
+                    if resp.status != 206:
+                        failures.append("分段请求返回 HTTP %d" % resp.status)
+                        return
+                    match = re.match(r"bytes\s+(\d+)-(\d+)/(\d+)\s*$",
+                                     str(resp.headers.get("Content-Range") or "").strip())
+                    if not match or int(match.group(1)) != start + have:
+                        flags["restart"] = True
+                        failures.append("Content-Range 与分段起点不一致")
+                        return
+                    with open(path, "ab" if have else "wb") as f:
+                        while have < expected:
+                            if cancel_ev.is_set() or getattr(task, "_removed", False):
+                                return
+                            if pause_ev.is_set():
+                                return
+                            chunk = resp.read(min(CHUNK, expected - have))
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            have += len(chunk)
+                            account(len(chunk))
+                if have < expected:
+                    failures.append("分段连接提前结束（%d/%d 字节）" % (have, expected))
+            except Exception as e:
+                failures.append(str(e)[:160])
+            finally:
+                self._release_connection()
+
+        threads = [threading.Thread(target=run, args=(index,), daemon=True)
+                   for index in range(len(ranges))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        if cancel_ev.is_set() or getattr(task, "_removed", False):
+            task.status = ST_CANCELED
+            task.speed = 0.0
+            self._notify(task)
+            return
+        if pause_ev.is_set():
+            task.status = ST_PAUSED
+            task.speed = 0.0
+            self._notify(task)
+            return
+        if flags["unsupported"]:
+            task._segment_disabled = True
+            self._retire_segments(tmp)
+            try:
+                os.unlink(meta_path)
+            except OSError:
+                pass
+            task.downloaded = 0
+            task.total = 0
+            task.progress = 0.0
+            task.status = ST_ERROR
+            task.error = (failures[0] if failures else "Range 无效") + "；改用单连接重试"
+            self._notify(task)
+            return
+        if flags["restart"]:
+            self._retire_segments(tmp)
+            self._resume_restart(task, tmp, failures[0] if failures else "分段范围失效")
+            return
+        if failures:
+            task.status = ST_ERROR
+            task.speed = 0.0
+            task.error = failures[0][:200]
+            self._notify(task)
+            return
+
+        if task.expected_sha256:
+            digest = hashlib.sha256()
+            for index in range(len(ranges)):
+                with open(self._segment_path(tmp, index), "rb") as f:
+                    while True:
+                        if cancel_ev.is_set() or getattr(task, "_removed", False):
+                            task.status = ST_CANCELED
+                            task.speed = 0.0
+                            self._notify(task)
+                            return
+                        if pause_ev.is_set():
+                            task.status = ST_PAUSED
+                            task.speed = 0.0
+                            self._notify(task)
+                            return
+                        block = f.read(CHUNK)
+                        if not block:
+                            break
+                        digest.update(block)
+            task.actual_sha256 = digest.hexdigest()
+            task.verification_status = ("verified"
+                                        if task.actual_sha256 == task.expected_sha256.strip().lower()
+                                        else "mismatch")
+            if task.verification_status == "mismatch":
+                if not getattr(task, "_resume_restarted", False):
+                    self._retire_segments(tmp)
+                    self._resume_restart(task, tmp, "分段内容与期望 SHA256 不一致")
+                else:
+                    task.status = ST_ERROR
+                    task.error = "SHA256 校验失败（分段临时文件已保留，未改名为最终文件）。"
+                    self._notify(task)
+                return
+
+        try:
+            with open(tmp, "wb") as out:
+                for index in range(len(ranges)):
+                    with open(self._segment_path(tmp, index), "rb") as f:
+                        while True:
+                            if cancel_ev.is_set() or getattr(task, "_removed", False):
+                                task.status = ST_CANCELED
+                                task.speed = 0.0
+                                self._notify(task)
+                                return
+                            if pause_ev.is_set():
+                                task.status = ST_PAUSED
+                                task.speed = 0.0
+                                self._notify(task)
+                                return
+                            block = f.read(CHUNK)
+                            if not block:
+                                break
+                            out.write(block)
+        except OSError as e:
+            task.status = ST_ERROR
+            task.error = "分段合并失败：%s" % str(e)[:160]
+            self._notify(task)
+            return
+        try:
+            merged_size = os.path.getsize(tmp)
+        except OSError:
+            merged_size = -1
+        if merged_size != total:
+            self._retire_segments(tmp)
+            self._resume_restart(task, tmp, "分段合并后大小与远端不一致")
+            return
+        for path in self._segment_paths(tmp):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        task.downloaded = total
+        self._finish_promote(task, tmp, os.path.join(task.dest_dir, task.filename))
+
     def _download_once(self, task):
         """单次下载尝试（从 .part 断点续传；失败交给 _download_impl 的重试包装）。"""
         task.error = ""
@@ -861,6 +1312,27 @@ class Downloader:
         meta_path = tmp + ".meta"
         url_fp = self._url_fingerprint(task.url)
         part_meta = self._read_part_meta(meta_path)
+        if str(part_meta.get("mode") or "") == "seg":
+            segments = self._segment_paths(tmp)
+            plan = self._segment_plan(part_meta)
+            if segments:
+                try:
+                    seg_size = sum(os.path.getsize(path) for path in segments)
+                except OSError:
+                    seg_size = 0
+                problem = self._resume_problem(task, part_meta, seg_size, url_fp)
+                if problem or plan is None:
+                    self._retire_segments(tmp)
+                    self._resume_restart(task, tmp, problem or "分段断点信息不完整")
+                    return
+                self._download_segmented(task, tmp, meta_path, plan, pause_ev, cancel_ev)
+                return
+            if not os.path.exists(tmp):
+                try:
+                    os.unlink(meta_path)
+                except OSError:
+                    pass
+                part_meta = {}
         try:
             if not task.total and part_meta.get("total"):
                 task.total = int(part_meta["total"])
@@ -923,11 +1395,23 @@ class Downloader:
             self._finish_promote(task, tmp, dest)
             return
 
+        try:
+            total_hint = int(task.total or 0)
+        except (TypeError, ValueError):
+            total_hint = 0
+        seg_probe = (not start_byte and not getattr(task, "_segment_disabled", False)
+                     and self._connections_per_file() >= 2
+                     and (not total_hint or total_hint >= SEGMENT_MIN_BYTES))
+
         headers = {"User-Agent": "Mozilla/5.0 (CivitaiFreeTool)"}
         if self.cfg.get("api_key"):
             headers["Authorization"] = "Bearer " + self.cfg["api_key"]
         if start_byte:
             headers["Range"] = "bytes=%d-" % start_byte
+        elif seg_probe:
+            # 首个请求顺便探测分段能力：支持 Range 的服务器回 206 + 总大小，
+            # 不支持的回 200，照常单连接下载——不额外多发一次探针请求。
+            headers["Range"] = "bytes=0-"
 
         t0 = time.time()
         try:
@@ -973,11 +1457,39 @@ class Downloader:
                     total = int(resp.headers.get("Content-Length", 0)) + (start_byte if resp.status == 206 else 0)
                 except Exception:
                     pass
+                if resp.status == 206:
+                    match = re.match(r"bytes\s+(\d+)-(\d+)/(\d+)\s*$",
+                                     str(resp.headers.get("Content-Range") or "").strip())
+                    if match and match.group(3) != "*":
+                        total = int(match.group(3))
                 # 服务器忽略 Range 返回 200：从头下载
                 if resp.status != 206 and start_byte:
                     start_byte = 0
                     task.downloaded = 0
                 task.total = total
+                if seg_probe and resp.status == 206 and total >= SEGMENT_MIN_BYTES:
+                    count = min(SEGMENT_MAX_CONNECTIONS, self._connections_per_file(),
+                                max(1, total // SEGMENT_MIN_BYTES))
+                    if count >= 2:
+                        base = total // count
+                        ranges, cursor = [], 0
+                        for index in range(count):
+                            end = total - 1 if index == count - 1 else cursor + base - 1
+                            ranges.append([cursor, end])
+                            cursor = end + 1
+                        self._write_part_meta(meta_path, {
+                            "v": 2, "mode": "seg", "url_sha": url_fp,
+                            "expected_sha256": str(task.expected_sha256 or "").strip().lower(),
+                            "total": total, "ranges": ranges, "etag": etag,
+                            "last_modified": last_modified, "updated_at": int(time.time()),
+                        })
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                        self._download_segmented(task, tmp, meta_path, (total, ranges),
+                                                 pause_ev, cancel_ev)
+                        return
                 # 身份信息随 .part 落盘：下次续传前先比对 URL 指纹/期望 SHA/总大小/ETag。
                 self._write_part_meta(meta_path, {
                     "v": 1, "url_sha": url_fp,

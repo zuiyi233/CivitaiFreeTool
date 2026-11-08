@@ -701,8 +701,16 @@ def _tasks_action(api, ctx, body):
         mapped = mapping.get(action)
         if mapped is None:
             return 400, {"ok": False, "msg": "all:true 仅支持 pause/resume/start/remove"}
+        tasks = list(getattr(getattr(api, "dl", None), "tasks", []) or [])
+        if action == "pause":
+            eligible = [t for t in tasks if getattr(t, "status", "") in ("pending", "downloading", "retrying")]
+        elif action in ("start", "resume"):
+            eligible = [t for t in tasks if getattr(t, "status", "") in ("pending", "paused", "error")]
+        else:
+            eligible = tasks
         ok = api.dl_action(mapped, None, None)
-        results.append({"scope": "all", "ok": bool(ok)})
+        results.append({"scope": "all", "ok": bool(ok), "affected": len(eligible),
+                        "ids": [str(getattr(t, "id", "")) for t in eligible[:200]]})
     else:
         for tid in ids:
             try:
@@ -716,7 +724,10 @@ def _tasks_action(api, ctx, body):
                                 "result": _jsonish(r) if not isinstance(r, bool) else r})
             except Exception as e:
                 results.append({"id": tid, "ok": False, "error": str(e)[:200]})
-    return 200, {"ok": all(r.get("ok") for r in results) if results else False, "results": results}
+    affected = sum(max(0, int(r.get("affected") or 0)) if "affected" in r else
+                   (1 if r.get("ok") else 0) for r in results)
+    return 200, {"ok": all(r.get("ok") for r in results) if results else False,
+                 "affected": affected, "results": results}
 
 
 _API_CACHE = {}
@@ -1878,6 +1889,7 @@ _CONFIG_HINTS = {
     "multi_file_download": ("enum", ["ask", "first", "all"], "一个版本有多个文件时的默认策略"),
     "filename_include_version": ("bool", "", "文件名是否带原始版本号"),
     "max_concurrent_downloads": ("int", [1, 32], "并发下载数"),
+    "download_connections_per_file": ("int", [1, 8], "单个文件的分段并发连接数（全局最多 64 条）"),
     "download_retry": ("int", [0, 50], "断点续传重试次数"),
     "proxy_enabled": ("bool", "", "应用是否走 HTTP 代理"),
     "proxy_address": ("str", "", "代理地址 host:port"),

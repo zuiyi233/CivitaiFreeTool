@@ -24,6 +24,7 @@ class ModelHistoryTests(unittest.TestCase):
         self.task.status=downloader.ST_DONE;self.api.dl.tasks.append(self.task);self.api.dl._notify(self.task)
         im=Image.new('RGB',(1600,1000),'red'); im.save(self.root/'test.preview.png')
     def tearDown(self):
+        downloader.Downloader.close_all()
         for p in reversed(self.patches):p.stop()
         self.temp.cleanup()
     def test_archive_preserves_metadata_and_thumbnail_after_original_deleted(self):

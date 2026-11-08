@@ -294,7 +294,8 @@ AUTOMATION_CONFIG_KEYS = (
     "proxy_enabled", "proxy_address", "ssl_verify",
     # 影响文件名/目录名与批量吞吐：自动化脚本常需要显式固定这些
     "download_name_mode", "filename_include_version", "rename_clean_rules",
-    "max_concurrent_downloads", "download_timeout", "download_retry",
+    "max_concurrent_downloads", "download_connections_per_file",
+    "download_timeout", "download_retry",
     "gen_metadata", "save_raw_json", "save_translated_json", "auto_translate",
     "target_env", "organize_mode", "archive_root",
     # 首次引导：AI 不需要人类的新手引导，可直接关闭并禁止自动弹出

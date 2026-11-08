@@ -8,7 +8,7 @@ import config,downloader,webui,model_manager,model_naming
 
 class DownloadExtraTests(unittest.TestCase):
     def test_saved_concurrency_increase_starts_extra_workers(self):
-        a=webui.Api.__new__(webui.Api);a.cfg={"api_key":"synthetic-test-key"};a.cfg=dict(config.DEFAULTS);a.dl=Mock();a._new_api=Mock()
+        a=webui.Api.__new__(webui.Api);a.cfg={"api_key":"synthetic-test-key"};a.cfg=dict(config.DEFAULTS);a.cfg["max_concurrent_downloads"]=3;a.dl=Mock();a._new_api=Mock()
         with patch.object(config,'save',return_value=True):
             self.assertTrue(a.save_config({'max_concurrent_downloads':5}));a.dl._ensure_workers.assert_called_once()
             a.dl._ensure_workers.reset_mock();self.assertTrue(a.save_config({'max_concurrent_downloads':1}));a.dl._ensure_workers.assert_not_called()
