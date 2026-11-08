@@ -277,6 +277,12 @@ table.grid th {
   z-index: 1;
 }
 table.grid th:hover { color: var(--text); }
+table.grid th.dl-sortable::after { content: "↕"; margin-left: 4px; font-size: 10px; opacity: .55; }
+table.grid th.dl-sortable[aria-sort="ascending"]::after { content: "↑"; opacity: .95; }
+table.grid th.dl-sortable[aria-sort="descending"]::after { content: "↓"; opacity: .95; }
+table.grid th.dl-sortable:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+#dlTable thead th.dl-check-col { text-align: center; }
+#dlTable thead th.dl-check-col .dl-task-check { vertical-align: middle; }
 table.grid td {
   padding: 8px 10px;
   border-bottom: 1px solid var(--surface2);

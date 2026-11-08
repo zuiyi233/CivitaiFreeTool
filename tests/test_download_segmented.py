@@ -80,7 +80,7 @@ class SegmentedDownloadTests(unittest.TestCase):
     def manager(self, connections=4):
         return downloader.Downloader({"download_dir": self.root, "max_concurrent_downloads": 1,
                                       "download_connections_per_file": connections,
-                                      "download_retry": 0})
+                                      "download_auto_tune": False, "download_retry": 0})
 
     def task(self, manager, url, sha=""):
         item = downloader.DownloadTask(url, self.root, "model.bin", sha)
@@ -102,6 +102,19 @@ class SegmentedDownloadTests(unittest.TestCase):
         self.assertFalse(downloader.Downloader._segment_paths(os.path.join(self.root, "model.bin.part")))
         ranged = [r for r in server.httpd.requests if r and r not in ("bytes=0-0", "bytes=0-")]
         self.assertEqual(len(ranged), 4, server.httpd.requests)
+
+    def test_sixteen_parallel_ranges_use_full_per_file_cap(self):
+        payload = os.urandom(32 * 1024 * 1024)
+        server = _RangeServer(payload)
+        self.addCleanup(server.close)
+        manager = self.manager(connections=16)
+        task = self.task(manager, server.url, hashlib.sha256(payload).hexdigest())
+        with patch.object(downloader, "SEGMENT_MIN_BYTES", 1024 * 1024):
+            manager._download_once(task)
+        self.assertEqual(task.status, downloader.ST_DONE, task.error)
+        self.assertEqual(Path(self.root, "model.bin").read_bytes(), payload)
+        ranged = [r for r in server.httpd.requests if r and r not in ("bytes=0-0", "bytes=0-")]
+        self.assertEqual(len(ranged), 16, server.httpd.requests)
 
     def test_server_without_range_falls_back_to_single_request(self):
         payload = os.urandom(16 * 1024 * 1024)

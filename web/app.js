@@ -310,6 +310,7 @@ const state = {
   rpRunning: false,
   dlTimer: null,
   dlTasks: [],
+  dlSort: { key: "status", dir: 1 },   // 任务列表排序：默认活跃任务优先，已完成沉底
   dlThumbs: {},   // 下载管理列表缩略图缓存（filename → base64）
 };
 
@@ -1144,6 +1145,32 @@ function syncDownloadRows(tbody,markup){
   for(const stale of existing.values())stale.remove();
   wanted.forEach((row,i)=>{if(tbody.children[i]!==row)tbody.insertBefore(row,tbody.children[i]||null);});
 }
+// 默认按状态分层：正在下载/等待中的任务在上，已完成沉底；同状态保持后端队列原顺序。
+// 只改展示顺序，不改 dl.tasks 的真实队列；拖动排序仍按当前展示顺序提交。
+const DL_STATUS_ORDER = { downloading: 0, retrying: 1, pending: 2, paused: 3, error: 4, canceled: 5, done: 6 };
+function dlSortTasks(tasks) {
+  const key = state.dlSort?.key || "status";
+  if (key !== "status") return tasks;
+  const dir = state.dlSort?.dir === -1 ? -1 : 1;
+  return tasks.map((task, index) => ({ task, index }))
+    .sort((a, b) => {
+      const rankA = DL_STATUS_ORDER[a.task.status] ?? 7;
+      const rankB = DL_STATUS_ORDER[b.task.status] ?? 7;
+      return (rankA - rankB) * dir || a.index - b.index;
+    })
+    .map((row) => row.task);
+}
+function dlSyncSortHeader() {
+  const th = document.querySelector('#dlTable thead th[data-dl-sort="status"]');
+  if (!th) return;
+  th.setAttribute("aria-sort", state.dlSort?.key === "status"
+    ? (state.dlSort.dir === -1 ? "descending" : "ascending") : "none");
+}
+function dlToggleSort(key) {
+  const current = state.dlSort || { key: "status", dir: 1 };
+  state.dlSort = { key, dir: current.key === key && current.dir !== -1 ? -1 : 1 };
+  dlRefresh();
+}
 let dlDragging=false,dlRefreshRequest=0;
 async function dlRefresh() {
   if(dlDragging)return;
@@ -1158,7 +1185,8 @@ async function dlRefresh() {
     if(removeCompleted)removeCompleted.disabled=!state.dlTasks.some(t=>t.status==="done");
     const tbody = $("#dlTable tbody");
     const selPaths = new Set(Array.from(tbody.querySelectorAll("tr.sel-row")).map((tr) => tr.dataset.taskId));
-    const presentedTasks=window.CFTDownloadPresentation?.prepareTasks(state.dlTasks)||state.dlTasks;
+    const preparedTasks=window.CFTDownloadPresentation?.prepareTasks(state.dlTasks)||state.dlTasks;
+    const presentedTasks=dlSortTasks(preparedTasks);
     const rowsHtml = presentedTasks.map((t) => {
       const st = t.hash_mismatch ? (t.manual_binding ? "已关联 · 校验不一致" : "已下载 · 校验不一致") : { pending: "等待中", downloading: "下载中", retrying: "等待重试", done: "已完成", paused: "已暂停", error: "失败", canceled: "已取消" }[t.status] || t.status;
       const prog = Math.max(0,Math.min(100,t.status === "done" ? 100 : Number(t.progress)||0)).toFixed(1) + "%";
@@ -1202,6 +1230,7 @@ async function dlRefresh() {
     }).join("");
     syncDownloadRows(tbody,rowsHtml);
     syncDlSelection();
+    dlSyncSortHeader();
     loadDlThumbs(state.dlTasks || []);
     if (typeof updateDownloadQueueCount === "function") updateDownloadQueueCount();
     // 下载受限（Early Access/付费）→ 弹窗选择
@@ -1406,7 +1435,35 @@ function dlSel() {
 }
 
 function dlSelectedIds(){return Array.from(document.querySelectorAll('#dlTable tbody tr.sel-row')).map(r=>r.dataset.taskId);}
-function syncDlSelection(){const rows=[...document.querySelectorAll('#dlTable tbody tr[data-task-id]')],count=rows.filter(r=>r.classList.contains('sel-row')).length;rows.forEach(r=>r.setAttribute('aria-selected',String(r.classList.contains('sel-row'))));for(const id of ['dlStartSel','dlPauseSel','dlRetrySel','dlRemoveSel']){const b=document.getElementById(id);if(b)b.disabled=!count;}const hint=document.querySelector('.ef-transfer-selection-hint');if(hint)hint.textContent=count?'已选 '+count+' / '+rows.length+' 项':'点击任务选择，可多选 · 右键快捷操作';}
+function syncDlSelection(){
+  const rows=[...document.querySelectorAll('#dlTable tbody tr[data-task-id]')];
+  const count=rows.filter(r=>r.classList.contains('sel-row')).length;
+  rows.forEach(r=>{
+    const selected=r.classList.contains('sel-row');
+    r.setAttribute('aria-selected',String(selected));
+    const box=r.querySelector('.dl-task-check');
+    if(box)box.checked=selected;
+  });
+  const all=document.getElementById('dlSelectAll');
+  if(all){
+    all.checked=rows.length>0&&count===rows.length;
+    all.indeterminate=count>0&&count<rows.length;
+    all.disabled=rows.length===0;
+  }
+  for(const id of ['dlStartSel','dlPauseSel','dlRetrySel','dlRemoveSel']){const b=document.getElementById(id);if(b)b.disabled=!count;}
+  const hint=document.querySelector('.ef-transfer-selection-hint');
+  if(hint)hint.textContent=count?'已选 '+count+' / '+rows.length+' 项':'点击任务选择，可多选 · 右键快捷操作';
+}
+document.getElementById('dlSelectAll')?.addEventListener('change',(e)=>{
+  const on=e.target.checked;
+  document.querySelectorAll('#dlTable tbody tr[data-task-id]').forEach(r=>r.classList.toggle('sel-row',on));
+  syncDlSelection();
+});
+const dlStatusSort=document.querySelector('#dlTable thead th[data-dl-sort="status"]');
+if(dlStatusSort){
+  dlStatusSort.addEventListener('click',(e)=>{if(e.target.closest('.dl-col-resize'))return;dlToggleSort('status');});
+  dlStatusSort.addEventListener('keydown',(e)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();dlToggleSort('status');}});
+}
 $('#dlTable tbody').addEventListener('keydown',e=>{const row=e.target.closest('tr[data-task-id]');if(!row||e.target!==row||![' ','Enter'].includes(e.key))return;e.preventDefault();row.classList.toggle('sel-row');syncDlSelection();});
 async function dlAct(action) {
   if (["start","pause","retry","remove"].includes(action) && !dlSelectedIds().length) {setStatus("请先点击选择下载任务");return;}
@@ -1419,6 +1476,17 @@ $("#dlStartSel").addEventListener("click", () => dlAct("start"));
 $("#dlPauseSel").addEventListener("click", () => dlAct("pause"));
 $("#dlRetrySel").addEventListener("click", () => dlAct("retry"));
 $("#dlRemoveSel").addEventListener("click", () => dlAct("remove"));
+$("#dlRemoveCompleted")?.addEventListener("click", async () => {
+  const done=(state.dlTasks||[]).filter(t=>t.status==="done").length;
+  if(!done){setStatus("没有已完成任务可移除");return;}
+  if(!(await confirmBox("从任务列表移除 "+done+" 个已完成项？下载历史与模型文件保留。")))return;
+  try{
+    const result=await api.call("dl_action","remove_completed",null,null);
+    if(result===false){setStatus("移除失败：下载记录保存失败，请检查程序目录写入权限");return;}
+    setStatus("已从任务列表移除 "+done+" 个已完成项；历史与模型文件保留");
+    await dlRefresh();await refreshDownloadHistory();
+  }catch(e){setStatus("移除失败："+(e&&e.message?e.message:"请稍后重试"));}
+});
 // Download context actions target the right-clicked task ID, never the previous selection.
 let dlContextTaskId = null;
 $("#dlTable tbody").addEventListener("contextmenu", (e) => {
@@ -5187,8 +5255,9 @@ const SETTING_FIELDS = [
   ["网络", "proxy_enabled", "启用代理", "bool"],
   ["网络", "ssl_verify", "启用证书验证", "bool"],
   ["网络", "proxy_address", "代理地址", "text"],
-  ["下载", "max_concurrent_downloads", "同时下载数量", "number"],
-  ["下载", "download_connections_per_file", "每个文件并发连接数", "number"],
+  ["下载", "max_concurrent_downloads", "同时下载任务数上限", "number"],
+  ["下载", "download_connections_per_file", "每个文件并发连接数上限", "number"],
+  ["下载", "download_auto_tune", "自动扩缩容（按实测吞吐升降档）", "bool"],
   ["网络", "download_timeout", "下载超时(秒)", "number"],
   ["网络", "download_retry", "断流自动重试次数", "number"],
   ["网络", "hash_threads", "哈希线程数", "number"],
@@ -5382,8 +5451,9 @@ const SETTING_TIPS = {
   "proxy_enabled": "开启后所有请求走代理（科学上网工具），解析/下载失败时可尝试开启",
   "ssl_verify": "关闭后跳过 TLS 证书验证：代理软件开了 HTTPS 解密（MITM）导致报证书错误时取消勾选即可恢复",
   "proxy_address": "代理软件地址，如 127.0.0.1:7897（Clash 默认端口）",
-  "max_concurrent_downloads": "1–32 个。前面的等待任务优先；降低数量不强行中断当前下载，只限制后续任务启动。默认 5 个文件同时下载。",
-  "download_connections_per_file": "1–8 条。单文件分段并发下载；默认 4 条，与「同时下载数量」相乘后全局最多 64 条连接。小于 8MB 的文件仍走单连接。",
+  "max_concurrent_downloads": "1–32 个上限。开自动扩缩容时从 5 个起逐档升到该值；关闭自动时直接按该值。降低数量不强行中断当前下载，只限制后续任务启动。",
+  "download_connections_per_file": "1–16 条上限。开自动扩缩容时从 8 条起逐档升到该值；关闭自动时直接按该值。全局最多 320 条连接。小于 8MB 的文件仍走单连接。",
+  "download_auto_tune": "每 30–60 秒实测总吞吐：升档只在确实变快时保留，否则回退并冷却 5 分钟；遇到 429 限速或连续断流立即降档。关闭后按上面两个上限固定，不做自动调整。",
   "download_timeout": "单个文件下载无响应超过该秒数判定失败并重试",
   "download_retry": "连接被掐断（SSL EOF / 超时，代理节点不稳定时常见）自动重试次数：每次从已下载的断点续传，不重下。0 = 不重试",
   "rename_clean_rules": "下载命名与「改成 C 站名」一键改名时清理符号：ComfyUI 会把文件名里的逗号当成提示词分隔符，导致找不到 lora（如 py,ill,xl 这种名字）。推荐「去逗号」",

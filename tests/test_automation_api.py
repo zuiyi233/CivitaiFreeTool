@@ -497,6 +497,19 @@ class DispatchTest(unittest.TestCase):
                                                {"action": "explode", "ids": ["t1"]}, self.api, ctx(self.api))
         self.assertEqual(status, 400)
 
+    def test_tasks_action_all_caps_ids_in_response(self):
+        """all:true 的回执必须能装进 AI 文本预算：affected 完整，ids 只回前 40 个。"""
+        import types
+        tasks = [types.SimpleNamespace(id="t%d" % i, status="paused") for i in range(60)]
+        fake = types.SimpleNamespace(dl=types.SimpleNamespace(tasks=tasks),
+                                     dl_action=lambda *args: True)
+        status, body = automation_api._tasks_action(fake, None, {"action": "resume", "all": True})
+        self.assertEqual(status, 200)
+        row = body["results"][0]
+        self.assertEqual(row["affected"], 60)
+        self.assertEqual(len(row["ids"]), 40)
+        self.assertTrue(row["ids_truncated"])
+
     def test_verify_by_path(self):
         d = os.path.join(self.api.cfg["comfyui_models_root"], "loras", "demo")
         make_tree(d)

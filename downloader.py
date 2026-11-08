@@ -19,7 +19,16 @@ import config
 
 CHUNK = 256 * 1024
 SEGMENT_MIN_BYTES = 8 * 1024 * 1024
-SEGMENT_MAX_CONNECTIONS = 8
+SEGMENT_MAX_CONNECTIONS = 16
+CONNECTION_HARD_LIMIT = 320
+
+# 有界自适应：30–60 秒窗口实测总吞吐；升档只在确实变快时保留，遇限速/断流降档。
+TUNE_WINDOW_S = 45.0
+TUNE_MIN_GAIN = 1.08
+TUNE_MIN_ABS_GAIN = 0.08          # MB/s；慢线路下 8% 相对增益太容易被噪声吞掉
+TUNE_COOLDOWN_S = 300.0
+TUNE_NETWORK_FAILURES = 3
+TUNE_PROBE_MAX_WINDOWS = 3
 
 # 任务表只留恢复/展示必需字段；这些大块元数据放 history_assets/<id>.task.json 侧车。
 # 实测 309 条任务里 meta 一项占 2.5/3.8 MB，每次全量重写会把 UI 线程拖死。
@@ -141,6 +150,26 @@ class Downloader:
         self._persist_thread = threading.Thread(target=self._persist_loop, daemon=True,
                                                 name="cft-persist")
         self._persist_thread.start()
+        # 自适应并发状态：所有任务共用；_tune_lock 只保护这些标量，不在持锁时拿 _lock。
+        self._tune_lock = threading.Lock()
+        self._tune_bytes = 0
+        self._tune_window_bytes = 0
+        self._tune_window_start = time.monotonic()
+        self._tune_last_rate = 0.0
+        self._tune_tiers = []
+        self._tune_base_index = 0
+        self._tune_index = 0
+        self._tune_probe = None
+        self._tune_block_until = 0.0
+        self._tune_failures = {"throttle": 0, "network": 0}
+        self._tune_task_seq = 0
+        self._tune_last_reason = "init"
+        with self._tune_lock:
+            self._reset_tuning_locked()
+        self._tune_stop = threading.Event()
+        self._tune_thread = threading.Thread(target=self._tune_loop, daemon=True,
+                                             name="cft-tune")
+        self._tune_thread.start()
         self._loaded = False
         self.history = {str(row["id"]): row for row in config.load_history()
                         if isinstance(row, dict) and row.get("id")}
@@ -578,12 +607,19 @@ class Downloader:
         self._persist_event.set()
 
     def close(self):
-        """停止合并落盘线程（测试/切换数据目录时调用；下载线程不受影响）。"""
+        """停止合并落盘与自适应线程（测试/切换数据目录时调用；下载线程不受影响）。"""
         self._persist_stop.set()
         self._persist_event.set()
         thread = getattr(self, "_persist_thread", None)
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2)
+        tune_stop = getattr(self, "_tune_stop", None)
+        if tune_stop is not None:
+            tune_stop.set()
+        tune_thread = getattr(self, "_tune_thread", None)
+        if (tune_thread is not None and tune_thread.is_alive()
+                and tune_thread is not threading.current_thread()):
+            tune_thread.join(timeout=2)
 
     @classmethod
     def close_all(cls):
@@ -785,21 +821,262 @@ class Downloader:
         self.save_tasks()
 
     # ---------- 内部 ----------
-    def _max_active_downloads(self):
+    def _configured_max_active_downloads(self):
         try:
             return max(1, min(32, int(self.cfg.get("max_concurrent_downloads", 5))))
         except (TypeError, ValueError, OverflowError):
             return 5
 
-    def _connections_per_file(self):
+    def _configured_connections_per_file(self):
         try:
-            return max(1, min(8, int(self.cfg.get("download_connections_per_file", 4))))
+            return max(1, min(16, int(self.cfg.get("download_connections_per_file", 4))))
         except (TypeError, ValueError, OverflowError):
             return 4
 
+    def _auto_tune_enabled(self):
+        return self.cfg.get("download_auto_tune", True) is not False
+
+    @staticmethod
+    def _tuning_tiers(max_files, max_conns):
+        """从保守基线逐档升到用户上限；默认 5×4 没有升档空间，不改变既有行为。
+
+        下限 (2,4) 允许限速/断流时继续降档；基线 (5,8) 是 2.12 系列验证过的拓扑。
+        """
+        max_files = max(1, min(32, int(max_files)))
+        max_conns = max(1, min(16, int(max_conns)))
+        floor = (min(max_files, 2), min(max_conns, 4))
+        base = (min(max_files, 5), min(max_conns, 8))
+        tiers = [floor]
+
+        def add(pair):
+            if pair not in tiers:
+                tiers.append(pair)
+
+        f = floor[0]
+        while f < base[0]:
+            f = min(base[0], f * 2)
+            add((f, floor[1]))
+        add(base)
+        c = floor[1]
+        while c < base[1]:
+            c = min(base[1], c * 2)
+            add((base[0], c))
+        f = base[0]
+        while f < max_files:
+            f = min(max_files, f * 2)
+            add((f, base[1]))
+        c = base[1]
+        while c < max_conns:
+            c = min(max_conns, c * 2)
+            add((max_files, c))
+        return tiers, tiers.index(base)
+
+    def _reset_tuning_locked(self):
+        self._tune_tiers, self._tune_base_index = self._tuning_tiers(
+            self._configured_max_active_downloads(),
+            self._configured_connections_per_file())
+        self._tune_index = self._tune_base_index
+        self._tune_probe = None
+        self._tune_block_until = 0.0
+        self._tune_failures = {"throttle": 0, "network": 0}
+        self._tune_last_rate = 0.0
+        self._tune_window_bytes = 0
+        self._tune_window_start = time.monotonic()
+        self._tune_last_reason = "reset"
+
+    def reconfigure_tuning(self):
+        """配置变更后重算档位；只有有效文件并发变大时才补 worker。"""
+        with self._tune_lock:
+            old = self._effective_files_locked()
+            self._reset_tuning_locked()
+            new = self._effective_files_locked()
+        if new > old:
+            self._ensure_workers()
+
+    def _effective_files_locked(self):
+        if not self._auto_tune_enabled() or not self._tune_tiers:
+            return self._configured_max_active_downloads()
+        return self._tune_tiers[self._tune_index][0]
+
+    def _effective_connections_locked(self):
+        if not self._auto_tune_enabled() or not self._tune_tiers:
+            return self._configured_connections_per_file()
+        return self._tune_tiers[self._tune_index][1]
+
+    def _max_active_downloads(self):
+        if not self._auto_tune_enabled():
+            return self._configured_max_active_downloads()
+        with self._tune_lock:
+            return self._effective_files_locked()
+
+    def _connections_per_file(self):
+        if not self._auto_tune_enabled():
+            return self._configured_connections_per_file()
+        with self._tune_lock:
+            return self._effective_connections_locked()
+
     def _connection_limit(self):
-        # 全局连接预算：5 个文件 × 4 连接 = 20；上限 64，避免 200 条任务时打爆代理。
-        return max(4, min(64, self._max_active_downloads() * self._connections_per_file()))
+        # 全局连接预算：有效文件数 × 每文件连接数；硬顶 320，避免 200 条任务时打爆代理。
+        return max(4, min(CONNECTION_HARD_LIMIT,
+                          self._max_active_downloads() * self._connections_per_file()))
+
+    def tuning_snapshot(self):
+        with self._tune_lock:
+            tiers = list(self._tune_tiers)
+            index = max(0, min(self._tune_index, len(tiers) - 1)) if tiers else 0
+            if self._auto_tune_enabled() and tiers:
+                files, conns = tiers[index]
+            else:
+                files, conns = (self._configured_max_active_downloads(),
+                                self._configured_connections_per_file())
+            return {
+                "enabled": self._auto_tune_enabled(),
+                "files": files, "connections": conns,
+                "ceiling_files": self._configured_max_active_downloads(),
+                "ceiling_connections": self._configured_connections_per_file(),
+                "tiers": [{"files": f, "connections": c} for f, c in tiers],
+                "last_rate_mbps": round(self._tune_last_rate, 3),
+                "probing": bool(self._tune_probe),
+                "blocked_s": max(0.0, round(self._tune_block_until - time.monotonic(), 1)),
+                "reason": self._tune_last_reason,
+            }
+
+    def _note_tune_bytes(self, count):
+        if count <= 0:
+            return
+        with self._tune_lock:
+            self._tune_bytes += int(count)
+            self._tune_window_bytes += int(count)
+
+    def _note_task_started(self):
+        with self._tune_lock:
+            self._tune_task_seq += 1
+
+    def _note_download_error(self, err):
+        """把限速/断流翻译成控制信号；403 付费/受限不是限速信号。"""
+        if not err:
+            return
+        low = err.lower()
+        if "http 429" in low or "too many requests" in low:
+            self._note_tune_failure("throttle")
+            return
+        if "http 403" in low:
+            return
+        network = ("timed out" in low or "timeout" in low
+                   or "connection reset" in low or "connection aborted" in low
+                   or "remote end closed" in low or "remote disconnected" in low
+                   or "urlopen error" in low or "http 502" in low
+                   or "http 503" in low or "http 504" in low
+                   or "网络中断" in err or "连接提前结束" in err
+                   or "连接被" in err)
+        if network and "certificate" not in low:
+            self._note_tune_failure("network")
+
+    def _note_tune_failure(self, kind):
+        if not self._auto_tune_enabled():
+            return
+        now = time.monotonic()
+        with self._tune_lock:
+            if kind == "throttle":
+                self._tune_failures["throttle"] += 1
+                self._tune_probe = None
+                self._tune_index = max(0, self._tune_index - 1)
+                self._tune_block_until = now + TUNE_COOLDOWN_S
+                self._tune_last_reason = "HTTP 429 限速，降档"
+            else:
+                self._tune_failures["network"] += 1
+                if self._tune_failures["network"] >= TUNE_NETWORK_FAILURES:
+                    self._tune_probe = None
+                    self._tune_index = max(0, self._tune_index - 1)
+                    self._tune_block_until = now + 180.0
+                    self._tune_failures["network"] = 0
+                    self._tune_last_reason = "连续网络失败，降档"
+
+    def _tune_loop(self):
+        while not self._tune_stop.wait(2.0):
+            try:
+                self._tune_tick(time.monotonic())
+            except Exception:
+                pass
+
+    def _tune_tick(self, now):
+        """一个窗口的控制决策；测试用固定 now 直接调用，不依赖真实时间。"""
+        has_active = bool(self._active_ids)
+        has_backlog = self._queue.qsize() > 0
+        need_workers = False
+        with self._tune_lock:
+            if not self._auto_tune_enabled():
+                self._tune_window_bytes = 0
+                self._tune_window_start = now
+                self._tune_probe = None
+                self._tune_failures = {"throttle": 0, "network": 0}
+                return
+            elapsed = now - self._tune_window_start
+            if elapsed < TUNE_WINDOW_S:
+                return
+            bytes_seen = self._tune_window_bytes
+            rate = (bytes_seen / elapsed) / (1024.0 * 1024.0) if elapsed > 0 else 0.0
+            self._tune_window_bytes = 0
+            self._tune_window_start = now
+            self._tune_last_rate = rate
+
+            probe = self._tune_probe
+            if probe is not None:
+                probe["windows"] += 1
+                if self._tune_task_seq == probe["start_seq"]:
+                    if probe["windows"] < TUNE_PROBE_MAX_WINDOWS:
+                        return
+                    self._tune_index = probe["base_index"]
+                    self._tune_probe = None
+                    self._tune_last_reason = "新档位未被任务使用，取消探针"
+                    return
+                if bytes_seen < 1024 * 1024:
+                    if probe["windows"] < TUNE_PROBE_MAX_WINDOWS:
+                        return
+                    self._tune_index = probe["base_index"]
+                    self._tune_probe = None
+                    self._tune_last_reason = "探针数据不足，回退"
+                    return
+                required = max(probe["base_rate"] * TUNE_MIN_GAIN,
+                               probe["base_rate"] + TUNE_MIN_ABS_GAIN)
+                if self._tune_failures["throttle"] == 0 and rate >= required:
+                    self._tune_index = probe["index"]
+                    self._tune_last_reason = "升档保留 %.2f MB/s" % rate
+                else:
+                    self._tune_index = probe["base_index"]
+                    self._tune_block_until = now + TUNE_COOLDOWN_S
+                    self._tune_last_reason = "升档未变快，回退"
+                self._tune_probe = None
+                self._tune_failures = {"throttle": 0, "network": 0}
+                return
+
+            if bytes_seen <= 0:
+                self._tune_failures = {"throttle": 0, "network": 0}
+                return
+            if (self._tune_failures["throttle"] > 0
+                    or self._tune_failures["network"] >= TUNE_NETWORK_FAILURES):
+                self._tune_index = max(0, self._tune_index - 1)
+                self._tune_block_until = now + TUNE_COOLDOWN_S
+                self._tune_failures = {"throttle": 0, "network": 0}
+                self._tune_last_reason = "错误信号，降档"
+                return
+            self._tune_failures["network"] = 0
+            if (self._tune_index + 1 < len(self._tune_tiers)
+                    and now >= self._tune_block_until
+                    and has_active and has_backlog):
+                next_index = self._tune_index + 1
+                self._tune_probe = {
+                    "index": next_index,
+                    "base_index": self._tune_index,
+                    "base_rate": rate,
+                    "windows": 0,
+                    "start_seq": self._tune_task_seq,
+                }
+                self._tune_index = next_index
+                self._tune_last_reason = "试探 %d 文件 × %d 连接" % self._tune_tiers[next_index]
+                need_workers = True
+        if need_workers:
+            self._ensure_workers()
 
     def _acquire_connection(self, pause_ev, cancel_ev):
         while True:
@@ -965,10 +1242,12 @@ class Downloader:
             task.speed=0.0
             task.error=""
             self._notify(task)
+            self._note_task_started()
             self._download_once(task)
             if task.status in (ST_DONE, ST_CANCELED, ST_PAUSED):
                 return
             err = task.error or ""
+            self._note_download_error(err)
             if err.startswith("RESUME_RESTART:"):
                 if resume_restarts < 1:
                     resume_restarts += 1
@@ -1116,6 +1395,7 @@ class Downloader:
 
         def account(delta):
             now = time.time()
+            self._note_tune_bytes(delta)
             with stats_lock:
                 task.downloaded += delta
                 should_notify = now - stats["at"] >= 0.5
@@ -1516,6 +1796,7 @@ class Downloader:
                             break
                         f.write(chunk)
                         task.downloaded += len(chunk)
+                        self._note_tune_bytes(len(chunk))
                         now = time.time()
                         if now - last >= 0.5:
                             task.speed = (task.downloaded - last_bytes) / (now - last)

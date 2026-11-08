@@ -17,7 +17,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.12.0"
+APP_VERSION = "2.13.0"
 
 from functools import wraps
 
@@ -2267,6 +2267,10 @@ class Api:
         if hud is not None and any(k in (new_cfg or {}) for k in ('theme','download_hud_theme','download_hud_enabled')):
             try: hud.sync()
             except Exception: pass  # A view failure must never roll back saved download configuration.
+        tuning_keys = ("download_auto_tune", "max_concurrent_downloads",
+                       "download_connections_per_file")
+        if any(k in (new_cfg or {}) for k in tuning_keys):
+            self.dl.reconfigure_tuning()
         if self.cfg["max_concurrent_downloads"] > previous.get("max_concurrent_downloads",3):
             self.dl._ensure_workers()
         # 配置版本号：前端每秒轮询的轻量 flags 里带上它，变了才去拉全量配置。
@@ -5018,6 +5022,7 @@ class Api:
                     "connections_per_file": dl._connections_per_file(),
                     "connection_limit": dl._connection_limit(),
                     "connections_active": int(getattr(dl, "_conn_active", 0) or 0),
+                    "auto_tune": dl.tuning_snapshot(),
                 })
             except Exception:
                 pass

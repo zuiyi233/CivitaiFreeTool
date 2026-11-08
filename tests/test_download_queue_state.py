@@ -87,8 +87,22 @@ class DownloadQueueStateTests(unittest.TestCase):
     def test_concurrent_setting_is_bounded(self):
         for value,expected in [(0,1),(99,32),('bad',5)]:
             cfg={'max_concurrent_downloads':value};config.normalize_ui_preferences(cfg);self.assertEqual(cfg['max_concurrent_downloads'],expected)
-        for value,expected in [(0,1),(99,8),('bad',4)]:
+        for value,expected in [(0,1),(99,16),('bad',4)]:
             cfg={'download_connections_per_file':value};config.normalize_ui_preferences(cfg);self.assertEqual(cfg['download_connections_per_file'],expected)
+
+    def test_connection_hard_limit_is_320(self):
+        d=downloader.Downloader.__new__(downloader.Downloader)
+        d.cfg={'max_concurrent_downloads':32,'download_connections_per_file':16,'download_auto_tune':False}
+        self.assertEqual(d._connection_limit(),320)
+
+    def test_auto_tune_ramps_from_conservative_baseline(self):
+        d=downloader.Downloader.__new__(downloader.Downloader)
+        d.cfg={'max_concurrent_downloads':10,'download_connections_per_file':16,'download_auto_tune':True}
+        tiers,base=d._tuning_tiers(10,16)
+        self.assertEqual(tiers[base],(5,8))
+        self.assertEqual(tiers[-1],(10,16))
+        self.assertIn((10,8),tiers)
+        self.assertLess(tiers[base][0]*tiers[base][1],10*16)
 
 
 if __name__=='__main__':unittest.main()

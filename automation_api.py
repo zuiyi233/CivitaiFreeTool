@@ -709,8 +709,10 @@ def _tasks_action(api, ctx, body):
         else:
             eligible = tasks
         ok = api.dl_action(mapped, None, None)
+        # 批量动作的回执必须能装进 AI 文本预算：只回前 40 个 id，完整列表让调用方按需再查。
+        ids_out = [str(getattr(t, "id", "")) for t in eligible[:40]]
         results.append({"scope": "all", "ok": bool(ok), "affected": len(eligible),
-                        "ids": [str(getattr(t, "id", "")) for t in eligible[:200]]})
+                        "ids": ids_out, "ids_truncated": len(eligible) > len(ids_out)})
     else:
         for tid in ids:
             try:
@@ -1888,8 +1890,10 @@ _CONFIG_HINTS = {
     "download_name_mode": ("enum", ["original", "civitai", "chinese"], "模型文件命名来源"),
     "multi_file_download": ("enum", ["ask", "first", "all"], "一个版本有多个文件时的默认策略"),
     "filename_include_version": ("bool", "", "文件名是否带原始版本号"),
-    "max_concurrent_downloads": ("int", [1, 32], "并发下载数"),
-    "download_connections_per_file": ("int", [1, 8], "单个文件的分段并发连接数（全局最多 64 条）"),
+    "max_concurrent_downloads": ("int", [1, 32], "并发下载数上限；开自动扩缩容时从 5 个起逐档升"),
+    "download_connections_per_file": ("int", [1, 16], "单个文件的分段并发连接数上限；全局最多 320 条"),
+    "download_auto_tune": ("bool", "", "自动扩缩容：30–60 秒窗口实测吞吐，升档仅在确实变快时保留，"
+                                       "遇 429/超时/断流自动降档；关闭后按上面两个上限固定"),
     "download_retry": ("int", [0, 50], "断点续传重试次数"),
     "proxy_enabled": ("bool", "", "应用是否走 HTTP 代理"),
     "proxy_address": ("str", "", "代理地址 host:port"),
