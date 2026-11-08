@@ -1248,6 +1248,13 @@ class Downloader:
                 return
             err = task.error or ""
             self._note_download_error(err)
+            if err.startswith("HTTP 403"):
+                # 403 是权限问题（付费/未解锁/账号无权限），不是网络抖动；重试只会再 403。
+                task.status = ST_ERROR
+                task.error = ("需付费/未解锁（HTTP 403）：C 站拒绝下载。"
+                              "确认已购买/解锁后点「重试/开始」；重复提交不会成功。")
+                self._notify(task)
+                return
             if err.startswith("RESUME_RESTART:"):
                 if resume_restarts < 1:
                     resume_restarts += 1

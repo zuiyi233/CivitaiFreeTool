@@ -1,4 +1,16 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.0）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.1）
+
+## v2.13.1：付费/未解锁模型不再入队，403 不再占任务表（2026-11-08）
+
+> 桌面端 2.13.0 → 2.13.1；Chrome 扩展保持 2.8.2，Firefox 扩展保持 1.9.1。
+
+- 入队前付费闸：`availability`、版本级 `paidAccess`、模型级 `hasActivePaidAccess` 任一命中即不建任务，
+  返回 `paid:true` + 截止时间；判据覆盖「网页 Public、文件付费」这一类。
+- 被拦记录只进 `download_queue_stats.paid_skipped`，不占任务表；手动「仍要下载」与
+  `cft_download_model` 的 `allow_paid=true` 才放行。
+- 403 文案改成「需付费/未解锁」并保持不重试；历史 `HTTP 403` 任务在列表里按同一文案显示。
+- 关页监控仍只关闭「对应 versionId 确认 downloaded」的页面；付费/未下载/其他版本页面保留。
+- 回归：新增 5 项付费闸用例；下载/自动化/桥 395 项通过，两项既有 BundleCaps 失败与本次无关。
 
 ## v2.13.0：自适应并发上限 10 文件 × 16 连接、全局硬顶 320（2026-11-08）
 

@@ -385,6 +385,10 @@ C 站公开模型搜索（只读，`limit` 夹在 1–20，站点根跟随 `site
 - `{"urls": ["...", "..."]}`：批量提交（`file_ids` 不能与 `urls` 同用）。
 
 - `caps` 缺省就是 `["bundle"]`：自动化默认开启类型分流，本体与附属文件才会进同一个目录。
+- **付费/未解锁模型默认不入队**：返回 `submit.ok=false`、`submit.paid=true`（带 `deadline` 与
+  `msg`）。判据是 `hasActivePaidAccess`、版本级 `paidAccess` 或 `availability=EarlyAccess/Unavailable`；
+  公开页不等于文件可下，下载端点对未购买只会回 403，重试没有意义。只有用户确认已购买/解锁后
+  才传 `allow_paid:true` 显式放行。
 - **目标文件已存在时不会重下**：返回 `{ok:true, skipped:"exists", files:[...], placement:{...}}`
   （`task` 为 null），`hint` 指向 `force:true`。这是给 AI 兜底的——它看不到界面，直接对已下载过的
   模型调 `/download` 会白传几百 MB 并覆盖同名文件（实测 284MB）。`force:true` 显式要求重下。

@@ -238,7 +238,9 @@ def _build_tools():
         "completion, runs postprocess, and verifies the destination. Returns placement "
         "(dest_dir / routed_dir / status / hint) so the caller can confirm the file landed in a "
         "model type directory. Existing files return skipped=exists instead of re-downloading; "
-        "set force=true only when the user asks.",
+        "set force=true only when the user asks. Paid/locked models are skipped by default "
+        "(submit.ok=false with submit.paid=true); set allow_paid=true only after the user "
+        "confirms they have purchased access.",
         "core", "download", annotations=_WRITE_NET,
         input_schema=_obj({
             "url": _str("Civitai model URL."),
@@ -252,6 +254,7 @@ def _build_tools():
             "timeout_s": _int("Wait budget in seconds.", 300, 1, 1800),
             "verify": _bool("Verify file and sidecars after completion.", True),
             "force": _bool("Re-download even if the target file already exists.", False),
+            "allow_paid": _bool("Submit even when the model has paid access (manual override).", False),
         }, description="Provide url, urls, or model_id (optionally with version_id/file_ids).")))
 
     add(_tool(

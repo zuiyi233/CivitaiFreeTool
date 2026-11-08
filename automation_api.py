@@ -16,6 +16,7 @@
 （默认 300s，夹在 1–1800s），所有写操作显式且参数校验失败整条拒绝。
 """
 import hashlib
+import inspect
 import json
 import os
 import time
@@ -1203,12 +1204,22 @@ def _download(api, ctx, body):
     wait = str(b.get("wait", "1")).lower() not in ("0", "false", "no")
     timeout = _int(b.get("timeout", DEFAULT_WAIT_S), DEFAULT_WAIT_S, 1, MAX_WAIT_S)
     want_verify = str(b.get("verify", "1")).lower() not in ("0", "false", "no")
+    allow_paid = b.get("allow_paid") is True
+    try:
+        accepts_paid = "allow_paid" in inspect.signature(
+            api.dl_submit_url_from_bridge).parameters
+    except (TypeError, ValueError):
+        accepts_paid = False
 
     before = {t.get("id") for t in _tasks_raw(api)}
     items, expect_task = [], False
     for t in targets:
         try:
-            submit = _jsonish(api.dl_submit_url_from_bridge(t["url"], dest_subdir, caps)) or {}
+            submit = (api.dl_submit_url_from_bridge(t["url"], dest_subdir, caps,
+                                                    allow_paid=True)
+                      if allow_paid and accepts_paid else
+                      api.dl_submit_url_from_bridge(t["url"], dest_subdir, caps))
+            submit = _jsonish(submit) or {}
         except Exception as e:
             items.append({"url": t["url"], "ok": False, "error": "提交失败: %s" % str(e)[:200]})
             continue

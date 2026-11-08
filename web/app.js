@@ -566,11 +566,13 @@ function showPaidDialog(items) {
   dlg.className = "rename-dialog";
   dlg.style.width = "540px";
   const rows = items.map((it) => {
-    const remain = it.deadline ? Math.max(1, Math.ceil((it.deadline - Date.now() / 1000) / 86400)) : 7;
-    return '<div class="paid-row" data-url="' + esc(it.url) + '" data-deadline="' + (it.deadline || 0) + '">' +
-      '<div style="font-weight:600">需付费（Early Access）</div>' +
+    const deadline = Number(it.deadline) || 0;
+    const remain = deadline ? Math.max(1, Math.ceil((deadline - Date.now() / 1000) / 86400)) : 0;
+    const hint = remain ? "约 " + remain + " 天后免费" : "需购买/解锁后才能下载";
+    return '<div class="paid-row" data-url="' + esc(it.url) + '" data-deadline="' + deadline + '">' +
+      '<div style="font-weight:600">' + esc(it.msg || "需付费/未解锁") + '</div>' +
       '<div style="font-size:calc(12px * var(--type-scale, 1));color:var(--text-dim);word-break:break-all">' + esc(it.url) + "</div>" +
-      '<div style="font-size:calc(12px * var(--type-scale, 1));margin:4px 0 8px">约 ' + remain + ' 天后免费 —— <button class="btn btn-tiny paid-dl">仍要下载</button></div></div>';
+      '<div style="font-size:calc(12px * var(--type-scale, 1));margin:4px 0 8px">' + esc(hint) + ' —— <button class="btn btn-tiny paid-dl">仍要下载</button></div></div>';
   }).join("");
   dlg.innerHTML =
     '<div class="rd-title">以下模型需要付费或尚未公开</div>' +
@@ -584,7 +586,7 @@ function showPaidDialog(items) {
   dlg.querySelectorAll(".paid-dl").forEach((b) => b.addEventListener("click", async () => {
     const row = b.closest(".paid-row");
     setStatus("正在加入下载队列 …");
-    const r = await api.call("dl_enqueue_url", row.dataset.url);
+    const r = await api.call("dl_enqueue_url", row.dataset.url, "", true, true);
     b.textContent = "已提交";
     b.disabled = true;
     if (r && r.started) pollParse();
@@ -1193,8 +1195,11 @@ async function dlRefresh() {
       const speed = t.speed ? (t.speed / 1048576).toFixed(1) + " MB/s" : "";
       const size = t.total ? fmtSize(t.downloaded) + " / " + fmtSize(t.total) : fmtSize(t.downloaded);
       const thumb = (state.dlThumbs[t.id] || state.dlThumbs[t.filename]) ? '<img class="thumb" src="data:image/jpeg;base64,' + (state.dlThumbs[t.id] || state.dlThumbs[t.filename]) + '" alt=""/>' : '<span class="thumb thumb-empty"></span>';
+      const errText = /^HTTP 403\b/i.test(t.error || "")
+        ? "需付费/未解锁（HTTP 403）：C 站拒绝下载，确认已购买/解锁后点「重试/开始」"
+        : t.error;
       const errCell = t.error
-        ? "<td class='c-err err-copy' title='点击复制完整报错'>" + esc(t.error) + "</td>"
+        ? "<td class='c-err err-copy' title='点击复制完整报错'>" + esc(errText) + "</td>"
         : "<td class='c-err'></td>";
       // 收尾失败（元数据/封面/视频/旧版清理）：下载本体没问题，但库里可能缺信息，必须显式提示
       const pp = Array.isArray(t.postprocess_errors) ? t.postprocess_errors : [];

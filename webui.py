@@ -17,7 +17,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.0"
+APP_VERSION = "2.13.1"
 
 from functools import wraps
 
@@ -992,6 +992,7 @@ class Api:
         if callable(_set_reveal):
             _set_reveal(self.reveal_registered_path)
         self._dl_asked_move = set()   # 本次会话已询问过移动的任务 id
+        self._paid_skipped = []       # 付费/未解锁被入队闸拦下的记录（不进任务表）
         self.lock = threading.Lock()
         # 模型管理
         self.model_rows = []
@@ -2555,18 +2556,16 @@ class Api:
                             continue
                         version_id = vs[0]["id"]
                     version = api.get_model_version(version_id)
-                    # Early Access / 不可用（付费）→ 不入队，标记 paid 供前端选择
+                    # 付费/未解锁 → 不入队，标记 paid 供前端选择「仍要下载」
                     model_obj = None
                     try:
                         if model_id:
                             model_obj = api.get_model(model_id)
                     except civitai_api.CivitaiError:
                         pass
-                    avail = version.get("availability") or (model_obj or {}).get("availability") or ""
-                    if avail in ("EarlyAccess", "Unavailable"):
-                        state["items"].append({"url": u, "ok": False, "paid": True,
-                                               "deadline": version.get("earlyAccessDeadline") or 0,
-                                               "msg": "需付费（Early Access）"})
+                    paid = self._paid_access_info(version, model_obj)
+                    if paid:
+                        state["items"].append({"url": u, "ok": False, **paid})
                         state["done"] += 1
                         continue
                     files = self._choose_model_files(version)
@@ -4740,15 +4739,54 @@ class Api:
                 self.cfg.get("filename_include_version"))
         return base_name + src_ext, base_name, src_ext
 
+    @staticmethod
+    def _paid_access_info(version, model_obj=None):
+        """付费/未解锁判定：公开页不代表文件可下，真实信号在 paidAccess / hasActivePaidAccess。
+
+        返回 {paid, deadline, msg} 或 None。deadline 是 epoch 秒（拿不到就给 0，前端不猜天数）。
+        """
+        v = version or {}
+        m = model_obj or {}
+        paid = v.get("paidAccess") or {}
+        avail = str(v.get("availability") or m.get("availability") or "")
+        # 模型级 hasActivePaidAccess 只对最新版生效：老版本可能早已免费，
+        # 拿模型级信号一刀切会把可下的旧版也拦掉。
+        versions = m.get("modelVersions") or []
+        latest_id = versions[0].get("id") if versions and isinstance(versions[0], dict) else None
+        model_paid = (m.get("hasActivePaidAccess") is True
+                      and (latest_id is None or v.get("id") is None
+                           or str(latest_id) == str(v.get("id"))))
+        if not (avail in ("EarlyAccess", "Unavailable") or paid or model_paid):
+            return None
+        deadline = (v.get("earlyAccessDeadline") or v.get("earlyAccessEndsAt")
+                    or paid.get("endsAt") or 0)
+        ts = 0
+        if deadline:
+            try:
+                import datetime as _dt
+                ts = int(_dt.datetime.fromisoformat(
+                    str(deadline).replace("Z", "+00:00")).timestamp())
+            except (TypeError, ValueError):
+                ts = 0
+        if paid.get("permanent") or (not paid and model_paid):
+            msg = "需付费（永久买断，未解锁）"
+        elif paid or avail == "EarlyAccess":
+            msg = "需付费（Early Access，未解锁）"
+        else:
+            msg = "模型当前不可下载（Unavailable）"
+        return {"paid": True, "deadline": ts, "msg": msg}
+
     @requires_civitai_key("dict")
-    def _enqueue_one(self, url, dest_dir=None, skip_if_exists=False, _version=None, _file=None, _model_id=None, dest_subdir="", allow_route=True):
-        """同步解析单条 URL 并入队（忽略付费状态）。返回 item dict：{url, ok, msg, task_id?}
+    def _enqueue_one(self, url, dest_dir=None, skip_if_exists=False, _version=None, _file=None, _model_id=None, dest_subdir="", allow_route=True, allow_paid=False, _model_obj=None):
+        """同步解析单条 URL 并入队。返回 item dict：{url, ok, msg, task_id?}
 
         dest_subdir 非空时落盘到归档根下该子目录（逃逸校验复用 _safe_archive_path），为空保持下载目录。
         dest_dir 非空时表示「指定落点」（更新下载：新版直接下到旧版所在文件夹，且不被全局目标搬走）。
         skip_if_exists=True 时做防重复：目标文件已存在、或该版本已在队列里 → 直接跳过不重复下载。
         allow_route=False 时**禁止按类型分流**：只给「收不住 bundle 令牌」的老扩展用（桥入口按
         caps 决定）。桌面自身的下载入口一律保持默认 True。
+        allow_paid=True 是手动放行（「仍要下载」/自动化显式指定）：默认付费/未解锁模型不入队，
+        因为下载端点只会回 403，重试没有意义，也不该占任务表。
         """
         api = self.api
         u = (url or "").strip()
@@ -4772,6 +4810,16 @@ class Api:
                 mid = version.get("modelId")
                 if isinstance(mid, (int, str)) and str(mid).strip().isdigit():
                     model_id = str(mid).strip()
+            if _version is None and not allow_paid:
+                if _model_obj is None and model_id:
+                    try:
+                        _model_obj = api.get_model(model_id)
+                    except civitai_api.CivitaiError:
+                        pass
+                paid = self._paid_access_info(version, _model_obj)
+                if paid:
+                    return {**item, "ok": False, "model_id": model_id,
+                            "version_id": version_id, **paid}
             if _file is None:
                 from urllib.parse import urlsplit, parse_qs
                 query = parse_qs(urlsplit(u).query, keep_blank_values=True)
@@ -4796,7 +4844,10 @@ class Api:
                                 "blockers": blockers, "warnings": warnings}
                     if warnings:
                         item["warnings"] = warnings
-                results = [self._enqueue_one(u, dest_dir, skip_if_exists, version, file, model_id, dest_subdir=dest_subdir, allow_route=allow_route) for file in files]
+                results = [self._enqueue_one(u, dest_dir, skip_if_exists, version, file, model_id,
+                                             dest_subdir=dest_subdir, allow_route=allow_route,
+                                             allow_paid=allow_paid, _model_obj=_model_obj)
+                           for file in files]
                 if len(results) == 1: return results[0]
                 out = {**item, "ok": any(r.get("ok") for r in results), "items": results,
                         "task_ids": [r["task_id"] for r in results if r.get("task_id")],
@@ -4813,9 +4864,9 @@ class Api:
                 return out
             f = _file if _file is not None else api.pick_file(version)[0]
             hashes = f.get("hashes") or {}
-            model_obj = None
-            model_name = ""
-            if model_id:
+            model_obj = _model_obj
+            model_name = (model_obj or {}).get("name") or ""
+            if model_id and model_obj is None:
                 try:
                     model_obj = api.get_model(model_id)
                     model_name = model_obj.get("name") or ""
@@ -4979,20 +5030,40 @@ class Api:
             try:
                 if job is None:
                     return
-                url, dest_subdir, allow_route, state = job
+                url, dest_subdir, allow_route, allow_paid, state = job
                 try:
-                    item = self._enqueue_one(url, dest_subdir=dest_subdir, allow_route=allow_route)
+                    if allow_paid:
+                        item = self._enqueue_one(url, dest_subdir=dest_subdir,
+                                                 allow_route=allow_route, allow_paid=True)
+                    else:
+                        item = self._enqueue_one(url, dest_subdir=dest_subdir,
+                                                 allow_route=allow_route)
                 except Exception as e:
                     item = {"url": url, "ok": False, "msg": str(e)[:200]}
                 state["items"].append(item)
                 state["done"] += 1
                 state["finished"] = True
                 state["running"] = False
-                if not item.get("ok") and not item.get("cancelled"):
+                if item.get("paid"):
+                    self._note_paid_skipped(url, item)
+                elif not item.get("ok") and not item.get("cancelled"):
                     self.log_error("download_submit", "入队失败：%s | %s" % (
                         str(item.get("msg") or "未知原因")[:200], str(url)[:200]))
             finally:
                 self._enqueue_queue.task_done()
+
+    def _note_paid_skipped(self, url, item):
+        """付费模型被入队闸拦下的记录：不进任务表，但要在诊断里看得到。"""
+        rows = getattr(self, "_paid_skipped", None)
+        if rows is None:
+            rows = self._paid_skipped = []
+        rows.append({"url": str(url or "")[:300],
+                     "model_id": str(item.get("model_id") or ""),
+                     "version_id": str(item.get("version_id") or ""),
+                     "msg": str(item.get("msg") or "")[:120],
+                     "deadline": int(item.get("deadline") or 0),
+                     "at": time.time()})
+        del rows[:-100]
 
     def download_queue_stats(self):
         self._ensure_enqueue_runtime()
@@ -5023,25 +5094,27 @@ class Api:
                     "connection_limit": dl._connection_limit(),
                     "connections_active": int(getattr(dl, "_conn_active", 0) or 0),
                     "auto_tune": dl.tuning_snapshot(),
+                    "paid_skipped": list(getattr(self, "_paid_skipped", []) or [])[-20:],
                 })
             except Exception:
                 pass
         return stats
 
     @requires_civitai_key("dict")
-    def dl_enqueue_url(self, url, dest_subdir="", allow_route=True):
-        """把 URL 投递到有界入队队列（忽略付费状态；后台逐条解析入队）。
+    def dl_enqueue_url(self, url, dest_subdir="", allow_route=True, allow_paid=False):
+        """把 URL 投递到有界入队队列（后台逐条解析入队）。
 
         这里不再每条 URL 起一个线程：扩展列表批量一次几十上百条时，线程会与
         save_tasks 的写锁互相拖死；队列把并发度固定为 1，深度可观测。
         allow_route=False 只给「声明收不住 bundle 令牌」的桥请求用（见 dl_submit_url_from_bridge）；
         桌面自身入口保持默认 True，照常分流。
+        allow_paid=True 只给手动「仍要下载」或自动化显式放行用；默认付费模型直接跳过。
         """
         state = {"running": True, "total": 1, "done": 0, "items": [], "finished": False}
         self._parse_state = state
         self._ensure_enqueue_runtime()
         try:
-            self._enqueue_queue.put_nowait((url, dest_subdir, allow_route, state))
+            self._enqueue_queue.put_nowait((url, dest_subdir, allow_route, allow_paid, state))
         except queue.Full:
             state.update({"running": False, "finished": True,
                           "items": [{"url": url, "ok": False,
@@ -5052,14 +5125,19 @@ class Api:
         return {"started": True}
 
     @requires_civitai_key("dict")
-    def dl_enqueue_url_sync(self, url, dest_subdir="", allow_route=True):
+    def dl_enqueue_url_sync(self, url, dest_subdir="", allow_route=True, allow_paid=False):
         """Legacy synchronous caller (archive bridge passes dest_subdir); extension endpoint uses dl_submit_url to avoid timeout."""
-        item = self._enqueue_one(url, dest_subdir=dest_subdir, allow_route=allow_route)
+        if allow_paid:
+            item = self._enqueue_one(url, dest_subdir=dest_subdir,
+                                     allow_route=allow_route, allow_paid=True)
+        else:
+            item = self._enqueue_one(url, dest_subdir=dest_subdir,
+                                     allow_route=allow_route)
         if item.get("ok"): self._notify_ext_download_started()
         return item
 
     @requires_civitai_key("dict")
-    def dl_submit_url(self, url, dest_subdir=""):
+    def dl_submit_url(self, url, dest_subdir="", allow_paid=False):
         """Extension bridge acknowledges submission immediately; selection continues in CFT.
 
         dest_subdir 必须留着：browser_bridge 的 /api/download 一律按 (url, dest_subdir) 两参调用
@@ -5069,13 +5147,16 @@ class Api:
         """
         try: self.api.resolve_url(url)
         except Exception: return {"ok": False, "msg": "不是有效的 Civitai 模型链接"}
-        result = self.dl_enqueue_url(url, dest_subdir)
+        if allow_paid:
+            result = self.dl_enqueue_url(url, dest_subdir, allow_paid=True)
+        else:
+            result = self.dl_enqueue_url(url, dest_subdir)
         if result.get("started"): self._notify_ext_download_started()
         return {"ok": bool(result.get("started")), "started": bool(result.get("started")),
-                "msg": result.get("msg") or "已提交解析，请在 CivitaiFreeTool 下载管理选择文件或查看结果"}
+                "msg": result.get("msg") or "已提交解析；付费/未解锁模型会自动跳过，其余请在 CivitaiFreeTool 下载管理查看结果"}
 
     @requires_civitai_key("dict")
-    def dl_submit_url_from_bridge(self, url, dest_subdir="", caps=None):
+    def dl_submit_url_from_bridge(self, url, dest_subdir="", caps=None, allow_paid=False):
         """browser_bridge /api/download 的入口：能力协商 + 落点令牌回传只发生在这一层。
 
         门限为什么落在这里（桥入口）而不是 _route_dest_dir 里面：只有桥的这一次请求知道对面
@@ -5094,18 +5175,21 @@ class Api:
           分流照常允许，本体与桌面生成的附属文件仍然同目录。
         """
         if not browser_bridge.caps_allow_bundle(caps):
-            result = self.dl_enqueue_url(url, dest_subdir, allow_route=False)
+            result = self.dl_enqueue_url(url, dest_subdir, allow_route=False,
+                                         allow_paid=allow_paid)
             if result.get("started"): self._notify_ext_download_started()
             return {"ok": bool(result.get("started")), "started": bool(result.get("started")),
-                    "msg": result.get("msg") or "已提交解析，请在 CivitaiFreeTool 下载管理选择文件或查看结果"}
+                    "msg": result.get("msg") or "已提交解析；付费/未解锁模型会自动跳过，其余请在 CivitaiFreeTool 下载管理查看结果"}
         if not (dest_subdir or "").strip():
-            result = self.dl_enqueue_url(url, dest_subdir, allow_route=True)
+            result = self.dl_enqueue_url(url, dest_subdir, allow_route=True,
+                                         allow_paid=allow_paid)
             if result.get("started"): self._notify_ext_download_started()
             return {"ok": bool(result.get("started")), "started": bool(result.get("started")),
-                    "msg": result.get("msg") or "已提交解析，请在 CivitaiFreeTool 下载管理选择文件或查看结果"}
+                    "msg": result.get("msg") or "已提交解析；付费/未解锁模型会自动跳过，其余请在 CivitaiFreeTool 下载管理查看结果"}
         try: self.api.resolve_url(url)
         except Exception: return {"ok": False, "msg": "不是有效的 Civitai 模型链接"}
-        item = self.dl_enqueue_url_sync(url, dest_subdir, allow_route=True)
+        item = self.dl_enqueue_url_sync(url, dest_subdir, allow_route=True,
+                                        allow_paid=allow_paid)
         out = {"ok": bool(item.get("ok")), "started": bool(item.get("ok")),
                "msg": item.get("msg", ""),
                "dest_dir": item.get("dest_dir", ""), "routed": bool(item.get("routed")),
