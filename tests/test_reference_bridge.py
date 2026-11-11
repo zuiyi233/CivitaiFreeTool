@@ -1,0 +1,471 @@
+# -*- coding: utf-8 -*-
+"""/api/reference/* 桥分发单测。
+
+两个套件：
+· DispatchTests —— 假 api（只有 reference_* 方法）验证「(method, path) → Api 方法名」的映射、
+  查询串/请求体的透传形状、404/400/500 分支、缩略图二进制响应。
+· RealFlowTests —— 真 webui.Api 的 reference_* 方法（__new__ 跳过 __init__，元数据与下载顶掉），
+  走桥全链路验证 save/check/items/collections/update/delete/thumbnail 的契约形状。
+
+fixture 搭法参照 tests/test_automation_sse.py：没服务器才启动（owned），_api 保存并在 tearDown 恢复。
+"""
+import json
+import os
+import socket
+import sys
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import browser_bridge
+import config
+import webui
+
+PORT = 0   # 由 BridgeBase.setUpClass 写回实际端口（test_browser_bridge.boot_bridge 同款思路）
+
+
+def _free_port():
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+def make_png(dest, w=64, h=48):
+    from PIL import Image
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    Image.new("RGB", (w, h), (30, 120, 200)).save(dest, "PNG")
+    return dest
+
+
+def req(path, method="GET", body=None, raw=False):
+    """打桥：body=None 的 GET 不带请求体；raw=True 返回原始字节与 Content-Type。"""
+    url = "http://127.0.0.1:%d%s" % (PORT, path)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    r = urllib.request.Request(url, data=data, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            payload = resp.read()
+            if raw:
+                return resp.status, payload, resp.headers.get("Content-Type") or ""
+            return resp.status, json.loads(payload.decode("utf-8")), ""
+    except urllib.error.HTTPError as e:
+        payload = e.read()
+        if raw:
+            return e.code, payload, ""
+        try:
+            return e.code, json.loads(payload.decode("utf-8")), ""
+        except ValueError:
+            return e.code, {"_raw": payload.decode("utf-8", "replace")}, ""
+
+
+class FakeReferenceApi(object):
+    """只有 reference_* 方法的最小替身：映射对了形状才对得上；业务正确性归 RealFlowTests。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def reference_save(self, body):
+        self.calls.append(("save", body))
+        if str(body.get("imageId")) == "bad":
+            return {"ok": False, "reason": "bad_ref"}
+        return {"ok": True, "path": "R:/refs/未分类/未标注/2026-11/9_a.jpg",
+                "collection": "未分类", "hasMeta": True}
+
+    def reference_check(self, imageId=""):
+        self.calls.append(("check", imageId))
+        return {"ok": True, "saved": imageId == "1", "collection": "风景" if imageId == "1" else None}
+
+    def reference_items(self, **kw):
+        self.calls.append(("items", kw))
+        return {"ok": True, "total": 0, "page": 1, "page_size": 100, "items": []}
+
+    def reference_collections(self):
+        self.calls.append(("collections", None))
+        return {"ok": True, "collections": [{"id": 1, "name": "风景", "count": 0}]}
+
+    def reference_collections_post(self, body):
+        self.calls.append(("collections_post", body))
+        return {"ok": True, "id": 3}
+
+    def reference_update(self, body):
+        self.calls.append(("update", body))
+        return {"ok": True, "path": "R:/refs/moved.png"}
+
+    def reference_delete(self, body):
+        self.calls.append(("delete", body))
+        return {"ok": True}
+
+    def reference_thumbnail(self, imageId="", w=""):
+        self.calls.append(("thumbnail", imageId, w))
+        return {"ok": True, "body": b"\xff\xd8fake-jpeg", "mime": "image/jpeg"}
+
+
+class BridgeBase(unittest.TestCase):
+    """没服务器才启动（避免与别的桥测试抢端口/重复起服）；_api 保存、tearDown 恢复。"""
+
+    @classmethod
+    def setUpClass(cls):
+        global PORT
+        cls.owned_server = browser_bridge._server is None
+        cls.prev_api = browser_bridge._api
+        cls.port = browser_bridge.start(version="test", port=_free_port()) or browser_bridge.port()
+        if not cls.port:
+            raise RuntimeError("bridge did not start")
+        PORT = cls.port
+        browser_bridge.set_api(cls._make_api())
+
+    @classmethod
+    def tearDownClass(cls):
+        browser_bridge._api = cls.prev_api
+        if cls.owned_server:
+            browser_bridge.stop()
+
+    @classmethod
+    def _make_api(cls):
+        raise NotImplementedError
+
+
+class DispatchTests(BridgeBase):
+    _fake = None
+
+    @classmethod
+    def _make_api(cls):
+        cls._fake = FakeReferenceApi()
+        return cls._fake
+
+    def test_post_save_passthrough(self):
+        status, body, _ct = req("/api/reference/save", method="POST",
+                                body={"imageId": "https://civitai.com/images/9", "collection": "风景"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["path"], "R:/refs/未分类/未标注/2026-11/9_a.jpg")
+        self.assertEqual(self._fake.calls[-1],
+                         ("save", {"imageId": "https://civitai.com/images/9", "collection": "风景"}))
+
+    def test_bad_ref_body_passthrough(self):
+        _status, body, _ct = req("/api/reference/save", method="POST", body={"imageId": "bad"})
+        self.assertEqual(body, {"ok": False, "reason": "bad_ref"})
+
+    def test_get_check_receives_query_param(self):
+        status, body, _ct = req("/api/reference/check?imageId=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True, "saved": True, "collection": "风景"})
+        self.assertEqual(self._fake.calls[-1], ("check", "1"))
+
+    def test_get_items_receives_all_query_params(self):
+        _status, body, _ct = req("/api/reference/items?collection=all&q=cat&base=Pony%20XL"
+                                 "&ratio=16%3A9&starred=1&nsfw=hide&sort=created&page=2&page_size=50")
+        self.assertEqual(body["ok"], True)
+        self.assertEqual(self._fake.calls[-1][1],
+                         {"collection": "all", "q": "cat", "base": "Pony XL", "ratio": "16:9",
+                          "starred": "1", "nsfw": "hide", "sort": "created",
+                          "page": "2", "page_size": "50"})
+
+    def test_collections_get_and_post(self):
+        _status, body, _ct = req("/api/reference/collections")
+        self.assertEqual(body, {"ok": True, "collections": [{"id": 1, "name": "风景", "count": 0}]})
+        _status, body, _ct = req("/api/reference/collections", method="POST",
+                                 body={"action": "create", "name": "人物"})
+        self.assertEqual(body, {"ok": True, "id": 3})
+        self.assertEqual(self._fake.calls[-1], ("collections_post", {"action": "create", "name": "人物"}))
+
+    def test_update_and_delete_pass_body(self):
+        _status, body, _ct = req("/api/reference/update", method="POST",
+                                 body={"imageId": "1", "starred": 1})
+        self.assertEqual(body, {"ok": True, "path": "R:/refs/moved.png"})
+        _status, body, _ct = req("/api/reference/delete", method="POST", body={"imageId": "1"})
+        self.assertEqual(body, {"ok": True})
+        self.assertEqual(self._fake.calls[-1], ("delete", {"imageId": "1"}))
+
+    def test_thumbnail_comes_back_as_raw_bytes(self):
+        status, payload, ctype = req("/api/reference/thumbnail?imageId=1&w=64", raw=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(ctype, "image/jpeg")
+        self.assertEqual(payload, b"\xff\xd8fake-jpeg")
+
+    def test_unknown_path_and_wrong_method_are_404(self):
+        status, body, _ct = req("/api/reference/nope")
+        self.assertEqual(status, 404)
+        status, body, _ct = req("/api/reference/save")            # save 只收 POST
+        self.assertEqual(status, 404)
+        status, body, _ct = req("/api/reference/check", method="POST", body={})  # check 只收 GET
+        self.assertEqual(status, 404)
+
+    def test_bad_json_body_is_400(self):
+        r = urllib.request.Request("http://127.0.0.1:%d/api/reference/save" % PORT,
+                                   data=b"not-json", method="POST")
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                status = resp.status
+        except urllib.error.HTTPError as e:
+            status = e.code
+        self.assertEqual(status, 400)
+
+    def test_get_unknown_query_param_is_400(self):
+        """GET 参数形状错（未知键）回 400：bind 预检失败，与执行体内 TypeError（500）区分。
+        打 reference_check 是因为替身 items 是 **kw 签名，bind 对任意键都成功。"""
+        status, body, _ct = req("/api/reference/check?bogus=1")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["msg"], "参数不合法")
+        self.assertFalse(body["ok"])
+
+    def test_handler_exception_is_500(self):
+        def boom(body):
+            raise RuntimeError("炸了")
+        prev = self._fake.reference_save
+        self._fake.reference_save = boom
+        try:
+            status, body, _ct = req("/api/reference/save", method="POST", body={"imageId": "1"})
+        finally:
+            self._fake.reference_save = prev
+        self.assertEqual(status, 500)
+        self.assertIn("炸了", body["msg"])
+
+    def test_no_api_is_500_not_ready(self):
+        prev = browser_bridge._api
+        browser_bridge._api = None
+        try:
+            status, body, _ct = req("/api/reference/collections")
+        finally:
+            browser_bridge._api = prev
+        self.assertEqual(status, 500)
+        self.assertFalse(body["ok"])
+
+
+class RealFlowTests(BridgeBase):
+    """桥 → webui.reference_* → reference_library 全链路（零网络：元数据与下载都顶掉）。"""
+
+    META = {
+        "id": 123,
+        "url": "https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/0000abc/original=true/123.png",
+        "postId": 77, "modelVersionIds": [456], "baseModel": "Pony XL", "username": "alice",
+        "nsfwLevel": 4, "width": 1920, "height": 1080, "hash": "SHA256:abc",
+        "stats": {"thumbsUp": 3}, "tags": ["tag1"], "createdAt": "2026-01-02T03:04:05.000Z",
+        "meta": {"prompt": "masterpiece, a cat in garden", "negativePrompt": "bad hands",
+                 "Model": "Pony Diffusion V6 XL",
+                 "resources": [{"type": "LORA", "model": "Detail Tweaker",
+                                "modelVersion": {"hash": "deadbeef"}, "weight": 0.8}],
+                 "seed": 12345, "steps": 30, "cfgScale": 7.0, "sampler": "DPM++ 2M"},
+    }
+
+    @classmethod
+    def _make_api(cls):
+        cls._tmp = TemporaryDirectory()
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.app_dir = os.path.join(cls._tmp.name, "app")
+        os.makedirs(cls.app_dir)
+        cls.refs_root = os.path.join(cls._tmp.name, "refs")
+        patcher = patch.object(config, "APP_DIR", cls.app_dir)
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+        api = webui.Api.__new__(webui.Api)      # 跳过 __init__：只要 cfg 与 reference_* 方法
+        api.cfg = {"reference_dir": cls.refs_root, "api_key": "", "proxy_enabled": False,
+                   "ssl_verify": True, "site_domain": "civitai.red"}
+        api._reference_fetch_meta = lambda image_id, _m=dict(cls.META): dict(_m)
+        cls.api_obj = api
+        return api
+
+    def _patch_download(self, fail_first_too_large=False):
+        """顶掉 webui._download_image_limited：写真 PNG 落盘；too_large 先失败一次验降档重试。"""
+        calls = []
+
+        def stub(url, dest, timeout=60, proxy=None, verify=True, max_bytes=None, deadline=None,
+                 meta=None):
+            calls.append({"url": url, "dest": dest})
+            if fail_first_too_large and len(calls) == 1:
+                if meta is not None:
+                    meta.clear()
+                    meta.update({"reason": "too_large", "size": 1 << 25, "limit": 1 << 24})
+                return False
+            make_png(dest)
+            if meta is not None:
+                meta.clear()
+                meta.update({"reason": ""})
+            return True
+
+        p = patch.object(webui, "_download_image_limited", stub)
+        p.start()
+        self.addCleanup(p.stop)
+        return calls
+
+    def _save(self, image_id, collection="", original_url=None):
+        body = {"imageId": str(image_id)}
+        if collection:
+            body["collection"] = collection
+        if original_url:
+            body["originalUrl"] = original_url
+        status, out, _ct = req("/api/reference/save", method="POST", body=body)
+        self.assertEqual(status, 200, out)
+        self.assertTrue(out.get("ok"), out)
+        return out
+
+    def test_bad_ref(self):
+        _status, body, _ct = req("/api/reference/save", method="POST", body={"imageId": "abc!!"})
+        self.assertEqual(body, {"ok": False, "reason": "bad_ref"})
+
+    def test_save_full_flow_then_already(self):
+        calls = self._patch_download()
+        body = self._save(123, collection="风景")
+        path = body["path"]
+        self.assertTrue(body["hasMeta"])
+        self.assertEqual(body["collection"], "风景")
+        self.assertTrue(os.path.isfile(path))
+        # 三级目录形状：<集合>/<底模家族>/<YYYY-MM>/<imageId>_<短标题>.<ext>
+        rel = os.path.relpath(path, self.refs_root).split(os.sep)
+        self.assertEqual(len(rel), 4)
+        self.assertEqual(rel[0], "风景")
+        self.assertEqual(rel[1], "Pony XL")
+        self.assertRegex(rel[2], r"^\d{4}-\d{2}$")
+        self.assertTrue(rel[3].startswith("123_masterpiece"))
+        self.assertTrue(os.path.isfile(path + ".json"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["url"], self.META["url"])
+        sidecar = json.load(open(path + ".json", encoding="utf-8"))
+        self.assertEqual(sidecar["version"], 1)
+        self.assertEqual(sidecar["imageId"], 123)
+        self.assertEqual(sidecar["collection"], "风景")
+        self.assertEqual(sidecar["postId"], 77)
+        self.assertEqual(sidecar["baseModel"], "Pony XL")
+        self.assertEqual(sidecar["meta"], self.META)
+        self.assertTrue(sidecar["savedAt"])
+        # 幂等：同 imageId 再存 → already:true，不重复下载
+        _status, again, _ct = req("/api/reference/save", method="POST", body={"imageId": "123"})
+        self.assertTrue(again["ok"])
+        self.assertTrue(again["already"])
+        self.assertEqual(again["path"], path)
+        self.assertEqual(again["hasMeta"], True)
+        self.assertEqual(len(calls), 1)
+
+    def test_too_large_falls_back_to_display_tier(self):
+        calls = self._patch_download(fail_first_too_large=True)
+        body = self._save(124)
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(calls[0]["url"], calls[1]["url"])   # 第二次走显示档直链
+        self.assertTrue(os.path.isfile(body["path"]))
+
+    def test_empty_meta_only_stores_image(self):
+        self._patch_download()
+        prev = self.api_obj._reference_fetch_meta
+        self.api_obj._reference_fetch_meta = lambda image_id: {}
+        self.addCleanup(setattr, self.api_obj, "_reference_fetch_meta", prev)
+        body = self._save(555, collection="未分类",
+                          original_url="https://image.civitai.com/x/y/original=true/555.png")
+        self.assertFalse(body["hasMeta"])
+        self.assertEqual(body["reason"], "no_meta")
+        self.assertEqual(body["collection"], "未分类")
+        sidecar = json.load(open(body["path"] + ".json", encoding="utf-8"))
+        self.assertIsNone(sidecar["meta"])
+        self.assertIsNone(sidecar["baseModel"])
+        _status, items, _ct = req("/api/reference/items?collection=all")
+        row = [r for r in items["items"] if r["image_id"] == 555][0]
+        self.assertEqual(row["has_meta"], 0)
+        # 没 originalUrl 且 C 站也没给：明确失败，绝不编造
+        _status, out, _ct = req("/api/reference/save", method="POST", body={"imageId": "556"})
+        self.assertFalse(out["ok"])
+
+    def test_check_url_form_and_unknown(self):
+        self._patch_download()
+        self._save(131, collection="风景")
+        import urllib.parse
+        ref = urllib.parse.quote("https://civitai.com/images/131", safe="")
+        _status, body, _ct = req("/api/reference/check?imageId=" + ref)
+        self.assertEqual(body, {"ok": True, "saved": True, "collection": "风景"})
+        _status, body, _ct = req("/api/reference/check?imageId=999")
+        self.assertEqual(body, {"ok": True, "saved": False})
+        _status, body, _ct = req("/api/reference/check?imageId=nope")
+        self.assertEqual(body, {"ok": False, "reason": "bad_ref"})
+
+    def test_items_collections_and_star(self):
+        # 用本测例专属集合名，断言不依赖类里其它测例存过什么
+        self._patch_download()
+        self._save(141, collection="星野合集")
+        self._save(142, collection="银河合集", original_url="https://image.civitai.com/x/y/142.png")
+        _status, collections, _ct = req("/api/reference/collections")
+        names = {c["name"]: c for c in collections["collections"]}
+        self.assertEqual(names["星野合集"]["count"], 1)
+        self.assertEqual(names["银河合集"]["count"], 1)
+        sid = names["星野合集"]["id"]
+        _status, items, _ct = req("/api/reference/items?collection=%d" % sid)
+        self.assertEqual(items["total"], 1)
+        self.assertEqual(items["items"][0]["image_id"], 141)
+        _status, items, _ct = req("/api/reference/items?starred=1")
+        self.assertEqual(items["total"], 0)
+        _status, body, _ct = req("/api/reference/update", method="POST",
+                                 body={"imageId": "141", "starred": 1})
+        self.assertTrue(body["ok"])
+        _status, items, _ct = req("/api/reference/items?starred=1")
+        self.assertEqual([r["image_id"] for r in items["items"]], [141])
+        _status, items, _ct = req("/api/reference/items?starred=0")
+        self.assertIn(141, [r["image_id"] for r in items["items"]])   # "0"＝不过滤：星标项不从默认视图消失
+        _status, plain, _ct = req("/api/reference/items")
+        self.assertEqual(items["total"], plain["total"])              # 与缺省同义
+        _status, items, _ct = req("/api/reference/items?collection=%d&q=masterpiece" % sid)
+        self.assertEqual(items["total"], 1)
+        # 142 走的是类级 META（带 prompt），q= 命中；真正「无 meta 搜不到参数」的形态
+        # 由 test_empty_meta（fetch_meta 顶掉成 {}）与库级 test_no_meta_row 覆盖
+        _status, items, _ct = req("/api/reference/items?collection=%d&q=masterpiece"
+                                  % names["银河合集"]["id"])
+        self.assertEqual(items["total"], 1)
+        _status, items, _ct = req("/api/reference/items?base=Pony%20XL&starred=1")
+        self.assertEqual(items["total"], 1)
+
+    def test_update_moves_file_between_collections(self):
+        self._patch_download()
+        body = self._save(151, collection="风景")
+        status, created, _ct = req("/api/reference/collections", method="POST",
+                                   body={"action": "create", "name": "人物"})
+        self.assertTrue(created["ok"])
+        _status, moved, _ct = req("/api/reference/update", method="POST",
+                                  body={"imageId": "151", "collection_id": str(created["id"])})
+        self.assertTrue(moved["ok"])
+        self.assertTrue(moved["path"].startswith(self.refs_root))
+        self.assertTrue(os.path.isfile(moved["path"]))
+        self.assertFalse(os.path.exists(body["path"]))
+        rel = os.path.relpath(moved["path"], self.refs_root).split(os.sep)
+        self.assertEqual(rel[0], "人物")
+        self.assertEqual(rel[1], "Pony XL")                     # 底模/年月段保住，只换集合段
+        sidecar = json.load(open(moved["path"] + ".json", encoding="utf-8"))
+        self.assertEqual(sidecar["collection"], "人物")
+        _status, check, _ct = req("/api/reference/check?imageId=151")
+        self.assertEqual(check["collection"], "人物")
+        # 非空集合不可删
+        _status, out, _ct = req("/api/reference/collections", method="POST",
+                                body={"action": "delete", "id": created["id"]})
+        self.assertFalse(out["ok"])
+
+    def test_delete_removes_index_and_files(self):
+        self._patch_download()
+        body = self._save(161)
+        self.assertTrue(os.path.isfile(body["path"]))
+        _status, out, _ct = req("/api/reference/delete", method="POST", body={"imageId": "161"})
+        self.assertTrue(out["ok"])
+        self.assertFalse(os.path.exists(body["path"]))
+        self.assertFalse(os.path.exists(body["path"] + ".json"))
+        _status, check, _ct = req("/api/reference/check?imageId=161")
+        self.assertFalse(check["saved"])
+
+    def test_thumbnail_endpoint(self):
+        self._patch_download()
+        self._save(171)
+        status, payload, ctype = req("/api/reference/thumbnail?imageId=171&w=64", raw=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(ctype, "image/jpeg")
+        from PIL import Image
+        from io import BytesIO
+        with Image.open(BytesIO(payload)) as im:
+            self.assertEqual(im.format, "JPEG")
+            self.assertTrue(max(im.size) <= 64)
+        # 坏 imageId：契约 reason:bad_ref
+        _status, body, _ct = req("/api/reference/thumbnail?imageId=nope")
+        self.assertEqual(body, {"ok": False, "reason": "bad_ref"})
+
+
+if __name__ == "__main__":
+    unittest.main()

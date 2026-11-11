@@ -89,7 +89,7 @@ description: "Control the local CivitaiFreeTool desktop app via MCP; search, dow
 
 | 需要 | 读 |
 | --- | --- |
-| 33 个工具的参数/安全注解/返回类型 | [references/tools.md](references/tools.md) |
+| 35 个工具的参数/安全注解/返回类型 | [references/tools.md](references/tools.md) |
 | 端到端调用序列与预期结果 | [references/recipes.md](references/recipes.md) |
 | OpenAPI 导入、每工具别名、SSE 订阅与重连 | [references/recipes.md](references/recipes.md) §8 |
 | CLI 子命令/退出码、webhook 配置/签名/测试 | [references/recipes.md](references/recipes.md) §9；[docs/ai-cli-webhook.md](../../docs/ai-cli-webhook.md) |
@@ -104,5 +104,5 @@ description: "Control the local CivitaiFreeTool desktop app via MCP; search, dow
 
 - 只操作本机 app；不暴露 47531/47532，不转发端口，不做公网代理。
 - 不伪造图片、提示词、哈希、下载完成、任务状态；工具没返回就说明没拿到。
-- 33 个 `cft_*` 工具只覆盖 Civitai；HuggingFace 链接走桌面端自身流程，不要编造 `cft_*` HF 调用。
+- 35 个 `cft_*` 工具只覆盖 Civitai；HuggingFace 链接走桌面端自身流程，不要编造 `cft_*` HF 调用。
 - 只读默认；`admin` 工具集显式开启；不确定时先问用户。

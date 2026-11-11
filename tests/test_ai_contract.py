@@ -9,7 +9,7 @@ import ai_contract
 class ContractTest(unittest.TestCase):
     def test_public_counts_are_pinned(self):
         # 传输层只能投影契约，不能顺手加工具/事件；数字变化必须显式改这里。
-        self.assertEqual(len(ai_contract.TOOLS), 33)
+        self.assertEqual(len(ai_contract.TOOLS), 35)
         self.assertEqual(len(ai_contract.EVENTS), 21)
         self.assertEqual(len(ai_contract.DOMAIN_EVENT_TYPES), 20)
 
@@ -47,10 +47,10 @@ class ContractTest(unittest.TestCase):
             json.dumps(tool["inputSchema"])
 
     def test_profiles_are_ordered_and_expected_sizes(self):
-        self.assertEqual(len(ai_contract.tools_for_profile("text")), 22)
-        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 27)
-        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 28)
-        self.assertEqual(len(ai_contract.tools_for_profile("all")), 33)
+        self.assertEqual(len(ai_contract.tools_for_profile("text")), 24)
+        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 29)
+        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 30)
+        self.assertEqual(len(ai_contract.tools_for_profile("all")), 35)
         self.assertEqual(ai_contract.tools_for_profile("nope")[0]["toolset"], "core")
 
     def test_destructive_tools_are_marked(self):
@@ -90,6 +90,27 @@ class ContractTest(unittest.TestCase):
         library = ai_contract.TOOLS["cft_workflow_library"]["inputSchema"]
         self.assertEqual(library["properties"]["status"]["enum"],
                          ["ready", "blocked", "unknown", "error"])
+
+    def test_reference_tools_are_pinned(self):
+        save = ai_contract.TOOLS["cft_save_reference_image"]
+        self.assertEqual(save["toolset"], "core")
+        self.assertEqual(save["handler"], "reference_save")
+        # 网络写（下载原图进参考库）：非只读、非破坏、可网、走大下载管线所以不进 LARGE_BODY_TOOLS。
+        self.assertFalse(save["annotations"]["readOnlyHint"])
+        self.assertFalse(save["annotations"]["destructiveHint"])
+        self.assertTrue(save["annotations"]["openWorldHint"])
+        self.assertNotIn("cft_save_reference_image", ai_contract.LARGE_BODY_TOOLS)
+        self.assertEqual(save["inputSchema"]["required"], ["image_ref"])
+        self.assertNotIn("required", save["inputSchema"]["properties"]["collection"])
+
+        search = ai_contract.TOOLS["cft_search_reference"]
+        self.assertEqual(search["toolset"], "core")
+        self.assertEqual(search["handler"], "reference_search")
+        self.assertTrue(search["annotations"]["readOnlyHint"])
+        self.assertFalse(search["annotations"]["openWorldHint"])
+        self.assertEqual(search["inputSchema"]["properties"]["limit"]["maximum"], 100)
+        self.assertEqual(search["inputSchema"]["properties"]["limit"]["default"], 20)
+        self.assertEqual(search["inputSchema"]["properties"]["collection"]["default"], "all")
 
     def test_public_projection_shapes(self):
         tool = ai_contract.TOOLS["cft_get_state"]

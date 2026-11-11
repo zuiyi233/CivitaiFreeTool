@@ -90,6 +90,9 @@ DEFAULTS = {
     "archive_dir": "",
     # 扩展归档根（浏览器扩展下载落地的根，webui._archive_root 用）：与上面的 archive_dir 是两个不同用途的目录
     "archive_root": "",
+    # 参考图库根（「存为参考图」落盘根，webui._reference_root / reference_library.reference_root 用）；
+    # 空 = <APP_DIR>/references。三级目录 <集合>/<底模家族>/<年-月>/ 由 reference_library 统一编排
+    "reference_dir": "",
     # 出站 webhook（AI 事件推送）：默认关；secret 本机保存但所有接口回显打码
     "webhook_enabled": False,
     "webhook_url": "",
@@ -409,6 +412,7 @@ def normalize_ui_preferences(cfg):
     except (TypeError,ValueError,OverflowError):cfg["recovery_last_at"]=0
     cfg["archive_dir"]=str(cfg.get("archive_dir") or "").strip()[:1000]
     cfg["archive_root"]=str(cfg.get("archive_root") or "").strip()[:1000]
+    cfg["reference_dir"]=str(cfg.get("reference_dir") or "").strip()[:1000]
 
 
 # —— 浏览器扩展的九个开关（docs/ext-state-contract.md §2）——

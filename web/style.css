@@ -874,7 +874,9 @@ textarea.rules {
   border-top: 1px solid var(--border);
   padding-top: 14px;
 }
-.rd-mask {
+/* ref-mask：参考图导入弹层遮罩。不能复用 .rd-mask——commands.js 的快捷键守卫按
+   .rd-mask 的存在判断「有弹窗开着」，静态常驻的 .rd-mask（哪怕 [hidden]）会让全应用快捷键失效。 */
+.rd-mask, .ref-mask {
   position: fixed; z-index: 85;
   left: 0; top: 0; right: 0; bottom: 0;
   background: rgba(0, 0, 0, 0.35);
@@ -1844,3 +1846,111 @@ html[data-theme="dark_endfield"]{ color-scheme: dark; }
 [data-theme="light_endfield"] .btn:hover{ background: var(--surface2); }
 [data-theme="light_endfield"] .status-pill{ background: var(--surface2); }
 [data-theme="light_endfield"] table.grid tbody tr:nth-child(even){ background: color-mix(in srgb, var(--bg) 55%, var(--surface)); }
+
+/* ============================================================================
+   参考图库（C 站单图收藏 + 生成元数据）
+   只新增 .ref-* / #ref* / #page-reference 选择器，不改任何既有规则。
+   卡片、详情、按钮、输入框复用既有类（.masonry 同款 CSS columns 由 .ref-grid
+   自管列宽；.ms-card .ms-img-wrap .ms-img .ms-name .dt-* .detail-desc .lib-chip
+   .btn .input .status-pill .mm-search-field 均为既有类），这里只补差异。
+   颜色一律取主题令牌，亮色/暗色/[data-theme^="dark"] 都不需要额外适配。
+   ========================================================================== */
+
+/* 页头不参与滚动：三栏 flex（集合侧栏 / 网格 / 详情栏），只有 #refViewport 与侧栏各自滚。 */
+#page-reference { height: 100%; min-height: 0; }
+#page-reference > .card { height: 100%; min-height: 0; }
+.ref-body { flex: 1 1 0; min-height: 0; display: flex; gap: 14px; }
+
+/* 左栏：集合 → 底模家族 两级导航 */
+.ref-side { flex: none; width: 185px; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+.ref-side-h { font-size: calc(12px * var(--type-scale, 1)); font-weight: 600; color: var(--text-dim); margin: 6px 2px 2px; }
+.ref-side-empty { padding: 4px 2px; }
+.ref-navlist { display: flex; flex-direction: column; gap: 3px; }
+.ref-nav {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; min-width: 0;
+  border: none; background: transparent; font-family: var(--font);
+  font-size: calc(13px * var(--type-scale, 1)); color: var(--text);
+  padding: 6px 10px; border-radius: var(--radius); cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+.ref-nav:hover { background: var(--surface2); }
+.ref-nav.on { background: color-mix(in srgb, var(--primary) 22%, var(--surface)); font-weight: 600; }
+.ref-nav-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ref-nav-count { flex: none; font-size: calc(11px * var(--type-scale, 1)); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.ref-newcol { margin-top: 2px; }
+
+/* 中栏：工具条 + CSS columns 瀑布流（列宽/列距与 .masonry 同参数） */
+.ref-main { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.ref-toolbar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ref-check { display: inline-flex; align-items: center; gap: 6px; font-size: calc(13px * var(--type-scale, 1)); color: var(--text-dim); cursor: pointer; white-space: nowrap; }
+.ref-viewport { flex: 1 1 0; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.ref-grid { columns: 220px; column-gap: 12px; padding: 4px 2px; }
+.ref-item.is-current { border-color: var(--primary); }
+.ref-sub { padding: 0 10px 8px; font-size: calc(11px * var(--type-scale, 1)); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ref-more { display: block; margin: 12px auto; }
+/* has_meta=0 角标：只读提示，同 .lib-badge-meta / .thumb-video-badge 的悬浮层位。 */
+.ref-badge-nometa {
+  position: absolute; top: 6px; right: 6px; z-index: 2;
+  display: inline-flex; align-items: center;
+  padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface2); color: var(--text-dim);
+  font-size: calc(10px * var(--type-scale, 1)); pointer-events: none;
+}
+/* 星标角标：永远坐在缩略图左上角的深色垫层上（同 .ms-check 的做法）， pressed 时金星，与主题无关。 */
+.ref-star {
+  position: absolute; top: 6px; left: 6px; z-index: 2;
+  width: 24px; height: 24px;
+  display: flex; align-items: center; justify-content: center;
+  border: none; border-radius: 6px;
+  background: rgba(0, 0, 0, 0.55); color: rgba(255, 255, 255, 0.72);
+  cursor: pointer; padding: 0;
+}
+.ref-star .ic { width: calc(14px * var(--type-scale, 1)); height: calc(14px * var(--type-scale, 1)); }
+.ref-star:hover { color: #fff; }
+.ref-star[aria-pressed="true"] { color: #ffd75e; }
+
+/* 空态 */
+#refEmpty { text-align: center; padding: 48px 0; }
+.ref-empty-title { font-size: calc(15px * var(--type-scale, 1)); font-weight: 600; margin-bottom: 6px; }
+
+/* 右栏：详情 Inspector（照模型页的可收起模式：整栏收起，网格占满） */
+.ref-inspector {
+  flex: none; width: clamp(270px, 26vw, 380px);
+  min-height: 0; overflow-y: auto;
+  border-left: 1px solid var(--border); padding-left: 14px;
+}
+.ref-body.ref-insp-collapsed .ref-inspector { display: none; }
+.ref-insp-body { display: flex; flex-direction: column; gap: 10px; }
+.ref-insp-img { width: 100%; max-height: 320px; object-fit: contain; border-radius: 12px; background: var(--surface2); }
+.ref-insp-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* 负面词折叠态只露一行；展开走 .is-expanded（同 lib-desc 的手法，但折叠线是 1 行） */
+#refInspectorBody .detail-desc.ref-neg { max-height: calc(13px * 1.8 * var(--type-scale, 1)); overflow: hidden; }
+#refInspectorBody .detail-desc.ref-neg.is-expanded { max-height: min(40vh, 320px); overflow-y: auto; }
+
+/* 导入弹层：z 序 rd-mask(85) 之上、.detail-mask(90) 之下；hidden 属性必须真生效所以补 display:none */
+.ref-import {
+  position: fixed; z-index: 86; left: 50%; top: 44%; transform: translate(-50%, -50%);
+  width: min(620px, 92vw); max-height: 86vh; overflow-y: auto;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+  box-shadow: var(--shadow-hover);
+  padding: 18px; display: flex; flex-direction: column; gap: 10px;
+}
+.ref-import[hidden] { display: none; }
+.ref-import-text { width: 100%; resize: vertical; font-family: ui-monospace, Consolas, "Courier New", monospace; }
+.ref-import-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ref-import-rows { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.ref-imp-row {
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 4px 8px; border-radius: 6px; background: var(--surface2);
+  font-size: calc(12px * var(--type-scale, 1));
+}
+.ref-imp-id { flex: none; font-family: ui-monospace, Consolas, monospace; }
+.ref-imp-msg { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; color: var(--text-dim); }
+.ref-imp-mark { flex: none; font-weight: 700; }
+.ref-imp-row.is-ok .ref-imp-mark { color: #18864b; }
+.ref-imp-row.is-dup .ref-imp-mark { color: #a16207; }
+.ref-imp-row.is-err .ref-imp-mark { color: var(--danger); }
+[data-theme^="dark"] .ref-imp-row.is-ok .ref-imp-mark { color: #5ee0a0; }
+[data-theme^="dark"] .ref-imp-row.is-dup .ref-imp-mark { color: #f2c94c; }

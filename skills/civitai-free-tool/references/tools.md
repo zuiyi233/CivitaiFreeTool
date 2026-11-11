@@ -8,7 +8,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 - Contract API: `1.0`
 - MCP server: `civitai-free-tool` `1.0.0`
 - Minimum app version: `2.7.0`
-- Tools: **33** (core 22, vision 5, admin 6)
+- Tools: **35** (core 24, vision 5, admin 6)
 - Toolsets are opt-in: `core` is the default; multimodal hosts add `vision`; `admin` is explicit only.
 - Profiles: text=core, vision=core+vision, admin=core+admin, all=core+vision+admin.
 - `additionalProperties: false` on every schema: unknown arguments are rejected.
@@ -44,6 +44,8 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_workflow_library` | core | read · idem · local | text |
 | `cft_download_preflight` | core | read · idem · local | text |
 | `cft_global_search` | core | read · idem · local | text |
+| `cft_save_reference_image` | core | write · net | text |
+| `cft_search_reference` | core | read · idem · local | text |
 | `cft_diagnostics` | core | read · idem · local | text |
 | `cft_browser_tabs` | core | read · idem · local | text |
 | `cft_describe_model` | core | read · idem · local | text |
@@ -59,7 +61,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_migrate_storage` | admin | write · destructive · local | text |
 | `cft_delete_gallery` | admin | write · destructive · local | text |
 
-## core (22 tools)
+## core (24 tools)
 
 Text-only tools (no image bytes). A text-only host can complete the download, verify, repair, library and gallery-metadata workflows with these.
 
@@ -121,7 +123,7 @@ Resolve a Civitai URL or model/version id into model metadata, all versions, fil
 
 ### `cft_download_model`
 
-Resolve, plan, submit and optionally wait for a Civitai download. By default waits for completion, runs postprocess, and verifies the destination. Returns placement (dest_dir / routed_dir / status / hint) so the caller can confirm the file landed in a model type directory. Existing files return skipped=exists instead of re-downloading; set force=true only when the user asks.
+Resolve, plan, submit and optionally wait for a Civitai download. By default waits for completion, runs postprocess, and verifies the destination. Returns placement (dest_dir / routed_dir / status / hint) so the caller can confirm the file landed in a model type directory. Existing files return skipped=exists instead of re-downloading; set force=true only when the user asks. Paid/locked models are skipped by default (submit.ok=false with submit.paid=true); set allow_paid=true only after the user confirms they have purchased access.
 
 - Safety: write · net
 - Returns: text
@@ -139,6 +141,7 @@ Resolve, plan, submit and optionally wait for a Civitai download. By default wai
 | `timeout_s` | integer | no | Wait budget in seconds; default: 300; min: 1; max: 1800 |
 | `verify` | boolean | no | Verify file and sidecars after completion; default: true |
 | `force` | boolean | no | Re-download even if the target file already exists; default: false |
+| `allow_paid` | boolean | no | Submit even when the model has paid access (manual override); default: false |
 
 ### `cft_list_tasks`
 
@@ -198,7 +201,7 @@ Close any popup blocking the UI: onboarding, API-key prompt, tutorial, confirmat
 
 ### `cft_verify_model`
 
-Verify a downloaded model file, optional SHA256, sidecars, preview and image directory. ok means the model file itself is usable; bundle_ok means configured sidecars are complete. With task_id the download-time verdict is passed through (expected_sha256 / actual_sha256 / verification_status), so an unchecked hash is never mistaken for a checked one; hash=true recomputes it.
+Verify a downloaded model file, optional SHA256, sidecars, preview and example frames. ok means the model file itself is usable; bundle_ok means configured sidecars are complete. images counts example frames in BOTH shapes — `<name>_image_NN.<ext>` / `<name>_video_NN.<ext>` lying next to the weight, plus the legacy `<name>.images/` folder — and reports which shape it saw (`flat` / `legacy` / `shapes`), so `images.count` is a measurement, not a guess. With task_id the download-time verdict is passed through (expected_sha256 / actual_sha256 / verification_status), so an unchecked hash is never mistaken for a checked one; hash=true recomputes it.
 
 - Safety: read · idem · local
 - Returns: text
@@ -211,7 +214,7 @@ Verify a downloaded model file, optional SHA256, sidecars, preview and image dir
 
 ### `cft_repair_model`
 
-Re-run postprocess stages for a completed download (metadata/comments/cover/examples/video/old cleanup). `examples` fills <name>.images/ up to max_images_per_model stills (0 = skipped). Idempotent; returns postprocess_errors when finished.
+Re-run postprocess stages for a completed download (metadata/comments/cover/examples/video/old cleanup). `examples` writes `<name>_image_NN.<ext>` and `<name>_video_NN.<ext>` frames directly next to the weight (flattened shape; the legacy `<name>.images/` folder of already-downloaded models stays as is and is still read, never rewritten) up to max_images_per_model stills (0 = skipped) and up to video_limit_per_model clips (0 = unlimited); the per-stage counts land in postprocess.media so a truncated set is visible instead of silent. Idempotent; returns postprocess_errors when finished.
 
 - Safety: write · idem · local
 - Returns: text
@@ -219,7 +222,7 @@ Re-run postprocess stages for a completed download (metadata/comments/cover/exam
 | Parameter | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `task_id` | string | yes | Completed task id; minLength: 1 |
-| `stages` | array<string> | no | enum: "metadata", "comments", "cover", "examples", "video", "replace_old" |
+| `stages` | array<string> | no | enum: "metadata", "comments", "cover", "examples", "video", "replace_old", "modelspec" |
 | `wait` | boolean | no | Wait until repair finishes; default: true |
 | `timeout_s` | integer | no | Wait budget in seconds; default: 180; min: 1; max: 1800 |
 
@@ -350,6 +353,33 @@ Read-only search across local models, media library, workflows, download tasks/h
 | `kinds` | array<string> | no | Groups to search; omit for all; enum: "models", "media", "workflows", "downloads", "tags" |
 | `limit` | integer | no | Rows per group; default: 20; min: 1; max: 100 |
 
+### `cft_save_reference_image`
+
+Save one Civitai image into the local reference gallery together with its generation metadata (prompt/negative/base model/LoRA/sampler/author/stats). image_ref accepts a numeric image id, a civitai.red or civitai.com /images/<id> URL, or any URL with ?imageId=<id>. Idempotent: an already-saved image returns already=true and never re-downloads. When Civitai returns no metadata for the image (restricted/NSFW-gated), the file is still saved with has_meta=false and reason=no_meta; parameters are never invented. Downloads go through the same limited pipeline as the desktop save button.
+
+- Safety: write · net
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `image_ref` | string | yes | Numeric image id, a civitai.red\|civitai.com /images/<id> URL, or any URL containing ?imageId=<id>; minLength: 1 |
+| `collection` | string | no | Target collection name (sanitized, created on demand); omit for the default unfiled collection (未分类) |
+
+### `cft_search_reference`
+
+Read-only search over saved reference images (saved by cft_save_reference_image or the desktop/extension badge). Full-text q matches prompt, negative, checkpoint, LoRA names, author and collection name with AND semantics; filter by collection (id, exact name or all), base model and starred. Returns rows only, never image bytes; prompt snippets are capped at 200 characters.
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `q` | string | no | Space-separated full-text terms (AND semantics) |
+| `collection` | string | no | Collection id, exact collection name, or all; default: "all" |
+| `base_model` | string | no | Exact base-model family filter, e.g. SDXL 1.0 |
+| `starred` | boolean | no | Only starred items |
+| `limit` | integer | no | Maximum rows; default: 20; min: 1; max: 100 |
+
 ### `cft_diagnostics`
 
 Read error events, automation call events, connectivity, storage and browser-extension status. storage also lists ComfyUI models-root candidates (suggested_root) when routing is off. Use when a download fails, lands outside a model root, or the app looks unreachable.
@@ -397,7 +427,7 @@ Image-aware tools. These return image content with `delivery=inline` or paths wi
 
 ### `cft_view_model`
 
-Return model cover/sample images as MCP image content (or paths) plus prompts, generation params and dimensions. Videos return a JPEG first frame, never mp4 bytes.
+Return model cover/sample images as MCP image content (or paths) plus prompts, generation params and dimensions. Videos return a JPEG first frame, never mp4 bytes: for a video item `path` is the local clip next to the weight (`<name>_video_NN.<ext>`, '' when only remote) and `poster_path` the still whose bytes came back. is_video trusts Civitai `type` first and the extension as fallback, so a mp4 is never reported as a still just because a field is missing.
 
 - Safety: read · idem · local
 - Returns: mixed

@@ -51,6 +51,7 @@ import browser_bridge
 from download_selection import FileChoiceBroker
 import model_naming
 import model_filters
+import reference_library
 from gui import (_download_image, _recycle_to_trash, _text_to_rules, _rules_to_text,
                  _folder_visible, _friendly_api_error)
 
@@ -5322,6 +5323,192 @@ class Api:
                     pass
         except Exception:
             pass
+
+    # ---------------- 参考图库（/api/reference/*：数据面在 reference_library，这里只做编排） ----------------
+
+    def _reference_root(self):
+        """参考图根：config.reference_dir；空 = <APP_DIR>/references（回落同 _archive_root 写法）。"""
+        return reference_library.reference_root(self.cfg)
+
+    def _reference_lib(self):
+        """懒建索引实例；用户改了 reference_dir 后按根重建（库文件在 APP_DIR，根只管文件落盘）。"""
+        root = self._reference_root()
+        lib = getattr(self, "_reference_lib_obj", None)
+        if lib is None or lib.root != root:
+            lib = reference_library.ReferenceLibrary(root=root)
+            self._reference_lib_obj = lib
+        return lib
+
+    def _reference_fetch_meta(self, image_id):
+        """C 站单图元数据（get_image_metadata，withMeta=true）：构造与 get_gallery_metadata 同款
+        （10s 超时、代理/站点根同源）。受限图匿名拉不到时 API 返回空 items → 这里返回 {}，
+        上层据此走 has_meta=0 / reason:"no_meta"，绝不编造参数。"""
+        proxy = self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None
+        client = civitai_api.CivitaiAPI(self.cfg.get("api_key", ""), timeout=10, proxy=proxy,
+                                        verify=self.cfg.get("ssl_verify", True),
+                                        site_base=self.cfg.get("site_domain", ""))
+        try:
+            return client.get_image_metadata(image_id)
+        except Exception:
+            return {}
+
+    def _reference_download(self, url, dest):
+        """下载原图（proxy/超时/体积闸与 _images_fill_run 同源）；原图超限换显示档重试一次。
+        返回 (ok, note)；失败不留半截文件（_download_image_limited 原子替换）。"""
+        proxy = self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None
+        verify = self.cfg.get("ssl_verify", True)
+        deadline_s = _fetch_deadline_s(self.cfg)
+        deadline = time.monotonic() + deadline_s
+        note = {}
+        ok = _download_image_limited(url, dest, timeout=min(60, max(5, deadline_s)), proxy=proxy,
+                                     verify=verify, max_bytes=_image_cap_bytes(self.cfg),
+                                     deadline=deadline, meta=note)
+        if not ok and note.get("reason") == "too_large":
+            tier_url = _image_display_fallback(url, self.cfg)
+            if tier_url and tier_url != url:
+                ok = _download_image_limited(tier_url, dest, timeout=min(60, max(5, deadline_s)),
+                                             proxy=proxy, verify=verify,
+                                             max_bytes=_image_cap_bytes(self.cfg),
+                                             deadline=deadline, meta=note)
+        return ok, note
+
+    def reference_save(self, body):
+        """POST /api/reference/save 全流程：解析 imageId → 拉元数据 → 下载原图 → sidecar → sqlite。
+
+        幂等：同 imageId 已入库直接 already:true（不重复下载）；API 空 items 时只存图、
+        has_meta=0、reason:"no_meta"；集合未提供落「未分类」，目录形状见 reference_library。
+        """
+        body = body if isinstance(body, dict) else {}
+        image_id = reference_library.parse_image_ref(body.get("imageId"))
+        if image_id is None:
+            return {"ok": False, "reason": "bad_ref"}
+        lib = self._reference_lib()
+        existing = lib.get(image_id)
+        if existing is not None:
+            return {"ok": True, "already": True, "path": existing.get("path") or "",
+                    "collection": existing.get("collection_name") or "",
+                    "hasMeta": bool(existing.get("has_meta"))}
+        meta = self._reference_fetch_meta(image_id)
+        url = str(body.get("originalUrl") or "").strip()
+        if not url:
+            url = str((meta or {}).get("url") or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            return {"ok": False, "msg": "未提供原图直链，且 C 站未返回可下载地址"}
+        collection_name = reference_library.sanitize_name(
+            body.get("collection"), reference_library.UNFILED_COLLECTION) \
+            or reference_library.UNFILED_COLLECTION
+        params = reference_library.extract_params(meta)
+        base_family = reference_library.sanitize_name(
+            (meta or {}).get("baseModel"), reference_library.UNTAGGED_BASE) \
+            or reference_library.UNTAGGED_BASE
+        saved_ts = time.time()
+        rel = reference_library.rel_path_for(
+            collection_name, base_family, time.localtime(saved_ts), image_id,
+            reference_library.short_title(params.get("prompt")),
+            reference_library.ext_for_url(url))
+        dest = os.path.join(self._reference_root(), rel)
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+        except OSError as e:
+            return {"ok": False, "msg": "参考图目录不可写: %s" % str(e)[:120]}
+        ok, note = self._reference_download(url, dest)
+        if not ok:
+            return {"ok": False, "msg": _image_download_note(note, self.cfg)}
+        has_meta = 1 if meta else 0
+        ens = lib.ensure_collection(collection_name)
+        collection_name = ens.get("name") or collection_name   # 名字可能被 sanitize 微调
+        try:
+            reference_library.write_sidecar(dest + ".json", reference_library.build_sidecar(
+                meta, image_id=image_id, url=url, collection_name=collection_name,
+                saved_at=reference_library.now_stamp(saved_ts)))
+        except OSError as e:
+            return {"ok": False, "msg": "sidecar 写入失败: %s" % str(e)[:120]}
+        extra = {"pageUrl": str(body.get("pageUrl") or "")} if body.get("pageUrl") else {}
+        reg = lib.register({
+            "image_id": image_id, "path": dest, "collection_id": ens.get("id"),
+            "base_model": base_family, "checkpoint": params.get("checkpoint"),
+            "loras": params.get("loras"), "prompt": params.get("prompt"),
+            "negative": params.get("negative"), "width": (meta or {}).get("width"),
+            "height": (meta or {}).get("height"), "seed": params.get("seed"),
+            "steps": params.get("steps"), "cfg": params.get("cfg"), "sampler": params.get("sampler"),
+            "username": (meta or {}).get("username"), "post_id": (meta or {}).get("postId"),
+            "source_url": url, "nsfw": (meta or {}).get("nsfwLevel"),
+            "created_at": (meta or {}).get("createdAt"),
+            "saved_at": reference_library.now_stamp(saved_ts), "has_meta": has_meta,
+            "extra_json": json.dumps(extra, ensure_ascii=False),
+        })
+        if not reg.get("ok"):
+            return {"ok": False, "msg": reg.get("msg") or "登记失败"}
+        out = {"ok": True, "path": dest, "collection": collection_name, "hasMeta": bool(has_meta)}
+        if not has_meta:
+            out["reason"] = "no_meta"
+        return out
+
+    def reference_check(self, imageId=""):
+        image_id = reference_library.parse_image_ref(imageId)
+        if image_id is None:
+            return {"ok": False, "reason": "bad_ref"}
+        return self._reference_lib().check(image_id)
+
+    def reference_items(self, collection="all", q="", base="", ratio="", starred="",
+                        nsfw="show", sort="saved", page=1, page_size=100):
+        """GET /api/reference/items：参数就是桥层透传的查询串，筛选/分页全在 reference_library。"""
+        return self._reference_lib().items(collection=collection, q=q, base=base, ratio=ratio,
+                                           starred=starred, nsfw=nsfw, sort=sort,
+                                           page=page, page_size=page_size)
+
+    def reference_collections(self):
+        return {"ok": True, "collections": self._reference_lib().collections()}
+
+    def reference_collections_post(self, body):
+        body = body if isinstance(body, dict) else {}
+        action = str(body.get("action") or "")
+        if action == "create":
+            return self._reference_lib().collection_create(body.get("name"))
+        if action == "rename":
+            return self._reference_lib().collection_rename(body.get("id"), body.get("new_name"))
+        if action == "delete":
+            return self._reference_lib().collection_delete(body.get("id"))
+        return {"ok": False, "msg": "action 必须是 create/rename/delete"}
+
+    def reference_update(self, body):
+        """POST /api/reference/update：换集合（物理搬文件 + sidecar.collection 同步）与置星。"""
+        body = body if isinstance(body, dict) else {}
+        image_id = reference_library.parse_image_ref(body.get("imageId"))
+        if image_id is None:
+            return {"ok": False, "reason": "bad_ref"}
+        lib = self._reference_lib()
+        path = ""
+        if body.get("collection_id") not in (None, ""):
+            moved = lib.move_to_collection(image_id, body.get("collection_id"))
+            if not moved.get("ok"):
+                return moved
+            path = moved.get("path") or ""
+        if body.get("starred") is not None:
+            star = lib.set_star(image_id, body.get("starred"))
+            if not star.get("ok"):
+                return star
+        out = {"ok": True}
+        if path:
+            out["path"] = path
+        return out
+
+    def reference_delete(self, body):
+        body = body if isinstance(body, dict) else {}
+        image_id = reference_library.parse_image_ref(body.get("imageId"))
+        if image_id is None:
+            return {"ok": False, "reason": "bad_ref"}
+        return self._reference_lib().delete(image_id)
+
+    def reference_thumbnail(self, imageId="", w=""):
+        """GET /api/reference/thumbnail：JPEG 字节经 {"body": bytes} 由桥直写（JSON 编不了二进制）。"""
+        image_id = reference_library.parse_image_ref(imageId)
+        if image_id is None:
+            return {"ok": False, "reason": "bad_ref"}
+        data = self._reference_lib().thumbnail(image_id, w)
+        if not data:
+            return {"ok": False, "msg": "参考图不存在或无法解码"}
+        return {"ok": True, "body": data, "mime": "image/jpeg"}
 
     # ---------------- 归档桥（Chrome 扩展归档助手用） ----------------
     def archive_config(self):

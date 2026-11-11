@@ -117,6 +117,7 @@
       <button class="nav-tab" data-page="dlmanager" data-nav-icon="list">下载管理</button>
       <button class="nav-tab" data-page="models" data-nav-icon="layers">模型管理</button>
       <button class="nav-tab" data-page="library" data-nav-icon="image">资源库</button>
+      <button class="nav-tab" data-page="reference" data-nav-icon="pin">参考图</button>
       <button class="nav-tab" data-page="updates" data-nav-icon="refresh">检查更新</button>
       <button class="nav-tab" data-page="reverse" data-nav-icon="search">反向解析</button>
       <button class="nav-tab" data-page="workflow" data-nav-icon="workflow">工作流分析</button>
@@ -496,6 +497,64 @@
         <button class="btn" id="libSelReverse" type="button" data-lib-act="sel-reverse" data-tip="把已选里的图片按文件哈希加入反向解析列表（沿用单条详情的既有口径：视频不送）。到反向解析页点「开始反查」才会联网查询。">送逆向解析</button>
         <button class="btn" id="libSelWorkflow" type="button" data-lib-act="sel-workflow" data-tip="把已选里带内嵌元数据的文件送去工作流分析。分析页一次只展示一个结果，多个已选时分析第一个并说明。">送工作流分析</button>
         <button class="btn btn-danger" id="libSelDelete" type="button" data-lib-act="sel-delete" data-tip="批量删除：文件移进系统回收站（可还原），同名 .json 工作流文件有意保留。一定会先弹确认。"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-trash"/></svg>删除</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 参考图库：C 站单图收藏 + 生成元数据（行为见 app.js「参考图库」段；端点契约见 docs 下参考图冻结契约） -->
+  <section class="page" id="page-reference">
+    <div class="card ref-card">
+      <div class="title-row">
+        <h2 class="page-title">参考图库</h2>
+        <span class="status-pill" id="refCount" role="status" aria-live="polite">未加载</span>
+        <button class="btn" id="refRefresh" data-tip="重新拉取集合计数与当前筛选下的参考图列表；只读，不动任何文件"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+        <button class="btn" id="refInspToggle" aria-expanded="true" data-tip="收起或展开右侧详情栏；收起后网格占满整行，再点一次恢复"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-sidebar"/></svg>收起详情</button>
+        <span class="mm-spacer"></span>
+        <button class="btn btn-primary" id="refImportBtn" data-tip="粘贴多行图片链接或数字 ID（每行一条，最多 50 行），逐行保存为参考图；重复保存同一张会提示已存在"><span class="emj">📥</span><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-download"/></svg>粘贴链接导入</button>
+      </div>
+      <p class="hint" id="refHint">参考图是从 C 站收藏的单张图片：下载原图并保存生成元数据（提示词 / 底模 / LoRA / 采样参数 / 作者）。左栏按集合与底模家族过滤；缩略图与文件都存放在「设置」里的参考图目录。</p>
+      <div class="ref-body" id="refBody">
+        <aside class="ref-side" aria-label="参考图集合与底模家族">
+          <div class="ref-side-h">集合</div>
+          <div class="ref-navlist" id="refCollections" role="list"></div>
+          <button class="btn ref-newcol" id="refNewCol" type="button" data-tip="新建一个自定义集合（如「构图参考」「光影研究」）；导入时可把图直接归入集合"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-plus"/></svg>新建集合</button>
+          <div class="ref-side-h" data-tip="底模家族取自图片元数据的 baseModel 字段；计数按当前已加载的条目统计，往下翻页或刷新后会更新">底模家族</div>
+          <div class="ref-navlist" id="refBases" role="list"></div>
+        </aside>
+        <div class="ref-main">
+          <div class="ref-toolbar" role="toolbar" aria-label="参考图筛选">
+            <span class="mm-search-field"><input id="refQ" class="input" type="search" aria-label="搜索参考图" placeholder="搜索提示词 / 底模 / LoRA / 作者…" data-tip="在保存下来的生成元数据全文里搜索；输入停顿 300 毫秒后自动查询"/></span>
+            <select class="input" id="refRatioF" aria-label="按比例筛选" data-tip="按宽高比筛选；后端把实际宽高约分后贴近常见比例表，对不上的显示为 宽x高"><option value="">全部比例</option><option value="2:3">2:3（竖）</option><option value="3:2">3:2（横）</option><option value="1:1">1:1（方）</option><option value="4:3">4:3（横）</option><option value="3:4">3:4（竖）</option><option value="16:9">16:9（宽幅）</option><option value="9:16">9:16（长屏）</option><option value="21:9">21:9（带幕）</option><option value="4:5">4:5（竖）</option><option value="5:4">5:4（横）</option></select>
+            <select class="input" id="refBaseF" aria-label="按底模筛选" data-tip="按底模家族筛选；选项来自已加载条目，与左栏「底模家族」联动"><option value="">全部底模</option></select>
+            <select class="input" id="refSort" aria-label="参考图排序" data-tip="最新保存＝入库时间（新→旧）；站内创建＝图片在 C 站的创建时间"><option value="saved">排序：最新保存</option><option value="created">排序：站内创建</option></select>
+            <label class="ref-check"><input type="checkbox" id="refStarOnly" aria-label="只看星标" data-tip="只显示点了星标的参考图"/><span>★ 星标</span></label>
+            <label class="ref-check"><input type="checkbox" id="refNsfw" aria-label="显示 NSFW" data-tip="默认隐藏 NSFW 条目；勾选后列表会包含它们（站点匿名接口本来就拉不到的受限图除外）"/><span>显示 NSFW</span></label>
+          </div>
+          <div class="ref-viewport" id="refViewport">
+            <div class="ref-grid" id="refGrid"></div>
+            <button type="button" class="btn ref-more" id="refMore" aria-label="加载更多参考图" hidden>加载更多</button>
+            <div id="refEmpty" role="status" hidden>
+              <p class="ref-empty-title">还没有参考图</p>
+              <p class="hint">在浏览器扩展的图片页点「存为参考图」，或点右上角「粘贴链接导入」。</p>
+            </div>
+          </div>
+        </div>
+        <aside class="ref-inspector" id="refInspector" aria-label="参考图详情">
+          <div id="refInspectorBody"><div class="ref-inspector-placeholder"><svg class="ic ic-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-image"/></svg><h3>参考图详情</h3><p>单击卡片：在这里看提示词、参数与出处</p><p>详情栏始终保留；点「收起详情」可整栏收起。</p></div></div>
+        </aside>
+      </div>
+      <!-- 导入弹层：留在 #page-reference 内，切页即随页面 display:none 消失（与资源库浮层同一约定） -->
+      <div class="ref-mask" id="refImportMask" hidden></div>
+      <div class="ref-import" id="refImportDialog" role="dialog" aria-modal="true" aria-labelledby="refImportTitle" hidden>
+        <div class="rd-title" id="refImportTitle">粘贴链接导入参考图</div>
+        <p class="hint">每行一条：图片链接（civitai.red / civitai.com 的 /images/&lt;id&gt;、带 ?imageId= 的链接）或裸数字 ID。最多 50 行，超出部分不会被提交。</p>
+        <textarea class="input ref-import-text" id="refImportText" rows="7" aria-label="图片链接列表，每行一条" placeholder="https://civitai.red/images/123456&#10;123457&#10;https://civitai.com/images/123458?modelVersionId=1"></textarea>
+        <div class="ref-import-actions">
+          <button class="btn btn-primary" id="refImportRun" type="button">开始导入</button>
+          <button class="btn" id="refImportClose" type="button">关闭</button>
+          <span class="hint" id="refImportStat" role="status" aria-live="polite"></span>
+        </div>
+        <div class="ref-import-rows" id="refImportRows" aria-live="polite"></div>
       </div>
     </div>
   </section>

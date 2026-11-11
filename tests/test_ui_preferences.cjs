@@ -114,11 +114,11 @@ function ok(name) { passed++; console.log('OK ' + name); }
     const sidebar = await page.locator('.nav-wrap').boundingBox();
     const content = await page.locator('.content').boundingBox();
     assert.equal(sidebar.x,0); assert(content.x >= sidebar.width); ok('左侧导航与主内容左右分区');
-    // 导航页签按 fork 实际是 8 个（本仓库在原版基础上多了一页「资源库」）；
+    // 导航页签按 fork 实际是 9 个（本仓库在原版基础上多了「资源库」与「参考图」）；
     // 写死数字会像之前那样在加页签时静默烂掉，这里改成核对页签集合本身。
     const navPages = await page.locator('.nav-tab').evaluateAll(ns => ns.map(n => n.dataset.page));
-    assert.deepEqual(navPages, ['download','dlmanager','models','library','updates','reverse','workflow','settings']);
-    assert.equal(await page.locator('.nav-tab .ic').count(), navPages.length); ok('八个页面导航图标完整');
+    assert.deepEqual(navPages, ['download','dlmanager','models','library','reference','updates','reverse','workflow','settings']);
+    assert.equal(await page.locator('.nav-tab .ic').count(), navPages.length); ok('九个页面导航图标完整');
     assert.equal(await page.locator('#dlPauseSel .ic').isVisible(),true); ok('经典主题不再隐藏已有图标');
     const logoThemes = ['dark','dark_purple','dark_blue','dark_green','dark_red','dark_graphite','dark_pink','dark_rose','light','light_blue','light_pink','light_green','modern','metro','dark_endfield','light_endfield'];
     for (const theme of logoThemes) {

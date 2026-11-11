@@ -1598,6 +1598,51 @@ function forwardSaveSingleImage(payload, sender, sendResponse) {
   });
 }
 
+// ---- 参考图库徽章（content/image-badge.js 的「📚 存为参考图」）：bg 只做 bridgeFetch 转发 ----
+// 与 saveSingleImage 的区别：下载与落盘全在桌面端做（/api/reference/*，契约见冻结契约·参考图库 v1），
+// 不经 offscreen、不借标签页通道。pageUrl 沿用单图链路的兜底规则：发起文档自己报的优先、
+// sender.tab.url 补齐、都拿不到就留空 —— 绝不编造。
+async function handleSaveReferenceImage(payload, sender) {
+  const p = (payload && typeof payload === 'object') ? payload : {};
+  const tab = (sender && sender.tab) || null;
+  const body = {
+    imageId: String(p.imageId == null ? '' : p.imageId),
+    originalUrl: String(p.originalUrl || ''),
+    ext: String(p.ext || ''),
+    pageUrl: String(p.pageUrl || (tab && tab.url) || ''),
+  };
+  try {
+    // 桌面端要拉元数据 + 下载原图（失败为 too_large 时还会降档重试），给足 120s；
+    // sendBg 无宿主超时（同 SW_WRITE_TIMEOUT 的考量），慢盘大图不该被扩展侧掐死。
+    const r = await bridgeFetch('/api/reference/save', { method: 'POST', body, timeoutMs: 120000 });
+    const d = (r && r.data) || {};
+    if (r.httpOk && d.ok) {
+      return { ok: true, already: !!d.already, path: String(d.path || ''),
+               collection: String(d.collection || ''), hasMeta: !!d.hasMeta, reason: String(d.reason || '') };
+    }
+    return { ok: false, msg: String(d.msg || d.reason || ('HTTP ' + ((r && r.status) || 0))) };
+  } catch (_) {
+    // 桥连不上/超时：content 只弹一次「桌面端未响应」，失败原因落在徽章 tooltip，不反复刷错
+    return { ok: false, unreachable: true, msg: '桌面端未响应' };
+  }
+}
+
+// 预点亮查询：ok:true 时带 saved/collection；桌面端不在或端点缺失一律 {ok:false, unreachable}，
+// content 侧对失败静默（自动预检进冷却），绝不弹提示。
+async function handleCheckReferenceImage(payload) {
+  const id = String((payload && payload.imageId) || '');
+  try {
+    const r = await bridgeFetch('/api/reference/check?imageId=' + encodeURIComponent(id), { timeoutMs: 6000 });
+    const d = (r && r.data) || {};
+    if (r.httpOk && d.ok) {
+      return { ok: true, saved: !!d.saved, collection: String(d.collection || '') };
+    }
+    return { ok: false, unreachable: true, msg: String(d.msg || d.reason || '') };
+  } catch (_) {
+    return { ok: false, unreachable: true, msg: '桌面端未响应' };
+  }
+}
+
 // ---- onMessage 总线：归档信封 {__cft:true,to:'bg'} + 上游批量 cft-batch-*，互不覆盖 ----
 ext.runtime.onMessage.addListener((msg, sender, respond) => {
   if (!msg) return false;
@@ -1658,6 +1703,12 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           break;
         case 'saveSingleImage':
           forwardSaveSingleImage(payload, sender, respond);
+          break;
+        case 'saveReferenceImage': // 参考图徽章：桌面端落盘 + sqlite 登记（/api/reference/save）
+          respond(await handleSaveReferenceImage(payload, sender));
+          break;
+        case 'checkReferenceImage': // 参考图徽章预点亮：这张图是否已在参考图库
+          respond(await handleCheckReferenceImage(payload));
           break;
         case 'archiveBatchStart':
           respond(await handleArchiveBatchStart(payload));

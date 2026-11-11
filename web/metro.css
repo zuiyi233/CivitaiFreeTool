@@ -579,7 +579,7 @@ svg.ic { width: calc(16px * var(--type-scale, 1)); height: calc(16px * var(--typ
 [data-theme="metro"] .folders-panel .fm-item:hover {  background: var(--surface2);  }
 [data-theme="metro"] .folders-panel .fm-state {  border-radius: 2px; border: none;  }
 /* ---------------------------------------------------------------- 弹窗 / 提示 */
-[data-theme="metro"] .rd-mask {  background: rgba(0, 0, 0, .22);  }
+[data-theme="metro"] .rd-mask, [data-theme="metro"] .ref-mask {  background: rgba(0, 0, 0, .22);  }
 [data-theme="metro"] .rename-dialog { 
   background: var(--surface);
   border: none;
@@ -748,7 +748,7 @@ svg.ic { width: calc(16px * var(--type-scale, 1)); height: calc(16px * var(--typ
 [data-theme="metro"] .tool-row.mm-filter .btn,
 [data-theme="metro"] .tool-row.mm-filter .input {  height: 34px; min-height: 34px;  }
 /* 弹窗/遮罩使用层级令牌 */
-[data-theme="metro"] .rd-mask, [data-theme="metro"] #detailMask, [data-theme="metro"] .ob-mask {  z-index: var(--z-modal) !important;  }
+[data-theme="metro"] .rd-mask, [data-theme="metro"] .ref-mask, [data-theme="metro"] #detailMask, [data-theme="metro"] .ob-mask {  z-index: var(--z-modal) !important;  }
 [data-theme="metro"] .rename-dialog, [data-theme="metro"] .detail-panel, [data-theme="metro"] .ob-card {  z-index: calc(var(--z-modal) + 1) !important;  }
 [data-theme="metro"] #toast {  z-index: var(--z-toast) !important;  }
 [data-theme="metro"] .folders-panel, [data-theme="metro"] .ctx-menu {  z-index: var(--z-popover) !important;  }

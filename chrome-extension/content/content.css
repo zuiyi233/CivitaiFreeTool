@@ -124,6 +124,40 @@
 .cft-badge-busy { background: rgba(120, 120, 120, 0.75); cursor: default; }
 .cft-badge-error { background: rgba(224, 49, 49, 0.9); cursor: pointer; }
 
+/* ---------- 参考图徽章（📚 存为参考图；挂在 SAVE 徽章正下方，互不重叠） ---------- */
+.cft-badge-ref {
+  position: absolute;
+  top: 30px;
+  left: 5px;
+  z-index: 2147483647;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(142, 68, 173, 0.72);
+  color: #fff;
+  font-size: 12px;
+  font-weight: bold;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  cursor: pointer;
+  user-select: none;
+}
+.cft-badge-ref.cft-ref-saved { background: rgba(46, 204, 113, 0.8); cursor: default; }
+.cft-badge-ref.cft-ref-busy { background: rgba(120, 120, 120, 0.75); cursor: default; }
+.cft-badge-ref.cft-ref-error { background: rgba(224, 49, 49, 0.9); }
+.cft-ref-toast {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  padding: 8px 14px;
+  border-radius: 6px;
+  background: rgba(20, 20, 20, 0.92);
+  color: #fff;
+  font-size: 13px;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  pointer-events: none;
+}
+
 /* ---------- 文件选择弹窗 ---------- */
 .cft-sel-overlay {
   position: fixed;

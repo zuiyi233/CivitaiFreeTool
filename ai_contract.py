@@ -485,6 +485,39 @@ def _build_tools():
         }, required=["query"])))
 
     add(_tool(
+        "cft_save_reference_image", "Save reference image",
+        "Save one Civitai image into the local reference gallery together with its generation "
+        "metadata (prompt/negative/base model/LoRA/sampler/author/stats). image_ref accepts a "
+        "numeric image id, a civitai.red or civitai.com /images/<id> URL, or any URL with "
+        "?imageId=<id>. Idempotent: an already-saved image returns already=true and never "
+        "re-downloads. When Civitai returns no metadata for the image (restricted/NSFW-gated), "
+        "the file is still saved with has_meta=false and reason=no_meta; parameters are never "
+        "invented. Downloads go through the same limited pipeline as the desktop save button.",
+        "core", "reference_save", annotations=_WRITE_NET,
+        input_schema=_obj({
+            "image_ref": _str("Numeric image id, a civitai.red|civitai.com /images/<id> URL, "
+                              "or any URL containing ?imageId=<id>.", min_length=1),
+            "collection": _str("Target collection name (sanitized, created on demand); "
+                               "omit for the default unfiled collection (未分类)."),
+        }, required=["image_ref"])))
+
+    add(_tool(
+        "cft_search_reference", "Search reference gallery",
+        "Read-only search over saved reference images (saved by cft_save_reference_image or the "
+        "desktop/extension badge). Full-text q matches prompt, negative, checkpoint, LoRA names, "
+        "author and collection name with AND semantics; filter by collection (id, exact name or "
+        "all), base model and starred. Returns rows only, never image bytes; prompt snippets are "
+        "capped at 200 characters.",
+        "core", "reference_search", annotations=_READ,
+        input_schema=_obj({
+            "q": _str("Space-separated full-text terms (AND semantics)."),
+            "collection": _str("Collection id, exact collection name, or all.", "all"),
+            "base_model": _str("Exact base-model family filter, e.g. SDXL 1.0."),
+            "starred": _bool("Only starred items."),
+            "limit": _int("Maximum rows.", 20, 1, 100),
+        })))
+
+    add(_tool(
         "cft_diagnostics", "Diagnostics",
         "Read error events, automation call events, connectivity, storage and browser-extension status. "
         "storage also lists ComfyUI models-root candidates (suggested_root) when routing is off. "

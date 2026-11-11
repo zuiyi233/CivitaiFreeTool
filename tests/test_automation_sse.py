@@ -450,7 +450,7 @@ class SseTransportTest(unittest.TestCase):
     def test_openapi_and_per_tool_alias_over_http(self):
         st, doc = self.json_call("/api/automation/openapi.json?profile=text")
         self.assertEqual(st, 200, doc)
-        self.assertEqual(len(doc["paths"]), 22)
+        self.assertEqual(len(doc["paths"]), 24)
         st, body = self.json_call("/api/automation/tool/cft_capabilities", "POST", {})
         self.assertEqual(st, 200, body)
         self.assertTrue(body["ok"])

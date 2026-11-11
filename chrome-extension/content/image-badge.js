@@ -19,9 +19,25 @@
   var DIRTY_CAP = 64;            // 单帧待查锚点上限，超出退化成一次全表扫描
   var DIRTY_ROOT_CAP = 24;       // 单帧待查容器上限，同上
   var FAIL_REVERT_MS = 2000;
+  var REF_CHECK_CONCURRENCY = 8;        // 预点亮并发滑窗：本地桥 GET 很快，串行会让大图集页点亮太慢
+  var REF_OFFLINE_COOLDOWN_MS = 60000;  // 桌面端不在：自动预检静默冷却（点击不受冷却限制，点了仍实时尝试）
+  var REF_ERR_TEXT_MAX = 14;            // 徽章上失败原因的截断长度；完整原因进 tooltip
+  var REF_COLLECTION_TEXT_MAX = 8;      // 「✓ 已入<集合名>」里集合名的截断长度
+  var REF_HIDDEN_RETRY_MS = 5000;       // 页面隐藏时预检的复查间隔（可见后立即续上）
+  var REF_TOAST_MS = 3000;              // 「桌面端未响应」一次性提示的停留时长
 
   var savedSet = {}; // {[imageId]: true}
   var badgeState = {}; // {[imageId]: 'saving'|'saved'|'error'}
+
+  // 参考图徽章（独立于上面 SAVE 徽章的状态机；按 imageId 各自记账，同页多张图互不干扰）
+  var refBadgeState = {};           // {[imageId]: {state:'saving'|'saved'|'error', collection, reason}}
+  var refChecked = {};              // {[imageId]: true} 本页生命周期内已预检（防全表扫描重复入队）
+  var refCheckQueue = [];           // 待预检 imageId 队列（滑窗并发消费）
+  var refCheckRunning = 0;
+  var refCheckScheduled = false;
+  var refRetryTimer = 0;            // 冷却/隐藏期间的复查定时器
+  var refOfflineUntil = 0;          // 桌面端不可达的自动预检冷却截止
+  var refOfflineToastShown = false; // 「桌面端未响应」一次性提示（每次页面加载最多一次）
 
   var observer = null;      // body childList(subtree) 观察者：只负责把新增节点入队
   var scanTimer = 0;        // 慢速全表扫描兜底
@@ -97,6 +113,29 @@
         pageUrl: String(pageUrl == null ? '' : pageUrl),
       },
     };
+  }
+
+  // 参考图徽章点击 → bg 的 saveReferenceImage 信封：字段取法与 buildSaveSingleImageRequest 完全同形，
+  // bg 原样 POST /api/reference/save（桌面端只认 imageId/originalUrl/pageUrl，ext 透传备用）。
+  function buildSaveReferenceImageRequest(ctx, pageUrl) {
+    var c = ctx || {};
+    return {
+      __cft: true,
+      to: 'bg',
+      type: 'saveReferenceImage',
+      payload: {
+        imageId: String(c.imageId == null ? '' : c.imageId),
+        originalUrl: String(c.originalUrl == null ? '' : c.originalUrl),
+        ext: String(c.ext == null ? '' : c.ext),
+        pageUrl: String(pageUrl == null ? '' : pageUrl),
+      },
+    };
+  }
+
+  // 展示文案截断（徽章宽度有限，完整内容走 tooltip）
+  function shortenText(s, max) {
+    var t = String(s == null ? '' : s);
+    return t.length > max ? t.slice(0, Math.max(1, max)) + '…' : t;
   }
 
   // idb 原始值 → id 数组（兼容新格式 {[id]:{time}} 与脚本旧格式 [{id,...}]）
@@ -326,7 +365,230 @@
       badge.addEventListener('click', function (ev) { onBadgeClick(ev, snap); });
       anchor.appendChild(badge);
       void loc; // 保留参数位（站点判断已在 getImageIdFromHref 内完成）
+      attachRefBadge(anchor, imageId, built); // 参考图徽章：挂在 SAVE 徽章旁边（内部自兜错，不影响 SAVE）
     } catch (e) { warn('attachBadge failed', e); }
+  }
+
+  /* ================= 参考图徽章（「📚 存为参考图」，与 SAVE 徽章并列且互不影响） =================
+   * 状态机（按 imageId 各自记账，同页多张图互不干扰）：
+   *   默认「📚 存为参考图」→ 点击「◐ 保存中」→ 成功「✓ 已入<集合名>」
+   *                                           → 失败「✗<原因短文案>」（完整原因进 tooltip，点击重试）
+   * 页面加载即向桌面端 GET /api/reference/check 预点亮已存的图；桌面端不在时：
+   *   自动预检静默 60s 冷却（不空打桥端口），点击失败只弹一次「桌面端未响应」，之后失败只写在徽章上。
+   * 消息契约：content → bg 'saveReferenceImage' / 'checkReferenceImage'，bg 直连 /api/reference/*。
+   */
+
+  function paintRefBadge(badge, imageId) {
+    try {
+      if (!badge) return;
+      var st = refBadgeState[String(imageId)] || null;
+      var state = st ? st.state : '';
+      badge.classList.remove('cft-ref-saved', 'cft-ref-busy', 'cft-ref-error');
+      if (state === 'saved') {
+        var col = String(st.collection || '');
+        badge.classList.add('cft-ref-saved');
+        badge.textContent = col ? '✓ 已入' + shortenText(col, REF_COLLECTION_TEXT_MAX) : '✓ 已存';
+        badge.title = '已存入参考图集合「' + (col || '未分类') + '」';
+      } else if (state === 'saving') {
+        badge.classList.add('cft-ref-busy');
+        badge.textContent = '◐ 保存中';
+        badge.title = '正在保存参考图…';
+      } else if (state === 'error') {
+        badge.classList.add('cft-ref-error');
+        badge.textContent = '✗' + shortenText(st.reason || '保存失败', REF_ERR_TEXT_MAX);
+        badge.title = (st.reason || '保存失败') + '（点击重试）';
+      } else {
+        badge.textContent = '📚 存为参考图';
+        badge.title = '把这张图连同生成参数存为参考图';
+      }
+    } catch (e) { warn('paintRefBadge failed', e); }
+  }
+
+  // 属性选择器前先校验 imageId 形状：值虽来自本扩展/桌面端，拼进选择器仍需防注入
+  function repaintRefBadgesById(imageId) {
+    var id = String(imageId == null ? '' : imageId);
+    if (!/^\d+$/.test(id)) { warn('ref 徽章非法 imageId', id); return; }
+    var d = doc();
+    if (!d) return;
+    try {
+      var badges = d.querySelectorAll('[data-cft-ref-id="' + id + '"]');
+      for (var i = 0; i < badges.length; i++) paintRefBadge(badges[i], id);
+    } catch (e) { warn('repaintRefBadgesById failed', e); }
+  }
+
+  function markRefSaved(imageId, collection) {
+    try {
+      var id = String(imageId);
+      refBadgeState[id] = { state: 'saved', collection: String(collection || ''), reason: '' };
+      repaintRefBadgesById(id); // 同图可能出现在页内多处：全部点亮
+    } catch (e) { warn('markRefSaved failed', e); }
+  }
+
+  function onRefBadgeClick(ev, ctx) {
+    try {
+      if (ev && ev.preventDefault) ev.preventDefault();
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+    } catch (_) { /* 忽略 */ }
+    try {
+      var imageId = String(ctx.imageId);
+      var st = refBadgeState[imageId];
+      if (st && (st.state === 'saving' || st.state === 'saved')) return;
+      refBadgeState[imageId] = { state: 'saving', collection: '', reason: '' };
+      paintRefBadge(ctx.badge, imageId);
+      if (typeof chrome === 'undefined' || !chrome.runtime) {
+        return onRefSaveResult(ctx, { ok: false, msg: '扩展运行时不可用' });
+      }
+      chrome.runtime.sendMessage(
+        buildSaveReferenceImageRequest(ctx, currentPageUrl()),
+        function (resp) {
+          var err = null;
+          try { err = chrome.runtime.lastError; } catch (_) { /* 忽略 */ }
+          if (err) {
+            warn('saveReferenceImage rejected:', err.message || 'unknown'); // 真实原因进控制台
+            onRefSaveResult(ctx, { ok: false, unreachable: true, msg: '桌面端未响应' });
+            return;
+          }
+          onRefSaveResult(ctx, resp);
+        }
+      );
+    } catch (e) { warn('onRefBadgeClick failed', e); }
+  }
+
+  // saveReferenceImage 响应：{ok, already?, collection?, hasMeta?, reason?} 或 {ok:false, msg, unreachable?}
+  // 失败态常驻（不自动回落）：完整原因留在 tooltip，点击徽章即可重试。
+  function onRefSaveResult(ctx, resp) {
+    try {
+      var imageId = String(ctx.imageId);
+      var p = (resp && resp.payload) || resp || {};
+      var ok = !!(p.ok || (resp && resp.ok));
+      if (ok) {
+        markRefSaved(imageId, p.collection || '');
+        return;
+      }
+      var reason = String(p.msg || p.reason || '') || '保存失败';
+      refBadgeState[imageId] = { state: 'error', collection: '', reason: reason };
+      paintRefBadge(ctx.badge, imageId);
+      if (p.unreachable === true) { // 只有「桌面端不在」才弹一次性提示；业务失败只写在徽章上
+        noteRefOffline();
+        showRefOfflineToastOnce();
+      }
+    } catch (e) { warn('onRefSaveResult failed', e); }
+  }
+
+  // 桌面端不可达：自动预检进冷却（点击路径不读冷却，用户主动点击始终实时尝试）
+  function noteRefOffline() {
+    try { refOfflineUntil = Date.now() + REF_OFFLINE_COOLDOWN_MS; } catch (_) { /* 忽略 */ }
+  }
+
+  // 「桌面端未响应」一次性提示：每次页面加载最多弹一次，后续失败只更新徽章，不反复刷错
+  function showRefOfflineToastOnce() {
+    try {
+      if (refOfflineToastShown) return;
+      refOfflineToastShown = true;
+      var d = doc();
+      if (!d || !d.body || !d.createElement) return;
+      var toast = d.createElement('div');
+      toast.className = 'cft-ref-toast';
+      toast.textContent = '桌面端未响应';
+      d.body.appendChild(toast);
+      setTimeout(function () {
+        try { if (toast && toast.parentNode) toast.parentNode.removeChild(toast); } catch (_) { /* 忽略 */ }
+      }, REF_TOAST_MS);
+    } catch (e) { warn('ref offline toast failed', e); }
+  }
+
+  function attachRefBadge(anchor, imageId, built) {
+    try {
+      var d = doc();
+      if (!d || !anchor || anchor.getAttribute('data-cft-ref-anchor') === 'true') return;
+      anchor.setAttribute('data-cft-ref-anchor', 'true');
+      var badge = d.createElement('div');
+      badge.className = 'cft-badge-ref'; // 含 'cft-badge' 前缀：复用 queueAdded 对自插徽章的跳过判断
+      badge.setAttribute('data-cft-ref-badge', 'true');
+      badge.setAttribute('data-cft-ref-id', String(imageId));
+      paintRefBadge(badge, imageId);
+      var snap = { imageId: String(imageId), originalUrl: built.originalUrl, ext: built.ext, badge: badge };
+      badge.addEventListener('click', function (ev) { onRefBadgeClick(ev, snap); });
+      anchor.appendChild(badge);
+      queueRefCheck(imageId); // 页面加载即预点亮：已在参考图库的图直接显示「✓ 已入<集合名>」
+    } catch (e) { warn('attachRefBadge failed', e); }
+  }
+
+  /* ---- 预点亮检查队列：滑窗并发消费，桌面端不在时静默冷却，绝不打扰浏览 ---- */
+
+  function queueRefCheck(imageId) {
+    try {
+      var id = String(imageId);
+      if (refChecked[id]) return;
+      if (refBadgeState[id] && refBadgeState[id].state) return; // 用户已操作过的图以操作结果为准
+      if (refCheckQueue.indexOf(id) >= 0) return;
+      refCheckQueue.push(id);
+      scheduleRefCheckFlush();
+    } catch (e) { warn('queueRefCheck failed', e); }
+  }
+
+  function scheduleRefCheckFlush() {
+    if (refCheckScheduled) return;
+    refCheckScheduled = true;
+    scheduleFrame(function () {
+      try { flushRefChecks(); } catch (e) { warn('ref check flush failed', e); }
+      finally { refCheckScheduled = false; }
+    });
+  }
+
+  function scheduleRefRetry(minMs) {
+    try {
+      if (refRetryTimer || !refCheckQueue.length) return;
+      var waitMs = minMs > 0 ? minMs : Math.max(1000, refOfflineUntil - Date.now() + 500);
+      refRetryTimer = setTimeout(function () {
+        refRetryTimer = 0;
+        flushRefChecks();
+      }, waitMs);
+    } catch (e) { refRetryTimer = 0; warn('scheduleRefRetry failed', e); }
+  }
+
+  function flushRefChecks() {
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime) return;
+      if (isPageHidden()) { scheduleRefRetry(REF_HIDDEN_RETRY_MS); return; } // 后台页不打底，可见后续查
+      if (Date.now() < refOfflineUntil) { scheduleRefRetry(0); return; }     // 冷却中：到点自动续
+      while (refCheckRunning < REF_CHECK_CONCURRENCY && refCheckQueue.length) {
+        var id = String(refCheckQueue.shift() || '');
+        if (!/^\d+$/.test(id) || refChecked[id]) continue;
+        if (refBadgeState[id] && refBadgeState[id].state) continue;
+        refChecked[id] = true;
+        refCheckRunning += 1;
+        runRefCheck(id);
+      }
+    } catch (e) { warn('flushRefChecks failed', e); }
+  }
+
+  function runRefCheck(imageId) {
+    var id = String(imageId);
+    var finished = false;
+    var finish = function () {
+      if (finished) return;
+      finished = true;
+      refCheckRunning = Math.max(0, refCheckRunning - 1);
+      if (refCheckQueue.length) flushRefChecks(); // 腾出的滑窗位置立刻补上
+    };
+    try {
+      chrome.runtime.sendMessage(
+        { __cft: true, to: 'bg', type: 'checkReferenceImage', payload: { imageId: id } },
+        function (resp) {
+          var err = null;
+          try { err = chrome.runtime.lastError; } catch (_) { /* 忽略 */ }
+          finish();
+          if (err) { noteRefOffline(); return; } // bg 不可达：预检静默，绝不打扰浏览
+          var p = (resp && resp.payload) || resp || {};
+          if (p && p.ok) {
+            if (p.saved) markRefSaved(id, p.collection);
+            return; // ok 的应答（无论 saved 与否）都不进冷却
+          }
+          noteRefOffline(); // ok:false（桌面不在/端点缺失/旧版本）：预检静默并冷却
+        }
+      );
+    } catch (e) { finish(); noteRefOffline(); }
   }
 
   // addImageBadges（脚本 2638-2691 适配 + rAF 防重入保留）
@@ -728,6 +990,8 @@
       normalizeSavedIds: normalizeSavedIds,
       currentPageUrl: currentPageUrl,
       buildSaveSingleImageRequest: buildSaveSingleImageRequest,
+      buildSaveReferenceImageRequest: buildSaveReferenceImageRequest,
+      shortenText: shortenText,
       pageFetchRejectReason: pageFetchRejectReason,
       handleMessage: onRuntimeMessage
     };

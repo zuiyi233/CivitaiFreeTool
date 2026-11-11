@@ -330,6 +330,7 @@ function switchPage(name) {
     requestAnimationFrame(() => { try { prefetchMultiForCards(_visibleMasonryCards()); } catch (e) {} });
   }
   if (name === "library") libScanIfNeeded();
+  if (name === "reference") refScanIfNeeded();
   if (name === "download") refreshDlTarget();
   if (name === "updates") renderUpdatesPage();
   if (name === "dlmanager") { if (typeof dlRefresh === "function") dlRefresh(); if (typeof refreshDownloadHistory === "function") refreshDownloadHistory(); }
@@ -5427,7 +5428,7 @@ const SETTING_FIELDS = [
   ["界面", "ui_corners", "控件圆角", "select", [["theme", "跟随主题"], ["square", "直角"], ["soft", "轻圆角"], ["rounded", "柔和圆角"]]],
   ["界面", "rename_menu_default", "改名默认动作", "select", [["custom", "自定义改名"], ["rename_c", "文件名改成C站名"], ["localize", "文件名翻中文"]]],
   ["界面", "confirm_buttons_flip", "确认弹窗按钮翻转", "bool"],
-  ["界面", "default_page", "启动默认页", "select", [["models", "模型管理"], ["library", "资源库"], ["download", "批量下载"], ["dlmanager", "下载管理"], ["reverse", "反向解析"], ["updates", "检查更新"], ["workflow", "工作流分析"], ["settings", "设置"]]],
+  ["界面", "default_page", "启动默认页", "select", [["models", "模型管理"], ["library", "资源库"], ["reference", "参考图"], ["download", "批量下载"], ["dlmanager", "下载管理"], ["reverse", "反向解析"], ["updates", "检查更新"], ["workflow", "工作流分析"], ["settings", "设置"]]],
   ["界面", "default_view", "模型默认视图", "select", [["waterfall", "瀑布流"], ["grid", "方格 · 仓库"], ["list", "列表"]]],
   ["界面", "zebra_rows", "模型列表斑马纹", "bool"],
   ["界面", "ambient_bg", "顶部氛围动态背景", "bool"],
@@ -8774,3 +8775,468 @@ function libInit() {
 try { libInit(); } catch (e) { /* 资源库标记未就位时不影响其它页面 */ }
 // Manual recovery entry: hiding the HUD never stops downloads.
 document.getElementById("dlShowHud")?.addEventListener("click",async()=>{try{const r=await api.call("download_hud_control","show");setStatus(r?.ok?"桌面悬浮窗已显示":r?.msg||"悬浮窗不可用");}catch{setStatus("悬浮窗打开失败");}});
+
+/* ============================================================================
+   参考图库（C 站单图收藏 + 生成元数据）
+   数据面走 browser_bridge 的 /api/reference/* HTTP 端点（与扩展共用同一服务器、
+   路径即契约），不走 pywebview api。卡片/详情/按钮全部复用既有类
+   （.ms-card .ms-img-wrap .ms-img .dt-mr .dt-sec .detail-desc .lib-chip .btn .input），
+   样式差异只补 .ref-* / #ref* / #page-reference 选择器（style.css 末段）。
+   ========================================================================== */
+const ref = {
+  request: 0, collections: [], bases: new Map(),
+  colId: "all", base: "", q: "", ratio: "", sort: "saved", starred: false, nsfw: false,
+  rows: [], total: 0, page: 1,
+  current: "", inspOpen: true, importing: false,
+};
+const REF_PAGE_SIZE = 100, REF_IMPORT_MAX = 50;
+
+function refEl(id) { return document.getElementById(id); }
+function refThumbUrl(imageId, w) { return "/api/reference/thumbnail?imageId=" + encodeURIComponent(String(imageId)) + "&w=" + (Number(w) || 512); }
+function refColName(id) {
+  const hit = ref.collections.find((c) => String(c.id) === String(id));
+  return hit ? String(hit.name || "") : "";
+}
+// items[].collection 后端直接给集合名（reference_library.items 取 collection_name）；
+// 兼容 id 形式（update/移动后自己写的行），两者都能解出展示名。
+function refColLabel(value) {
+  const s = String(value == null ? "" : value);
+  if (!s) return "";
+  return refColName(s) || s;
+}
+
+// URL/ID 解析：裸数字 / civitai.red 与 civitai.com 的 /images/<id>（含 www、带查询串、带尾斜杠）/
+// 任意站点带 ?imageId=<id> 的链接。其余一律 null——解析不了就不发请求。
+function refParseRef(text) {
+  const s = String(text == null ? "" : text).trim();
+  if (!s) return null;
+  if (/^\d{1,12}$/.test(s)) return s;
+  let u;
+  try { u = new URL(s); } catch (e) { return null; }
+  const qid = String(u.searchParams.get("imageId") || "").trim();
+  if (/^\d{1,12}$/.test(qid)) return qid;
+  const host = u.hostname.replace(/^www\./, "").toLowerCase();
+  if (host !== "civitai.red" && host !== "civitai.com") return null;
+  const m = u.pathname.match(/^\/images\/(\d{1,12})\/?$/);
+  return m ? m[1] : null;
+}
+
+async function refApi(url, opts) {
+  const res = await fetch(url, opts || {});
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* 非 JSON 响应按空对象走 !ok 分支 */ }
+  if (!res.ok) throw new Error((data && (data.msg || data.reason)) || ("HTTP " + res.status));
+  return data || {};
+}
+
+// saved_at 后端给的是文本（sqlite TEXT）；万一将来给 epoch 秒/毫秒也能认出来
+function refWhen(v) {
+  const s = String(v == null ? "" : v).trim();
+  if (!s) return "";
+  if (/^\d{13}$/.test(s)) return fmtTime(Number(s) / 1000);
+  if (/^\d{10}$/.test(s)) return fmtTime(Number(s));
+  return s;
+}
+
+function refQueryUrl(page) {
+  const p = new URLSearchParams();
+  p.set("collection", String(ref.colId));
+  if (ref.q) p.set("q", ref.q);
+  if (ref.base) p.set("base", ref.base);
+  if (ref.ratio) p.set("ratio", ref.ratio);
+  p.set("starred", ref.starred ? "1" : "0");
+  p.set("nsfw", ref.nsfw ? "show" : "hide");
+  p.set("sort", ref.sort);
+  p.set("page", String(page));
+  p.set("page_size", String(REF_PAGE_SIZE));
+  return "/api/reference/items?" + p.toString();
+}
+
+// 进页即刷新（两个请求都很便宜）；「懒」指不进页绝不发请求
+function refScanIfNeeded() {
+  if (!refEl("refGrid")) return;
+  refReloadCollections();
+  refLoad(1);
+}
+
+async function refReloadCollections() {
+  try {
+    const r = await refApi("/api/reference/collections");
+    if (r && r.ok && Array.isArray(r.collections)) ref.collections = r.collections;
+  } catch (e) { setStatus("参考图集合加载失败：" + e.message); }
+  refRenderSidebar();
+}
+
+function refCountBase(it) {
+  const b = String((it && it.base_model) || "").trim();
+  if (!b) return;
+  ref.bases.set(b, (ref.bases.get(b) || 0) + 1);
+}
+
+async function refLoad(page) {
+  const token = ++ref.request;
+  try {
+    const r = await refApi(refQueryUrl(page));
+    if (token !== ref.request) return;                 // 已换筛选/已重置：过期响应作废
+    const items = Array.isArray(r.items) ? r.items : [];
+    ref.total = Number(r.total || 0);
+    ref.page = page;
+    if (page <= 1) {
+      ref.rows = items;
+      ref.bases = new Map();                           // 家族计数跟着当前视图重建：翻页/刷新后再补全
+      ref.rows.forEach(refCountBase);
+    } else {
+      const seen = new Set(ref.rows.map((x) => String(x.image_id)));
+      items.filter((x) => !seen.has(String(x.image_id))).forEach((x) => { ref.rows.push(x); refCountBase(x); });
+    }
+    refRenderSidebar();
+    refRenderGrid();
+  } catch (e) {
+    if (token !== ref.request) return;
+    ref.rows = []; ref.total = 0;
+    refRenderSidebar(); refRenderGrid();
+    setStatus("参考图列表加载失败：" + e.message + "（请确认程序已升级到含参考图的版本）");
+  }
+}
+
+function refBaseEntries() {
+  const entries = Array.from(ref.bases.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (ref.base && !ref.bases.has(ref.base)) entries.unshift([ref.base, 0]);   // 当前过滤值必须可见可取消
+  return entries;
+}
+
+function refNavBtn(kind, value, label, count, on) {
+  return '<button type="button" class="ref-nav' + (on ? " on" : "") + '" aria-pressed="' + (on ? "true" : "false") + '" data-ref-' + kind + '="' + esc(String(value)) + '">' +
+    '<span class="ref-nav-label">' + esc(label) + '</span><span class="ref-nav-count">' + Number(count || 0) + "</span></button>";
+}
+
+function refRenderSidebar() {
+  const cols = refEl("refCollections");
+  if (cols) {
+    cols.innerHTML = refNavBtn("col", "all", "全部", ref.total, ref.colId === "all") +
+      ref.collections.map((c) => refNavBtn("col", c.id, c.name || "（未命名）", c.count, String(ref.colId) === String(c.id))).join("");
+  }
+  const entries = refBaseEntries();
+  const bases = refEl("refBases");
+  if (bases) bases.innerHTML = entries.length ? entries.map(([name, count]) => refNavBtn("base", name, name, count, ref.base === name)).join("") : '<p class="hint ref-side-empty">暂无数据</p>';
+  const sel = refEl("refBaseF");                     // 工具条底模下拉与左栏联动（同一份 entries）
+  if (sel) sel.innerHTML = '<option value="">全部底模</option>' + entries.map(([name]) => '<option value="' + esc(name) + '"' + (ref.base === name ? " selected" : "") + ">" + esc(name) + "</option>").join("");
+}
+
+function refCardHtml(it) {
+  const id = String(it.image_id);
+  const snip = String(it.prompt || "").trim();
+  const sub = [it.base_model ? short(String(it.base_model), 18) : "", String(it.ratio || ""), refWhen(it.saved_at)].filter(Boolean).join(" · ");
+  const ar = (it.width && it.height) ? ' style="aspect-ratio:' + Number(it.width) + "/" + Number(it.height) + '"' : "";
+  return '<figure class="ms-card ref-item' + (ref.current === id ? " is-current" : "") + '" tabindex="0" role="button" data-image-id="' + esc(id) + '"' +
+    ' title="' + esc(String(it.filename || "参考图 " + id) + (snip ? " · " + snip : "")) + '">' +
+    '<div class="ms-img-wrap" data-ph="loading"><img class="ms-img" decoding="async" loading="lazy" alt="' + esc(String(it.filename || "参考图 " + id)) + '"' + ar + ' src="' + esc(refThumbUrl(id)) + '"/></div>' +
+    (Number(it.has_meta) ? "" : '<span class="ref-badge-nometa" title="保存时站点没返回生成参数：只有图片本体，提示词与参数栏为空">无参数</span>') +
+    '<button type="button" class="ref-star" data-ref-star="' + esc(id) + '" aria-pressed="' + (Number(it.starred) ? "true" : "false") + '" aria-label="星标" title="星标 / 取消星标">' + _icon("star") + "</button>" +
+    '<figcaption class="ref-cap"><div class="ms-name">' + esc(short(String(it.filename || "参考图 " + id), 26)) + '</div><div class="ref-sub">' + esc(sub) + "</div></figcaption></figure>";
+}
+
+function refRenderGrid() {
+  const grid = refEl("refGrid");
+  if (grid) grid.innerHTML = ref.rows.map(refCardHtml).join("");
+  const empty = refEl("refEmpty");
+  if (empty) empty.hidden = ref.rows.length > 0;
+  const more = refEl("refMore");
+  if (more) { const show = ref.rows.length > 0 && ref.rows.length < ref.total; more.hidden = !show; if (show) more.textContent = "加载更多（已加载 " + ref.rows.length + " / " + ref.total + "）"; }
+  const pill = refEl("refCount");
+  if (pill) pill.textContent = ref.rows.length < ref.total ? ref.rows.length + " / " + ref.total + " 项" : ref.total + " 项";
+}
+
+function refPatchCard(id) {
+  const it = ref.rows.find((x) => String(x.image_id) === String(id));
+  const card = (refEl("refGrid") || {}).querySelector ? refEl("refGrid").querySelector('.ref-item[data-image-id="' + CSS.escape(String(id)) + '"]') : null;
+  if (it && card) card.outerHTML = refCardHtml(it);   // 只重画这一张：别的卡片缩略图不重载
+}
+
+function refDtRow(k, v, mono) {
+  if (v === "" || v == null) return "";
+  return '<div class="dt-mr"><span class="k">' + esc(k) + '</span><span class="v' + (mono ? " dt-mono" : "") + '" data-tip="' + esc(String(v)) + '">' + esc(String(v)) + "</span></div>";
+}
+
+// 详情只渲染 items 真的带回来的字段：契约保证的有 prompt(截200字)/base_model/ratio/width/height/
+// has_meta/starred/saved_at/filename/collection；负面词、采样参数、LoRA、作者、路径是可选字段，
+// 后端给了才出对应小节，绝不拿占位数据冒充。
+function refDetailHtml(d) {
+  const id = String(d.image_id);
+  const dims = d.width && d.height ? Number(d.width) + " × " + Number(d.height) : "";
+  const dir = d.path ? String(d.path).replace(/[\\/][^\\/]*$/, "") : "";
+  const params = [
+    ["采样器", d.sampler], ["步数", d.steps], ["CFG", d.cfg], ["种子", d.seed], ["尺寸", dims], ["比例", d.ratio],
+  ].filter(([, v]) => v !== "" && v != null).map(([k, v]) => refDtRow(k, v)).join("");
+  const loras = (Array.isArray(d.loras) ? d.loras : []).map((l) => (typeof l === "string" ? l : String((l && l.name) || ""))).filter(Boolean);
+  const chips = (d.base_model ? '<span class="lib-chip" data-ref-model="' + esc(d.base_model) + '" title="去模型管理页按这个名字筛选">' + esc(d.base_model) + "</span>" : "") +
+    loras.map((n) => '<span class="lib-chip" data-ref-model="' + esc(n) + '" title="去模型管理页按这个名字筛选">' + esc(n) + "</span>").join("");
+  const infoRows = [
+    refDtRow("底模", d.base_model), refDtRow("作者", d.username), refDtRow("尺寸", dims), refDtRow("比例", d.ratio),
+    refDtRow("集合", refColLabel(d.collection)), refDtRow("保存时间", refWhen(d.saved_at)), refDtRow("所在目录", dir, true),
+  ].filter(Boolean).join("");
+  return '<div class="dt-head"><div class="dt-head-t">参考图详情</div><div class="dt-head-r"><button class="icon-btn dt-close" data-ref-act="insp-close" aria-label="关闭详情" title="关闭">' + _icon("x") + "</button></div></div>" +
+    '<div class="ref-insp-body"><img class="ref-insp-img" alt="' + esc(String(d.filename || "")) + '" src="' + esc(refThumbUrl(id)) + '"/>' +
+    '<div class="detail-title">' + esc(short(String(d.filename || "参考图 " + id), 40)) + "</div>" +
+    '<div class="dt-mrs">' + infoRows + "</div>" +
+    (d.prompt ? '<div class="dt-sec"><div class="dt-sec-h">' + _icon("file") + '提示词（站内前 200 字）<button class="btn dt-copy" data-ref-act="copy-prompt" type="button">' + _icon("copy") + "复制</button></div>" +
+      '<div class="detail-desc">' + esc(String(d.prompt)) + "</div></div>" : "") +
+    (d.negative ? '<div class="dt-sec"><div class="dt-sec-h">' + _icon("file") + '负面提示词<button class="btn dt-copy" data-ref-act="copy-negative" type="button">' + _icon("copy") + "复制</button>" +
+      '<button class="btn dt-copy" data-ref-act="neg-toggle" type="button" aria-expanded="false">展开</button></div>' +
+      '<div class="detail-desc ref-neg" data-ref-neg>' + esc(String(d.negative)) + "</div></div>" : "") +
+    (params ? '<div class="dt-sec"><div class="dt-sec-h">' + _icon("settings") + '生成参数</div><div class="dt-mrs">' + params + "</div></div>" : "") +
+    (chips ? '<div class="dt-sec"><div class="dt-sec-h">' + _icon("layers") + '底模与 LoRA<span class="dt-sec-hint">点击去模型管理页筛选</span></div><div class="lib-chips">' + chips + "</div></div>" : "") +
+    '<div class="dt-sec"><div class="dt-sec-h">' + _icon("external") + '来源</div><div class="dt-mrs">' +
+      '<div class="dt-mr"><span class="k">C站图片页</span><span class="v"><button class="btn dt-copy" data-ref-act="open-source" type="button" data-url="' + esc("https://civitai.com/images/" + id) + '">' + _icon("external") + "打开 civitai.com/images/" + esc(id) + "</button></span></div></div></div>" +
+    '<div class="dt-sec"><div class="dt-sec-h">' + _icon("folder") + '移动集合</div>' +
+      '<select class="input" id="refMoveSel" aria-label="移动到集合">' +
+      ref.collections.map((c) => '<option value="' + esc(String(c.id)) + '"' + (refColLabel(d.collection) === String(c.name || "") ? " selected" : "") + ">" + esc(c.name || "（未命名）") + "</option>").join("") +
+      "</select></div>" +
+    '<div class="dt-sec ref-insp-actions"><button class="btn" data-ref-act="star" type="button" aria-pressed="' + (Number(d.starred) ? "true" : "false") + '">' + _icon("star") + (Number(d.starred) ? "取消星标" : "星标") + "</button>" +
+      '<button class="btn" data-ref-act="reveal" type="button"' + (dir ? "" : " disabled") + ">" + _icon("folder") + "打开目录</button>" +
+      '<button class="btn btn-danger" data-ref-act="delete" type="button">' + _icon("trash") + "删除</button></div>" +
+    "</div>";
+}
+
+function refShowDetail(id) {
+  const d = ref.rows.find((x) => String(x.image_id) === String(id));
+  const body = refEl("refInspectorBody");
+  if (!d || !body) return;
+  ref.current = String(id);
+  const grid = refEl("refGrid");
+  if (grid) grid.querySelectorAll(".ref-item.is-current").forEach((c) => c.classList.toggle("is-current", c.dataset.imageId === String(id)));
+  body.innerHTML = refDetailHtml(d);
+  if (!ref.inspOpen) refSetInspector(true);          // 选中即展开：收起是浏览态，不是详情态
+}
+
+function refCloseDetail() {
+  ref.current = "";
+  const grid = refEl("refGrid");
+  if (grid) grid.querySelectorAll(".ref-item.is-current").forEach((c) => c.classList.remove("is-current"));
+  const body = refEl("refInspectorBody");
+  if (body) body.innerHTML = '<div class="ref-inspector-placeholder">' + _icon("image", "ic-lg") + "<h3>参考图详情</h3><p>单击卡片：在这里看提示词、参数与出处</p><p>详情栏始终保留；点「收起详情」可整栏收起。</p></div>";
+}
+
+function refSetInspector(open) {
+  ref.inspOpen = !!open;
+  const body = refEl("refBody");
+  if (body) body.classList.toggle("ref-insp-collapsed", !ref.inspOpen);
+  const btn = refEl("refInspToggle");
+  if (btn) { btn.setAttribute("aria-expanded", String(ref.inspOpen)); btn.innerHTML = _icon("sidebar") + (ref.inspOpen ? "收起详情" : "展开详情"); }
+}
+
+async function refToggleStar(it) {
+  const next = Number(it.starred) ? 0 : 1;
+  try {
+    const r = await refApi("/api/reference/update", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ imageId: Number(it.image_id), starred: !!next }) });
+    if (!(r && r.ok)) { setStatus((r && r.msg) || "星标保存失败"); return; }
+    it.starred = next;
+    refPatchCard(it.image_id);
+    if (ref.current === String(it.image_id)) refShowDetail(it.image_id);   // 详情重画同步星标按钮
+  } catch (e) { setStatus("星标保存失败：" + e.message); }
+}
+
+async function refMoveTo(it, colId) {
+  try {
+    const r = await refApi("/api/reference/update", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ imageId: Number(it.image_id), collection_id: Number(colId) }) });
+    if (!(r && r.ok)) { setStatus((r && r.msg) || "移动失败"); return; }
+    it.collection = refColName(colId) || it.collection;   // 与后端 items 行同形：存集合名
+    showToast("已移动到 " + (refColName(colId) || "所选集合"));
+    refReloadCollections();                            // 集合计数变了
+    if (ref.colId !== "all" && String(ref.colId) !== String(colId)) {
+      // 移出当前正在看的集合：卡片就地消失，别等下次刷新
+      ref.rows = ref.rows.filter((x) => String(x.image_id) !== String(it.image_id));
+      ref.total = Math.max(0, ref.total - 1);
+      refRenderGrid(); refCloseDetail();
+    } else refPatchCard(it.image_id);
+  } catch (e) { setStatus("移动失败：" + e.message); }
+}
+
+async function refDelete(it) {
+  const yes = await confirmBox("删除参考图 " + (it.filename || it.image_id) + " ？索引记录与图片文件（含同名 .json 侧车）会一并删除，不可撤销。");
+  if (!yes) return;
+  try {
+    const r = await refApi("/api/reference/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ imageId: Number(it.image_id) }) });
+    if (!(r && r.ok)) { setStatus((r && r.msg) || "删除失败"); return; }
+    ref.rows = ref.rows.filter((x) => String(x.image_id) !== String(it.image_id));
+    ref.total = Math.max(0, ref.total - 1);
+    refRenderGrid(); refCloseDetail(); refReloadCollections();
+    showToast("已删除 " + short(String(it.filename || it.image_id), 24));
+  } catch (e) { setStatus("删除失败：" + e.message); }
+}
+
+async function refReveal(it) {
+  const dir = it.path ? String(it.path).replace(/[\\/][^\\/]*$/, "") : "";
+  if (!dir) { setStatus("索引未返回文件路径，无法打开目录"); return; }
+  try {
+    const r = await refApi("/api/reveal", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: dir }) });
+    if (!(r && r.ok)) setStatus((r && r.msg) || "打开目录失败（该路径可能未在桌面端登记）");
+  } catch (e) { setStatus("打开目录失败：" + e.message); }
+}
+
+// 底模/LoRA chip 跳转：照资源库 libGotoModel 的写法先问本地精确匹配，命中直接开模型详情；
+// 未命中（底模家族名常与本地文件名对不上）就跳模型管理页并带上搜索词，而不是空手报错。
+async function refGotoModel(name) {
+  const n = String(name || "").trim();
+  if (!n) return;
+  let hit = null;
+  try {
+    const raw = await api.call("workflow_model_matches", [n]);
+    const list = typeof raw === "string" ? JSON.parse(raw || "[]") : (raw || []);
+    hit = Array.isArray(list) ? list.find((x) => x && x.local && x.path) : null;
+  } catch (e) { hit = null; }
+  refCloseDetail();
+  if (hit && typeof showModelDetail === "function") { switchPage("models"); Promise.resolve(showModelDetail(hit.path)).catch(() => { }); return; }
+  switchPage("models");
+  const inp = refEl("mmFilter");
+  if (inp) { inp.value = n; if (typeof applyMmFilter === "function") applyMmFilter(); }
+  setStatus("已在模型管理页按「" + n + "」筛选（本地未精确匹配到同名文件）");
+}
+
+function refOnFilterChange() { refLoad(1); }
+
+// ---------- 导入弹层 ----------
+function refImportOpen() {
+  const mask = refEl("refImportMask"), dlg = refEl("refImportDialog");
+  if (!mask || !dlg || ref.importing) { if (ref.importing) setStatus("正在导入，请等这一批结束"); return; }
+  mask.hidden = false; dlg.hidden = false;
+  refEl("refImportText").value = "";
+  refEl("refImportRows").innerHTML = "";
+  refEl("refImportStat").textContent = "";
+  refEl("refImportText").focus();
+}
+function refImportClose() {
+  if (ref.importing) { setStatus("正在导入，请等这一批结束后再关闭"); return; }
+  const mask = refEl("refImportMask"), dlg = refEl("refImportDialog");
+  if (mask) mask.hidden = true;
+  if (dlg) dlg.hidden = true;
+}
+function refImpRow(mark, text, msg, kind) {
+  const rows = refEl("refImportRows");
+  if (rows) rows.insertAdjacentHTML("beforeend", '<div class="ref-imp-row is-' + kind + '"><span class="ref-imp-mark">' + esc(mark) + '</span><span class="ref-imp-id">' + esc(text) + '</span><span class="ref-imp-msg">' + esc(msg) + "</span></div>");
+}
+async function refImportRun() {
+  if (ref.importing) return;
+  const ta = refEl("refImportText");
+  if (!ta) return;
+  const all = String(ta.value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const overflow = Math.max(0, all.length - REF_IMPORT_MAX);
+  const lines = all.slice(0, REF_IMPORT_MAX);
+  if (!lines.length) { setStatus("先粘贴至少一条图片链接或 ID"); return; }
+  ref.importing = true;
+  const run = refEl("refImportRun");
+  if (run) run.disabled = true;
+  refEl("refImportRows").innerHTML = "";
+  let okN = 0, dupN = 0, errN = 0;
+  const colName = ref.colId !== "all" ? refColName(ref.colId) : "";
+  for (const line of lines) {
+    const id = refParseRef(line);
+    if (!id) { errN++; refImpRow("✗", short(line, 48), "无法识别：只支持 /images/<id> 链接、?imageId= 链接或裸数字 ID", "err"); continue; }
+    try {
+      const body = { imageId: id };
+      if (colName) body.collection = colName;          // 左栏选中了具体集合就带过去；「全部」交给后端落「未分类」
+      const r = await refApi("/api/reference/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (r && r.ok) {
+        if (r.already) { dupN++; refImpRow("⟳", id, "已存在（同一张保存过，幂等跳过）", "dup"); }
+        else { okN++; refImpRow("✓", id, Number(r.has_meta) ? "已保存（含生成参数）" : "已保存（站点未返回参数，仅图片）", "ok"); }
+      } else { errN++; refImpRow("✗", id, (r && (r.msg || r.reason)) || "保存失败", "err"); }
+    } catch (e) { errN++; refImpRow("✗", id, e.message, "err"); }
+  }
+  ref.importing = false;
+  if (run) run.disabled = false;
+  const stat = refEl("refImportStat");
+  if (stat) stat.textContent = "完成：成功 " + okN + " · 重复 " + dupN + " · 失败 " + errN + (overflow ? " · 已截断 " + overflow + " 行（上限 " + REF_IMPORT_MAX + "）" : "");
+  setStatus("参考图导入完成：成功 " + okN + "，重复 " + dupN + "，失败 " + errN);
+  refReloadCollections();
+  refLoad(1);                                          // 新图落进了当前视图就刷出来
+}
+
+// ---------- 新建集合 ----------
+async function refCreateCollection() {
+  if (typeof confirmBoxRaw !== "function") { setStatus("确认框不可用，请刷新页面后重试"); return; }
+  const okR = await confirmBoxRaw('<div class="dt-mr"><span class="k">集合名</span></div><input class="input" id="refNewColName" maxlength="80" placeholder="如：构图参考（目录与文件名会做安全清洗）"/>', "新建集合");
+  if (!okR) return;
+  const name = String((okR.root.querySelector("#refNewColName") || {}).value || "").trim();
+  okR.root.remove();
+  if (!name) { setStatus("集合名不能为空"); return; }
+  try {
+    const r = await refApi("/api/reference/collections", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "create", name }) });
+    if (!(r && r.ok)) { setStatus((r && r.msg) || "新建集合失败"); return; }
+    showToast("已创建集合 " + name);
+    await refReloadCollections();
+    if (r.id != null) { ref.colId = Number(r.id); refRenderSidebar(); refLoad(1); }
+  } catch (e) { setStatus("新建集合失败：" + e.message); }
+}
+
+// ---------- 事件接线 ----------
+function refDetailAction(act, btn) {
+  const d = ref.rows.find((x) => String(x.image_id) === String(ref.current));
+  if (!d) return;
+  if (act === "copy-prompt") { window.__copyText(String(d.prompt || "")).then((ok) => setStatus(ok ? "已复制提示词" : "复制失败")); return; }
+  if (act === "copy-negative") { window.__copyText(String(d.negative || "")).then((ok) => setStatus(ok ? "已复制负面词" : "复制失败")); return; }
+  if (act === "neg-toggle") {
+    const el = document.querySelector("#refInspectorBody [data-ref-neg]");
+    if (el) { const on = el.classList.toggle("is-expanded"); if (on) el.scrollTop = 0; btn.setAttribute("aria-expanded", String(on)); btn.textContent = on ? "收起" : "展开"; }
+    return;
+  }
+  if (act === "star") { refToggleStar(d); return; }
+  if (act === "reveal") { refReveal(d); return; }
+  if (act === "delete") { refDelete(d); return; }
+  if (act === "open-source") { api.call("open_url", btn.dataset.url).catch(() => setStatus("打开链接失败")); return; }
+  if (act === "insp-close") { refCloseDetail(); return; }
+}
+
+document.addEventListener("click", (e) => {
+  if (!refEl("page-reference")) return;
+  const t = e.target;
+  const star = t.closest("[data-ref-star]");
+  if (star) { const it = ref.rows.find((x) => String(x.image_id) === star.dataset.refStar); if (it) refToggleStar(it); return; }   // 星标角标在卡片内：先于卡片吃掉点击
+  const col = t.closest("[data-ref-col]");
+  if (col) { const v = String(col.dataset.refCol || "all"); ref.colId = String(ref.colId) === v ? "all" : v; refLoad(1); return; }   // 再点一次已选集合＝回到全部
+  const base = t.closest("[data-ref-base]");
+  if (base) { ref.base = ref.base === base.dataset.refBase ? "" : String(base.dataset.refBase); refLoad(1); return; }
+  const model = t.closest("[data-ref-model]");
+  if (model) { refGotoModel(model.dataset.refModel); return; }
+  const act = t.closest("#refInspectorBody [data-ref-act]");
+  if (act) { refDetailAction(act.dataset.refAct, act); return; }
+  if (t.closest("#refNewCol")) { refCreateCollection(); return; }
+  if (t.closest("#refRefresh")) { refReloadCollections(); refLoad(1); return; }
+  if (t.closest("#refInspToggle")) { refSetInspector(!ref.inspOpen); return; }
+  if (t.closest("#refImportBtn")) { refImportOpen(); return; }
+  if (t.closest("#refImportRun")) { refImportRun(); return; }
+  if (t.closest("#refImportClose") || t.closest("#refImportMask")) { refImportClose(); return; }
+  if (t.closest("#refMore")) { refLoad(ref.page + 1); return; }
+  const card = t.closest("#refGrid .ref-item");
+  if (card && e.detail <= 1) { refShowDetail(card.dataset.imageId); return; }
+});
+
+document.addEventListener("change", (e) => {
+  const t = e.target;
+  if (!t || !t.id || !refEl("page-reference")) return;
+  if (t.id === "refRatioF") { ref.ratio = String(t.value || ""); refOnFilterChange(); }
+  else if (t.id === "refBaseF") { ref.base = String(t.value || ""); refOnFilterChange(); }
+  else if (t.id === "refSort") { ref.sort = String(t.value || "saved"); refOnFilterChange(); }
+  else if (t.id === "refStarOnly") { ref.starred = !!t.checked; refOnFilterChange(); }
+  else if (t.id === "refNsfw") { ref.nsfw = !!t.checked; refOnFilterChange(); }
+  else if (t.id === "refMoveSel") {
+    const d = ref.rows.find((x) => String(x.image_id) === String(ref.current));
+    // d.collection 是集合名、t.value 是集合 id，两者不可直接比；选中项文本才是集合名
+    const picked = t.options[t.selectedIndex];
+    if (d && t.value !== "" && picked && String(refColLabel(d.collection)) !== String(picked.text)) refMoveTo(d, t.value);
+  }
+});
+
+document.addEventListener("input", (e) => {
+  const t = e.target;
+  if (!t || t.id !== "refQ" || !refEl("page-reference")) return;
+  clearTimeout(ref.qTimer);
+  ref.qTimer = setTimeout(() => { ref.q = String(t.value || "").trim(); refOnFilterChange(); }, 300);   // 与资源库 #libQ 同一 300ms 节奏
+});
+
+document.addEventListener("keydown", (e) => {
+  const dlg = refEl("refImportDialog");
+  if (e.key === "Escape" && dlg && !dlg.hidden) { refImportClose(); e.preventDefault(); return; }
+  if ((e.key !== "Enter" && e.key !== " ") || !e.target || !e.target.closest) return;
+  const card = e.target.closest("#refGrid .ref-item");
+  if (card) { e.preventDefault(); refShowDetail(card.dataset.imageId); }
+});

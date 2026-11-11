@@ -298,6 +298,7 @@ AUTOMATION_CONFIG_KEYS = (
     "download_timeout", "download_retry",
     "gen_metadata", "save_raw_json", "save_translated_json", "auto_translate",
     "target_env", "organize_mode", "archive_root",
+    "reference_dir",   # 参考图库根：与 archive_root 同类（AI 自动化批量收藏前要能固定落盘根）
     # 首次引导：AI 不需要人类的新手引导，可直接关闭并禁止自动弹出
     "onboarding_done", "auto_guides",
     # 出站 webhook：默认关闭；secret/URL 在状态与保存响应里打码
@@ -1161,6 +1162,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._handle_ext_config_get(origin)
         if path == "/api/ext/history":
             return self._handle_ext_history_get(origin)
+        if path.startswith("/api/reference/"):
+            return self._reference(origin, "GET")
         if path.startswith("/api/automation"):
             return self._automation(origin, "GET")
         if path == "/api/archive/config":
@@ -2026,6 +2029,76 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(500, {"ok": False, "msg": "打开目录返回格式异常"}, origin)
         return self._json(200 if result.get("ok") is True else 403, result, origin)
 
+    # ---- 参考图库（桌面浏览页 + 扩展徽章共用；业务全部在 webui.Api.reference_*，桥只做分发） ----
+    # (method, path) → Api 方法名。路径就是契约字符串（web 页面、扩展、AI 三方共用）。
+    _REFERENCE_ENDPOINTS = {
+        ("GET", "/api/reference/check"): "reference_check",
+        ("GET", "/api/reference/items"): "reference_items",
+        ("GET", "/api/reference/collections"): "reference_collections",
+        ("GET", "/api/reference/thumbnail"): "reference_thumbnail",
+        ("POST", "/api/reference/save"): "reference_save",
+        ("POST", "/api/reference/collections"): "reference_collections_post",
+        ("POST", "/api/reference/update"): "reference_update",
+        ("POST", "/api/reference/delete"): "reference_delete",
+    }
+
+    def _raw_bytes(self, code, body, ctype, origin):
+        """二进制响应（缩略图）：img 标签不需要 CORS，但带上与 _json 一致的头不留暗坑"""
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self._cors(origin)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _reference(self, origin, method):
+        """/api/reference/* 分发：结果 dict 直接 200 回 JSON（ok/reason 语义在契约里，不映射状态码）；
+        缩略图带 {"body": bytes} 时走二进制响应。RPC 目标不存在＝桌面端还没就绪，回 500。"""
+        name = self._REFERENCE_ENDPOINTS.get((method, urlsplit(self.path).path))
+        if name is None:
+            return self._json(404, {"ok": False, "msg": "Not Found"}, origin)
+        api = _api
+        fn = getattr(api, name, None) if api is not None else None
+        if not callable(fn):
+            return self._json(500, {"ok": False, "msg": "桌面端未就绪，请重启 CivitaiFreeTool"}, origin)
+        if method == "GET":
+            qs = urllib.parse.parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            kwargs = {k: v[0] for k, v in qs.items()}
+            # 参数形状错（未知键/缺必填）才回 400；fn 执行体内的 TypeError 是方法自己的
+            # bug，一律 500——不能让内部缺陷伪装成客户端错误（可诊断性）。
+            try:
+                inspect.signature(fn).bind(**kwargs)
+            except TypeError:
+                return self._json(400, {"ok": False, "msg": "参数不合法"}, origin)
+            except ValueError:   # 非常规签名拿不到 signature：退回直接调用
+                pass
+            try:
+                result = fn(**kwargs)
+            except Exception as e:
+                return self._json(500, {"ok": False, "msg": str(e)[:120]}, origin)
+        else:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(min(length, 65536)) if length else b""
+                data = json.loads(raw.decode("utf-8", "replace") or "{}")
+            except Exception:
+                return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+            if not isinstance(data, dict):
+                return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+            try:
+                result = fn(data)
+            except Exception as e:
+                return self._json(500, {"ok": False, "msg": str(e)[:120]}, origin)
+        if isinstance(result, dict) and isinstance(result.get("body"), (bytes, bytearray)):
+            return self._raw_bytes(200, bytes(result["body"]),
+                                   str(result.get("mime") or "image/jpeg"), origin)
+        return self._json(200, result if isinstance(result, dict) else {"ok": False, "msg": "返回格式异常"},
+                          origin)
+
     def do_POST(self):
         origin = self._origin()
         if not self._check_origin(origin):
@@ -2054,6 +2127,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._handle_ext_history_append(origin)
         if path == "/api/model/status":
             return self._handle_model_status(origin)
+        if path.startswith("/api/reference/"):
+            return self._reference(origin, "POST")
         if path != "/api/download":
             return self._json(404, {"ok": False, "msg": "Not Found"}, origin)
         try:

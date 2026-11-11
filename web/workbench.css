@@ -142,8 +142,8 @@ html[data-narrow-layout="true"] .nav-tab { justify-content: center; padding: 10p
 /* 常驻详情空间：窄窗口缩窄而不在打开详情时重排模型。 */
 body.models-workspace { --inspector-width: clamp(220px, 30vw, 390px); }
 body.models-workspace #detailMask { width: var(--inspector-width); }
-.inspector-placeholder { padding: 32px 22px; margin: auto 0; color: var(--text-dim); line-height: 1.8; }
-.inspector-placeholder h3 { color: var(--text); margin: 15px 0; }
+.inspector-placeholder, .ref-inspector-placeholder { padding: 32px 22px; margin: auto 0; color: var(--text-dim); line-height: 1.8; }
+.inspector-placeholder h3, .ref-inspector-placeholder h3 { color: var(--text); margin: 15px 0; }
 html body .btn.btn-primary, html body .mm-metro [data-proxy="mmScan"] { background: var(--primary) !important; border-color: var(--primary) !important; color: var(--primary-fg, #fff) !important; }
 html body .btn.btn-primary:hover, html body .mm-metro [data-proxy="mmScan"]:hover { filter: brightness(1.08); }
 html[data-zebra="true"] body table.grid tbody tr:nth-child(even) { background: color-mix(in srgb, var(--surface2) 65%, var(--surface)) !important; }

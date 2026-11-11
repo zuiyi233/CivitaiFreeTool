@@ -23,7 +23,7 @@ class AiToolsTest(unittest.TestCase):
         st, out = ai_tools.execute_tool("cft_capabilities", {}, None, {"version": "2.7.0"}, FakeDispatch())
         self.assertEqual(st, 200)
         self.assertTrue(out["data"]["mcp"]["stdio"])
-        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 22)
+        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 24)
 
     def test_capabilities_reports_extension_and_mcp_http(self):
         def ext():
@@ -346,6 +346,107 @@ class AiToolsTest(unittest.TestCase):
                                         None, {}, FakeDispatch())
         self.assertEqual(st, 400)
         self.assertEqual(out["code"], "invalid_argument")
+
+    def test_reference_save_forwards_ref_and_passes_no_meta_through(self):
+        calls = []
+
+        class Api:
+            def reference_save(self, body):
+                calls.append(body)
+                if len(calls) == 1:
+                    return json.dumps({"ok": True, "path": "D:/refs/未分类/SDXL 1.0/2026-11/1_a.jpg",
+                                       "collection": "未分类", "hasMeta": True})
+                return json.dumps({"ok": True, "path": "D:/refs/x.jpg", "collection": "未分类",
+                                   "hasMeta": False, "reason": "no_meta"})
+
+        st, out = ai_tools.execute_tool(
+            "cft_save_reference_image",
+            {"image_ref": "https://civitai.red/images/123", "collection": "我的收藏"},
+            Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(calls, [{"imageId": "https://civitai.red/images/123",
+                                  "collection": "我的收藏"}])
+        self.assertEqual(out["data"]["collection"], "未分类")
+
+        st, out = ai_tools.execute_tool("cft_save_reference_image", {"image_ref": "123"},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(out["data"]["reason"], "no_meta")
+
+    def test_reference_save_rejects_empty_ref_and_bad_ref(self):
+        st, out = ai_tools.execute_tool("cft_save_reference_image", {}, None, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertEqual(out["code"], "invalid_argument")
+
+        class Api:
+            def reference_save(self, body):
+                return json.dumps({"ok": False, "reason": "bad_ref"})
+
+        st, out = ai_tools.execute_tool("cft_save_reference_image", {"image_ref": "abc"},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertEqual(out["reason"], "bad_ref")
+
+    def test_reference_save_failure_passes_through(self):
+        class Api:
+            def reference_save(self, body):
+                return json.dumps({"ok": False, "msg": "原图下载失败"})
+
+        st, out = ai_tools.execute_tool("cft_save_reference_image", {"image_ref": "9"},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 500)
+        self.assertIn("原图下载失败", out["msg"])
+
+    def test_reference_search_forwards_filters_and_resolves_collection_name(self):
+        item_calls = []
+
+        class Api:
+            def reference_collections(self):
+                return json.dumps({"ok": True,
+                                   "collections": [{"id": 3, "name": "我的收藏", "count": 2}]})
+
+            def reference_items(self, *args):
+                item_calls.append(args)
+                return json.dumps({"ok": True, "total": 1, "page": 1, "page_size": 5,
+                                   "items": [{"image_id": 1, "collection": "我的收藏",
+                                              "base_model": "SDXL 1.0", "ratio": "2:3",
+                                              "prompt": "a cat"}]})
+
+        st, out = ai_tools.execute_tool(
+            "cft_search_reference",
+            {"q": "cat", "collection": "我的收藏", "base_model": "SDXL 1.0",
+             "starred": True, "limit": 5},
+            Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        # 位置参对应 reference_items(collection, q, base, ratio, starred, nsfw, sort, page, page_size)
+        self.assertEqual(item_calls, [("3", "cat", "SDXL 1.0", "", "1", "show", "saved", 1, 5)])
+        self.assertEqual(out["data"]["items"][0]["image_id"], 1)
+
+        st, out = ai_tools.execute_tool("cft_search_reference", {"limit": 500},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200)
+        self.assertEqual(item_calls[-1], ("all", "", "", "", "", "show", "saved", 1, 100))
+
+    def test_reference_search_unknown_collection_is_400(self):
+        class Api:
+            def reference_collections(self):
+                return json.dumps({"ok": True,
+                                   "collections": [{"id": 1, "name": "A", "count": 0}]})
+
+        st, out = ai_tools.execute_tool("cft_search_reference", {"collection": "nope"},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertIn("集合不存在", out["msg"])
+
+    def test_reference_search_error_passthrough(self):
+        class Api:
+            def reference_items(self, *args):
+                return json.dumps({"ok": False, "msg": "collection 参数应为集合 id 或 all"})
+
+        st, out = ai_tools.execute_tool("cft_search_reference", {"collection": "all"},
+                                        Api(), {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertIn("collection", out["msg"])
 
     def test_app_state_audit_and_backup_confirmation(self):
         calls = []

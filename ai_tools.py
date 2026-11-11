@@ -866,6 +866,54 @@ def execute_tool(name, arguments, api, ctx, dispatch_fn):
                                              "按该标签浏览资源库")
             return _ok(name, data, next_actions=next_actions, t0=t0)
 
+        if handler == "reference_save":
+            # 直接调 webui.Api.reference_save（下载/sidecar/登记全在那一处），这里只做引用校验与包装。
+            image_ref = str(args.get("image_ref") or "").strip()
+            if not image_ref:
+                return _err(name, 400, {
+                    "msg": "image_ref 不能为空",
+                    "hint": "传纯数字 imageId，或 civitai.red|civitai.com 的 /images/<id> 链接",
+                }, t0)
+            body = {"imageId": image_ref}
+            if args.get("collection") is not None:
+                body["collection"] = str(args["collection"])
+            data, failure = _api_json(api, "reference_save", body)
+            if failure:
+                return _err(name, 500, failure, t0)
+            if data.get("ok") is False:
+                # bad_ref 是调用方给错了引用（400 语义）；下载/落盘失败原样透传，绝不编造成功。
+                return _err(name, 400 if data.get("reason") == "bad_ref" else 500, data, t0)
+            return _ok(name, data, t0=t0)
+
+        if handler == "reference_search":
+            # 只读：转发 reference_items（筛选/分页在 reference_library.items）。
+            collection = str(args.get("collection") or "").strip() or "all"
+            if collection.lower() != "all" and not collection.isdigit():
+                # AI 手里通常只有集合名没有 id：先查一次集合表做名称→id（同样只读）。
+                listed, failure = _api_json(api, "reference_collections")
+                if failure:
+                    return _err(name, 500, failure, t0)
+                match = next((c for c in listed.get("collections") or []
+                              if isinstance(c, dict) and str(c.get("name") or "") == collection), None)
+                if match is None:
+                    return _err(name, 400, {
+                        "msg": "集合不存在: %s" % collection,
+                        "hint": "collection 传集合 id、精确名称或 all；名称可取自结果行的 collection 字段",
+                    }, t0)
+                collection = str(match.get("id"))
+            limit = max(1, min(100, _arg_int(args.get("limit"), 20)))
+            # 位置参对应 reference_items(collection, q, base, ratio, starred, nsfw, sort, page, page_size)；
+            # ratio/nsfw/sort 未进 AI 契约，按数据层默认（show/saved）。
+            data, failure = _api_json(api, "reference_items", collection,
+                                      str(args.get("q") or ""), str(args.get("base_model") or ""),
+                                      "", "1" if args.get("starred") else "", "show", "saved",
+                                      1, limit)
+            if failure:
+                return _err(name, 500, failure, t0)
+            if data.get("ok") is False:
+                return _err(name, 400, data, t0)
+            return _ok(name, data, t0=t0)
+
         if handler == "app_state":
             action = str(args.get("action") or "").strip().lower()
             if action == "audit":
