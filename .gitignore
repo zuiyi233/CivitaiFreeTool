@@ -120,3 +120,5 @@ dist_stage/
 
 # 本机 Playwright junction（指向 Python playwright driver 包，勿删；不入库）
 node_modules/
+release_assets.json.tmp
+发布/
