@@ -42,6 +42,8 @@
 .cft-archive-btn.cft-archiving { background: #1e88e5; }
 .cft-archive-btn.cft-done { background: #2e7d32; }
 .cft-archive-btn.cft-error { background: #c62828; }
+/* 预期内失败（接口 4xx/已下架）的琥珀警示态：与真异常的红错分开（契约 19） */
+.cft-archive-btn.cft-warn { background: #b26a00; }
 
 /* ---------- 页面下载状态胶囊（归档按钮正上方） ---------- */
 .cft-status-chip {
@@ -224,4 +226,21 @@
   transition: opacity 0.3s;
 }
 .cft-toast-error { background: rgba(224, 49, 49, 0.95); }
+/* 预期内失败（warn）与取消/未开始（neutral）的分档配色（契约 19），不再是同一种红 */
+.cft-toast-warn { background: rgba(178, 106, 0, 0.95); }
+.cft-toast-neutral { background: rgba(84, 98, 122, 0.95); }
+/* 归档完成 toast 上的「打开目录」动作按钮（契约 19） */
+.cft-toast-action {
+  margin-left: 10px;
+  padding: 2px 10px;
+  border: none;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+.cft-toast-action:hover { background: rgba(255, 255, 255, 0.32); }
 .cft-toast-hide { opacity: 0; }

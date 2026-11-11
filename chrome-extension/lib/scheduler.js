@@ -73,8 +73,9 @@ function createDownloadScheduler(opts) {
             task.status = 'error';
             task.error = e;
             counters[task.type].fail += 1;
+            // 失败只交给 onError 记录（archive-worker 的 onError 会 clog 进归档日志）：这里再裸打一份
+            // console.error，Chrome 错误页同一条失败会出现两份，还绕过了统一的降噪分级（契约 14/15）。
             if (onError) { try { onError(task.type, e); } catch (_) { /* 忽略回调异常 */ } }
-            console.error('[scheduler] 任务失败 type=' + task.type, e);
         } finally {
             running[task.type] -= 1;
             if (onTaskDone) { try { onTaskDone(task); } catch (_) { /* 忽略回调异常 */ } }

@@ -388,7 +388,10 @@
         var col = String(st.collection || '');
         badge.classList.add('cft-ref-saved');
         badge.textContent = col ? '✓ 已入' + shortenText(col, REF_COLLECTION_TEXT_MAX) : '✓ 已存';
-        badge.title = '已存入参考图集合「' + (col || '未分类') + '」';
+        // tooltip 区分「此前已存」与「本次新存」，no_meta 时说明站点没给生成参数（契约 19）
+        badge.title = (st.already ? '此前已存入参考图集合「' + (col || '未分类') + '」（本次未重复保存）'
+          : '已存入参考图集合「' + (col || '未分类') + '」')
+          + (st.noMeta ? '；站点未返回生成参数，仅保存了原图' : '');
       } else if (state === 'saving') {
         badge.classList.add('cft-ref-busy');
         badge.textContent = '◐ 保存中';
@@ -416,10 +419,14 @@
     } catch (e) { warn('repaintRefBadgesById failed', e); }
   }
 
-  function markRefSaved(imageId, collection) {
+  function markRefSaved(imageId, collection, info) {
     try {
       var id = String(imageId);
-      refBadgeState[id] = { state: 'saved', collection: String(collection || ''), reason: '' };
+      var x = info || {};
+      refBadgeState[id] = {
+        state: 'saved', collection: String(collection || ''), reason: '',
+        already: x.already === true, noMeta: x.noMeta === true,
+      };
       repaintRefBadgesById(id); // 同图可能出现在页内多处：全部点亮
     } catch (e) { warn('markRefSaved failed', e); }
   }
@@ -434,7 +441,7 @@
       var st = refBadgeState[imageId];
       if (st && (st.state === 'saving' || st.state === 'saved')) return;
       refBadgeState[imageId] = { state: 'saving', collection: '', reason: '' };
-      paintRefBadge(ctx.badge, imageId);
+      repaintRefBadgesById(imageId); // 同图多处徽章一起进 saving 态（契约 19：状态一致）
       if (typeof chrome === 'undefined' || !chrome.runtime) {
         return onRefSaveResult(ctx, { ok: false, msg: '扩展运行时不可用' });
       }
@@ -462,12 +469,17 @@
       var p = (resp && resp.payload) || resp || {};
       var ok = !!(p.ok || (resp && resp.ok));
       if (ok) {
-        markRefSaved(imageId, p.collection || '');
+        // already=此前已存（本次未重复保存）；hasMeta:false / reason:no_meta=站点未返回生成参数。
+        // 两种来源在 tooltip 里区分（契约 19），徽章文本不变。
+        markRefSaved(imageId, p.collection || '', {
+          already: p.already === true,
+          noMeta: p.hasMeta === false || p.reason === 'no_meta',
+        });
         return;
       }
       var reason = String(p.msg || p.reason || '') || '保存失败';
       refBadgeState[imageId] = { state: 'error', collection: '', reason: reason };
-      paintRefBadge(ctx.badge, imageId);
+      repaintRefBadgesById(imageId); // 同图多处徽章一起进 error 态（契约 19：状态一致）
       if (p.unreachable === true) { // 只有「桌面端不在」才弹一次性提示；业务失败只写在徽章上
         noteRefOffline();
         showRefOfflineToastOnce();
@@ -563,6 +575,17 @@
     } catch (e) { warn('flushRefChecks failed', e); }
   }
 
+  // 预检失败回滚（契约 18）：refChecked[id] 是"本页已查过"的防重标记，失败（桌面端不在/太旧）
+  // 时若不回滚，这张图在本次页面生命周期内永远不会再查 —— 桌面端随后上线也点不亮。
+  // 回滚 + 重新入队即可自愈：冷却期（refOfflineUntil）内 flushRefChecks 不会真发请求，
+  // 重试节奏由既有冷却/隐藏复查定时器约束，不会比每分钟一批更密。
+  function rollbackRefCheck(id) {
+    try {
+      delete refChecked[id];
+      queueRefCheck(id);
+    } catch (e) { warn('rollbackRefCheck failed', e); }
+  }
+
   function runRefCheck(imageId) {
     var id = String(imageId);
     var finished = false;
@@ -578,17 +601,26 @@
         function (resp) {
           var err = null;
           try { err = chrome.runtime.lastError; } catch (_) { /* 忽略 */ }
-          finish();
-          if (err) { noteRefOffline(); return; } // bg 不可达：预检静默，绝不打扰浏览
           var p = (resp && resp.payload) || resp || {};
-          if (p && p.ok) {
-            if (p.saved) markRefSaved(id, p.collection);
-            return; // ok 的应答（无论 saved 与否）都不进冷却
+          if (!err && p && p.ok) {
+            if (p.saved) {
+              var st = refBadgeState[id];
+              // in-flight 预检回来时不覆盖用户已点下的 saving 态（契约 18）：保存中的图
+              // 由 onRefSaveResult 按保存请求自己的结果收尾，预检结论抢先写会把「保存中」顶掉
+              if (!(st && st.state === 'saving')) markRefSaved(id, p.collection);
+            }
+            finish(); // ok 的应答（无论 saved 与否）不进冷却，滑窗直接补下一批
+            return;
           }
-          noteRefOffline(); // ok:false（桌面不在/端点缺失/旧版本）：预检静默并冷却
+          // 失败路径（bg 不可达 / 桌面端不在 / 端点缺失 / 旧版本）顺序有意义：先记冷却，再放行
+          // 滑窗（finish() 会触发 flushRefChecks 补批，先冷却让它立刻停在 scheduleRefRetry 上，
+          // 失败风暴收敛为「每个冷却窗口一批」），最后回滚重排（契约 18：桌面端上线后自动点亮）。
+          noteRefOffline();
+          finish();
+          rollbackRefCheck(id);
         }
       );
-    } catch (e) { finish(); noteRefOffline(); }
+    } catch (e) { noteRefOffline(); finish(); rollbackRefCheck(id); }
   }
 
   // addImageBadges（脚本 2638-2691 适配 + rAF 防重入保留）

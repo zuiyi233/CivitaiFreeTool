@@ -60,6 +60,10 @@ API 返回空 items（NSFW/受限图匿名拉不到）＝「拿不到」不是�
 | POST `/api/reference/delete` | `{imageId}`；索引+文件一并删除，界面上先确认 |
 | GET `/api/reference/thumbnail?imageId=&w=` | 图片字节（`{"body": bytes}` 走桥的二进制通道；w 钳 64..1024；缓存写入必须 tmp + `os.replace` 原子落盘——ThreadingHTTPServer 下并发请求同键会直写冲突） |
 
+- **items 行与 facets（v1.1）**：每行新增可选字段 `negative / sampler / steps / cfg / seed / loras（JSON 数组）/ username / path`，**有值才输出**（无 meta 行没有这些键，前端按「字段存在」条件渲染）；顶层新增 `facets: {"base": {"<baseModel名>": 计数}}`，只随 collection 参数收窄（`all`=全库），q/base/ratio/starred/nsfw/sort/page 一概不影响；base_model 缺失/空的行计进 `"未标注"`。
+- **「打开所在目录」白名单（v1.1）**：`POST /api/reveal` → `webui#reveal_registered_path` 在原有「已登记落点」白名单之外，放行 **realpath 落在 reference_dir 内**且路径存在的请求（文件或目录均可；根内链接 realpath 指向根外的不放行）；其余白名单不动。参考图 items 行的 `path` 字段即用于此。
+- **`.thumbs` 容量上限（v1.1）**：300MB，每次写入缩略图后检查，超限按 mtime 从最旧开始清（刚写入的那张受保护）；删除单图时顺手清它的 `<imageId>_*.jpg` 缓存。
+
 - `imageId` 解析（三端同规则，`?imageId=` 优先）：纯数字 / `https://civitai.red|civitai.com` 的 `/images/<id>`（含 www·查询串·尾斜杠·大写域名）/ 任意站点的 `?imageId=<id>` 链接；失败 `reason:"bad_ref"`。
 - 业务结果一律 HTTP 200 + body 内 `ok/reason`（与 `/api/rpc` 风格一致）；4xx/5xx 只留给结构性错误（坏 JSON/未知路径/未就绪/异常）。
 - **扩展 save 请求允许带 `ext` 字段**（原图扩展名透传备用）：服务端只读契约键、多余键忽略，此偏差为已知且合法，勿在服务端"顺手"消费它。
@@ -74,6 +78,7 @@ API 返回空 items（NSFW/受限图匿名拉不到）＝「拿不到」不是�
 
 ## 七、验证
 
-- Python：`tests/test_reference_library.py`（37 例）+ `tests/test_reference_bridge.py`（27 例，桥→webui→sqlite 全链路）；
-- 浏览器：`node tests/test_reference_page.cjs`（22 例，真实 Chromium；本机约定 `PLAYWRIGHT_PATH=<playwright 包路径>`，可用 Python playwright 自带 driver：`Python312/Lib/site-packages/playwright/driver/package`）；`tests/test_ui_preferences.cjs` 全绿；
+- Python：`tests/test_reference_library.py`（55 例）+ `tests/test_reference_bridge.py`（26 例，桥→webui→sqlite 全链路）；
+- 浏览器：`node tests/test_reference_page.cjs`（34 例，真实 Chromium；仓库根 `node_modules/playwright` 为指向本机 Python playwright driver 包的 junction，裸 `node` 可跑，若 junction 失效用 `PLAYWRIGHT_PATH=<driver包路径>` 兜底）；`tests/test_ui_preferences.cjs` 全绿；
 - 真机未覆盖：扩展真加载、桌面端真实网络端到端保存（需浏览器装包与 C 站可达）。
+- 窗口模式（file://）：`refApi`/缩略图由 `refBridgeBase` 拼桥绝对地址（`browser_bridge#origin_allowed` 放行 file:///null origin；桥生产恒绑 47531）。

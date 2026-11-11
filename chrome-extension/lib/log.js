@@ -49,7 +49,7 @@ function _scheduleFlush() {
     }, LOG_FLUSH_MS);
 }
 
-function log(lvl, mod, msg, err, ctx) {
+function log(lvl, mod, msg, err, ctx, opts) {
     const entry = {
         t: _fmtTime(new Date()),
         lvl: lvl || 'info',
@@ -61,7 +61,9 @@ function log(lvl, mod, msg, err, ctx) {
     _buf.unshift(entry);
     if (_buf.length > LOG_MAX) _buf.length = LOG_MAX;
     _dirty = true;
-    if (lvl === 'error' && typeof console !== 'undefined') {
+    // opts.silentConsole：调用方已把这条 error 转给别的上下文打（如 offscreen→bg），本地不再
+    // console.error，免得 Chrome 错误页同一条异常出现两份；调用方转发失败时自己兜底补打。
+    if (lvl === 'error' && !(opts && opts.silentConsole) && typeof console !== 'undefined') {
         try { console.error(`[cft:${mod}]`, msg, err || ''); } catch (_) {}
     }
     _scheduleFlush();

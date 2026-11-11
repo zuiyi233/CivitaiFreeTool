@@ -13,11 +13,14 @@ import json
 import os
 import socket
 import sys
+import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -465,6 +468,128 @@ class RealFlowTests(BridgeBase):
         # 坏 imageId：契约 reason:bad_ref
         _status, body, _ct = req("/api/reference/thumbnail?imageId=nope")
         self.assertEqual(body, {"ok": False, "reason": "bad_ref"})
+
+    def test_thumbnail_b64_data_uri(self):
+        """契约 v1.1 第 3 条：窗口模式 b64 备选——同一数据面，JPEG 字节编成 data URI。"""
+        self._patch_download()
+        self._save(811)
+        out = self.api_obj.reference_thumbnail_b64("811", "64")
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["dataUri"].startswith("data:image/jpeg;base64,"))
+        import base64
+        from io import BytesIO
+        from PIL import Image
+        with Image.open(BytesIO(base64.b64decode(out["dataUri"].split(",", 1)[1]))) as im:
+            self.assertEqual(im.format, "JPEG")
+            self.assertTrue(max(im.size) <= 64)
+        self.assertEqual(self.api_obj.reference_thumbnail_b64("nope"),
+                         {"ok": False, "reason": "bad_ref"})
+
+    def test_items_new_fields_and_facets_over_bridge(self):
+        """契约 v1.1 第 1 条：行内新字段 + 顶层 facets（只随 collection 收窄）。"""
+        self._patch_download()
+        saved = self._save(801, collection="字段合集")
+        _status, cols, _ct = req("/api/reference/collections")
+        sid = next(c["id"] for c in cols["collections"] if c["name"] == "字段合集")
+        _status, page, _ct = req("/api/reference/items?collection=%d" % sid)
+        row = [r for r in page["items"] if r["image_id"] == 801][0]
+        self.assertEqual(row["negative"], "bad hands")
+        self.assertEqual(row["sampler"], "DPM++ 2M")
+        self.assertEqual(row["steps"], 30)
+        self.assertEqual(row["cfg"], 7.0)
+        self.assertEqual(row["seed"], "12345")
+        self.assertEqual(row["loras"],
+                         [{"name": "Detail Tweaker", "hash": "deadbeef", "weight": 0.8}])
+        self.assertEqual(row["username"], "alice")
+        self.assertEqual(row["path"], saved["path"])
+        base = page["facets"]["base"]
+        self.assertGreaterEqual(base.get("Pony XL", 0), 1)
+        # q/starred/page 全部不影响 facets
+        _status, filtered, _ct = req("/api/reference/items?collection=%d"
+                                     "&q=zzz-no-hit&starred=1&page=9" % sid)
+        self.assertEqual(filtered["facets"], page["facets"])
+        _status, whole, _ct = req("/api/reference/items?collection=all")
+        self.assertGreaterEqual(whole["facets"]["base"].get("Pony XL", 0),
+                                base.get("Pony XL", 0))
+
+    def test_save_deadline_note_differs_from_autofill(self):
+        """契约 v1.1 第 4 条：deadline 文案按调用方区分——参考图保存 vs 补帧。"""
+        def stub(url, dest, timeout=60, proxy=None, verify=True, max_bytes=None,
+                 deadline=None, meta=None):
+            if meta is not None:
+                meta.clear()
+                meta.update({"reason": "deadline"})
+            return False
+        p = patch.object(webui, "_download_image_limited", stub)
+        p.start()
+        self.addCleanup(p.stop)
+        _status, out, _ct = req("/api/reference/save", method="POST", body={"imageId": "901"})
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["msg"], "保存超时，请重试")
+        self.assertEqual(webui._image_download_note({"reason": "deadline"}, self.api_obj.cfg),
+                         "超出单帧时限，下次打开继续")          # 补帧文案保持不动
+
+    def test_concurrent_save_same_id_downloads_once(self):
+        """契约 v1.1 第 6 条：两线程同 imageId 并发 save——只下载一次、只落一份文件。"""
+        calls = self._patch_download()
+        orig = webui._download_image_limited
+
+        def slow(url, dest, **kw):
+            time.sleep(0.4)                     # 拉开窗口：没有锁就会双双进下载
+            return orig(url, dest, **kw)
+
+        p = patch.object(webui, "_download_image_limited", slow)
+        p.start()
+        self.addCleanup(p.stop)
+        results = []
+
+        def hit():
+            results.append(req("/api/reference/save", method="POST",
+                               body={"imageId": "777"}))
+
+        threads = [threading.Thread(target=hit) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(results), 2)
+        outs = [r[1] for r in results]
+        self.assertTrue(all(o.get("ok") for o in outs), outs)
+        self.assertEqual(sorted(bool(o.get("already")) for o in outs), [False, True])
+        self.assertEqual(len({o["path"] for o in outs}), 1)
+        self.assertEqual(len(calls), 1)                 # 双双下载 = 竞态没锁住
+        hits = []
+        for root_dir, _dirs, files in os.walk(self.refs_root):
+            hits.extend(f for f in files if f.startswith("777"))
+        self.assertEqual(len([f for f in hits if not f.endswith(".json")]), 1)  # 一份原图
+        self.assertEqual(len([f for f in hits if f.endswith(".json")]), 1)      # 一份 sidecar
+
+    def test_reveal_whitelist_reference_dir(self):
+        """契约 v1.1 第 2 条：realpath 落在 reference_dir 内放行（文件与目录），根外拒绝。"""
+        self._patch_download()
+        saved = self._save(821, collection="展示")
+        opened = []
+        self.api_obj.open_in_folder = lambda p: (opened.append(p) or {"ok": True})
+        r = self.api_obj.reveal_registered_path(saved["path"])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["path"], os.path.abspath(saved["path"]))
+        self.assertEqual(opened, [os.path.abspath(saved["path"])])
+        # 目录（图片所在夹，前端现版就传目录）同样放行
+        self.assertTrue(self.api_obj.reveal_registered_path(
+            os.path.dirname(saved["path"]))["ok"])
+        # 根外未登记路径拒绝（走原登记白名单，需要 dl 状态存在）
+        self.api_obj.dl = SimpleNamespace(tasks=[], get_history=lambda: [])
+        outside = os.path.join(self.app_dir, "outside.bin")
+        with open(outside, "wb") as f:
+            f.write(b"x")
+        r3 = self.api_obj.reveal_registered_path(outside)
+        self.assertFalse(r3["ok"])
+        self.assertIn("未登记", r3["msg"])
+        # 根内但不存在的路径：白名单过，存在性拦
+        r4 = self.api_obj.reveal_registered_path(
+            os.path.join(self.refs_root, "ghost.png"))
+        self.assertFalse(r4["ok"])
+        self.assertIn("不存在", r4["msg"])
 
 
 if __name__ == "__main__":

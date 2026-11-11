@@ -278,7 +278,9 @@ function offscreen() {
     w.setTabHandler((tabId, msg) => new Promise((res) => { releaseSingle = () => res(w.answer(msg, { ok: false, status: 0, err: '测试：放行' })); }));
     const inflight = w.ask('saveSingleImage', Object.assign({}, SINGLE, { tabId: 42, pageUrl: RED_PAGE }));
     await wait(() => w.log.pageFetch.length === 1);
-    assert.equal((await w.ask('archive', { modelId: '1', pageUrl: RED_PAGE })).ok, false, '单图在跑 → 拒绝单页归档');
+    const busyAck = await w.ask('archive', { modelId: '1', pageUrl: RED_PAGE });
+    assert.equal(busyAck.ok, false, '单图在跑 → 拒绝单页归档');
+    assert.equal(busyAck.kind, 'cancel', 'busy 应答带 kind:cancel（契约 19 分级：bg 透传后 content 按中性灰收尾，缺 kind 的会被当真异常走红错）');
     assert.equal((await w.ask('archiveBatch', { items: [] })).ok, false, '单图在跑 → 拒绝批量归档');
     w.setDirect(() => { throw new Error('测试：直连失败'); });
     releaseSingle();

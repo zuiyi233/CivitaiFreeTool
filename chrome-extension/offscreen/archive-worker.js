@@ -18,6 +18,9 @@ import '../lib/config.js';
 import '../lib/log.js';
 
 const ASK_TIMEOUT_MS = 15000;   // 请求-答复超时：按用户取消处理
+// 等用户本人操作（重复归档确认/文件选择）的独立长超时（契约 16）：沿用 15s 会把"用户正在想"
+// 当成取消丢弃，归档在用户点【确定】前就结束了。120s 给足阅读弹窗与翻文件名的时间。
+const ASK_USER_TIMEOUT_MS = 120000;
 const FETCH_TIMEOUT_MS = 15000; // 单次 fetch 超时
 const FETCH_RETRIES = 2;        // 媒体下载重试次数（不含首次）
 const B64_CHUNK = 0x8000;       // arrayBuffer → base64 分段
@@ -41,18 +44,31 @@ function newCid() {
 }
 
 function clog(lvl, msg, err, ctx) {
-  try { CFT.log.log(lvl, 'archive-worker', msg, err, ctx); } catch (_) { /* 日志失败不影响主流程 */ }
   // offscreen 没有 chrome.storage，CFT.log 只留在本上下文内存里（文档重建即丢）。
   // 转一份给 bg 落盘，否则线上排障看不到归档阶段。
+  let forwarded = false;
   try {
     if (!(typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local)) {
       sendBg('log', {
         lvl: lvl || 'info', mod: 'archive-worker', msg: String(msg || ''),
         err: err ? String((err && (err.stack || err.message)) || err) : '',
         ctx: ctx || null,
-      });
+      }).then(
+        () => {},
+        () => {
+          // 转发失败才本地兜底 console.error（契约 15）：bg 收到转发会自己打一份并落盘，
+          // 本地再打就是 Chrome 错误页里的重复条目；但彻底发不出去时失败必须可见。
+          if (lvl === 'error') {
+            try { console.error('[cft:archive-worker]', msg, err || ''); } catch (_) { /* 兜底也失败就算了 */ }
+          }
+        });
+      forwarded = true;
     }
-  } catch (_) { /* 诊断转发失败不影响主流程 */ }
+  } catch (_) { forwarded = false; }
+  try {
+    // error 级已交给转发通道时不再本地 console.error（bg 那份已打，契约 15）；其余照旧
+    CFT.log.log(lvl, 'archive-worker', msg, err, ctx, { silentConsole: lvl === 'error' && forwarded });
+  } catch (_) { /* 日志失败不影响主流程 */ }
 }
 
 // ---- 消息收发 ----
@@ -687,13 +703,17 @@ async function runArchiveCore(p, opts) {
   const route = { bundle: '', destDir: '', routed: false };
   let finished = false;
   let lastResult = null;
-  const done = (ok, msg) => {
+  // done(ok, msg, kind) 第三参按契约 14 分档：'cancel'=用户取消 → info；'expected'=预期内失败
+  // （接口 4xx/下架）→ warn；缺省/'error'=真异常 → 保持 error。目标：Chrome 错误页每类事件单条，
+  // 取消/预期内失败不再刷成红错。kind 同时进 lastResult 与 notifyDone，供 content 配色（契约 19）。
+  const done = (ok, msg, kind) => {
     if (finished) return;
     finished = true;
-    lastResult = { ok, msg, dirName, destDir: route.destDir, routed: route.routed, errors };
-    clog(ok ? 'info' : 'error', '归档结束: ' + msg, null, { modelId, modelVersionId, dirName, destDir: route.destDir });
-    reportProgress(tabId, 100, msg, ok ? 'info' : 'error');
-    notifyDone(tabId, { ok, dirName, destDir: route.destDir, msg, errors });
+    const lvl = ok ? 'info' : (kind === 'cancel' ? 'info' : (kind === 'expected' ? 'warn' : 'error'));
+    lastResult = { ok, msg, kind: kind || '', dirName, destDir: route.destDir, routed: route.routed, errors };
+    clog(lvl, '归档结束: ' + msg, null, { modelId, modelVersionId, dirName, destDir: route.destDir, kind: kind || '' });
+    reportProgress(tabId, 100, msg, lvl);
+    notifyDone(tabId, { ok, kind: kind || '', dirName, destDir: route.destDir, msg, errors });
   };
   if (!modelId) { done(false, '缺少模型ID'); return lastResult; }
   let cfg = CFT.config.get();
@@ -710,8 +730,8 @@ async function runArchiveCore(p, opts) {
       const hit = (rec && rec.archiveTime) ? rec : null;
       if (hit || (lib && lib.found)) {
         const record = hit || { modelId, modelVersionId, dirName: '', paths: (lib && lib.paths) || [] };
-        const ans = await askContent(tabId, 'askArchiveConfirm', { record });
-        if (!ans || ans.proceed !== true) { done(false, '用户取消重复归档'); return lastResult; }
+        const ans = await askContent(tabId, 'askArchiveConfirm', { record }, ASK_USER_TIMEOUT_MS);
+        if (!ans || ans.proceed !== true) { done(false, '用户取消重复归档', 'cancel'); return lastResult; }
         clog('info', '用户确认重复归档', null, { modelId, modelVersionId });
       }
     }
@@ -724,7 +744,7 @@ async function runArchiveCore(p, opts) {
         const res = await CFT.api.requestData(
           CFT.api.civitaiBaseUrl(pageUrl) + '/api/v1/models/' + encodeURIComponent(modelId),
           { headers: { Accept: 'application/json' }, timeoutMs: FETCH_TIMEOUT_MS, pageUrlOrHost: pageUrl });
-        if (!res.ok) { done(false, '[错误：访问模型信息接口失败] ' + (res.status || 0)); return lastResult; }
+        if (!res.ok) { done(false, '[错误：访问模型信息接口失败] ' + (res.status || 0), 'expected'); return lastResult; }
         modelData = CFT.api.parseJsonSafe(res.text);
         if (!modelData) { done(false, '模型信息不是合法 JSON（通道: ' + (res.transport || '?') + '）'); return lastResult; }
       } catch (e) { done(false, '模型信息请求失败: ' + ((e && e.message) || e)); return lastResult; }
@@ -740,14 +760,14 @@ async function runArchiveCore(p, opts) {
     if (!modelVersionId && versions.length === 1 && versions[0] && versions[0].id != null) {
       modelVersionId = String(versions[0].id); // 单版本兜底（脚本 2202）
     }
-    if (!modelVersionId) { done(false, '未能识别当前模型版本ID'); return lastResult; }
+    if (!modelVersionId) { done(false, '未能识别当前模型版本ID', 'expected'); return lastResult; }
     let verItem = null;
     if (isBatch && p.verItem) {
       verItem = p.verItem; // 批量短路：prepare 阶段已定位版本
     } else {
       verItem = versions.find((v) => String(v && v.id) === String(modelVersionId));
     }
-    if (!verItem) { done(false, '[未匹配] 未能匹配到版本 ' + modelVersionId + ' 的数据（可能已下架或ID变更）'); return lastResult; }
+    if (!verItem) { done(false, '[未匹配] 未能匹配到版本 ' + modelVersionId + ' 的数据（可能已下架或ID变更）', 'expected'); return lastResult; }
     const modelVer = verItem.name || '';
     const files = Array.isArray(verItem.files) ? verItem.files : [];
     let modelFile = '';
@@ -762,9 +782,9 @@ async function runArchiveCore(p, opts) {
     } else if (files.length > 1) {
       const sel = await askContent(tabId, 'askFileSelection', {
         files: files.map((f) => ({ name: f.name, size: f.size, type: f.type })),
-      });
+      }, ASK_USER_TIMEOUT_MS);
       const chosen = sel && sel.fileName ? files.find((f) => f.name === sel.fileName) : null;
-      if (!chosen) { done(false, '用户取消文件选择'); return lastResult; }
+      if (!chosen) { done(false, '用户取消文件选择', 'cancel'); return lastResult; }
       modelFile = chosen.name || '';
       modelNameVer = CFT.util.splitFilename(modelFile).name;
     } else {
@@ -847,7 +867,9 @@ async function runArchiveVersion(bag) {
       const msg = (err && err.message) || String(err);
       bag.errors.push('[' + type + '] ' + msg);
       if (type === 'model' && !st.modelError) st.modelError = err;
-      clog('error', '「' + type + '」任务失败: ' + msg, err);
+      // 媒体下载失败（CDN 抖动/单图失败）是预期内的：warn 级即可，真异常由模型失败终点
+      // done(false, …, 缺省) 保持 error（契约 14 的降噪分档）
+      clog('warn', '「' + type + '」任务失败: ' + msg, err);
     },
   });
   bag.scheduler = scheduler;
@@ -1223,26 +1245,15 @@ async function runSingleImageCore(p) {
     savedStateOk = false;
     clog('warn', 'SAVED 状态写入失败(图片已保存)', e, { imageId });
   }
-  // 多标签页徽章同步：写盘与 idb 写入都成功后广播 savedImageDone，无监听器的 tab 逐个静默忽略
+  // 多标签页徽章同步：写盘与 idb 写入都成功后广播 savedImageDone。offscreen 没有 chrome.tabs
+  // （实测 chrome.tabs 为 undefined，直调在第一次上报就会抛 TypeError，见 sendContent 的注释），
+  // 这里改为发消息给 bg 代查代发（契约 19）；bg 不可达时保存结果不受影响。
   if (savedStateOk) {
-  try {
-    const tabs = await chrome.tabs.query({ url: [
-      'https://civitai.com/images/*', 'https://www.civitai.com/images/*',
-      'https://civitai.red/images/*', 'https://www.civitai.red/images/*',
-      'https://civitai.com/posts/*', 'https://www.civitai.com/posts/*',
-      'https://civitai.red/posts/*', 'https://www.civitai.red/posts/*',
-    ] });
-    for (const t of tabs || []) {
-      if (t && t.id != null) {
-        try {
-          await chrome.tabs.sendMessage(t.id,
-            { __cft: true, to: 'content', type: 'savedImageDone', payload: { ok: true, imageId } });
-        } catch (_) { /* 无监听器则静默 */ }
-      }
+    try {
+      await sendBg('broadcastSavedImage', { imageId });
+    } catch (e) {
+      clog('warn', 'savedImageDone 广播失败(不影响保存结果)', e, { imageId });
     }
-  } catch (e) {
-    clog('warn', 'savedImageDone 广播失败(不影响保存结果)', e, { imageId });
-  }
   }
   return { ok: true, msg: '图片已保存', metaSaved: !!metaToSave, metaNote: metaNote };
 }
@@ -1352,7 +1363,9 @@ async function runPrepareStage(b) {
   catch (e) { clog('warn', '配置加载失败，使用默认值(继续)', e); }
   let handled = 0;
   await runPool(b.results, 5, async (res) => {
-    if (b.cancel) { res.status = 'failed'; res.msg = '已取消'; return; }
+    // 用户取消的未开始行记 'canceled' 而不是 'failed'（契约 19）：取消不是失败，
+    // getBatchState 只把 status==='failed' 计进 failed，popup 也不再当失败渲染。
+    if (b.cancel) { res.status = 'canceled'; res.msg = '已取消（未开始）'; return; }
     try {
       await prepareBatchItem(res, cfg);
     } catch (e) {
@@ -1558,7 +1571,9 @@ function handleMessage(msg, sender, sendResponse) {
   }
   if (type === 'archive') {
     if (anyTaskActive()) {
-      try { sendResponse({ ok: false, msg: '归档任务进行中' }); } catch (_) { /* 忽略 */ }
+      // kind:'cancel'（契约 19 分级）：忙不是失败，bg 原样透传后 content 按中性灰收尾；
+      // 不带 kind 的应答会被 content 当真异常走红错。
+      try { sendResponse({ ok: false, kind: 'cancel', msg: '归档任务进行中' }); } catch (_) { /* 忽略 */ }
       return false;
     }
     _running = true;

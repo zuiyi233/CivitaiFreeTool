@@ -6,6 +6,7 @@ items 筛选与分页 / 集合改名搬移 / 缩略图缓存 / config.reference_
 import json
 import os
 import sys
+import threading
 import time
 import unittest
 import contextlib
@@ -482,6 +483,153 @@ class CollectionTests(Base):
             self.assertLessEqual({"items", "collections", "meta"}, tables)
             self.assertEqual(dict(conn.execute(
                 "SELECT key, value FROM meta").fetchall())["schema_version"], "1")
+
+
+class ItemsRowFieldsTests(Base):
+    """v1.1：items 行新增可选字段——有值才出现，无 meta 行不带这些键。"""
+
+    def test_new_fields_on_meta_row(self):
+        _out, dest = self.register()                       # META 带完整生成参数
+        row = self.lib.items()["items"][0]
+        self.assertEqual(row["negative"], "bad hands")
+        self.assertEqual(row["sampler"], "DPM++ 2M")
+        self.assertEqual(row["steps"], 30)
+        self.assertEqual(row["cfg"], 7.0)
+        self.assertEqual(row["seed"], "12345")
+        self.assertEqual(row["loras"],
+                         [{"name": "Detail Tweaker", "hash": "deadbeef", "weight": 0.8}])
+        self.assertEqual(row["username"], "alice")
+        self.assertEqual(row["path"], dest)
+
+    def test_optional_keys_absent_when_no_value(self):
+        self.raw(image_id=6, prompt="", username="")       # 直填行：参数列全空
+        row = self.lib.items()["items"][0]
+        for key in ("negative", "sampler", "steps", "cfg", "seed", "loras", "username"):
+            self.assertNotIn(key, row)
+        self.assertEqual(row["path"], os.path.join(str(self.root), "6.png"))  # path 恒有
+
+    def test_loras_json_corruption_does_not_break_listing(self):
+        self.raw(image_id=7)
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(self.lib.path)) as conn:
+            conn.execute("UPDATE items SET loras_json='{坏数据' WHERE image_id=7")
+            conn.commit()
+        page = self.lib.items()                            # 不抛、该行只是没有 loras 键
+        self.assertTrue(page["ok"])
+        self.assertNotIn("loras", [r for r in page["items"] if r["image_id"] == 7][0])
+
+
+class FacetTests(Base):
+    """v1.1：facets.base 只随 collection 收窄，其余参数不影响；缺失家族计进「未标注」。"""
+
+    def setUp(self):
+        super().setUp()
+        self.raw(image_id=1, collection="甲", base="Pony XL")
+        self.raw(image_id=2, collection="甲", base="Pony XL")
+        self.raw(image_id=3, collection="甲", base="SDXL")
+        self.raw(image_id=4, collection="乙", base="Pony XL")
+        self.raw(image_id=5, collection="甲", base="")     # 缺失 → 未标注
+
+    def test_all_collection_counts_every_family(self):
+        facets = self.lib.items(collection="all")["facets"]
+        self.assertEqual(facets, {"base": {"Pony XL": 3, "SDXL": 1, "未标注": 1}})
+
+    def test_facets_follow_collection_filter(self):
+        jia = str(self.lib.ensure_collection("甲")["id"])
+        yi = str(self.lib.ensure_collection("乙")["id"])
+        self.assertEqual(self.lib.items(collection=jia)["facets"],
+                         {"base": {"Pony XL": 2, "SDXL": 1, "未标注": 1}})
+        self.assertEqual(self.lib.items(collection=yi)["facets"],
+                         {"base": {"Pony XL": 1}})
+
+    def test_facets_ignore_q_ratio_starred_nsfw_sort_page(self):
+        base = self.lib.items(collection="all")["facets"]
+        for kw in ({"q": "zzz-no-hit"}, {"ratio": "1:1"}, {"starred": "1"},
+                   {"nsfw": "hide"}, {"sort": "created"}, {"page": 9, "page_size": 1}):
+            self.assertEqual(self.lib.items(collection="all", **kw)["facets"], base, kw)
+
+    def test_facets_empty_library(self):
+        page = self.lib.items(collection=str(self.lib.ensure_collection("空集")["id"]))
+        self.assertEqual(page["facets"], {"base": {}})
+
+    def test_concurrent_ensure_collection_same_name(self):
+        """并发 save 进同一个新集合：INSERT 撞 UNIQUE 后重查，两线程拿到同一 id，不炸。"""
+        barrier = threading.Barrier(4)
+        results = []
+
+        def hit():
+            barrier.wait()
+            results.append(self.lib.ensure_collection("撞名集"))
+
+        threads = [threading.Thread(target=hit) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(r["ok"] for r in results), results)
+        self.assertEqual({r["id"] for r in results}, {results[0]["id"]})
+        self.assertEqual([c for c in self.lib.collections()
+                          if c["name"] == "撞名集"][0]["count"], 0)   # 只建了一个集合行
+
+
+class ThumbCacheLimitTests(Base):
+    """v1.1：.thumbs 300MB 上限按 mtime 清最旧；删除单图顺手清它的缓存。"""
+
+    def _make_cache(self, name, size, age_s):
+        d = os.path.join(str(self.root), rl.THUMB_DIR_NAME)
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, name)
+        with open(p, "wb") as f:
+            f.write(b"x" * size)
+        now = time.time()
+        os.utime(p, (now - age_s, now - age_s))
+        return p
+
+    def test_prune_deletes_oldest_beyond_limit(self):
+        a = self._make_cache("1_64.jpg", 10, 3000)
+        b = self._make_cache("2_64.jpg", 10, 2000)
+        c = self._make_cache("3_64.jpg", 10, 1000)
+        with patch.object(rl, "THUMB_CACHE_MAX_BYTES", 25):
+            self.lib._prune_thumb_cache()
+        self.assertFalse(os.path.exists(a))                # 最旧的先走
+        self.assertTrue(os.path.exists(b))
+        self.assertTrue(os.path.exists(c))
+
+    def test_prune_never_touches_kept_file(self):
+        a = self._make_cache("1_64.jpg", 10, 3000)
+        b = self._make_cache("2_64.jpg", 10, 1000)
+        with patch.object(rl, "THUMB_CACHE_MAX_BYTES", 5):
+            self.lib._prune_thumb_cache(keep={"2_64.jpg"})  # 刚写入的那张受保护
+        self.assertFalse(os.path.exists(a))
+        self.assertTrue(os.path.exists(b))
+
+    def test_thumbnail_write_enforces_limit(self):
+        stale = self._make_cache("8_64.jpg", 40, 9999)
+        dest = make_png(os.path.join(str(self.root), "9.png"), 128, 96)
+        self.lib.register({"image_id": 9, "path": dest, "has_meta": 0})
+        with patch.object(rl, "THUMB_CACHE_MAX_BYTES", 32):
+            data = self.lib.thumbnail(9, 64)
+        self.assertIsNotNone(data)                          # 新缩略图正常返回
+        self.assertFalse(os.path.exists(stale))             # 顺手清掉超限最旧缓存
+        self.assertTrue(os.path.isfile(os.path.join(
+            str(self.root), rl.THUMB_DIR_NAME, "9_64.jpg")))
+
+    def test_delete_cleans_thumb_cache_of_that_image_only(self):
+        dest = make_png(os.path.join(str(self.root), "7.png"), 128, 96)
+        self.lib.register({"image_id": 7, "path": dest, "has_meta": 0})
+        self.lib.thumbnail(7, 64)
+        other = make_png(os.path.join(str(self.root), "8.png"), 128, 96)
+        self.lib.register({"image_id": 8, "path": other, "has_meta": 0})
+        self.lib.thumbnail(8, 64)
+        similar = self._make_cache("77_64.jpg", 4, 500)     # 前缀不误伤：7_ ≠ 77_
+        self.lib.delete(7)
+        d = os.path.join(str(self.root), rl.THUMB_DIR_NAME)
+        self.assertFalse(os.path.exists(os.path.join(d, "7_64.jpg")))
+        self.assertTrue(os.path.isfile(os.path.join(d, "8_64.jpg")))
+        self.assertTrue(os.path.isfile(similar))
+        self.lib.delete(8)
+        self.assertFalse(os.path.exists(os.path.join(d, "8_64.jpg")))
 
 
 class ThumbnailTests(Base):

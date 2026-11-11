@@ -518,7 +518,7 @@
           <div class="ref-side-h">集合</div>
           <div class="ref-navlist" id="refCollections" role="list"></div>
           <button class="btn ref-newcol" id="refNewCol" type="button" data-tip="新建一个自定义集合（如「构图参考」「光影研究」）；导入时可把图直接归入集合"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-plus"/></svg>新建集合</button>
-          <div class="ref-side-h" data-tip="底模家族取自图片元数据的 baseModel 字段；计数按当前已加载的条目统计，往下翻页或刷新后会更新">底模家族</div>
+          <div class="ref-side-h" data-tip="底模家族取自图片元数据的 baseModel 字段；计数来自后端分面统计（按当前集合，不受搜索/星标/NSFW 筛选影响），未标注家族记为「未标注」">底模家族</div>
           <div class="ref-navlist" id="refBases" role="list"></div>
         </aside>
         <div class="ref-main">
@@ -537,6 +537,12 @@
               <p class="ref-empty-title">还没有参考图</p>
               <p class="hint">在浏览器扩展的图片页点「存为参考图」，或点右上角「粘贴链接导入」。</p>
             </div>
+            <!-- 加载失败与空态分开：失败给原因和重试入口，不冒充「还没有参考图」 -->
+            <div id="refError" role="alert" hidden>
+              <p class="ref-empty-title">参考图加载失败</p>
+              <p class="hint" id="refErrorMsg"></p>
+              <button class="btn" id="refRetry" type="button">重试</button>
+            </div>
           </div>
         </div>
         <aside class="ref-inspector" id="refInspector" aria-label="参考图详情">
@@ -551,6 +557,7 @@
         <textarea class="input ref-import-text" id="refImportText" rows="7" aria-label="图片链接列表，每行一条" placeholder="https://civitai.red/images/123456&#10;123457&#10;https://civitai.com/images/123458?modelVersionId=1"></textarea>
         <div class="ref-import-actions">
           <button class="btn btn-primary" id="refImportRun" type="button">开始导入</button>
+          <button class="btn" id="refImportStop" type="button" hidden>停止</button>
           <button class="btn" id="refImportClose" type="button">关闭</button>
           <span class="hint" id="refImportStat" role="status" aria-live="polite"></span>
         </div>

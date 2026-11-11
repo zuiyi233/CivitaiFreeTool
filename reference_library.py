@@ -36,6 +36,7 @@ PROMPT_SNIPPET_MAX = 200            # items 端点 prompt 截断（契约）
 PAGE_SIZE_DEFAULT = 100             # items 端点 page_size 默认（契约）
 PAGE_SIZE_MAX = 500                 # items 端点 page_size 硬上限
 THUMB_SIZE_MIN, THUMB_SIZE_MAX, THUMB_SIZE_DEFAULT = 64, 1024, 512
+THUMB_CACHE_MAX_BYTES = 300 * 1024 * 1024   # .thumbs 容量上限（v1.1 契约）：超限按 mtime 清最旧
 # 「算 NSFW」的门槛：civitai nsfwLevel 位值口径（PG=1 / PG13=2 / R=4 / X=8 / XX=16，
 # 与 civitai_api.BROWSING_LEVEL_ALL 的位一致）。hide 只挡 R 及以上，PG/PG13 不算 NSFW。
 NSFW_LEVEL_MIN = 4
@@ -469,6 +470,7 @@ class ReferenceLibrary(object):
                     os.unlink(target)
             except OSError:
                 pass
+        self._drop_thumb_cache(image_id)
         self._prune_empty_dirs(os.path.dirname(path))
         return {"ok": True}
 
@@ -489,17 +491,20 @@ class ReferenceLibrary(object):
         """GET /api/reference/items 的数据面：全部筛选参数来自桥层字符串，这里逐个判形。
 
         q= 按 search_text 的 AND 包含（每词一个 LIKE，最多 8 词）；nsfw=hide 挡 R 及以上；
-        排序只认 SORT_SQL 白名单。"""
+        排序只认 SORT_SQL 白名单。v1.1：行内补可选字段（有值才出现），顶层带 facets.base——
+        只随 collection 收窄（all=全库），其余筛选参数一概不影响；base_model 缺失计进「未标注」。
+        """
         page = max(1, _db_int(page) or 1)
         page_size = min(PAGE_SIZE_MAX, max(1, _db_int(page_size) or PAGE_SIZE_DEFAULT))
-        where, params = [], []
+        coll_where, coll_params = [], []
         text = str(collection or "").strip()
         if text and text != "all":
             cid = _db_int(text)
             if cid is None:
                 return {"ok": False, "msg": "collection 参数应为集合 id 或 all"}
-            where.append("i.collection_id=?")
-            params.append(cid)
+            coll_where.append("i.collection_id=?")
+            coll_params.append(cid)
+        where, params = [], []
         for term in [t for t in str(q or "").lower().split() if t][:8]:
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where.append("i.search_text LIKE ? ESCAPE '\\'")
@@ -518,21 +523,53 @@ class ReferenceLibrary(object):
         if str(nsfw or "show") == "hide":
             where.append("(i.nsfw IS NULL OR i.nsfw < ?)")
             params.append(NSFW_LEVEL_MIN)
-        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        clause = (" WHERE " + " AND ".join(coll_where + where)) if (coll_where or where) else ""
+        coll_clause = (" WHERE " + " AND ".join(coll_where)) if coll_where else ""
         order = SORT_SQL.get(str(sort or ""), SORT_SQL["saved"])
         with self._db() as conn:
-            total = conn.execute("SELECT COUNT(*) FROM items i" + clause, params).fetchone()[0]
+            total = conn.execute("SELECT COUNT(*) FROM items i" + clause,
+                                 coll_params + params).fetchone()[0]
             rows = conn.execute(self._ITEM_SELECT + clause + " ORDER BY " + order +
                                 " LIMIT ? OFFSET ?",
-                                params + [page_size, (page - 1) * page_size]).fetchall()
-        out = [{"image_id": int(r["image_id"]), "filename": r["filename"] or "",
-                "collection": r["collection_name"] or "", "base_model": r["base_model"] or "",
-                "ratio": r["ratio"] or "", "width": r["width"], "height": r["height"],
-                "starred": int(r["starred"] or 0), "has_meta": int(r["has_meta"] or 0),
-                "prompt": (r["prompt"] or "")[:PROMPT_SNIPPET_MAX],
-                "saved_at": r["saved_at"]} for r in rows]
+                                coll_params + params + [page_size, (page - 1) * page_size]).fetchall()
+            frows = conn.execute(
+                "SELECT COALESCE(NULLIF(i.base_model,''), ?) AS fam, COUNT(*) AS n "
+                "FROM items i" + coll_clause + " GROUP BY fam",
+                [UNTAGGED_BASE] + coll_params).fetchall()   # 占位符顺序：COALESCE 在前
+        facet = {"base": {r["fam"]: int(r["n"])
+                          for r in sorted(frows, key=lambda x: (-int(x["n"]), x["fam"]))}}
+        out = []
+        for r in rows:
+            row = {"image_id": int(r["image_id"]), "filename": r["filename"] or "",
+                   "collection": r["collection_name"] or "", "base_model": r["base_model"] or "",
+                   "ratio": r["ratio"] or "", "width": r["width"], "height": r["height"],
+                   "starred": int(r["starred"] or 0), "has_meta": int(r["has_meta"] or 0),
+                   "prompt": (r["prompt"] or "")[:PROMPT_SNIPPET_MAX],
+                   "saved_at": r["saved_at"]}
+            # v1.1 可选字段：有值才输出（无 meta 行没有这些键，前端按「字段存在」条件渲染）
+            if r["negative"]:
+                row["negative"] = r["negative"]
+            if r["sampler"]:
+                row["sampler"] = r["sampler"]
+            if r["steps"] is not None:
+                row["steps"] = int(r["steps"])
+            if r["cfg"] is not None:
+                row["cfg"] = _db_float(r["cfg"])
+            if r["seed"] not in (None, ""):
+                row["seed"] = str(r["seed"])
+            if r["username"]:
+                row["username"] = r["username"]
+            if r["path"]:
+                row["path"] = r["path"]
+            try:
+                loras = json.loads(r["loras_json"] or "[]")
+            except ValueError:
+                loras = []            # 手改库损坏的 loras_json 不该拖垮整个列表页
+            if loras:
+                row["loras"] = loras
+            out.append(row)
         return {"ok": True, "total": int(total), "page": page,
-                "page_size": page_size, "items": out}
+                "page_size": page_size, "items": out, "facets": facet}
 
     def collections(self):
         with self._db() as conn:
@@ -544,14 +581,24 @@ class ReferenceLibrary(object):
                 for r in rows]
 
     def ensure_collection(self, name):
-        """按名取集合 id，没有就建（save 流程用；名过 sanitize，兜底「未分类」）。"""
+        """按名取集合 id，没有就建（save 流程用；名过 sanitize，兜底「未分类」）。
+
+        并发 save（同集合多行同时进）会在 INSERT 上撞 UNIQUE：失败后重查一次，
+        先插入者建的同一行就是本行要的 id——绝不让 sqlite 原始报错打断整次 save。"""
         clean = sanitize_name(name, UNFILED_COLLECTION) or UNFILED_COLLECTION
         with self._db() as conn:
             row = conn.execute("SELECT id FROM collections WHERE name=?", (clean,)).fetchone()
             if row is not None:
                 return {"ok": True, "id": int(row["id"]), "created": False, "name": clean}
-            cur = conn.execute("INSERT INTO collections(name, created_at) VALUES(?, ?)",
-                               (clean, now_stamp()))
+            try:
+                cur = conn.execute("INSERT INTO collections(name, created_at) VALUES(?, ?)",
+                                   (clean, now_stamp()))
+            except sqlite3.IntegrityError:
+                row = conn.execute("SELECT id FROM collections WHERE name=?",
+                                   (clean,)).fetchone()
+                if row is not None:
+                    return {"ok": True, "id": int(row["id"]), "created": False, "name": clean}
+                raise
             return {"ok": True, "id": int(cur.lastrowid), "created": True, "name": clean}
 
     def collection_create(self, name):
@@ -685,6 +732,9 @@ class ReferenceLibrary(object):
                             os.remove(tmp)
                         except OSError:
                             pass
+                # 容量闸在每次写入后走一遍（v1.1）：平时远低于上限，开销一次 listdir；
+                # 刚写好的这张受保护，否则单张超限的缓存会立刻被自己清掉、下次请求又重画
+                self._prune_thumb_cache(keep={os.path.basename(cache)})
         except Exception:
             return None
         try:
@@ -692,6 +742,54 @@ class ReferenceLibrary(object):
                 return f.read()
         except OSError:
             return None
+
+    def _prune_thumb_cache(self, keep=()):
+        """.thumbs 容量闸（v1.1 第 5 条）：总字节超过 THUMB_CACHE_MAX_BYTES 时按 mtime 从旧到新删，
+        keep 里的文件名（刚写好的那张）受保护。缩略图写入后调用；删不掉（正被读）留给下次。"""
+        cache_dir = os.path.join(self.root, THUMB_DIR_NAME)
+        try:
+            names = os.listdir(cache_dir)
+        except OSError:
+            return                      # 目录还不存在/不可读：没有可清理的东西
+        keep = {os.path.normcase(str(k)) for k in keep}
+        entries, total = [], 0
+        for name in names:
+            p = os.path.join(cache_dir, name)
+            if not os.path.isfile(p):
+                continue
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            total += st.st_size
+            entries.append((st.st_mtime, st.st_size, p))
+        for _mtime, size, p in sorted(entries):
+            if total <= THUMB_CACHE_MAX_BYTES:
+                break
+            if os.path.normcase(os.path.basename(p)) in keep:
+                continue
+            try:
+                os.unlink(p)
+                total -= size
+            except OSError:
+                pass
+
+    def _drop_thumb_cache(self, image_id):
+        """删除单图时顺手清它的缩略图缓存（v1.1 第 5 条）。
+
+        缓存名固定 <imageId>_<w>.jpg，前缀里的下划线保证 1_ 不会误伤 12_、123_。"""
+        cache_dir = os.path.join(self.root, THUMB_DIR_NAME)
+        try:
+            names = os.listdir(cache_dir)
+        except OSError:
+            return
+        prefix = "%d_" % int(image_id)
+        for name in names:
+            if name.startswith(prefix) and name.endswith(".jpg"):
+                try:
+                    os.unlink(os.path.join(cache_dir, name))
+                except OSError:
+                    pass
 
     # ---------------------------------------------------------------- 文件搬移内部件
     @staticmethod

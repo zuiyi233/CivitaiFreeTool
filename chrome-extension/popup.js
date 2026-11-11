@@ -1051,7 +1051,7 @@ function renderJob(next) {
   if (panelChanged) renderResultsPanel();
   renderListIfChanged();
 }
-async function status() {try {const r=await ext.runtime.sendMessage({type:'cft-batch-status'});if(r.ok)renderJob(r.job);}catch(_) {}}
+async function status() {try {const r=await ext.runtime.sendMessage({type:'cft-batch-status'});if(r&&r.ok)renderJob(r.job);}catch(_) {}}
 
 // ===== 发送到 CFT 之后：读 CFT 自己的解析/下载状态（复用桥已有的 /api/rpc 反射，不新增端点） =====
 const CFT_ST = { pending: '排队中', downloading: '下载中', retrying: '重试中', done: '已完成', paused: '已暂停', error: '失败', canceled: '已取消' };
@@ -1327,6 +1327,12 @@ function stopPolling() {
 }
 
 const ARCH_PHASE_TEXT = { prepare: '阶段 1/3：解析模型并批量提交文件到 CFT 下载…', media: '阶段 2/3：逐页归档封面/配图/提示词…', comments: '阶段 3/3：统一抓取评论与评价…', done: '批量归档完成' };
+// 批级 errors 的两种形状都要接住：字符串（旧）与 {modelId, modelVersionId, dirName, msg}（批量阶段收集）
+function archErrorText(e) {
+  if (e == null) return '';
+  if (typeof e === 'object') return [e.dirName || e.modelId || '', e.msg || e.message || ''].filter(Boolean).join('：');
+  return String(e);
+}
 function renderArchBatch(s) {
   const panel = $('archBatchPanel');
   // 拿不到状态、或拿到的是错误信封（{ok:false,msg} / {ok:true,started}）时，total 是 undefined：
@@ -1336,11 +1342,19 @@ function renderArchBatch(s) {
   if (!s || !Number.isFinite(total) || (!s.running && total === 0)) { panel.hidden = true; archRunning = !!(s && s.running); if (!archRunning) stopArchPolling(); return; }
   panel.hidden = false;
   $('archPhase').textContent = ARCH_PHASE_TEXT[s.phase] || s.phase || '';
-  const done = (s.results || []).filter(r => ['done','skip','failed'].includes(r.status)).length;
+  const results = s.results || [];
+  const byStatus = st => results.filter(r => r.status === st).length;
+  const done = results.filter(r => ['done', 'skip', 'failed', 'canceled'].includes(r.status)).length;
+  const canceled = byStatus('canceled');
+  // s.current 是 offscreen 的批量游标 {phase, index, total}，直接插值只会得到 [object Object]；
+  // 按契约 17 改成「第 x/y 页」
+  const cur = (s.current && Number.isFinite(Number(s.current.index)))
+    ? ` · 第 ${Number(s.current.index)}/${Number(s.current.total) || total} 页` : '';
   $('archProgress').textContent = s.running
-    ? `进度 ${done}/${total}` + (s.current ? ` · 当前：${s.current}` : '')
-    : `共 ${total} 页：完成 ${(s.results||[]).filter(r=>r.status==='done').length} · 跳过(已归档) ${s.skipped||0} · 失败 ${s.failed||0}`;
-  const auto = (s.results || []).filter(r => r.autoChosenFile);
+    ? `进度 ${done}/${total}` + cur
+    : `共 ${total} 页：完成 ${byStatus('done')} · 跳过(已归档) ${s.skipped || 0}`
+      + (canceled ? ` · 已取消 ${canceled}` : '') + ` · 失败 ${s.failed || 0}`;
+  const auto = results.filter(r => r.autoChosenFile);
   $('archCounts').textContent = auto.length ? `多文件版本已自动选择主文件 ${auto.length} 页（其他精度可在 CFT 中单独下载）` : '';
   $('archAuto').replaceChildren();
   for (const r of auto.slice(0, 5)) {
@@ -1349,6 +1363,36 @@ function renderArchBatch(s) {
     $('archAuto').append(p);
   }
   if (auto.length > 5) { const p=document.createElement('p');p.className='muted';p.textContent=`… 等 ${auto.length} 页`; $('archAuto').append(p); }
+  // 失败行逐行 msg + 批级 errors（契约 19）：失败不能只剩一个总数，每页的真因（含写盘降级、
+  // 评论/评价降级这类批级说明）都要能在这里看到。行数有界（各 8 行），完整内容留在元素 title 里。
+  const errBox = $('archErrors');
+  if (errBox) {
+    errBox.replaceChildren();
+    const failedRows = results.filter(r => r.status === 'failed');
+    const batchErrors = Array.isArray(s.errors) ? s.errors : [];
+    if (failedRows.length || batchErrors.length) {
+      const head = document.createElement('p'); head.className = 'muted';
+      head.textContent = `失败与异常（${failedRows.length} 页失败、${batchErrors.length} 条批级说明）：`;
+      errBox.append(head);
+      const addLine = (text, title) => {
+        const p = document.createElement('p'); p.className = 'muted';
+        p.textContent = '· ' + text;
+        if (title && title !== text) p.title = title;
+        errBox.append(p);
+      };
+      for (const r of failedRows.slice(0, 8)) {
+        const where = r.destDir || r.dirName || r.url || r.modelId || '未知页';
+        const why = r.msg || '失败（未附原因）';
+        addLine(`${where}：${why}`, `${where}\n${why}`);
+      }
+      if (failedRows.length > 8) addLine(`… 还有 ${failedRows.length - 8} 页失败`);
+      for (const e of batchErrors.slice(0, 8)) {
+        const text = archErrorText(e);
+        if (text) addLine(text, text);
+      }
+      if (batchErrors.length > 8) addLine(`… 还有 ${batchErrors.length - 8} 条批级说明`);
+    }
+  }
   $('btnArchCancel').hidden = !s.running;
   archRunning = !!s.running;
   if (s.running) startArchPolling();
@@ -1371,8 +1415,11 @@ async function startArchiveBatch() {
   try {
     const r = await ext.runtime.sendMessage({ __cft: true, to: 'bg', type: 'archiveBatchStart', payload: { rows: picked } });
     if (r && r.ok) {
-      $('feedback').textContent = `批量归档已启动：${r.total} 页` + (r.skipped ? `（${r.skipped} 页无法识别已跳过）` : '') + '。可关闭小窗，后台继续。';
-      renderArchBatch({ running: true, phase: 'prepare', total: r.total, results: [], skipped: r.skipped, failed: 0 });
+      $('feedback').textContent = `批量归档已启动：${r.total} 页` + (r.skipped ? `（另有 ${r.skipped} 页不是有效模型页，已跳过）` : '') + '。可关闭小窗，后台继续。';
+      // skipped 语义拆词（契约 19）：r.skipped 是「无法识别的页」（bg 解析失败，只在上面的反馈里说）；
+      // 面板里的 skipped 是「已归档过而跳过」（offscreen 批量状态的 status:'skip'），两个词不能混——
+      // 旧写法把前者塞进后者，启动瞬间面板会显示“跳过(已归档) N”。
+      renderArchBatch({ running: true, phase: 'prepare', total: r.total, results: [], skipped: 0, failed: 0 });
       startArchPolling();
       pollArchBatch();
     } else {

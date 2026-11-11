@@ -117,3 +117,6 @@ media_posters/
 # 仓库内的本地编码代理工作树与会话数据（agent worktrees / scratch），只对本机有意义，不入库
 .qoder/
 dist_stage/
+
+# 本机 Playwright junction（指向 Python playwright driver 包，勿删；不入库）
+node_modules/

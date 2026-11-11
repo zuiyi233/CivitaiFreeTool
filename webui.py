@@ -17,7 +17,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.3"
+APP_VERSION = "2.13.4"
 
 from functools import wraps
 
@@ -762,8 +762,12 @@ def _image_display_fallback(url, cfg):
         return ""
 
 
-def _image_download_note(meta, cfg):
-    """把 _download_image_limited 的失败原因翻成界面能读懂的一句话。"""
+def _image_download_note(meta, cfg, deadline_note="超出单帧时限，下次打开继续"):
+    """把 _download_image_limited 的失败原因翻成界面能读懂的一句话。
+
+    deadline 文案按调用方区分（契约 v1.1 第 4 条）：补帧有断点续扫兜底，说「下次打开继续」；
+    参考图保存没有续扫，调用方传 deadline_note="保存超时，请重试"。
+    """
     reason = (meta or {}).get("reason")
     if reason == "too_large":
         try:
@@ -772,12 +776,24 @@ def _image_download_note(meta, cfg):
             limit = _image_cap_bytes(cfg)
         return "原图超过单张上限 %dMB" % max(1, limit // (1024 * 1024))
     if reason == "deadline":
-        return "超出单帧时限，下次打开继续"
+        return deadline_note
     if reason == "not_image":
         return "返回内容不是图片"
     if reason == "too_small":
         return "返回内容过小，未落盘"
     return "网络或读取失败"
+
+
+# 同 imageId 并发 save 竞态闸（契约 v1.1 第 6 条）：整段 save 流程（查重→下载→sidecar→登记）
+# 按 imageId 进程内串行，消除双下载与孤儿文件；不同 imageId 互不阻塞。
+# 键量级=已存图数，Lock 开销可忽略，不回收；跨进程的兜底仍是 register 里的 already 判定。
+_REFERENCE_SAVE_LOCKS = {}
+_REFERENCE_SAVE_LOCKS_GUARD = threading.Lock()
+
+
+def _reference_save_guard(image_id):
+    with _REFERENCE_SAVE_LOCKS_GUARD:
+        return _REFERENCE_SAVE_LOCKS.setdefault(image_id, threading.Lock())
 
 
 def _images_fill_run(path, targets, cfg, state=None, cancel=None, deadline_s=None):
@@ -3324,8 +3340,10 @@ class Api:
         """扩展「打开所在目录」：只接受本机已登记的文件或落点，拒绝任意路径。
 
         白名单 = 模型库行 path、下载历史 file_path / dest_dir、活动任务 dest_dir 与
-        dest_dir/filename。归一化用 normcase(normpath(abspath))，Windows 下大小写与
-        尾分隔符不影响匹配；不解析符号链接（打开的是登记时那个位置）。
+        dest_dir/filename，外加 realpath 落在 reference_dir 内的路径（契约 v1.1 第 2 条，
+        参考图 items 行的 path 即用于此；该分支提前走，不依赖下载历史等实例状态）。
+        归一化用 normcase(normpath(abspath))，Windows 下大小写与尾分隔符不影响匹配；
+        不解析符号链接（打开的是登记时那个位置）——参考图分支例外，用 realpath 防链接逃逸。
         """
         raw = str(path or "").strip()
         if not raw:
@@ -3338,6 +3356,8 @@ class Api:
             want = os.path.normcase(os.path.normpath(os.path.abspath(raw)))
         except Exception:
             return {"ok": False, "msg": "路径无效"}
+        if self._path_in_reference_dir(raw):
+            return self._reveal_allowed(raw)
         allowed = set()
 
         def add(p):
@@ -3373,6 +3393,10 @@ class Api:
                     add(os.path.join(dest, name))
         if want not in allowed:
             return {"ok": False, "msg": "路径未登记，拒绝打开"}
+        return self._reveal_allowed(raw)
+
+    def _reveal_allowed(self, raw):
+        """存在性检查 + 打开目录 + 结果整形（登记白名单与参考图白名单共用的出口）。"""
         target = os.path.abspath(raw)
         if not os.path.exists(target):
             return {"ok": False, "msg": "路径已不存在（可能已移动或删除）"}
@@ -3383,6 +3407,21 @@ class Api:
             result = dict(result)
             result["path"] = target
         return result
+
+    def _path_in_reference_dir(self, raw):
+        """realpath 是否落在参考图根目录内（v1.1 第 2 条）。
+
+        两侧都过 realpath：junction/符号链接解析后才判「内」，盘内链接指向根外的一律不算；
+        cfg 未就绪（裸 Api）时按不在处理，走原登记白名单。"""
+        cfg = getattr(self, "cfg", None)
+        try:
+            root = os.path.realpath(reference_library.reference_root(
+                cfg if isinstance(cfg, dict) else None))
+            real = os.path.realpath(os.path.abspath(str(raw or "")))
+        except Exception:
+            return False
+        prefix = os.path.normcase(root.rstrip(os.sep) + os.sep)
+        return os.path.normcase(real).startswith(prefix)
 
     def set_download_order(self, task_ids):
         ok=self.dl.reorder_tasks(task_ids)
@@ -5375,13 +5414,19 @@ class Api:
     def reference_save(self, body):
         """POST /api/reference/save 全流程：解析 imageId → 拉元数据 → 下载原图 → sidecar → sqlite。
 
-        幂等：同 imageId 已入库直接 already:true（不重复下载）；API 空 items 时只存图、
-        has_meta=0、reason:"no_meta"；集合未提供落「未分类」，目录形状见 reference_library。
+        幂等：同 imageId 已入库直接 already:true（不重复下载）；并发同 id 在进程内锁里串行
+        （契约 v1.1 第 6 条，锁内首查即「二次 get」）；API 空 items 时只存图、has_meta=0、
+        reason:"no_meta"；集合未提供落「未分类」，目录形状见 reference_library。
         """
         body = body if isinstance(body, dict) else {}
         image_id = reference_library.parse_image_ref(body.get("imageId"))
         if image_id is None:
             return {"ok": False, "reason": "bad_ref"}
+        with _reference_save_guard(image_id):
+            return self._reference_save_flow(body, image_id)
+
+    def _reference_save_flow(self, body, image_id):
+        """save 主体（调用方已持同 imageId 锁）：并发下同 id 只会走完一次下载→登记。"""
         lib = self._reference_lib()
         existing = lib.get(image_id)
         if existing is not None:
@@ -5413,7 +5458,9 @@ class Api:
             return {"ok": False, "msg": "参考图目录不可写: %s" % str(e)[:120]}
         ok, note = self._reference_download(url, dest)
         if not ok:
-            return {"ok": False, "msg": _image_download_note(note, self.cfg)}
+            # deadline 文案按调用方区分（契约 v1.1 第 4 条）：参考图保存没有补帧那套续扫兜底
+            return {"ok": False, "msg": _image_download_note(note, self.cfg,
+                                                             deadline_note="保存超时，请重试")}
         has_meta = 1 if meta else 0
         ens = lib.ensure_collection(collection_name)
         collection_name = ens.get("name") or collection_name   # 名字可能被 sanitize 微调
@@ -5509,6 +5556,22 @@ class Api:
         if not data:
             return {"ok": False, "msg": "参考图不存在或无法解码"}
         return {"ok": True, "body": data, "mime": "image/jpeg"}
+
+    def reference_thumbnail_b64(self, imageId="", w=""):
+        """缩略图 data URI（契约 v1.1 第 3 条，窗口模式 b64 备选；前端若走绝对 URL 方案则不消费）。
+
+        与 reference_thumbnail 同一数据面，只是把 JPEG 字节编成 data:image/jpeg;base64,…
+        走 JSON 通道：窗口模式（location.protocol 非 http/https）不拼绝对 URL 也能进 <img src>。
+        """
+        import base64
+        image_id = reference_library.parse_image_ref(imageId)
+        if image_id is None:
+            return {"ok": False, "reason": "bad_ref"}
+        data = self._reference_lib().thumbnail(image_id, w)
+        if not data:
+            return {"ok": False, "msg": "参考图不存在或无法解码"}
+        return {"ok": True, "dataUri": "data:image/jpeg;base64,"
+                                       + base64.b64encode(data).decode("ascii")}
 
     # ---------------- 归档桥（Chrome 扩展归档助手用） ----------------
     def archive_config(self):

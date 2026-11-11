@@ -13,7 +13,11 @@ const begin=source.indexOf('await page.addInitScript(')+'await page.addInitScrip
 const GIF=Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7','base64');
 const server=http.createServer((req,res)=>{
   const url=new URL(req.url,'http://localhost');
-  if(url.pathname==='/api/reference/thumbnail'){res.writeHead(200,{'Content-Type':'image/gif','Cache-Control':'no-store'});res.end(GIF);return;}
+  if(url.pathname==='/api/reference/thumbnail'){
+    // 999999 是 onerror 翻面 sentinel：让这张缩略图真的 404，验证 data-ph 变 fail
+    if(url.searchParams.get('imageId')==='999999'){res.writeHead(404,{'Content-Type':'text/plain'});res.end('fixture: no such thumb');return;}
+    res.writeHead(200,{'Content-Type':'image/gif','Cache-Control':'no-store'});res.end(GIF);return;
+  }
   const p=path.resolve(web,'.'+decodeURIComponent(url.pathname==='/'?'/index.html':url.pathname));
   if(!p.startsWith(web+path.sep)){res.writeHead(403).end();return;}
   fs.readFile(p,(e,b)=>{if(e){res.writeHead(404).end();return;}
@@ -48,11 +52,32 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
          path:'D:/CFT/references/未分类/SDXL 1.0/2026-11/104_ref_nsfw.jpg'},
       ],
       saved:new Set([101,102,103,104]),
+      // facets 形状按契约 v1.1：{base: {家族: 计数}}，按 collection 过滤、不受 q/星标/NSFW 影响。
+      // 初始值与已加载条目的本地计数一致（让既有侧栏断言保持稳定）；专门用例里会改成与本地计数
+      // 不同的值来证明前端真的在消费 facets 而不是自己数。
+      facets:{all:{Pony:2,Illustrious:1},1:{Pony:2},2:{Illustrious:1}},
+      nextColId:9, dupCreate:false,
     };
     const parseBody=(init)=>{try{return JSON.parse((init&&init.body)||'{}');}catch(e){return {};}};
-    window.__refApi=(pathname,params,i)=>{
-      if(pathname==='/api/reference/collections')return {ok:true,collections:F.collections};
+    window.__refApi=async(pathname,params,i)=>{
+      if(window.__refDelay)await new Promise(r=>setTimeout(r,window.__refDelay));   // 停止/禁连点用例的节流钩子
+      if(pathname==='/api/reference/collections'){
+        if(((i&&i.method)||'GET')!=='GET'){
+          const b=parseBody(i);
+          if(b.action==='create'){
+            // dupCreate：模拟「前端列表里还没有、后端其实已有」——create 报重名错的同时把集合"露"出来，
+            // 之后重拉的列表就能拿到 id（真实后端：集合一直都在，只是前端列表过期）
+            if(F.dupCreate){F.dupCreate=false;F.collections=F.collections.concat([{id:9,name:'未分类',count:1}]);return {ok:false,msg:'集合已存在'};}
+            if(F.collections.some(c=>c.name===b.name))return {ok:false,msg:'集合已存在'};
+            const id=F.nextColId++;F.collections=F.collections.concat([{id,name:String(b.name||''),count:0}]);
+            return {ok:true,id,name:b.name};
+          }
+          return {ok:false,msg:'fixture: action not mocked'};
+        }
+        return {ok:true,collections:F.collections};
+      }
       if(pathname==='/api/reference/items'){
+        if(window.__refItemsFail)return {ok:false,msg:'fixture: 列表失败'};
         const col=params.get('collection')||'all';
         let rows=F.items.slice();
         if(col!=='all'){const colName=(F.collections.find(c=>String(c.id)===col)||{}).name||col;rows=rows.filter(r=>String(r.collection)===colName);}
@@ -65,10 +90,14 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
         const sort=params.get('sort')||'saved';
         rows.sort((a,b)=>sort==='created'?Number(b.created_at||0)-Number(a.created_at||0):String(b.saved_at).localeCompare(String(a.saved_at)));
         const pg=Number(params.get('page')||1),size=Number(params.get('page_size')||100);
-        return {ok:true,total:rows.length,page:pg,page_size:size,items:rows.slice((pg-1)*size,pg*size)};
+        // facets 不受 q/ratio/starred/nsfw/sort/page 影响，只跟 collection 走（契约 v1.1 第 1 条）
+        const facets={base:(col==='all'?F.facets.all:F.facets[col])||F.facets.all||{}};
+        return {ok:true,total:rows.length,page:pg,page_size:size,items:rows.slice((pg-1)*size,pg*size),facets};
       }
       if(pathname==='/api/reference/save'){
         const body=parseBody(i),id=Number(body.imageId);
+        if(id===777)return {ok:false,reason:'no_meta'};            // 受限图失败行：文案要指路扩展徽章
+        if(id===778)return {ok:false,msg:'HTTP 500'};              // 英文/结构化报错的中文映射
         if(F.saved.has(id))return {ok:true,already:true,path:'D:/CFT/references/x.jpg',collection:body.collection||'未分类',hasMeta:1};
         F.saved.add(id);
         return id===106?{ok:true,path:'D:/CFT/references/y.jpg',collection:body.collection||'未分类',hasMeta:0,reason:'no_meta'}
@@ -94,7 +123,7 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
       let u;try{u=new URL(url,location.origin);}catch(e){return realFetch.apply(this,arguments);}
       if(u.pathname.startsWith('/api/reference/')){
         window.fixtureRefCalls.push({path:u.pathname,method:(i&&i.method)||'GET',params:Object.fromEntries(u.searchParams),body:parseBody(i)});
-        return Promise.resolve(new Response(JSON.stringify(window.__refApi(u.pathname,u.searchParams,i)),{status:200,headers:{'Content-Type':'application/json'}}));
+        return window.__refApi(u.pathname,u.searchParams,i).then((body)=>new Response(JSON.stringify(body),{status:200,headers:{'Content-Type':'application/json'}}));
       }
       return realFetch.apply(this,arguments);
     };
@@ -137,16 +166,16 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   assert.equal(nometa.star,'false');
   ok('has_meta=0 卡片带「无参数」角标，星标默认不亮');
 
-  // ===== 侧栏两级：集合计数 → 底模家族计数（家族计数按已加载条目统计）=====
+  // ===== 侧栏两级：集合计数 → 底模家族计数（家族计数吃契约 v1.1 的 facets）=====
   const side=await page.evaluate(()=>{
     const read=(id)=>[...document.querySelectorAll('#'+id+' .ref-nav')].map(b=>({label:b.querySelector('.ref-nav-label').textContent,count:b.querySelector('.ref-nav-count').textContent,on:b.classList.contains('on')}));
     return {cols:read('refCollections'),bases:read('refBases')};
   });
   assert.deepEqual(side.cols.map(c=>c.label),['全部','角色参考','未分类']);
-  assert.equal(side.cols[0].count,'3','默认 nsfw=hide 时全部=3');
+  assert.equal(side.cols[0].count,'4','「全部」与集合行同口径（2+2），不再随 nsfw=hide 的筛选视图变小');
   assert.deepEqual(side.bases.map(b=>b.label),['Pony','Illustrious'],'家族按计数降序');
-  assert.deepEqual(side.bases.map(b=>b.count),['2','1']);
-  ok('集合侧栏两级：集合（后端计数）+ 底模家族（已加载条目计数）');
+  assert.deepEqual(side.bases.map(b=>b.count),['2','1'],'家族计数来自 mock facets（初始与本地计数一致）');
+  ok('集合侧栏两级：集合（后端计数）+ 底模家族（契约 facets）+ 全部徽标口径统一');
 
   // ===== 过滤联动：点集合 / 点家族，请求参数跟着变 =====
   await page.locator('#refCollections .ref-nav[data-ref-col="1"]').click();
@@ -332,6 +361,239 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   await page.locator('#refInspToggle').click();
   assert(await page.evaluate(()=>!document.getElementById('refBody').classList.contains('ref-insp-collapsed')));
   ok('详情栏可收起/展开（ref-insp-collapsed）');
+
+  // ================= 修复契约 v1.1（前端第 7-13 条）增补 =================
+
+  // 前置用例把 ★过滤和比例下拉留在激活态，先清干净再进新用例
+  await page.locator('#refStarOnly').uncheck();
+  await page.selectOption('#refRatioF','');
+  await page.waitForFunction(()=>{const c=window.fixtureRefCalls.filter(x=>x.path==='/api/reference/items');const p=c.length?c[c.length-1].params:null;return p&&(!p.starred||p.starred==='0')&&!p.ratio;},null,{timeout:5000});
+  await page.waitForFunction(()=>document.querySelectorAll('#refGrid .ref-item').length>0,null,{timeout:5000});
+
+  // ===== 设置页新字段：reference_dir（照 archive_root 相邻键形态；空态文案指向设置的链路闭合）=====
+  assert(await page.evaluate(()=>!!document.querySelector('#settingsForm [data-key="reference_dir"]')),'设置页要有「参考图目录」字段');
+  ok('设置页新增 reference_dir 字段（与 archive_root 同形态相邻）');
+
+  // ===== 详情面板消费新字段：负面词/LoRA/作者/所在目录/打开目录按钮启用 =====
+  await page.evaluate(()=>{
+    const F=window.__refFixtures;
+    F.items=F.items.concat([{image_id:777777,filename:'ref_full.jpg',collection:'角色参考',base_model:'Pony',ratio:'2:3',width:832,height:1216,starred:0,has_meta:1,
+      prompt:'full field fixture',negative:'blurry, extra fingers',
+      loras:[{name:'fix_lora.safetensors',hash:'CC77',weight:0.7}],seed:'777',steps:30,cfg:6.5,sampler:'DPM++ 2M',
+      username:'fixture_author',saved_at:'2026-11-12 08:00:00',created_at:0,
+      path:'D:/CFT/references/角色参考/Pony/2026-11/777777_ref_full.jpg'}]);
+  });
+  await page.locator('#refRefresh').click();
+  await page.waitForFunction(()=>!!document.querySelector('#refGrid .ref-item[data-image-id="777777"]'),null,{timeout:5000});
+  await page.locator('#refGrid .ref-item[data-image-id="777777"]').click();
+  await page.waitForFunction(()=>document.querySelector('#refInspectorBody .detail-title'),null,{timeout:5000});
+  const det2=await page.evaluate(()=>{
+    const rows={};document.querySelectorAll('#refInspectorBody .dt-mrs .dt-mr').forEach(r=>{rows[r.querySelector('.k').textContent]=r.querySelector('.v').textContent;});
+    const reveal=document.querySelector('#refInspectorBody [data-ref-act="reveal"]');
+    return {rows,chips:[...document.querySelectorAll('#refInspectorBody [data-ref-model]')].map(c=>c.dataset.refModel),
+            hasNeg:!!document.querySelector('#refInspectorBody [data-ref-neg]'),revealDisabled:reveal?reveal.disabled:null};
+  });
+  assert.equal(det2.rows['作者'],'fixture_author','作者按 items.username 显示');
+  assert(det2.hasNeg,'负面词小节按字段出现');
+  assert(det2.chips.includes('fix_lora.safetensors'),'LoRA chip 按字段出现');
+  assert(det2.rows['所在目录'].includes('Pony')&&det2.rows['所在目录'].includes('2026-11'),'所在目录行按 items.path 派生');
+  assert.equal(det2.revealDisabled,false,'索引返回 path 时打开目录按钮应启用');
+  await page.locator('#refInspectorBody [data-ref-act="reveal"]').click();
+  await page.waitForFunction(()=>{const c=window.fixtureCalls||[];return c.length&&c[c.length-1].method==='reveal_registered_path';},null,{timeout:5000});
+  const revealCall=await page.evaluate(()=>window.fixtureCalls[window.fixtureCalls.length-1]);
+  assert.equal(revealCall.args[0],'D:/CFT/references/角色参考/Pony/2026-11/777777_ref_full.jpg','打开目录走 api.call("reveal_registered_path", 文件路径)');
+  ok('详情面板消费新字段：负面词/LoRA/作者/目录齐备，打开目录走 reveal_registered_path');
+
+  // ===== 缩略图 onload→data-ph=ok / onerror→fail（metro 主题只在 [data-ph=ok] 才显示图）=====
+  await page.evaluate(()=>{
+    const F=window.__refFixtures,mk=(id,name)=>({image_id:id,filename:name,collection:'角色参考',base_model:'Pony',ratio:'2:3',width:832,height:1216,starred:0,has_meta:1,prompt:'ph fixture',saved_at:'2026-11-12 07:00:00',created_at:0,path:'D:/CFT/references/x/'+id+'.jpg'});
+    F.items=F.items.concat([mk(888888,'ref_phok.jpg'),mk(999999,'ref_phfail.jpg')]);
+  });
+  await page.locator('#refRefresh').click();
+  await page.waitForFunction(()=>{const w=document.querySelector('#refGrid .ref-item[data-image-id="888888"] .ms-img-wrap');return w&&w.dataset.ph==='ok';},null,{timeout:5000});
+  await page.waitForFunction(()=>{const w=document.querySelector('#refGrid .ref-item[data-image-id="999999"] .ms-img-wrap');return w&&w.dataset.ph==='fail';},null,{timeout:5000});
+  ok('缩略图 img onload→data-ph=ok / onerror→fail（999999 由测试服务器回 404）');
+  await page.evaluate(()=>{const F=window.__refFixtures;F.items=F.items.filter(r=>r.image_id!==888888&&r.image_id!==999999);});
+
+  // ===== facets 消费：家族侧栏计数=后端分面（集合域、筛选免疫），mock 故意给与本地计数不同的值 =====
+  await page.evaluate(()=>{window.__refFixtures.facets={all:{Pony:9,'未标注':4},1:{Pony:2}};});
+  await page.locator('#refRefresh').click();
+  await page.waitForFunction(()=>{const b=[...document.querySelectorAll('#refBases .ref-nav')];return b.length===2&&b[0].querySelector('.ref-nav-count').textContent==='9'&&b[1].querySelector('.ref-nav-count').textContent==='4';},null,{timeout:5000});
+  await page.evaluate(()=>{const q=document.getElementById('refQ');q.value='full field';q.dispatchEvent(new Event('input',{bubbles:true}));});
+  await page.waitForFunction(()=>{const c=window.fixtureRefCalls.filter(x=>x.path==='/api/reference/items');return c.length&&c[c.length-1].params.q==='full field';},null,{timeout:5000});
+  await page.waitForFunction(()=>document.querySelectorAll('#refGrid .ref-item').length===1,null,{timeout:5000});
+  assert.deepEqual(await page.evaluate(()=>[...document.querySelectorAll('#refBases .ref-nav')].map(b=>b.querySelector('.ref-nav-count').textContent)),['9','4'],'搜索过滤后家族计数不变（后端 facets，不是本地重数）');
+  await page.evaluate(()=>{const q=document.getElementById('refQ');q.value='';q.dispatchEvent(new Event('input',{bubbles:true}));});
+  await page.waitForFunction(()=>document.querySelectorAll('#refGrid .ref-item').length>1,null,{timeout:5000});
+  await page.locator('#refCollections .ref-nav[data-ref-col="1"]').click();
+  await page.waitForFunction(()=>{const c=window.fixtureRefCalls.filter(x=>x.path==='/api/reference/items');return c.length&&c[c.length-1].params.collection==='1';},null,{timeout:5000});
+  await page.waitForFunction(()=>{const b=[...document.querySelectorAll('#refBases .ref-nav')];return b.length===1&&b[0].querySelector('.ref-nav-label').textContent==='Pony'&&b[0].querySelector('.ref-nav-count').textContent==='2';},null,{timeout:5000});
+  await page.locator('#refCollections .ref-nav[data-ref-col="all"]').click();
+  await page.waitForFunction(()=>{const c=window.fixtureRefCalls.filter(x=>x.path==='/api/reference/items');return c.length&&c[c.length-1].params.collection==='all';},null,{timeout:5000});
+  ok('facets 消费：家族计数=后端分面（all/集合两域都按 facets 渲染，不受 q 影响）');
+
+  // ===== 空态与加载失败分离（失败卡片 + 重试按钮）=====
+  await page.evaluate(()=>{const q=document.getElementById('refQ');q.value='zzz_no_match';q.dispatchEvent(new Event('input',{bubbles:true}));});
+  await page.waitForFunction(()=>document.querySelectorAll('#refGrid .ref-item').length===0,null,{timeout:5000});
+  assert(await page.evaluate(()=>!document.getElementById('refEmpty').hidden),'真空结果才显示空态');
+  assert(await page.evaluate(()=>document.getElementById('refError').hidden),'空态时不出失败卡片');
+  await page.evaluate(()=>{const q=document.getElementById('refQ');q.value='';q.dispatchEvent(new Event('input',{bubbles:true}));});
+  await page.waitForFunction(()=>document.querySelectorAll('#refGrid .ref-item').length>0,null,{timeout:5000});
+  await page.evaluate(()=>{window.__refItemsFail=true;});
+  await page.locator('#refRefresh').click();
+  await page.waitForFunction(()=>!document.getElementById('refError').hidden,null,{timeout:5000});
+  assert(await page.evaluate(()=>document.getElementById('refEmpty').hidden),'失败时不得冒充空态');
+  assert((await page.evaluate(()=>document.getElementById('refErrorMsg').textContent)).includes('列表失败'),'失败卡片带原因');
+  assert.equal(await page.evaluate(()=>document.querySelectorAll('#refGrid .ref-item').length),0,'失败时清空网格');
+  await page.evaluate(()=>{window.__refItemsFail=false;});
+  await page.locator('#refRetry').click();
+  await page.waitForFunction(()=>document.querySelectorAll('#refGrid .ref-item').length>0,null,{timeout:5000});
+  assert(await page.evaluate(()=>document.getElementById('refError').hidden),'重试成功后失败卡片收起');
+  ok('空态与加载失败分离：失败卡片+原因+重试按钮，不冒充「还没有参考图」');
+
+  // ===== ★过滤激活时取消星标：卡片就地移除（不重拉列表）=====
+  await page.locator('#refStarOnly').check();
+  await page.waitForFunction(()=>{const c=window.fixtureRefCalls.filter(x=>x.path==='/api/reference/items');return c.length&&c[c.length-1].params.starred==='1';},null,{timeout:5000});
+  await page.waitForFunction(()=>{const ids=[...document.querySelectorAll('#refGrid .ref-item')].map(x=>x.dataset.imageId);return ids.length===2&&ids.includes('102')&&ids.includes('104');},null,{timeout:5000});
+  const itemsBefore=await page.evaluate(()=>window.fixtureRefCalls.filter(x=>x.path==='/api/reference/items').length);
+  await page.locator('#refGrid .ref-item[data-image-id="102"] .ref-star').click();
+  await page.waitForFunction(()=>{const c=window.fixtureRefCalls.filter(x=>x.path==='/api/reference/update');return c.length&&c[c.length-1].body.imageId===102&&c[c.length-1].body.starred===false;},null,{timeout:5000});
+  await page.waitForFunction(()=>!document.querySelector('#refGrid .ref-item[data-image-id="102"]'),null,{timeout:5000});
+  assert.equal(await page.evaluate(()=>window.fixtureRefCalls.filter(x=>x.path==='/api/reference/items').length),itemsBefore,'就地移除不得重拉列表');
+  assert.equal(await page.evaluate(()=>document.querySelectorAll('#refGrid .ref-item').length),1,'列表只剩 104');
+  assert.equal(await page.evaluate(()=>document.getElementById('refCount').textContent),'1 项','计数徽章同步');
+  await page.locator('#refStarOnly').uncheck();
+  await page.waitForFunction(()=>document.querySelectorAll('#refGrid .ref-item').length>=3,null,{timeout:5000});
+  ok('★过滤激活时取消星标：卡片就地移除、不重拉列表');
+
+  // ===== 移动集合下拉恒驻「未分类」：列表无此名先 create（重名错忽略）再取 id =====
+  await page.evaluate(()=>{const F=window.__refFixtures;F.collections=[{id:1,name:'角色参考',count:2}];F.dupCreate=false;});
+  await page.locator('#refRefresh').click();
+  await page.waitForFunction(()=>document.querySelectorAll('#refCollections .ref-nav').length===2,null,{timeout:5000});   // 全部 + 角色参考
+  await page.locator('#refGrid .ref-item[data-image-id="102"]').click();
+  await page.waitForFunction(()=>{const s=[...document.querySelectorAll('#refMoveSel option')];return s.length===2&&s[1].value==='__unsorted__'&&s[1].textContent==='未分类';},null,{timeout:5000});
+  await page.selectOption('#refMoveSel','__unsorted__');
+  await page.waitForFunction(()=>{const c=window.fixtureRefCalls.filter(x=>x.path==='/api/reference/collections'&&x.method==='POST');return c.length&&c[c.length-1].body.action==='create'&&c[c.length-1].body.name==='未分类';},null,{timeout:5000});
+  await page.waitForFunction(()=>{const c=window.fixtureRefCalls.filter(x=>x.path==='/api/reference/update');return c.length&&c[c.length-1].body.imageId===102&&c[c.length-1].body.collection_id===9;},null,{timeout:5000});
+  ok('未分类恒驻（分支一）：列表无此名 → create 拿 id=9 → update 落集合');
+  await page.evaluate(()=>{const F=window.__refFixtures;F.collections=[{id:1,name:'角色参考',count:2}];F.dupCreate=true;});
+  await page.locator('#refRefresh').click();
+  await page.waitForFunction(()=>document.querySelectorAll('#refCollections .ref-nav').length===2,null,{timeout:5000});
+  await page.locator('#refGrid .ref-item[data-image-id="777777"]').click();
+  await page.waitForFunction(()=>{const s=[...document.querySelectorAll('#refMoveSel option')];return s.length===2&&s[1].value==='__unsorted__';},null,{timeout:5000});
+  const updatesBeforeDup2=await page.evaluate(()=>window.fixtureRefCalls.filter(x=>x.path==='/api/reference/update').length);
+  await page.selectOption('#refMoveSel','__unsorted__');
+  await page.waitForFunction((n)=>{const c=window.fixtureRefCalls.filter(x=>x.path==='/api/reference/update');return c.length>n&&c[c.length-1].body.imageId===777777&&c[c.length-1].body.collection_id===9;},updatesBeforeDup2,{timeout:5000});
+  ok('未分类恒驻（分支二）：create 重名错被忽略，重拉集合列表拿到 id 再 update');
+  await page.evaluate(()=>{const F=window.__refFixtures;F.collections=[{id:1,name:'角色参考',count:2},{id:2,name:'未分类',count:2}];F.dupCreate=false;});
+  await page.locator('#refRefresh').click();
+  await page.waitForFunction(()=>document.querySelectorAll('#refCollections .ref-nav').length===3,null,{timeout:5000});
+
+  // ===== 「加载更多」loading 态禁连点 =====
+  await page.evaluate(()=>{
+    const F=window.__refFixtures;
+    for(let i=0;i<105;i++)F.items=F.items.concat([{image_id:600+i,filename:'bulk_'+i+'.jpg',collection:'角色参考',base_model:'Pony',ratio:'2:3',width:832,height:1216,starred:0,has_meta:1,prompt:'bulk fixture item '+i,saved_at:'2026-01-0'+(1+i%9)+' 00:00:00',created_at:0,path:'D:/CFT/references/bulk/'+i+'.jpg'}]);
+  });
+  await page.locator('#refRefresh').click();
+  await page.waitForFunction(()=>{const m=document.getElementById('refMore');return !m.hidden&&/已加载 100 \/ 109/.test(m.textContent);},null,{timeout:5000});
+  await page.evaluate(()=>{window.__refDelay=350;});
+  const p2count=()=>window.fixtureRefCalls.filter(x=>x.path==='/api/reference/items'&&x.params.page==='2').length;
+  await page.locator('#refMore').click();
+  await page.waitForFunction(()=>{const m=document.getElementById('refMore');return m.disabled&&m.textContent==='加载中…';},null,{timeout:5000});
+  assert.equal(await page.evaluate(p2count),1,'第一击已发出唯一的 page=2 请求');
+  await page.evaluate(()=>{const b=document.getElementById('refMore');b.disabled=false;b.click();});   // 绕过 disabled，专测 JS 在途守卫
+  await page.waitForFunction(()=>document.querySelectorAll('#refGrid .ref-item').length>=109,null,{timeout:10000});
+  assert.equal(await page.evaluate(p2count),1,'禁连点生效：page=2 只发了一次');
+  await page.evaluate(()=>{window.__refDelay=0;});
+  ok('「加载更多」loading 态禁连点（disabled + ref.loading 双保险）');
+
+  // ===== 翻页失败：保留已加载内容，不清空网格，只出失败卡片 =====
+  await page.locator('#refRefresh').click();                       // 回到第一页（100 / 109）
+  await page.waitForFunction(()=>{const m=document.getElementById('refMore');return !m.hidden&&/已加载 100 \/ 109/.test(m.textContent);},null,{timeout:5000});
+  await page.evaluate(()=>{window.__refItemsFail=true;});
+  await page.locator('#refMore').click();                          // page=2 失败
+  await page.waitForFunction(()=>!document.getElementById('refError').hidden,null,{timeout:5000});
+  assert.equal(await page.evaluate(()=>document.querySelectorAll('#refGrid .ref-item').length),100,'翻页失败不清空已加载的 100 张');
+  assert(await page.evaluate(()=>document.getElementById('refEmpty').hidden),'翻页失败不得冒充空态');
+  await page.evaluate(()=>{window.__refItemsFail=false;});
+  await page.locator('#refRetry').click();                         // 重试从第一页重拉
+  await page.waitForFunction(()=>document.getElementById('refError').hidden,null,{timeout:5000});   // 重试成功才清错误（网格本就有 100 张，不能拿它当完成信号）
+  assert.equal(await page.evaluate(()=>document.querySelectorAll('#refGrid .ref-item').length),100,'重试后回到第一页 100 张');
+  await page.waitForFunction(()=>{const m=document.getElementById('refMore');return !m.hidden&&/已加载 100 \/ 109/.test(m.textContent);},null,{timeout:5000});
+  ok('加载更多失败：已加载内容保留，失败走失败卡片，重试恢复');
+
+  // ===== 导入弹层：并发提交 + 「停止」按钮（剩余行不再提交）=====
+  await page.locator('#refImportBtn').click();
+  await page.waitForFunction(()=>!document.getElementById('refImportDialog').hidden,null,{timeout:5000});
+  const stopLines=[];for(let i=0;i<50;i++)stopLines.push(String(700+i));
+  await page.fill('#refImportText',stopLines.join('\n'));
+  await page.evaluate(()=>{window.__refDelay=300;});
+  await page.locator('#refImportRun').click();
+  await page.waitForFunction(()=>document.querySelectorAll('#refImportRows .ref-imp-row').length>0,null,{timeout:5000});   // 首批已落账
+  await page.locator('#refImportStop').click();
+  await page.waitForFunction(()=>/已停止：成功 \d+/.test(document.getElementById('refImportStat').textContent),null,{timeout:10000});
+  const stopStat=await page.evaluate(()=>({
+    stat:document.getElementById('refImportStat').textContent,
+    saves:window.fixtureRefCalls.filter(x=>x.path==='/api/reference/save'&&Number(x.body.imageId)>=700).length,
+    runDisabled:document.getElementById('refImportRun').disabled,
+    stopHidden:document.getElementById('refImportStop').hidden,
+  }));
+  assert(stopStat.saves>=1&&stopStat.saves<50,'停止后剩余行不再提交（实际提交 '+stopStat.saves+'/50 行）');
+  assert(stopStat.stat.includes('剩余')&&stopStat.stat.includes('行未提交'),'停止统计交代剩余行：'+stopStat.stat);
+  assert.equal(stopStat.runDisabled,false,'停止后「开始导入」恢复可用');
+  assert.equal(stopStat.stopHidden,true,'停止按钮收起');
+  await page.evaluate(()=>{window.__refDelay=0;});
+  await page.locator('#refImportClose').click();
+  assert(await page.evaluate(()=>document.getElementById('refImportDialog').hidden),'停止完成后允许关弹层');
+  ok('导入并发 3 行 + 停止按钮：剩余行未提交、统计交代剩余、按钮态复位');
+
+  // ===== 导入成功行回显落点文件名；no_meta/英文报错映射中文并指路扩展徽章 =====
+  await page.locator('#refImportBtn').click();
+  await page.waitForFunction(()=>!document.getElementById('refImportDialog').hidden,null,{timeout:5000});
+  await page.fill('#refImportText',['801','106','777','778'].join('\n'));
+  await page.locator('#refImportRun').click();
+  await page.waitForFunction(()=>/完成：成功 2 · 重复 0 · 失败 2/.test(document.getElementById('refImportStat').textContent),null,{timeout:5000});
+  const imp2=await page.evaluate(()=>{
+    const byId={};[...document.querySelectorAll('#refImportRows .ref-imp-row')].forEach(r=>{byId[r.querySelector('.ref-imp-id').textContent]=r.querySelector('.ref-imp-msg').textContent;});
+    return byId;
+  });
+  assert(imp2['801'].includes('已保存')&&imp2['801'].includes('z.jpg'),'成功行回显落点文件名：'+imp2['801']);
+  assert(imp2['106'].includes('扩展徽章')&&imp2['106'].includes('y.jpg'),'no_meta 成功行指路扩展徽章且回显文件名：'+imp2['106']);
+  assert(imp2['777'].includes('扩展徽章'),'no_meta 失败行指路扩展徽章：'+imp2['777']);
+  assert(imp2['778'].includes('桌面端处理失败')&&imp2['778'].includes('HTTP 500'),'结构化报错映射中文：'+imp2['778']);
+  const mapped=await page.evaluate(()=>({net:refImportErrText('','Failed to fetch'),noMeta:refImportErrText('no_meta','')}));
+  assert(mapped.net.includes('网络请求失败'),'英文网络错映射中文：'+mapped.net);
+  assert(mapped.noMeta.includes('扩展徽章'),'reason=no_meta 映射指路文案：'+mapped.noMeta);
+  await page.locator('#refImportClose').click();
+  ok('导入文案：成功行回显文件名，no_meta/英文报错映射中文并指路扩展徽章');
+
+  // ===== 窗口模式（非 http/https）：refApi 与缩略图 URL 拼桥绝对地址 =====
+  const bridge=await page.evaluate(()=>{
+    const cap=[];
+    const oldBase=refApiBase,oldFetch=window.fetch;
+    refApiBase=()=>'http://127.0.0.1:47531';                       // 模拟 file:// 页面（location.protocol 不可伪造）
+    window.fetch=(input)=>{cap.push(String(input));return Promise.resolve(new Response(JSON.stringify({ok:true}),{status:200,headers:{'Content-Type':'application/json'}}));};
+    return refApi('/api/reference/check?imageId=1').then(()=>{
+      window.fetch=oldFetch;refApiBase=oldBase;
+      return {
+        rpc:cap[0],
+        httpBase:refBridgeBase('http:'),httpsBase:refBridgeBase('https:'),
+        fileBase:refBridgeBase('file:'),aboutBase:refBridgeBase('about:'),
+        thumbHttp:refThumbUrlIn('http:',101,512),thumbFile:refThumbUrlIn('file:',101,512),
+        thumbLive:refThumbUrl(101,512),restored:refApiBase()===oldBase(),
+      };
+    });
+  });
+  assert.equal(bridge.httpBase,'','http 模式不加前缀');
+  assert.equal(bridge.httpsBase,'','https 模式不加前缀');
+  assert.equal(bridge.fileBase,'http://127.0.0.1:47531','file: 模式退 DEFAULT_PORT 47531');
+  assert.equal(bridge.aboutBase,'http://127.0.0.1:47531','非 http/https 一律拼桥地址');
+  assert.equal(bridge.thumbHttp,'/api/reference/thumbnail?imageId=101&w=512','浏览器模式缩略图仍走相对路径');
+  assert.equal(bridge.thumbFile,'http://127.0.0.1:47531/api/reference/thumbnail?imageId=101&w=512','窗口模式缩略图拼桥绝对地址');
+  assert.equal(bridge.thumbLive,'/api/reference/thumbnail?imageId=101&w=512','当前 http 页面的缩略图行为不变');
+  assert.equal(bridge.rpc,'http://127.0.0.1:47531/api/reference/check?imageId=1','窗口模式 refApi 拼桥绝对地址');
+  assert(bridge.restored,'refApiBase 注入点已还原');
+  ok('窗口模式 URL：refBridgeBase/refThumbUrlIn/refApi 在 file:// 与 http 两形态各就各位');
 
   assert.equal(errors.length,0,'整个页面过程不允许前端异常：'+JSON.stringify(errors));
   ok('全程无前端异常');

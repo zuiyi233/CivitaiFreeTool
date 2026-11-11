@@ -1468,13 +1468,26 @@ async function handleStartArchive(payload, sendResponse) {
     sendResponse({ ok: false, msg: '离屏文档创建失败' });
     return;
   }
-  chrome.runtime.sendMessage({
-    __cft: true, to: 'offscreen', type: 'archive',
-    // pageUrl 与单图链路同一条硬约束（契约 §2.1）：offscreen 靠它定站点、决定能不能借这个 tab。
-    // content 报空时用 tab.url 兜底 —— bg 手里就有这个 tab，留空只会把登录态取数降级成匿名直连。
-    payload: { ...collected, tabId: tab.id, pageUrl: String(collected.pageUrl || tab.url || '') },
-  }).catch(() => {});
-  sendResponse({ ok: true, msg: '归档已开始' });
+  // 等 offscreen 的真实应答再回话（契约 17）：忙时它回 {ok:false,msg:'归档任务进行中'}，
+  // 必须原样转发给页面 —— 旧实现一律先回「归档已开始」，重复点击后页面假忙 45s 才被看门狗解套。
+  let resp = null;
+  try {
+    resp = await chrome.runtime.sendMessage({
+      __cft: true, to: 'offscreen', type: 'archive',
+      // pageUrl 与单图链路同一条硬约束（契约 §2.1）：offscreen 靠它定站点、决定能不能借这个 tab。
+      // content 报空时用 tab.url 兜底 —— bg 手里就有这个 tab，留空只会把登录态取数降级成匿名直连。
+      payload: { ...collected, tabId: tab.id, pageUrl: String(collected.pageUrl || tab.url || '') },
+    });
+  } catch (e) {
+    bgLog('error', 'archive 下发离屏失败', e);
+    sendResponse({ ok: false, msg: '归档启动失败：' + String((e && e.message) || e) });
+    return;
+  }
+  const r = (resp && typeof resp === 'object') ? resp : {};
+  if (r.ok) sendResponse({ ok: true, msg: r.msg || '归档已开始' });
+  // kind 透传（契约 19 分级）：offscreen 忙时应答带 kind:'cancel' → content 中性收尾；
+  // 上面两处 bg 自身异常（离屏文档创建失败/归档启动失败）不带 kind → content 缺省走红错。
+  else sendResponse({ ok: false, kind: r.kind || '', msg: r.msg || '归档未开始' });
 }
 
 // ---- archiveBatch：批量归档（契约 8.3）。collectPage 成功用 {modelId,modelVersionId,aboutText}；
@@ -1564,7 +1577,10 @@ function handleArchiveBadge(payload) {
   const text = String((payload && payload.text) || '');
   chrome.action.setBadgeText({ text }).catch(() => {});
   if (!text) {
-    chrome.action.setBadgeBackgroundColor({ color: '#d93025' }).catch(() => {}); // 清回 Chrome 默认色
+    // 清回真实默认色（契约 19）：Chrome 的默认徽章底色是主题色，不是固定值——渲染层
+    // （icon_with_badge_image_source.cc）只在 alpha=0 时回落 kColorExtensionIconBadgeBackgroundDefault，
+    // 所以这里必须给全透明色而不是把 #d93025 硬写回去（那会把工具栏徽章钉成红色）。
+    chrome.action.setBadgeBackgroundColor({ color: [0, 0, 0, 0] }).catch(() => {});
     if (_statusBatchRunning) {
       _statusBatchRunning = false;
       scheduleStatusBadges(250);       // 归档结束：把逐标签下载状态徽章补回来
@@ -1620,11 +1636,43 @@ async function handleSaveReferenceImage(payload, sender) {
       return { ok: true, already: !!d.already, path: String(d.path || ''),
                collection: String(d.collection || ''), hasMeta: !!d.hasMeta, reason: String(d.reason || '') };
     }
+    // 404 = 旧桌面端没有 /api/reference/* 端点：单独分流成「版本过旧」文案（契约 18），
+    // 不然用户看到的是裸 HTTP 状态码，猜不到要去升级软件。
+    if (r.status === 404) return { ok: false, tooOld: true, msg: '桌面端版本过旧，请升级后重试' };
     return { ok: false, msg: String(d.msg || d.reason || ('HTTP ' + ((r && r.status) || 0))) };
   } catch (_) {
     // 桥连不上/超时：content 只弹一次「桌面端未响应」，失败原因落在徽章 tooltip，不反复刷错
     return { ok: false, unreachable: true, msg: '桌面端未响应' };
   }
+}
+
+// savedImageDone 代发（契约 19）：offscreen 没有 chrome.tabs（直调必抛），单图保存完成后的
+// 多标签页徽章同步由 bg 代查代发；URL 白名单与 offscreen 旧实现逐字一致，无监听器的 tab 静默忽略。
+async function handleBroadcastSavedImage(payload) {
+  const imageId = String((payload && payload.imageId) || '');
+  if (!/^\d+$/.test(imageId)) return { ok: false, msg: '无效的 imageId' };
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: [
+      'https://civitai.com/images/*', 'https://www.civitai.com/images/*',
+      'https://civitai.red/images/*', 'https://www.civitai.red/images/*',
+      'https://civitai.com/posts/*', 'https://www.civitai.com/posts/*',
+      'https://civitai.red/posts/*', 'https://www.civitai.red/posts/*',
+    ] });
+  } catch (e) {
+    bgLog('warn', 'savedImageDone 查询标签页失败', e);
+    return { ok: false, msg: '查询标签页失败' };
+  }
+  let sent = 0;
+  for (const t of tabs || []) {
+    if (!t || t.id == null) continue;
+    try {
+      await chrome.tabs.sendMessage(t.id,
+        { __cft: true, to: 'content', type: 'savedImageDone', payload: { ok: true, imageId } });
+      sent += 1;
+    } catch (_) { /* 无监听器则静默 */ }
+  }
+  return { ok: true, sent };
 }
 
 // 预点亮查询：ok:true 时带 saved/collection；桌面端不在或端点缺失一律 {ok:false, unreachable}，
@@ -1637,6 +1685,9 @@ async function handleCheckReferenceImage(payload) {
     if (r.httpOk && d.ok) {
       return { ok: true, saved: !!d.saved, collection: String(d.collection || '') };
     }
+    // 404 = 旧桌面端没有参考图端点（契约 18）：与 save 同一句「版本过旧」；content 侧对预检
+    // 失败仍静默冷却，但会回滚重排（image-badge.js），桌面端升级后徽章自动点亮。
+    if (r.status === 404) return { ok: false, unreachable: true, tooOld: true, msg: '桌面端版本过旧，请升级后重试' };
     return { ok: false, unreachable: true, msg: String(d.msg || d.reason || '') };
   } catch (_) {
     return { ok: false, unreachable: true, msg: '桌面端未响应' };
@@ -1703,6 +1754,11 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           break;
         case 'saveSingleImage':
           forwardSaveSingleImage(payload, sender, respond);
+          break;
+        case 'broadcastSavedImage': // 单图保存完成的徽章同步：offscreen 无 chrome.tabs，bg 代查代发
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleBroadcastSavedImage(payload)
+            : { ok: false, msg: '拒绝来源不明的广播请求' });
           break;
         case 'saveReferenceImage': // 参考图徽章：桌面端落盘 + sqlite 登记（/api/reference/save）
           respond(await handleSaveReferenceImage(payload, sender));

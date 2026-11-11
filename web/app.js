@@ -5346,6 +5346,7 @@ const SETTING_FIELDS = [
   ["基本", "download_dir", "下载目录", "text"],
   ["基本", "models_dirs", "模型管理目录（每行一个）", "dirs"],
   ["归档", "archive_root", "归档根目录", "text"],
+  ["归档", "reference_dir", "参考图目录", "text"],
   ["基本", "site_domain", "站点域名", "select", ["civitai.red", "civitai.com"]],
   ["网络", "proxy_enabled", "启用代理", "bool"],
   ["网络", "ssl_verify", "启用证书验证", "bool"],
@@ -8784,15 +8785,32 @@ document.getElementById("dlShowHud")?.addEventListener("click",async()=>{try{con
    样式差异只补 .ref-* / #ref* / #page-reference 选择器（style.css 末段）。
    ========================================================================== */
 const ref = {
-  request: 0, collections: [], bases: new Map(),
+  request: 0, collections: [], bases: new Map(), basesFromFacets: false,
   colId: "all", base: "", q: "", ratio: "", sort: "saved", starred: false, nsfw: false,
   rows: [], total: 0, page: 1,
-  current: "", inspOpen: true, importing: false,
+  current: "", inspOpen: true, importing: false, stopImport: false, loading: false, error: "",
+  imp: { ok: 0, dup: 0, err: 0 },
 };
-const REF_PAGE_SIZE = 100, REF_IMPORT_MAX = 50;
+const REF_PAGE_SIZE = 100, REF_IMPORT_MAX = 50, REF_IMPORT_CONCURRENCY = 3;
+const REF_UNFILED = "未分类", REF_UNFILED_SENTINEL = "__unsorted__";
 
 function refEl(id) { return document.getElementById(id); }
-function refThumbUrl(imageId, w) { return "/api/reference/thumbnail?imageId=" + encodeURIComponent(String(imageId)) + "&w=" + (Number(w) || 512); }
+// 窗口模式（pywebview）页面由 file:// 加载，相对 URL 的 fetch 会落在 file:// 上失败；缩略图 <img> 同理。
+// 桥服务 CORS 已放行 file:/null origin（browser_bridge.py#origin_allowed），所以拼绝对地址即可。
+// 端口核实结论（2026-11-12）：桥端口没有配置键；生产唯一启动点 webui.py 的 browser_bridge.start(version=...)
+// 不传 port，恒绑 browser_bridge.DEFAULT_PORT=47531（tests 才会传自定义端口）；前端也没有能取到实际绑定
+// 端口的既有渠道（/api/health 只回 mode/window/pid/version）。按契约退 DEFAULT_PORT，留此注释为证。
+const REF_BRIDGE_FALLBACK_PORT = 47531;
+function refBridgeBase(protocol) {
+  const p = String(protocol || "");
+  if (p === "http:" || p === "https:") return "";    // 浏览器模式：页面本来就由桥服务提供，相对路径行为不变
+  return "http://127.0.0.1:" + REF_BRIDGE_FALLBACK_PORT;
+}
+function refApiBase() { return refBridgeBase(location.protocol); }   // 独立函数：测试可替换的注入点
+function refThumbUrlIn(protocol, imageId, w) {
+  return refBridgeBase(protocol) + "/api/reference/thumbnail?imageId=" + encodeURIComponent(String(imageId)) + "&w=" + (Number(w) || 512);
+}
+function refThumbUrl(imageId, w) { return refThumbUrlIn(location.protocol, imageId, w); }
 function refColName(id) {
   const hit = ref.collections.find((c) => String(c.id) === String(id));
   return hit ? String(hit.name || "") : "";
@@ -8822,7 +8840,7 @@ function refParseRef(text) {
 }
 
 async function refApi(url, opts) {
-  const res = await fetch(url, opts || {});
+  const res = await fetch(refApiBase() + url, opts || {});
   let data = {};
   try { data = await res.json(); } catch (e) { /* 非 JSON 响应按空对象走 !ok 分支 */ }
   if (!res.ok) throw new Error((data && (data.msg || data.reason)) || ("HTTP " + res.status));
@@ -8873,29 +8891,55 @@ function refCountBase(it) {
   ref.bases.set(b, (ref.bases.get(b) || 0) + 1);
 }
 
+// 家族计数优先吃后端 facets（契约：按 collection 参数过滤，不受 q/ratio/starred/nsfw/sort/page 影响）；
+// 旧后端没带 facets 时返回 false，调用方退回「按已加载条目本地计数」的老口径。
+function refApplyFacets(r) {
+  const f = (r && r.facets && r.facets.base) || null;
+  ref.basesFromFacets = !!(f && typeof f === "object");
+  ref.bases = ref.basesFromFacets
+    ? new Map(Object.keys(f).map((k) => [k, Number(f[k]) || 0]))
+    : new Map();
+  return ref.basesFromFacets;
+}
+
 async function refLoad(page) {
   const token = ++ref.request;
+  const more = refEl("refMore");
+  if (more && page > 1) { more.disabled = true; more.textContent = "加载中…"; }   // 翻页在途禁连点
+  ref.loading = true;
   try {
     const r = await refApi(refQueryUrl(page));
     if (token !== ref.request) return;                 // 已换筛选/已重置：过期响应作废
+    if (!(r && r.ok)) throw new Error((r && (r.msg || r.reason)) || "列表接口返回异常");   // 业务失败不当空态
     const items = Array.isArray(r.items) ? r.items : [];
     ref.total = Number(r.total || 0);
     ref.page = page;
     if (page <= 1) {
       ref.rows = items;
-      ref.bases = new Map();                           // 家族计数跟着当前视图重建：翻页/刷新后再补全
-      ref.rows.forEach(refCountBase);
+      if (!refApplyFacets(r)) ref.rows.forEach(refCountBase);   // 家族计数：facets 优先，缺席才本地数
     } else {
       const seen = new Set(ref.rows.map((x) => String(x.image_id)));
-      items.filter((x) => !seen.has(String(x.image_id))).forEach((x) => { ref.rows.push(x); refCountBase(x); });
+      const fresh = items.filter((x) => !seen.has(String(x.image_id)));
+      fresh.forEach((x) => ref.rows.push(x));
+      if (!ref.basesFromFacets) fresh.forEach(refCountBase);    // facets 口径下本地计数会污染后端值
     }
+    ref.error = "";
     refRenderSidebar();
     refRenderGrid();
   } catch (e) {
     if (token !== ref.request) return;
-    ref.rows = []; ref.total = 0;
+    // 只有首屏失败才清空行；「加载更多」失败保留已加载内容，网格不清、只出失败卡片
+    if (page <= 1) { ref.rows = []; ref.total = 0; }
+    ref.error = e.message || "加载失败";
     refRenderSidebar(); refRenderGrid();
     setStatus("参考图列表加载失败：" + e.message + "（请确认程序已升级到含参考图的版本）");
+  } finally {
+    ref.loading = false;
+    if (more) {
+      more.disabled = false;
+      const show = !ref.error && ref.rows.length > 0 && ref.rows.length < ref.total;
+      if (show) more.textContent = "加载更多（已加载 " + ref.rows.length + " / " + ref.total + "）";   // 恢复「加载中…」占位
+    }
   }
 }
 
@@ -8913,7 +8957,10 @@ function refNavBtn(kind, value, label, count, on) {
 function refRenderSidebar() {
   const cols = refEl("refCollections");
   if (cols) {
-    cols.innerHTML = refNavBtn("col", "all", "全部", ref.total, ref.colId === "all") +
+    // 「全部」徽标与集合行同口径：集合端点的库内计数之和（不受 q/星标/NSFW 筛选影响），
+    // 不再用当前筛选视图的 total——否则「全部 3」配上「角色参考 2 + 未分类 2」会自相矛盾。
+    const allCount = ref.collections.reduce((s, c) => s + (Number(c && c.count) || 0), 0);
+    cols.innerHTML = refNavBtn("col", "all", "全部", allCount, ref.colId === "all") +
       ref.collections.map((c) => refNavBtn("col", c.id, c.name || "（未命名）", c.count, String(ref.colId) === String(c.id))).join("");
   }
   const entries = refBaseEntries();
@@ -8936,21 +8983,45 @@ function refCardHtml(it) {
     '<figcaption class="ref-cap"><div class="ms-name">' + esc(short(String(it.filename || "参考图 " + id), 26)) + '</div><div class="ref-sub">' + esc(sub) + "</div></figcaption></figure>";
 }
 
+// 缩略图占位翻面：onload→ok / onerror→fail（对照模型封面 get_covers 的同款写法）。
+// metro 主题 .ms-img 默认 display:none、只在 [data-ph=ok] 才显示——不翻面缩略图永远出不来。
+function refBindImgPh(root) {
+  const scope = root && root.querySelectorAll ? root : refEl("refGrid");
+  if (!scope) return;
+  scope.querySelectorAll('.ms-img-wrap[data-ph="loading"] img').forEach((img) => {
+    if (img.dataset.phBound) return;                 // outerHTML 整卡重画时 img 是新节点，天然不带标记
+    img.dataset.phBound = "1";
+    const w = img.closest(".ms-img-wrap");
+    img.onload = () => { if (w) w.dataset.ph = "ok"; };
+    img.onerror = () => { if (w) w.dataset.ph = "fail"; };
+  });
+}
+
 function refRenderGrid() {
   const grid = refEl("refGrid");
-  if (grid) grid.innerHTML = ref.rows.map(refCardHtml).join("");
+  if (grid) { grid.innerHTML = ref.rows.map(refCardHtml).join(""); refBindImgPh(grid); }
   const empty = refEl("refEmpty");
-  if (empty) empty.hidden = ref.rows.length > 0;
+  if (empty) empty.hidden = !(ref.rows.length === 0 && !ref.error);   // 空态只属于「真的没有图」
+  const errBox = refEl("refError");
+  if (errBox) {
+    errBox.hidden = !ref.error;
+    const m = refEl("refErrorMsg");
+    if (m) m.textContent = ref.error ? "加载参考图列表失败：" + ref.error : "";
+  }
   const more = refEl("refMore");
-  if (more) { const show = ref.rows.length > 0 && ref.rows.length < ref.total; more.hidden = !show; if (show) more.textContent = "加载更多（已加载 " + ref.rows.length + " / " + ref.total + "）"; }
+  if (more) {
+    const show = !ref.error && ref.rows.length > 0 && ref.rows.length < ref.total;
+    more.hidden = !show;
+    if (show && !more.disabled) more.textContent = "加载更多（已加载 " + ref.rows.length + " / " + ref.total + "）";   // 在途时 refLoad 已置「加载中…」，别覆盖
+  }
   const pill = refEl("refCount");
-  if (pill) pill.textContent = ref.rows.length < ref.total ? ref.rows.length + " / " + ref.total + " 项" : ref.total + " 项";
+  if (pill) pill.textContent = ref.error ? "加载失败" : ref.rows.length < ref.total ? ref.rows.length + " / " + ref.total + " 项" : ref.total + " 项";
 }
 
 function refPatchCard(id) {
   const it = ref.rows.find((x) => String(x.image_id) === String(id));
   const card = (refEl("refGrid") || {}).querySelector ? refEl("refGrid").querySelector('.ref-item[data-image-id="' + CSS.escape(String(id)) + '"]') : null;
-  if (it && card) card.outerHTML = refCardHtml(it);   // 只重画这一张：别的卡片缩略图不重载
+  if (it && card) { card.outerHTML = refCardHtml(it); refBindImgPh(refEl("refGrid")); }   // 只重画这一张：别的卡片缩略图不重载
 }
 
 function refDtRow(k, v, mono) {
@@ -8975,6 +9046,8 @@ function refDetailHtml(d) {
     refDtRow("底模", d.base_model), refDtRow("作者", d.username), refDtRow("尺寸", dims), refDtRow("比例", d.ratio),
     refDtRow("集合", refColLabel(d.collection)), refDtRow("保存时间", refWhen(d.saved_at)), refDtRow("所在目录", dir, true),
   ].filter(Boolean).join("");
+  const colOpts = ref.collections.map((c) => '<option value="' + esc(String(c.id)) + '"' + (refColLabel(d.collection) === String(c.name || "") ? " selected" : "") + ">" + esc(c.name || "（未命名）") + "</option>");
+  if (!ref.collections.some((c) => String(c.name || "") === REF_UNFILED)) colOpts.push('<option value="' + REF_UNFILED_SENTINEL + '">' + REF_UNFILED + "</option>");   // 未分类恒驻：库里还没这个集合也能把图移进去
   return '<div class="dt-head"><div class="dt-head-t">参考图详情</div><div class="dt-head-r"><button class="icon-btn dt-close" data-ref-act="insp-close" aria-label="关闭详情" title="关闭">' + _icon("x") + "</button></div></div>" +
     '<div class="ref-insp-body"><img class="ref-insp-img" alt="' + esc(String(d.filename || "")) + '" src="' + esc(refThumbUrl(id)) + '"/>' +
     '<div class="detail-title">' + esc(short(String(d.filename || "参考图 " + id), 40)) + "</div>" +
@@ -8989,11 +9062,10 @@ function refDetailHtml(d) {
     '<div class="dt-sec"><div class="dt-sec-h">' + _icon("external") + '来源</div><div class="dt-mrs">' +
       '<div class="dt-mr"><span class="k">C站图片页</span><span class="v"><button class="btn dt-copy" data-ref-act="open-source" type="button" data-url="' + esc("https://civitai.com/images/" + id) + '">' + _icon("external") + "打开 civitai.com/images/" + esc(id) + "</button></span></div></div></div>" +
     '<div class="dt-sec"><div class="dt-sec-h">' + _icon("folder") + '移动集合</div>' +
-      '<select class="input" id="refMoveSel" aria-label="移动到集合">' +
-      ref.collections.map((c) => '<option value="' + esc(String(c.id)) + '"' + (refColLabel(d.collection) === String(c.name || "") ? " selected" : "") + ">" + esc(c.name || "（未命名）") + "</option>").join("") +
+      '<select class="input" id="refMoveSel" aria-label="移动到集合">' + colOpts.join("") +
       "</select></div>" +
     '<div class="dt-sec ref-insp-actions"><button class="btn" data-ref-act="star" type="button" aria-pressed="' + (Number(d.starred) ? "true" : "false") + '">' + _icon("star") + (Number(d.starred) ? "取消星标" : "星标") + "</button>" +
-      '<button class="btn" data-ref-act="reveal" type="button"' + (dir ? "" : " disabled") + ">" + _icon("folder") + "打开目录</button>" +
+      '<button class="btn" data-ref-act="reveal" type="button"' + (d.path ? "" : " disabled") + ">" + _icon("folder") + "打开目录</button>" +
       '<button class="btn btn-danger" data-ref-act="delete" type="button">' + _icon("trash") + "删除</button></div>" +
     "</div>";
 }
@@ -9031,8 +9103,16 @@ async function refToggleStar(it) {
     const r = await refApi("/api/reference/update", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ imageId: Number(it.image_id), starred: !!next }) });
     if (!(r && r.ok)) { setStatus((r && r.msg) || "星标保存失败"); return; }
     it.starred = next;
-    refPatchCard(it.image_id);
-    if (ref.current === String(it.image_id)) refShowDetail(it.image_id);   // 详情重画同步星标按钮
+    if (ref.starred && !next) {
+      // ★过滤激活时取消星标：卡片已不属于当前视图，就地移除（不重拉列表）
+      ref.rows = ref.rows.filter((x) => String(x.image_id) !== String(it.image_id));
+      ref.total = Math.max(0, ref.total - 1);
+      refRenderGrid();
+      if (ref.current === String(it.image_id)) refCloseDetail();
+    } else {
+      refPatchCard(it.image_id);
+      if (ref.current === String(it.image_id)) refShowDetail(it.image_id);   // 详情重画同步星标按钮
+    }
   } catch (e) { setStatus("星标保存失败：" + e.message); }
 }
 
@@ -9052,6 +9132,23 @@ async function refMoveTo(it, colId) {
   } catch (e) { setStatus("移动失败：" + e.message); }
 }
 
+// 「未分类」恒驻下拉的落点：库里还没有这个集合时先 create 拿 id；后端已有同名集合时 create 会报
+// 重名错——不当失败，忽略后重拉集合列表取 id，再按普通移动走。
+async function refMoveToUnsorted(it) {
+  let colId = null;
+  try {
+    const r = await refApi("/api/reference/collections", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "create", name: REF_UNFILED }) });
+    if (r && r.ok && r.id != null) colId = r.id;
+  } catch (e) { /* 重名/网络失败都交给下面的兜底 */ }
+  if (colId == null) {
+    await refReloadCollections();
+    const hit = ref.collections.find((c) => String(c.name || "") === REF_UNFILED);
+    if (!hit) { setStatus("无法确定「未分类」集合，请刷新后重试"); return; }
+    colId = hit.id;
+  }
+  await refMoveTo(it, colId);
+}
+
 async function refDelete(it) {
   const yes = await confirmBox("删除参考图 " + (it.filename || it.image_id) + " ？索引记录与图片文件（含同名 .json 侧车）会一并删除，不可撤销。");
   if (!yes) return;
@@ -9066,10 +9163,10 @@ async function refDelete(it) {
 }
 
 async function refReveal(it) {
-  const dir = it.path ? String(it.path).replace(/[\\/][^\\/]*$/, "") : "";
-  if (!dir) { setStatus("索引未返回文件路径，无法打开目录"); return; }
+  const p = String(it.path || "").trim();   // 传文件路径：后端 reveal_registered_path 白名单校验后 open_in_folder 打开所在目录并选中文件
+  if (!p) { setStatus("索引未返回文件路径，无法打开目录"); return; }
   try {
-    const r = await refApi("/api/reveal", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: dir }) });
+    const r = await api.call("reveal_registered_path", p);
     if (!(r && r.ok)) setStatus((r && r.msg) || "打开目录失败（该路径可能未在桌面端登记）");
   } catch (e) { setStatus("打开目录失败：" + e.message); }
 }
@@ -9103,6 +9200,8 @@ function refImportOpen() {
   refEl("refImportText").value = "";
   refEl("refImportRows").innerHTML = "";
   refEl("refImportStat").textContent = "";
+  const stop = refEl("refImportStop");
+  if (stop) stop.hidden = true;
   refEl("refImportText").focus();
 }
 function refImportClose() {
@@ -9111,10 +9210,44 @@ function refImportClose() {
   if (mask) mask.hidden = true;
   if (dlg) dlg.hidden = true;
 }
-function refImpRow(mark, text, msg, kind) {
-  const rows = refEl("refImportRows");
-  if (rows) rows.insertAdjacentHTML("beforeend", '<div class="ref-imp-row is-' + kind + '"><span class="ref-imp-mark">' + esc(mark) + '</span><span class="ref-imp-id">' + esc(text) + '</span><span class="ref-imp-msg">' + esc(msg) + "</span></div>");
+function refImpRowHtml(mark, text, msg, kind) {
+  return '<div class="ref-imp-row is-' + kind + '"><span class="ref-imp-mark">' + esc(mark) + '</span><span class="ref-imp-id">' + esc(text) + '</span><span class="ref-imp-msg">' + esc(msg) + "</span></div>";
 }
+
+// 失败行文案映射：后端 reason 与 fetch 抛出的英文报错翻成可行动的中文；no_meta/受限图指路扩展徽章
+// （受限图匿名接口拿不到参数，扩展带登录态的徽章通道才存得全）。
+function refImportErrText(reason, raw) {
+  const s = String(raw || reason || "").trim();
+  if (String(reason || "") === "no_meta" || /\bno_meta\b/.test(s)) return "站点未返回生成参数（受限图匿名拉不到），保存失败——请用扩展徽章保存";
+  if (/failed to fetch|networkerror|load failed/i.test(s)) return "网络请求失败：确认桌面端正在运行、桥端口未被占用";
+  if (/HTTP 4\d\d/i.test(s)) return "请求被拒绝（" + s + "）：桌面端可能版本过旧，请升级后重试";
+  if (/HTTP 5\d\d/i.test(s)) return "桌面端处理失败（" + s + "），请重试";
+  return s || "保存失败";
+}
+
+function refImpFileName(path) {
+  return String(path || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+}
+
+// 处理一行：发 save / 记计数，返回这一行的回显 HTML（谁先完成不确定，落位顺序由 refImportRun 按行号保证）
+async function refImportOne(line, colName) {
+  const id = refParseRef(line);
+  if (!id) { ref.imp.err++; return refImpRowHtml("✗", short(line, 48), "无法识别：只支持 /images/<id> 链接、?imageId= 链接或裸数字 ID", "err"); }
+  try {
+    const body = { imageId: id };
+    if (colName) body.collection = colName;          // 左栏选中了具体集合就带过去；「全部」交给后端落「未分类」
+    const r = await refApi("/api/reference/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (r && r.ok) {
+      if (r.already) { ref.imp.dup++; return refImpRowHtml("⟳", id, "已存在（同一张保存过，幂等跳过）", "dup"); }
+      ref.imp.ok++;
+      const fname = refImpFileName(r.path);
+      return refImpRowHtml("✓", id, (Number(r.has_meta) ? "已保存（含生成参数）" : "已保存（站点未返回参数，仅图片；要完整参数请用扩展徽章保存）") + (fname ? " → " + fname : ""), "ok");
+    }
+    ref.imp.err++;
+    return refImpRowHtml("✗", id, refImportErrText(r && r.reason, r && (r.msg || r.reason)), "err");
+  } catch (e) { ref.imp.err++; return refImpRowHtml("✗", id, refImportErrText("", e.message), "err"); }
+}
+
 async function refImportRun() {
   if (ref.importing) return;
   const ta = refEl("refImportText");
@@ -9124,31 +9257,52 @@ async function refImportRun() {
   const lines = all.slice(0, REF_IMPORT_MAX);
   if (!lines.length) { setStatus("先粘贴至少一条图片链接或 ID"); return; }
   ref.importing = true;
-  const run = refEl("refImportRun");
+  ref.stopImport = false;
+  ref.imp = { ok: 0, dup: 0, err: 0 };
+  const run = refEl("refImportRun"), stop = refEl("refImportStop");
   if (run) run.disabled = true;
+  if (stop) { stop.hidden = false; stop.disabled = false; stop.textContent = "停止"; }
   refEl("refImportRows").innerHTML = "";
-  let okN = 0, dupN = 0, errN = 0;
   const colName = ref.colId !== "all" ? refColName(ref.colId) : "";
-  for (const line of lines) {
-    const id = refParseRef(line);
-    if (!id) { errN++; refImpRow("✗", short(line, 48), "无法识别：只支持 /images/<id> 链接、?imageId= 链接或裸数字 ID", "err"); continue; }
-    try {
-      const body = { imageId: id };
-      if (colName) body.collection = colName;          // 左栏选中了具体集合就带过去；「全部」交给后端落「未分类」
-      const r = await refApi("/api/reference/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      if (r && r.ok) {
-        if (r.already) { dupN++; refImpRow("⟳", id, "已存在（同一张保存过，幂等跳过）", "dup"); }
-        else { okN++; refImpRow("✓", id, Number(r.has_meta) ? "已保存（含生成参数）" : "已保存（站点未返回参数，仅图片）", "ok"); }
-      } else { errN++; refImpRow("✗", id, (r && (r.msg || r.reason)) || "保存失败", "err"); }
-    } catch (e) { errN++; refImpRow("✗", id, e.message, "err"); }
-  }
+  let next = 0, flushed = 0;                           // 并发 2-3 行：固定 worker 池领行，点停止后不再领新行
+  const rendered = new Array(lines.length).fill(null); // 谁先完成不确定，回显严格按提交行号落位
+  const flush = () => {
+    const rows = refEl("refImportRows");
+    while (flushed < rendered.length && rendered[flushed]) {
+      if (rows) rows.insertAdjacentHTML("beforeend", rendered[flushed]);
+      flushed++;
+    }
+  };
+  const worker = async () => {
+    while (!ref.stopImport) {
+      const i = next++;
+      if (i >= lines.length) return;
+      rendered[i] = await refImportOne(lines[i], colName);
+      flush();
+    }
+  };
+  const workers = [];
+  for (let i = 0; i < REF_IMPORT_CONCURRENCY; i++) workers.push(worker());
+  await Promise.all(workers);
+  flush();
+  const left = Math.max(0, lines.length - next);
+  const stopped = ref.stopImport && left > 0;
   ref.importing = false;
   if (run) run.disabled = false;
+  if (stop) stop.hidden = true;
+  const tail = (stopped ? " · 剩余 " + left + " 行未提交" : "") + (overflow ? " · 已截断 " + overflow + " 行（上限 " + REF_IMPORT_MAX + "）" : "");
   const stat = refEl("refImportStat");
-  if (stat) stat.textContent = "完成：成功 " + okN + " · 重复 " + dupN + " · 失败 " + errN + (overflow ? " · 已截断 " + overflow + " 行（上限 " + REF_IMPORT_MAX + "）" : "");
-  setStatus("参考图导入完成：成功 " + okN + "，重复 " + dupN + "，失败 " + errN);
+  if (stat) stat.textContent = (stopped ? "已停止" : "完成") + "：成功 " + ref.imp.ok + " · 重复 " + ref.imp.dup + " · 失败 " + ref.imp.err + tail;
+  setStatus("参考图导入" + (stopped ? "已停止" : "完成") + "：成功 " + ref.imp.ok + "，重复 " + ref.imp.dup + "，失败 " + ref.imp.err + (stopped ? "，剩余 " + left + " 行未提交" : ""));
   refReloadCollections();
   refLoad(1);                                          // 新图落进了当前视图就刷出来
+}
+
+function refImportStop() {
+  if (!ref.importing) return;
+  ref.stopImport = true;
+  const stop = refEl("refImportStop");
+  if (stop) { stop.disabled = true; stop.textContent = "停止中…"; }   // 在途请求等它跑完，不再发新的
 }
 
 // ---------- 新建集合 ----------
@@ -9204,8 +9358,10 @@ document.addEventListener("click", (e) => {
   if (t.closest("#refInspToggle")) { refSetInspector(!ref.inspOpen); return; }
   if (t.closest("#refImportBtn")) { refImportOpen(); return; }
   if (t.closest("#refImportRun")) { refImportRun(); return; }
+  if (t.closest("#refImportStop")) { refImportStop(); return; }
   if (t.closest("#refImportClose") || t.closest("#refImportMask")) { refImportClose(); return; }
-  if (t.closest("#refMore")) { refLoad(ref.page + 1); return; }
+  if (t.closest("#refRetry")) { refReloadCollections(); refLoad(1); return; }   // 失败卡片上的重试
+  if (t.closest("#refMore")) { if (!ref.loading) refLoad(ref.page + 1); return; }   // 在途禁连点（按钮同时已 disabled）
   const card = t.closest("#refGrid .ref-item");
   if (card && e.detail <= 1) { refShowDetail(card.dataset.imageId); return; }
 });
@@ -9222,7 +9378,9 @@ document.addEventListener("change", (e) => {
     const d = ref.rows.find((x) => String(x.image_id) === String(ref.current));
     // d.collection 是集合名、t.value 是集合 id，两者不可直接比；选中项文本才是集合名
     const picked = t.options[t.selectedIndex];
-    if (d && t.value !== "" && picked && String(refColLabel(d.collection)) !== String(picked.text)) refMoveTo(d, t.value);
+    if (d && t.value !== "" && picked && String(refColLabel(d.collection)) !== String(picked.text)) {
+      if (t.value === REF_UNFILED_SENTINEL) refMoveToUnsorted(d); else refMoveTo(d, t.value);
+    }
   }
 });
 

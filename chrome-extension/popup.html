@@ -35,7 +35,7 @@
 <details id="pageHistoryPanel" hidden><summary>看过但未下载 <span id="pageHistoryCount"></span></summary><div id="pageHistoryList"></div><button id="clearPageHistory" class="quiet" type="button">清除页面历史（只删扩展记录）</button></details>
 <div class="tools"><button id="sendBatch" class="primary" disabled>发送选中到 CFT</button><button id="btnArchiveBatch" class="primary" disabled>🗂 批量归档选中</button></div>
 <div class="tools" id="updateBar" hidden><button id="btnSendUpdates" class="primary" disabled>⬆ 下载选中项的新版</button></div>
-<div id="archBatchPanel" hidden><p id="archPhase" class="muted"></p><p id="archProgress" class="muted"></p><p id="archCounts" class="muted"></p><div id="archAuto" class="muted"></div><button id="btnArchCancel" hidden>取消批量归档（已入队的模型文件不会撤回）</button></div></section>
+<div id="archBatchPanel" hidden><p id="archPhase" class="muted"></p><p id="archProgress" class="muted"></p><p id="archCounts" class="muted"></p><div id="archAuto" class="muted"></div><div id="archErrors" class="muted"></div><button id="btnArchCancel" hidden>取消批量归档（已入队的模型文件不会撤回）</button></div></section>
 <section id="taskPanel" hidden aria-label="发送到 CFT 之后的状态">
 <div class="tools"><h3>发送到 CFT 之后</h3><button id="taskRefresh">查询最新状态</button></div>
 <p class="muted" id="taskHint">「已提交」只代表扩展把链接交给了 CFT，解析与下载都发生在软件里；下面这几行才是 CFT 的实际状态，只有显示「已完成」才算下到本地。</p>

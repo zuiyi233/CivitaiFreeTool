@@ -1911,9 +1911,10 @@ html[data-theme="dark_endfield"]{ color-scheme: dark; }
 .ref-star:hover { color: #fff; }
 .ref-star[aria-pressed="true"] { color: #ffd75e; }
 
-/* 空态 */
-#refEmpty { text-align: center; padding: 48px 0; }
+/* 空态 / 加载失败（两者分离：失败给原因与重试入口，不冒充空库） */
+#refEmpty, #refError { text-align: center; padding: 48px 0; }
 .ref-empty-title { font-size: calc(15px * var(--type-scale, 1)); font-weight: 600; margin-bottom: 6px; }
+#refError .btn { margin-top: 10px; }
 
 /* 右栏：详情 Inspector（照模型页的可收起模式：整栏收起，网格占满） */
 .ref-inspector {

@@ -264,19 +264,50 @@
     return results;
   }
 
-  /* ================= toast（脚本 showToast 2867-2892 简化版，样式走 css） ================= */
+  /* ================= toast（脚本 showToast 2867-2892 简化版，样式走 css） =================
+   * tone：'error' 红 / 'warn' 琥珀（预期内失败）/ 'neutral' 灰（取消等中性事件）/ 其余绿色（成功）。
+   * 契约 19：取消归档不再渲染成红错；归档完成的 toast 带「打开目录」按钮（走 bg 的 revealPath）。
+   */
 
-  function showToast(msg, isError) {
+  function showToastTone(msg, tone, lifeMs) {
     try {
       var d = doc();
-      if (!d || !d.body) return;
+      if (!d || !d.body) return null;
       var t = d.createElement('div');
-      t.className = 'cft-toast' + (isError ? ' cft-toast-error' : '');
+      t.className = 'cft-toast' + (tone === 'error' ? ' cft-toast-error' : '')
+        + (tone === 'warn' ? ' cft-toast-warn' : '')
+        + (tone === 'neutral' ? ' cft-toast-neutral' : '');
       t.textContent = String(msg || '');
       d.body.appendChild(t);
-      setTimeout(function () { try { t.classList.add('cft-toast-hide'); } catch (_) {} }, 4000);
-      setTimeout(function () { try { t.remove(); } catch (_) {} }, 4500);
-    } catch (e) { warn('showToast failed', e); }
+      var life = lifeMs || 4000;
+      setTimeout(function () { try { t.classList.add('cft-toast-hide'); } catch (_) {} }, life);
+      setTimeout(function () { try { t.remove(); } catch (_) {} }, life + 500);
+      return t;
+    } catch (e) { warn('showToastTone failed', e); return null; }
+  }
+
+  // 兼容旧布尔签名的薄封装：showToast(msg, true) 仍是红错
+  function showToast(msg, isError) {
+    return showToastTone(msg, isError ? 'error' : 'ok');
+  }
+
+  // 成功 toast + 可选动作按钮（归档完成 → 打开目录）：按钮点击经 bg 的 revealPath 消息
+  function showToastWithAction(msg, actionText, onAction) {
+    try {
+      var t = showToastTone(msg, 'ok', 8000); // 带按钮的 toast 停 8s，给用户时间点
+      if (!t || !actionText) return t;
+      var b = doc().createElement('button');
+      b.type = 'button';
+      b.className = 'cft-toast-action';
+      b.textContent = String(actionText);
+      b.addEventListener('click', function (ev) {
+        try { if (ev && ev.stopPropagation) ev.stopPropagation(); } catch (_) { /* 忽略 */ }
+        try { if (onAction) onAction(); } catch (e) { warn('toast action failed', e); }
+        try { t.remove(); } catch (_) { /* 忽略 */ }
+      });
+      t.appendChild(b);
+      return t;
+    } catch (e) { warn('showToastWithAction failed', e); return null; }
   }
 
   /* ================= 悬浮归档按钮 + 进度态（适配脚本 1354-1405） ================= */
@@ -348,7 +379,7 @@
       var btn = getButton();
       if (!btn) { setBtnRefs(null); btnMounted = false; handledPath = null; return; } // 按钮被页面摘掉：复位，等下一次路由事件/兜底重挂
       setBtnRefs(btn);
-      btn.classList.remove('cft-archiving', 'cft-done', 'cft-error');
+      btn.classList.remove('cft-archiving', 'cft-done', 'cft-error', 'cft-warn');
       try { btn.disabled = false; } catch (_) {}
       setFill(0);
       setLabel(LABEL_DEFAULT);
@@ -364,7 +395,7 @@
       if (!btn) return;
       setBtnRefs(btn);
       btn.classList.add('cft-archiving');
-      btn.classList.remove('cft-done', 'cft-error');
+      btn.classList.remove('cft-done', 'cft-error', 'cft-warn');
       try { btn.disabled = true; } catch (_) {}
       setFill(0);
       setLabel(text || '准备归档…');
@@ -387,11 +418,14 @@
       setLabel(text + ' ' + pct + '%');
       if (p && p.level === 'error') btn.classList.add('cft-error');
       else btn.classList.remove('cft-error');
+      btn.classList.remove('cft-warn');
     } catch (e) { warn('applyProgress failed', e); }
   }
 
-  // archiveDone {ok, dirName, destDir, msg, errors}：展示结果 3s 后恢复可点击
-  // destDir 是桌面端按类型分流后的真实绝对落点（老软件不回传 → 空，继续显示 dirName）
+  // archiveDone {ok, kind?, dirName, destDir, msg, errors}：展示结果 3s 后恢复可点击
+  // destDir 是桌面端按类型分流后的真实绝对落点（老软件不回传 → 空，继续显示 dirName）。
+  // kind 按契约 19 分色：'cancel'=用户取消/未开始 → 中性文案与灰色 toast，不当失败渲染；
+  // 'expected'=预期内失败（接口 4xx/下架）→ 琥珀警示；缺省/真异常 → 维持红错。
   function applyArchiveDone(r) {
     try {
       var btn = getButton();
@@ -401,13 +435,37 @@
       clearBusyWatch();
       btn.classList.remove('cft-archiving');
       try { btn.disabled = true; } catch (_) {}
+      var kind = String((r && r.kind) || '');
       if (r && r.ok) {
         btn.classList.remove('cft-error');
         btn.classList.add('cft-done');
         setFill(100);
         setLabel('✓ 已归档 ' + (r.dirName || ''));
-        showToast('归档完成：' + (r.destDir || r.dirName || ''), false);
+        // 有桌面端回传的真实落点才给「打开目录」：dirName 只是目录名，桌面端的 reveal 白名单
+        // 不认它；老软件没有 destDir 时保持旧的无按钮 toast（契约 19）
+        var dest = String((r && r.destDir) || '');
+        showToastWithAction('归档完成：' + (dest || (r && r.dirName) || ''),
+          dest ? '打开目录' : '', function () {
+            try {
+              if (typeof chrome !== 'undefined' && chrome.runtime) {
+                chrome.runtime.sendMessage(
+                  { __cft: true, to: 'bg', type: 'revealPath', payload: { path: dest } },
+                  function () { try { void chrome.runtime.lastError; } catch (_) { /* 忽略 */ } });
+              }
+            } catch (e) { warn('revealPath send failed', e); }
+          });
         setTimeout(function () { requestStatus('force'); }, 900);
+      } else if (kind === 'cancel') {
+        btn.classList.remove('cft-done', 'cft-error');
+        setFill(0);
+        setLabel((r && r.msg) || '已取消');
+        showToastTone((r && r.msg) || '归档已取消', 'neutral');
+      } else if (kind === 'expected') {
+        // 预期内失败（接口 4xx/下架）：琥珀警示，不与真异常共用红错（契约 19）
+        btn.classList.remove('cft-done', 'cft-error');
+        btn.classList.add('cft-warn');
+        setLabel('✗ ' + ((r && r.msg) || '未能归档'));
+        showToastTone((r && r.msg) || '未能归档', 'warn');
       } else {
         btn.classList.remove('cft-done');
         btn.classList.add('cft-error');
@@ -428,14 +486,20 @@
       }
       chrome.runtime.sendMessage(
         { __cft: true, to: 'bg', type: 'startArchive', payload: {} },
-        function () {
+        function (r) {
           try {
             var err = chrome.runtime.lastError;
             if (err) {
               warn('startArchive rejected:', err.message || 'unknown'); // 真实原因进控制台，别只留「后台无响应」
               applyArchiveDone({ ok: false, msg: '后台无响应' });
+              return;
             }
-            // bg 侧按契约无答复：保持进度态，等待 progress/archiveDone 事件驱动
+            // bg 现在会等 offscreen 的真实应答再回（契约 17）：忙时拿到
+            // {ok:false,kind:'cancel',msg:'归档任务进行中'}，按中性结果收尾，不再干等 45s 看门狗。
+            // ack 失败按 bg 带的 kind 分级（契约 19）：忙=cancel 走中性灰；「离屏文档创建失败/
+            // 归档启动失败」等真异常不带 kind → applyArchiveDone 缺省走红错。
+            if (r && r.ok === false) applyArchiveDone({ ok: false, kind: (r && r.kind) || '', msg: r.msg || '归档未开始' });
+            // ok:true：保持进度态，等待 progress/archiveDone 事件驱动
           } catch (e) { warn('startArchive ack failed', e); }
         }
       );
