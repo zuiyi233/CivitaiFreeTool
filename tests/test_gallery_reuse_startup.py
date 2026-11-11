@@ -39,11 +39,15 @@ class GalleryReuseTests(unittest.TestCase):
             for index in [True,-1,99,'0']:
                 with self.assertRaises(ValueError):a._gallery_item(str(p),index)
 
-    def test_warm_local_original_never_calls_network_and_keeps_real_resolution(self):
+    def test_warm_local_original_never_calls_network_and_uses_display_tier(self):
         with TemporaryDirectory() as d,patch.object(config,'APP_DIR',d):
             a,p=self.fixture(d);a.cfg={'cache_original_images':True};Image.new('RGB',(1664,2432),'blue').save(p.with_suffix('.preview.png'));a.get_model_detail(str(p))
             with patch('civitai_api.build_opener',side_effect=AssertionError('no background download')):r=a.get_gallery_cached(str(p),0)
-            self.assertTrue(r['ok']);self.assertEqual((r['full']['width'],r['full']['height']),(1664,2432))
+            self.assertTrue(r['ok'])
+            # 查看器只收显示档（默认最长边 1440），原图与保存/复制仍是本地原文件
+            self.assertEqual(max(r['full']['width'],r['full']['height']),1440)
+            self.assertTrue(r['full']['original_available'])
+            self.assertEqual(r['full'].get('display_tier'),':w1440q80')
     def test_warm_missing_remote_image_never_downloads_unviewed_picture(self):
         with TemporaryDirectory() as d,patch.object(config,'APP_DIR',d):
             a=webui.Api.__new__(webui.Api);a.cfg={'cache_original_images':True};a._gallery_item=Mock(return_value={'url':'https://image.civitai.com/not-viewed/original=true/example.png'})

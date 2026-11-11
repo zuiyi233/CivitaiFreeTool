@@ -324,7 +324,11 @@ function switchPage(name) {
   $$(".page").forEach((p) => p.classList.toggle("active", p.id === "page-" + name));
   if (typeof syncModelInspector === "function") syncModelInspector(name === "models");
   if (typeof applyTextAndWindowAppearance === "function") applyTextAndWindowAppearance();
-  if (name === "models") mmScanIfNeeded();
+  if (name === "models") {
+    mmScanIfNeeded();
+    // 页面可能在隐藏状态下渲染过（rect 全 0），切回来补一次首屏多图预取，主位不再空等 hover
+    requestAnimationFrame(() => { try { prefetchMultiForCards(_visibleMasonryCards()); } catch (e) {} });
+  }
   if (name === "library") libScanIfNeeded();
   if (name === "download") refreshDlTarget();
   if (name === "updates") renderUpdatesPage();
@@ -1952,7 +1956,11 @@ function renderMasonry(rows,restore={}) {
    if(masonry){for(const card of [...template.content.children]){const index=Number(card.dataset.idx)-(window.CFTModelManagement?.offset()||0);lanes[index%count].append(card);}}else root.append(template.content);
    offset=end;root.dataset.renderedCount=String(offset);if(offset<rows.length)requestAnimationFrame(append);else{root.dataset.rendering='false';mmStartThumbs(root);window.CFTModelCards?.observeCards();if(restore.mv!==undefined&&$('#mmMasonryViewport'))$('#mmMasonryViewport').scrollTop=restore.mv;if(restore.m!==undefined)root.scrollTop=restore.m;}
   };
-  append();$('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';
+  append();
+  // 首屏多图帧要在渲染完成时就开始取：以前只靠滚动/hover 触发，模型没有本地封面时
+  // 卡片默认是一块空占位，直到鼠标移过去才亮——这正是用户报的「默认不显示示例图」。
+  try { prefetchMultiForCards(_visibleMasonryCards()); } catch (e) { /* 预取失败不影响单图链路 */ }
+  $('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';
 }
 
 async function loadMasonryThumbs(start) {
@@ -2010,8 +2018,56 @@ function _visibleMasonryCards() {
     document.querySelectorAll("#mmMasonry .ms-card"),
     (c) => { const b = c.getBoundingClientRect(); return b.top < vh && b.bottom > 0; });
 }
+function _firstCardFrame(frames) {
+  // 主位优先静帧/视频首帧静图；只有全视频且一个首帧都没有时才退到 <video> 自己解。
+  // 绝不拿 mp4 直链当 <img>（那会拿到 video/mp4 字节，永远解不出图）。
+  let bareVideo = null;
+  for (const f of frames || []) {
+    if (!f || !f[0]) continue;
+    if (!f[1]) return { src: String(f[0]), isVideo: false };
+    if (f[2]) return { src: String(f[2]), isVideo: false };
+    if (!bareVideo) bareVideo = { src: String(f[0]), isVideo: true };
+  }
+  return bareVideo;
+}
+// 没有本地封面时，用多图预取回来的第 0 帧补上主位。以前主位只能等圆环逐个轮到/hover 才亮，
+// 默认是一块空占位；而轮播又假定「第 1 帧已经在主位」从第 2 帧放起，于是 hover 看到的是另一张图。
+// 这里只在主位真的没有 src 时动手，已有封面/已水合的一律不碰（不覆盖用户已经看到的画面）。
+function _hydrateCardCover(path, frames) {
+  const pick = _firstCardFrame(frames);
+  if (!pick) return;
+  document.querySelectorAll("#mmMasonry .ms-img[data-path]").forEach((el) => {
+    if (el.classList.contains("ms-img-alt") || el.dataset.path !== path) return;
+    if (el.getAttribute("src")) return;
+    const wrap = el.closest(".ms-img-wrap");
+    if (!wrap) return;
+    if (pick.isVideo) {
+      if (el.tagName !== "IMG") return;
+      const v = document.createElement("video");
+      v.className = "ms-img"; v.muted = true; v.loop = true; v.playsInline = true;
+      v.preload = "auto"; v.dataset.path = path;
+      v.addEventListener("loadeddata", () => { wrap.dataset.ph = "ok"; }, { once: true });
+      v.addEventListener("error", () => { if (wrap.dataset.ph !== "ok") wrap.dataset.ph = "none"; }, { once: true });
+      wrap.dataset.ph = "loading";
+      v.src = _playableMediaUri(pick.src);
+      el.replaceWith(v);
+      return;
+    }
+    el.onload = () => { wrap.dataset.ph = "ok"; };
+    el.onerror = () => { if (wrap.dataset.ph !== "ok") wrap.dataset.ph = "none"; };
+    wrap.dataset.ph = "loading";
+    el.src = pick.src;
+  });
+}
 async function prefetchMultiForCards(cards) {
   if (!cards || !cards.length) return;
+  // 换筛选/重渲染后卡片元素是新造的、帧却还在缓存里：先把已缓存的第 0 帧补回主位，
+  // 否则每次重排都要重新等 hover/圆环，界面又变成一片空占位。
+  cards.forEach((c) => {
+    const p = c.dataset.path || "";
+    const cached = p && state.coverCacheMulti.get(p);
+    if (cached && cached.length) _hydrateCardCover(p, cached);
+  });
   if (_multiPrefetching) { _multiPending = cards; return; }   // 在途时合并成最后一次请求，不丢弃（丢弃会让 hover 永远等不到帧）
   const need = cards.map((c) => c.dataset.path).filter((p) => p && !state.coverCacheMulti.has(p) && !_multiTried.has(p));
   if (!need.length) return;
@@ -2025,7 +2081,7 @@ async function prefetchMultiForCards(cards) {
       for (const [p, list] of Object.entries(multi)) {
         if (!Array.isArray(list) || !list.length) continue;
         // 帧格式 [[src, isVideo], [mp4Src, true, posterSrc], ...]：src 为 dataURI（本地）或 https/file URL（远程/落盘视频），原样使用
-        state.coverCacheMulti.set(p, list
+        const frames = list
           .filter((f) => Array.isArray(f) && f[0])
           .map((f) => {
             const src = String(f[0]), isVideo = !!f[1];
@@ -2034,7 +2090,11 @@ async function prefetchMultiForCards(cards) {
             // 第三格是这一帧自己的首帧静图（本地 data: 或 CDN 缩略档），起播前画面全靠它，不能在这里丢掉。
             if (isVideo) return [src, true, String(f[2] || ""), Number.isFinite(Number(f[3])) ? Number(f[3]) : -1];
             return [/^data:/i.test(src) || /^https?:/i.test(src) || /^file:/i.test(src) ? src : "data:image/jpeg;base64," + src, false];
-          }));
+          });
+        if (!frames.length) continue;
+        state.coverCacheMulti.set(p, frames);
+        // 默认主位就先亮起来（没有本地封面时用它补），不用等圆环轮到或鼠标移过去
+        _hydrateCardCover(p, frames);
         if (typeof _startCarousel !== "function") continue;
         // 正在 hover 该卡片且刚拿到多图 → 立即启动轮播
         document.querySelectorAll("#mmMasonry .ms-card:hover").forEach((cd) => { if (cd.dataset.path === p) _startCarousel(cd, p); });
@@ -2070,7 +2130,11 @@ function _carouselPlayer(card, path, auto) {
   if (!Array.isArray(list) || !_carouselHasFrames(list)) return null;   // 只有一张静帧就没必要轮
   const wrap = card.querySelector(".ms-img-wrap");
   if (!wrap) return null;
-  const plan = _carouselFramePlan(list);
+  const main = wrap.querySelector(".ms-img:not(.ms-img-alt)");
+  // 主位是否已经有画面：有封面/已水合时，轮播从第 2 帧起（第 1 帧就是主位那张）；
+  // 主位空白（模型没有本地封面，远端帧还没回）时从第 0 帧起，否则用户看到的永远是「另一张」。
+  const hasMain = !!(main && (main.getAttribute("src") || main.currentSrc));
+  const plan = _carouselFramePlan(list, hasMain);
   const st = { card, wrap, list, idx: plan.start, start: plan.start, videoOnly: plan.videoOnly, cur: null, loading: false, seq: 0, dead: new Set(), timer: null, auto: !!auto };
   _masonryCarousel.set(card, st);
   return st;
@@ -2078,8 +2142,8 @@ function _carouselPlayer(card, path, auto) {
 // 帧计划：正常列表第 1 张是本地静帧封面，轮播从第 2 张起；首帧就是视频说明这模型本地没有静帧封面
 // （卡片主位只剩占位图），此时从第 0 帧起，否则主位一直空着。
 // videoOnly = 封面之后没有任何静帧：全视频模型，自动轮播也必须能播，不然整卡在瀑布流里哑火。
-function _carouselFramePlan(frames) {
-  const start = frames[0] && frames[0][1] ? 0 : 1;
+function _carouselFramePlan(frames, hasMain) {
+  const start = frames[0] && frames[0][1] ? 0 : (hasMain === false ? 0 : 1);
   const rest = frames.slice(start).filter((f) => f && f[0]);
   return { start, videoOnly: rest.length > 0 && rest.every((f) => f[1]) };
 }
@@ -2315,6 +2379,7 @@ function _carouselAdvance(st) {
   st.idx = Number.isFinite(st.start) ? st.start : 1; _carouselRearm(st);   // 所有帧都不可用：继续排拍，别把这一轮卡死
 }
 function _startCarousel(card, path) {
+  _autoPlayers.delete(card);              // 悬停接管：立即退出自动结算，否则下一拍 _mmAutoSweep 会把新玩家连 DOM 一起收掉
   const st = _carouselPlayer(card, path, false);
   if (!st) return;
   st.auto = false;                       // 悬停接管：改由这张卡自己的节拍驱动
@@ -2336,10 +2401,13 @@ function _stopCarousel(card) {
 let _autoCursor = 0, _autoTimer = null;
 function _mmAutoSweep() {
   _autoPlayers.forEach((card) => {
-    if (!_masonryCarousel.get(card)) { _autoPlayers.delete(card); return; }
+    const st = _masonryCarousel.get(card);
+    if (!st) { _autoPlayers.delete(card); return; }
     const b = card.getBoundingClientRect();
     const inView = b.top < (window.innerHeight || 0) && b.bottom > 0;
-    if (!card.isConnected || !inView || card.matches(":hover")) { _stopCarousel(card); _autoPlayers.delete(card); }
+    if (!card.isConnected || !inView) { _stopCarousel(card); _autoPlayers.delete(card); return; }
+    // 悬停接管后 st.auto 已是 false：这里只退掉自动记账，不能把刚起的悬停轮播停掉
+    if (card.matches(":hover")) { if (st.auto) _stopCarousel(card); _autoPlayers.delete(card); }
   });
 }
 function _mmAutoTick() {

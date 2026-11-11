@@ -45,8 +45,9 @@ C 站 `modelVersions[].images` 每项：`{url, type: 'image'|'video', imageUrl(�
 
 - `image_gallery.display_url(url, max_width, quality, natural_width)` 造显示档；`read_bytes/preview(..., max_width, quality)`。
 - 缓存键按档位分档，**默认档（无档位）必须与旧键逐字节一致**，否则已缓存的 68 个文件集体作废、触发一轮全库重下。
-- `.civitai.info` 转码会**剥掉 EXIF/UserComment**：显示档字节一律不得用于提取生成参数，只认已缓存的原图字节；取不到就退回 info 的 meta 并置 `metadata_from_original=False`、`downgraded=True`。查看器如实显示"生成参数未从原图读取"。
-- `save_gallery_image` / `copy_gallery_image` / `get_gallery_cached` **始终走原图档**，不受显示档影响。
+- `.civitai.info` 转码会**剥掉 EXIF/UserComment**：CDN 转码的显示档字节一律不得用于提取生成参数，只认已缓存的原图字节；取不到就退回 info 的 meta 并置 `metadata_from_original=False`、`downgraded=True`。查看器如实显示"生成参数未从原图读取"。本地原图重编码的显示档不在此列：参数在重编码前就从原图字节读出，仍标 `metadata_from_original=True`。
+- `save_gallery_image` / `copy_gallery_image` **始终走原图档**，不受显示档影响；查看器显示路径（`get_gallery_cached` / `get_gallery_image`）统一走显示档。**本地原图同样按显示档重编码后再交给查看器**（默认 1440/q80），原图字节一个都不改。
+- 旧版按 4096/q94 存下的本地预览（实测单张 4.3MB）在读取时若超过 1MB，会按当前显示档重编码一次并写入 `:w1440q80` 档位键；重编码失败（例如本地原图本身超过 `image_max_mb`）继续回退旧预览，不能把原本能看的图判死。
 
 **上限与时限（配置键即口径，两处实现必须算出同一个值）**
 

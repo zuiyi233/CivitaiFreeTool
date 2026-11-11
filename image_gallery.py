@@ -637,7 +637,7 @@ def _original_info_bytes(item,cfg):
         return None
 
 
-def preview(item,cfg,max_width=None,quality=None):
+def preview(item,cfg,max_width=None,quality=None,_source_original_bytes=None):
     from PIL import Image
     import base64
     if _is_video_item(item):
@@ -650,12 +650,17 @@ def preview(item,cfg,max_width=None,quality=None):
             with Image.open(io.BytesIO(raw)) as im:im.verify()
             return {**cached,'cache_hit':True}
         except Exception:pass
-    data,fmt,w,h,original=read_bytes(item,cfg,max_width,quality)
-    # original=False 且请求过档位 -> 实际取到的是显示档字节；回落原图时按原图档缓存。
-    tier=requested_tier if (requested_tier and not original) else ''
+    if _source_original_bytes is None:
+        data,fmt,w,h,original=read_bytes(item,cfg,max_width,quality)
+    else:
+        # 离线重编码：调用方已拿到原图字节（本地文件或 gallery_cache 的原图缓存），绝不发网络。
+        data=_source_original_bytes;original=True;w=h=0
+    # 请求过档位就一律按显示档重编码——拿到原图字节（本地文件 / CDN 回落 / 已缓存原图）
+    # 也一样，只是参数可以在重编码前从原图字节读出。保存/复制不传档位，仍是原图语义。
+    tier=requested_tier
     metadata_from_original=True
     saved=None
-    if tier:
+    if tier and not original:
         # C站 width=/quality= 转码会剥掉 EXIF/UserComment：显示档字节一律不用于提取生成参数，
         # 只认已缓存的原图字节；没有原图缓存时退回 info.json 里已有的 meta，并如实标注。
         saved=_original_info_bytes(item,cfg)
@@ -663,13 +668,23 @@ def preview(item,cfg,max_width=None,quality=None):
         if saved is None:saved={}
     with Image.open(io.BytesIO(data)) as im:
         info=dict(im.info)
-        if not tier:
+        if not tier or original:
             try:info['UserComment']=im.getexif().get(0x9286) or info.get('UserComment')
             except Exception:pass
             saved=info
         fields=generation(item,saved=saved)
-        im=im.convert('RGBA' if 'A' in im.getbands() else 'RGB');im.thumbnail((4096,4096))
-        buf=io.BytesIO();im.save(buf,'PNG' if im.mode=='RGBA' else 'JPEG',**({} if im.mode=='RGBA' else {'quality':94}))
+        im=im.convert('RGBA' if 'A' in im.getbands() else 'RGB')
+        if tier:
+            side=_positive_int(max_width,4096) or 4096
+            im.thumbnail((side,side))
+            quality_value=_positive_int(quality,100) or 94
+            buf=io.BytesIO()
+            if im.mode=='RGBA':im.save(buf,'PNG')
+            else:im.save(buf,'JPEG',quality=quality_value,subsampling=2)
+            w,h=im.size
+        else:
+            im.thumbnail((4096,4096))
+            buf=io.BytesIO();im.save(buf,'PNG' if im.mode=='RGBA' else 'JPEG',**({} if im.mode=='RGBA' else {'quality':94}))
         mime='image/png' if im.mode=='RGBA' else 'image/jpeg'
     if tier and not metadata_from_original:
         fields['metadata_note']=fields.get('metadata_note') or '显示档为 C站转码图片，未读取原图内嵌参数；完整生成数据请用原图档或 C站图片接口查询。'

@@ -365,6 +365,78 @@ class PreviewHonestyTests(unittest.TestCase):
                 b=image_gallery.preview(item,cfg,1440,80)
             self.assertTrue(b.get('cache_hit'));self.assertEqual(b['display_tier'],':w1440q80')
 
+class LocalDisplayTierTests(unittest.TestCase):
+    def test_local_preview_reencodes_at_display_tier_and_keeps_original(self):
+        with TemporaryDirectory() as d,patch.object(config,'APP_DIR',d):
+            p=Path(d)/'big.png';p.write_bytes(png_bytes((3000,2000)))
+            before=p.read_bytes();item={'local_path':str(p),'width':3000}
+            cfg={'cache_original_images':True}
+            r=image_gallery.preview(item,cfg,1440,80)
+            self.assertTrue(r['ok']);self.assertTrue(r['downgraded'])
+            self.assertEqual(r['display_tier'],':w1440q80')
+            self.assertTrue(r['original_available']);self.assertTrue(r['metadata_from_original'])
+            self.assertEqual(r['meta']['prompt'],'mountain landscape')
+            self.assertLessEqual(max(r['width'],r['height']),1440)
+            with Image.open(io.BytesIO(base64.b64decode(r['b64'],validate=True))) as im:
+                self.assertLessEqual(max(im.size),1440)
+            self.assertEqual(p.read_bytes(),before,'显示档绝不能改动本地原图')
+            cached=image_gallery.cache_load(item,cfg,'preview',':w1440q80')
+            self.assertTrue(cached and cached.get('ok'))
+            self.assertIsNone(image_gallery.cache_load(item,cfg,'preview'))
+
+    def test_oversize_legacy_preview_rebuilt_but_small_one_kept(self):
+        with TemporaryDirectory() as d,patch.object(config,'APP_DIR',d):
+            p=Path(d)/'big.png';p.write_bytes(png_bytes((3000,2000)))
+            item={'local_path':str(p)}
+            cfg={'cache_original_images':True,'gallery_display_width':1440,'gallery_display_quality':80}
+            small={'url':BIG,'width':2048}
+            image_gallery.cache_store(small,cfg,'preview',{'ok':True,'b64':'A'*1024,'width':1200,'height':800})
+            api=webui.Api.__new__(webui.Api);api.cfg=cfg
+            with patch.object(webui.Api,'_gallery_item',return_value=small):
+                got=api.get_gallery_cached('m.safetensors',0)
+            self.assertTrue(got.get('ok'));self.assertEqual(got['full']['width'],1200)  # 小旧缓存不重编码
+
+            image_gallery.cache_store(item,cfg,'preview',{'ok':True,'b64':'A'*(2*1024*1024),'width':3000,'height':2000})
+            with patch.object(webui.Api,'_gallery_item',return_value=item):
+                got=api.get_gallery_cached('m.safetensors',0)
+            self.assertTrue(got.get('ok'))
+            self.assertEqual(got['full']['display_tier'],':w1440q80')
+            self.assertLessEqual(max(got['full']['width'],got['full']['height']),1440)
+            self.assertIsNotNone(image_gallery.cache_load(item,cfg,'preview',':w1440q80'))
+
+    def test_remote_legacy_preview_rebuilt_offline_from_cached_original(self):
+        with TemporaryDirectory() as d,patch.object(config,'APP_DIR',d):
+            item={'url':BIG,'width':2048}
+            cfg={'cache_original_images':True,'gallery_display_width':1440,'gallery_display_quality':80}
+            image_gallery.cache_store(item,cfg,'original',png_bytes((3000,2000)))
+            image_gallery.cache_store(item,cfg,'preview',{'ok':True,'b64':'A'*(2*1024*1024),'width':3000,'height':2000})
+            api=webui.Api.__new__(webui.Api);api.cfg=cfg
+            with patch.object(webui.Api,'_gallery_item',return_value=item),\
+                 patch('civitai_api.build_opener',side_effect=AssertionError('offline only')):
+                got=api.get_gallery_cached('m.safetensors',0)
+            self.assertTrue(got.get('ok'))
+            self.assertEqual(got['full']['display_tier'],':w1440q80')
+            self.assertLessEqual(max(got['full']['width'],got['full']['height']),1440)
+            self.assertEqual(got['full']['meta'].get('prompt'),'mountain landscape')
+            self.assertIsNotNone(image_gallery.cache_load(item,cfg,'preview',':w1440q80'))
+
+    def test_unreadable_local_original_still_serves_legacy_preview(self):
+        with TemporaryDirectory() as d,patch.object(config,'APP_DIR',d):
+            p=Path(d)/'huge.png'
+            Image.frombytes('RGB',(1200,1200),os.urandom(1200*1200*3)).save(p,format='JPEG',quality=95)
+            self.assertGreater(p.stat().st_size,1024*1024)
+            item={'local_path':str(p)}
+            cfg={'cache_original_images':True,'image_max_mb':1,'gallery_display_width':1440,'gallery_display_quality':80}
+            legacy={'ok':True,'b64':'A'*(2*1024*1024),'width':3000,'height':2000}
+            image_gallery.cache_store(item,cfg,'preview',legacy)
+            api=webui.Api.__new__(webui.Api);api.cfg=cfg
+            with patch.object(webui.Api,'_gallery_item',return_value=item):
+                got=api.get_gallery_cached('m.safetensors',0)
+            self.assertTrue(got.get('ok'))
+            self.assertEqual((got['full']['width'],got['full']['height']),(3000,2000))
+            self.assertIsNone(image_gallery.cache_load(item,cfg,'preview',':w1440q80'))
+
+
 class RealLibraryParityTests(unittest.TestCase):
     """第 9 条：真实库只读对拍。CI 默认跳过，仅当 CIVITAI_TEST_REAL_LIBRARY 指向存在目录。"""
     ROOT=os.environ.get('CIVITAI_TEST_REAL_LIBRARY',r'D:\ComfyUI_Mie_2026_V8.0\ComfyUI\models')

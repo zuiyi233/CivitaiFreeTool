@@ -54,7 +54,12 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   ok('首屏只预取视口内的卡片');
 
   // 滚动到最底部：真正的滚动容器是 main.content，冒泡监听收不到——回归点
-  await page.evaluate(()=>{const s=document.querySelector('.content');s.scrollTop=s.scrollHeight;});
+  // 卡片图只在进入视口后才挂 src、才会长到最终高度，滚一次到底可能仍停在半路；
+  // 模拟用户连续滚到底（每步都等一拍让懒加载撑开布局），再断言最后一张真的进了视口。
+  await page.evaluate(async()=>{const s=document.querySelector('.content');
+    for(let i=0;i<6;i++){s.scrollTop=s.scrollHeight;await new Promise(r=>setTimeout(r,160));}});
+  await page.waitForFunction(()=>{const c=document.querySelectorAll('#mmMasonry .ms-card');const b=c[c.length-1].getBoundingClientRect();
+    return b.top<innerHeight&&b.bottom>0;},null,{timeout:5000});
   await page.waitForFunction(p=>window.fixtureCalls.some(c=>c.method==='get_covers_multi'&&c.args[0].includes(p)),
                              await page.evaluate(()=>window.fixturePaths[7]),{timeout:5000});
   ok('滚出首屏的卡片：滚动会驱动多图预取（capture 监听生效）');
@@ -98,6 +103,48 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   await page.mouse.move(8,8);
   await page.waitForFunction(()=>document.querySelectorAll('#mmMasonry .ms-img-alt').length===0,null,{timeout:4000});
   ok('移开鼠标后叠层帧清理干净');
+
+  // ===== 默认主位：没有本地封面时也要先显示第 1 帧，而不是等 hover =====
+  const hydrateCheck = await page.evaluate(async ()=>{
+    const c=document.querySelector('#mmMasonry .ms-card'), p=c.dataset.path;
+    const img=c.querySelector('.ms-img'); img.removeAttribute('src'); c.querySelector('.ms-img-wrap').dataset.ph='none';
+    state.coverCacheMulti.delete(p); _multiTried.delete(p);
+    await prefetchMultiForCards([c]);
+    for(let i=0;i<50&&!img.getAttribute('src');i++)await new Promise(r=>setTimeout(r,50));
+    return {src:String(img.getAttribute('src')||''),first:String(((window.fixtureMultiCovers[p]||[])[0]||[])[0]||'')};
+  });
+  assert(hydrateCheck.src,'多图帧回来后主位仍是空白');
+  assert.equal(hydrateCheck.src,hydrateCheck.first,'主位显示的不是第 1 帧');
+  ok('没有本地封面：多图预取回来后主位立即显示第 1 帧（不再空等 hover）');
+
+  const startIdx = await page.evaluate(async ()=>{
+    const c=document.querySelector('#mmMasonry .ms-card'), p=c.dataset.path;
+    const img=c.querySelector('.ms-img'); img.removeAttribute('src'); c.querySelector('.ms-img-wrap').dataset.ph='none';
+    _stopCarousel(c); _startCarousel(c,p); await new Promise(r=>setTimeout(r,180));
+    const alts=[...c.querySelectorAll('.ms-img-alt')], frames=state.coverCacheMulti.get(p)||[];
+    const out={alt:String(alts.length?(alts[alts.length-1].getAttribute('src')||alts[alts.length-1].currentSrc||''):''),
+               first:String((frames[0]||[])[0]||'')};
+    _stopCarousel(c); img.src=window.fixtureMultiCovers[p][0][0]; c.querySelector('.ms-img-wrap').dataset.ph='ok';
+    return out;
+  });
+  assert.equal(startIdx.alt,startIdx.first,'主位空白时轮播仍从第 2 帧起，第一张被跳过');
+  ok('主位原本空白时轮播从第 1 帧起（不再跳过它显示「另一张」）');
+
+  const takeover = await page.evaluate(async ()=>{
+    const c=document.querySelector('#mmMasonry .ms-card'), p=c.dataset.path;
+    _stopCarousel(c);
+    const st=_carouselPlayer(c,p,true); st.auto=true; _autoPlayers.add(c); _carouselAdvance(st);
+    _startCarousel(c,p);                    // 模拟 mouseover 接管
+    const realMatch=Element.prototype.matches;
+    Element.prototype.matches=function(sel){return sel===':hover'&&this===c?true:realMatch.call(this,sel);};
+    _mmAutoSweep();                         // 下一拍自动结算（旧写法在这里把悬停轮播杀掉）
+    Element.prototype.matches=realMatch;
+    const out={alive:_masonryCarousel.get(c)===st&&!!st.timer,alts:c.querySelectorAll('.ms-img-alt').length,auto:st.auto};
+    _stopCarousel(c); return out;
+  });
+  assert.equal(takeover.alive,true,'悬停接管后播放器被自动结算清掉了');
+  assert(takeover.alts>0,'悬停轮播的叠层被自动结算一并移除');
+  ok('悬停接管后自动结算只退记账，不会停掉正在播的悬停轮播');
 
   // 慢网：预载帧在鼠标移开之后才回来。旧写法 _stopCarousel 只清当前那张叠层，不取消在途预载，
   // 晚到的帧会挂到已经停播的卡片上变成永久孤儿图（实测叠层数 2→移开后仍剩 1）。
@@ -222,6 +269,25 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   assert.equal(whilePending.videoWidth,0,'这条路径本来就没解出任何视频帧（poster 是唯一有画面的东西）');
   assert.equal(whilePending.alt,1,'同一时刻只应有一层叠帧');
   ok('视频帧的 <video> 带首帧静图：三元组第三格经预取映射仍在缓存里，poster 实测 '+posterDu.length+' 字节 data URL（开头 '+mounted.attr.slice(0,22)+'…），解码前元素留在卡片上（'+whilePending.alt+' 层叠帧）');
+
+  // 全视频且没有首帧静图：主位至少挂一个不自动播放的 <video>，让首帧自己解出来；
+  // 一屏多路自动播放（旧语义）不变——这里只要求默认不是空白，hover/自动节拍才真正播。
+  const videoHydrate = await page.evaluate(([p,src])=>{
+    const host=document.querySelector('#mmMasonry');
+    const card=document.createElement('div');card.className='ms-card';card.dataset.path=p;
+    card.innerHTML='<div class="ms-img-wrap" data-ph="none"><img class="ms-img" data-path="'+p+'" alt=""/></div>';
+    host.append(card);
+    _hydrateCardCover(p,[[src,true,'']]);
+    const v=card.querySelector('video.ms-img');
+    const out={tag:v?v.tagName:'',preload:v?v.getAttribute('preload'):'',muted:v?!!v.muted:false,autoplay:v?!!v.autoplay:false};
+    card.remove();
+    return out;
+  },['D:/Demo/models/videoonly.safetensors',hangSrc]);
+  assert.equal(videoHydrate.tag,'VIDEO','全视频模型的主位没有挂 <video>');
+  assert.equal(videoHydrate.preload,'auto');
+  assert.equal(videoHydrate.muted,true);
+  assert.equal(videoHydrate.autoplay,false,'默认主位不该自动播放视频');
+  ok('全视频且无首帧的模型：主位挂静音 <video> 预解首帧，但不自动播放');
   await page.evaluate(()=>[...document.querySelectorAll('#mmMasonry .ms-card')].forEach(c=>_stopCarousel(c)));
 
   // 本地落盘的视频在浏览器兜底模式下必须换同源 /api/media：页面是 http origin 时 Chromium 拒绝

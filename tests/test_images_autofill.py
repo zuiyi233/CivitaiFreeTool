@@ -430,6 +430,43 @@ class FillRunTests(unittest.TestCase):
             self.assertEqual((stats['downloaded'],stats['failed']),(1,1),stats)
             self.assertIn('1 帧失败',stats['msg'],stats['msg'])
 
+    def test_oversized_original_falls_back_to_display_tier(self):
+        # 真实库存在 22MB 的 PNG 原图（默认单张上限 20MB）：原图被拦不代表这帧没救，
+        # 同一张的 width=1440 显示档只有几百 KB。以前只记「补帧失败」，而详情里明明看得见示例图。
+        with TemporaryDirectory() as d:
+            model=write_model(d,images=[{'url':U0,'width':4416,'height':3776}])
+            dest=webui._frame_file(os.path.splitext(model)[0],'image',1,'.png')
+            calls=[]
+            def fake(url,dst,**kw):
+                calls.append(url)
+                if 'original=true' in url:
+                    kw['meta'].update(reason='too_large',size=23*MB,limit=20*MB)
+                    return False
+                Path(dst).write_bytes(b'img');kw['meta'].update(reason='')
+                return True
+            with patch.object(webui,'_download_image_limited',side_effect=fake),\
+                 patch.object(webui.shutil,'disk_usage',return_value=Mock(free=10**12)):
+                stats=webui._images_fill_run(model,[('image',U0,dest)],{'image_max_mb':20})
+            self.assertEqual((stats['downloaded'],stats['failed'],stats['downscaled']),(1,0,1),stats)
+            self.assertEqual(len(calls),2,calls)
+            self.assertIn('original=true',calls[0])
+            self.assertIn('width=1440',calls[1]);self.assertNotIn('original=true',calls[1])
+            self.assertIn('显示档',stats['msg'],stats['msg'])
+
+    def test_failed_tier_fallback_surfaces_reason(self):
+        # 降档也失败时，界面必须说出真实原因（原图超限），而不是只剩一句「补帧失败 N 帧」。
+        with TemporaryDirectory() as d:
+            model=write_model(d)
+            dest=webui._frame_file(os.path.splitext(model)[0],'image',1,'.png')
+            def fake(url,dst,**kw):
+                kw['meta'].update(reason='too_large',size=23*MB,limit=20*MB)
+                return False
+            with patch.object(webui,'_download_image_limited',side_effect=fake),\
+                 patch.object(webui.shutil,'disk_usage',return_value=Mock(free=10**12)):
+                stats=webui._images_fill_run(model,[('image',U0,dest)],{'image_max_mb':20})
+            self.assertEqual((stats['downloaded'],stats['failed']),(0,1),stats)
+            self.assertIn('显示档',stats['msg'],stats['msg'])
+
     def test_free_space_math_and_skip(self):
         with patch.object(webui.shutil,'disk_usage',return_value=Mock(free=60*MB)):
             ok,_note=webui._fill_free_space_ok('X:/',{},'image');self.assertTrue(ok)          # 20+32=52MB < 60MB

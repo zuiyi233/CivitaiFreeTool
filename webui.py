@@ -398,18 +398,28 @@ def _ensure_local_videos(base, images, proxy=None, verify=True, limit=None, max_
     return stats
 
 
-def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_bytes=None, deadline=None):
+def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_bytes=None, deadline=None,
+                            meta=None):
     """流式下载图片到本地（.tmp + 原子替换；超限/过小/非图片格式返回 False）。
 
     与 gui._download_image 的唯一区别是体积上限：上限来自 config.image_max_mb，超了直接丢弃，
     绝不留下半张图（半张图会让查看器解码失败并占着缓存额度）。magic bytes 校验顺带挡住
     「.jpg 尾缀实为 mp4」这类伪装。deadline 是 time.monotonic() 的绝对截止点，
-    慢流靠 socket timeout 斩不断（见 _download_video 同一说明）。"""
+    慢流靠 socket timeout 斩不断（见 _download_video 同一说明）。
+    meta 是可选出参：失败时写入 {"reason": "too_large"/"too_small"/"not_image"/"error", ...}，
+    调用方据此决定「原图超限就换显示档重试」并把真实原因报到界面上，而不是只说一句网络失败。"""
     import urllib.request
     import image_gallery
     from gui import _is_image_bytes
     if max_bytes is None:
         max_bytes = _image_cap_bytes(None)
+
+    def _note(reason, **kw):
+        if meta is not None:
+            meta.clear()
+            meta.update({"reason": reason})
+            meta.update(kw)
+
     tmp = dest + ".tmp"
     created = False
     try:
@@ -421,10 +431,12 @@ def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_
         got = 0
         with opener.open(req, timeout=timeout) as r:
             try:
-                if int(r.headers.get("Content-Length") or 0) > max_bytes:
-                    return False
+                length = int(r.headers.get("Content-Length") or 0)
             except (TypeError, ValueError):
-                pass
+                length = 0
+            if length > max_bytes:
+                _note("too_large", size=length, limit=max_bytes)
+                return False
             # 独占创建：目录/链接形态的预置 .tmp 直接拒绝；上次中断留下的普通 .tmp 由 helper 清掉重来
             fd = image_gallery.open_exclusive_tmp(tmp)
             created = True
@@ -437,24 +449,30 @@ def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_
                         break
                     got += len(chunk)
                     if got > max_bytes:
+                        _note("too_large", size=got, limit=max_bytes)
                         raise ValueError("image too large")
                     f.write(chunk)
         if got < 100:
             os.unlink(tmp)
+            _note("too_small", size=got)
             return False
         with open(tmp, "rb") as f:
             head = f.read(32)
         if not _is_image_bytes(head):
             os.unlink(tmp)
+            _note("not_image")
             return False
         os.replace(tmp, dest)
+        _note("")
         return True
-    except Exception:
+    except Exception as e:
         if created:   # 同 _download_video：拒绝别人的 .tmp 时不能顺手把它删了
             try:
                 os.unlink(tmp)
             except Exception:
                 pass
+        if meta is None or not meta.get("reason"):
+            _note("deadline" if isinstance(e, TimeoutError) else "error", error=type(e).__name__)
         return False
 
 
@@ -733,6 +751,34 @@ def _poster_probe_sweep(cfg):
         pass
 
 
+def _image_display_fallback(url, cfg):
+    """原图超过体积上限时的显示档直链（只改官方 CDN 的可改写链接，其它返回 ''）。"""
+    try:
+        import image_gallery
+        width, quality = _gallery_display_tier(cfg)
+        return image_gallery.display_url(url, width, quality, None) or ""
+    except Exception:
+        return ""
+
+
+def _image_download_note(meta, cfg):
+    """把 _download_image_limited 的失败原因翻成界面能读懂的一句话。"""
+    reason = (meta or {}).get("reason")
+    if reason == "too_large":
+        try:
+            limit = int((meta or {}).get("limit") or _image_cap_bytes(cfg))
+        except (TypeError, ValueError):
+            limit = _image_cap_bytes(cfg)
+        return "原图超过单张上限 %dMB" % max(1, limit // (1024 * 1024))
+    if reason == "deadline":
+        return "超出单帧时限，下次打开继续"
+    if reason == "not_image":
+        return "返回内容不是图片"
+    if reason == "too_small":
+        return "返回内容过小，未落盘"
+    return "网络或读取失败"
+
+
 def _images_fill_run(path, targets, cfg, state=None, cancel=None, deadline_s=None):
     """串行执行补帧清单（同时只 1 张在写），进度写进 state，任何失败只记账不抛异常。
 
@@ -742,11 +788,13 @@ def _images_fill_run(path, targets, cfg, state=None, cancel=None, deadline_s=Non
     started = time.monotonic()
     if deadline_s is None:
         deadline_s = _fetch_deadline_s(cfg)
-    stats = {"total": len(targets or []), "downloaded": 0, "failed": 0, "skipped": 0, "msg": ""}
+    stats = {"total": len(targets or []), "downloaded": 0, "failed": 0, "skipped": 0,
+             "downscaled": 0, "msg": ""}
     # 开工先扫一次上一轮被杀/超时留下的参考片：sweep 原本只挂在「取帧成功」之后，进程一被终止
     # 就再也没机会跑（video_probe 里的残留因此能堆到 12MB × 崩溃次数）。
     _poster_probe_sweep(cfg)
     note = ""   # 最后一项的跳过/失败原因；空清单时也要有值可报
+    fail_note = ""   # 第一批失败的真实原因（原图超限/网络/解码），失败计数之外必须让用户看见
     # 磁盘余量按模型所在盘探测：帧与权重同窝，窝目录一定在，探它不会再抛错把整批误判成「空间不足」
     probe_dir = os.path.dirname(os.path.abspath(path)) if path else None
     out_dir = None
@@ -826,9 +874,29 @@ def _images_fill_run(path, targets, cfg, state=None, cancel=None, deadline_s=Non
                             pass
                         _poster_probe_sweep(cfg)
                 else:
+                    meta = {}
                     ok = _download_image_limited(url, dest, timeout=min(60, max(5, int(left))), proxy=proxy,
                                                  verify=verify, max_bytes=_image_cap_bytes(cfg),
-                                                 deadline=started + deadline_s)
+                                                 deadline=started + deadline_s, meta=meta)
+                    if not ok and meta.get("reason") == "too_large":
+                        # 原图是 PNG 大图（实测 22MB）时会被 image_max_mb 拦下，而同一张的显示档
+                        # 只有几百 KB。不降档就等于「明明看得见示例图，补帧却永远失败」。
+                        tier_url = _image_display_fallback(url, cfg)
+                        if tier_url and tier_url != url:
+                            meta2 = {}
+                            ok = _download_image_limited(
+                                tier_url, dest, timeout=min(60, max(5, int(left))), proxy=proxy,
+                                verify=verify, max_bytes=_image_cap_bytes(cfg),
+                                deadline=started + deadline_s, meta=meta2)
+                            if ok:
+                                stats["downscaled"] += 1
+                                note = "原图超过体积上限，已存显示档"
+                            else:
+                                note = "原图超过体积上限，显示档也没取到"
+                        else:
+                            note = "原图超过体积上限，且无法改用显示档"
+                    elif not ok:
+                        note = _image_download_note(meta, cfg)
         except Exception:
             ok = False
         if ok:
@@ -837,20 +905,36 @@ def _images_fill_run(path, targets, cfg, state=None, cancel=None, deadline_s=Non
             stats["skipped"] += 1
         else:
             stats["failed"] += 1
+            if note and not fail_note:
+                fail_note = note
         if state is not None:
             state["done"] = state.get("done", 0) + 1
             state["downloaded"] = stats["downloaded"]
             state["failed"] = stats["failed"]
             state["skipped"] = stats["skipped"]
+            state["downscaled"] = stats["downscaled"]
     if not stats["msg"]:
         # 失败原因也要能冒出来：全批一张没成时，界面不能只说"无需补帧"
         reason = note if (stats["skipped"] or (note and not stats["downloaded"])) \
             else ("补帧完成" if stats["downloaded"]
                   else ("补帧失败 %d 帧" % stats["failed"] if stats["failed"] else "无需补帧"))
+        if stats["failed"] and not stats["downloaded"] and "失败" not in reason:
+            reason = "补帧失败 %d 帧：%s" % (stats["failed"], reason or fail_note or "原因未知")
         if stats["failed"] and stats["downloaded"] and "失败" not in reason:
-            reason += "（另有 %d 帧失败）" % stats["failed"]
+            reason += "（另有 %d 帧失败%s）" % (stats["failed"], ("：" + fail_note) if fail_note else "")
+        if stats["downscaled"]:
+            if reason == "补帧完成":
+                reason = "%d 帧存为显示档（原图超过单张上限）" % stats["downscaled"]
+            else:
+                reason += "，%d 帧存为显示档（原图超过单张上限）" % stats["downscaled"]
         stats["msg"] = reason
     return stats
+
+
+# 旧版把本地原图按 4096/q94 存过预览，单张能到几 MB（实测缓存里最大 4.5MB）。
+# 这类无档位旧缓存超过 1MB 时按显示档重编码一次，之后命中 ':w1440q80' 的轻量缓存；
+# 小于 1MB 的旧预览继续原样服务，不为统一格式让每次打开都重解码。
+_DISPLAY_CACHE_MIGRATE_BYTES = 1024 * 1024
 
 
 def _gallery_display_tier(cfg):
@@ -867,7 +951,7 @@ def _gallery_display_tier(cfg):
     return max(256, min(4096, width)), max(40, min(100, quality))
 
 
-def _gallery_preview(item, cfg):
+def _gallery_preview(item, cfg, **extra):
     """查看器显示档预览：把 gallery_display_width / gallery_display_quality 交给 image_gallery.preview。
 
     只有「显示」走这一档 —— save_gallery_image / copy_gallery_image / get_gallery_cached 继续按原图档读，
@@ -883,7 +967,7 @@ def _gallery_preview(item, cfg):
     except (TypeError, ValueError):
         params = {}
     accepts_any = any(p.kind is p.VAR_KEYWORD for p in params.values())
-    kwargs = {k: v for k, v in wanted.items() if accepts_any or k in params}
+    kwargs = {k: v for k, v in {**wanted, **extra}.items() if accepts_any or k in params}
     return image_gallery.preview(item, cfg, **kwargs)
 
 
@@ -3751,13 +3835,32 @@ class Api:
             # 而这里原来不带 tier，等于查另一个键位——查看过多少次都命不中，"秒开本地缓存"整条快路径空转。
             width,quality=_gallery_display_tier(self.cfg)
             full=image_gallery.cache_load(item,self.cfg,'preview',image_gallery.cache_tier(width,quality))
+            local_ready=bool(allow_local and self.cfg.get('cache_original_images') is True and item.get('local_path') and os.path.isfile(item['local_path']))
             if not isinstance(full,dict) or not full.get('ok') or not full.get('b64'):
-                # 老缓存（无档位后缀）继续可用，不因本轮改档位而作废重下
-                full=image_gallery.cache_load(item,self.cfg,'preview')
+                # 老缓存（无档位后缀）继续可用；但超过 1MB 的旧预览先按显示档重编码：
+                # 那是老代码按 4096/q94 从原图存的，查看器秒开却仍在传几 MB 的大图。
+                legacy=image_gallery.cache_load(item,self.cfg,'preview')
+                legacy_ok=isinstance(legacy,dict) and bool(legacy.get('ok')) and bool(legacy.get('b64'))
+                legacy_size=len(str(legacy.get('b64') or ''))*3//4 if legacy_ok else 0
+                if legacy_ok and legacy_size<=_DISPLAY_CACHE_MIGRATE_BYTES:
+                    full=legacy
+                else:
+                    if local_ready:
+                        try:full=_gallery_preview(item,self.cfg)
+                        except Exception:full=None
+                    elif self.cfg.get('cache_original_images') is True:
+                        # 远程图完整看过一次后 gallery_cache 里已有原图字节：离线重编码，
+                        # get_gallery_cached 的「绝不访问网络」契约不变。
+                        try:source=image_gallery.cache_load(item,self.cfg,'original')
+                        except Exception:source=None
+                        if source:
+                            try:full=_gallery_preview(item,self.cfg,_source_original_bytes=source)
+                            except Exception:full=None
+                    if (not isinstance(full,dict) or not full.get('ok') or not full.get('b64')) and legacy_ok:
+                        full=legacy   # 重编码失败（如原图超 image_max_mb）别把原本能看的图判死
             if not isinstance(full,dict) or not full.get('ok') or not full.get('b64'):
-                # 已有本地原图可以直接准备；没有本地文件时绝不在后台请求 CDN。
-                if not allow_local or self.cfg.get('cache_original_images') is not True or not item.get('local_path') or not os.path.isfile(item['local_path']):return {'ok':False,'cached':False}
-                full=image_gallery.preview(item,self.cfg)
+                # 没有本地原图、也没有可离线重编码的原图缓存时，绝不在后台请求 CDN。
+                return {'ok':False,'cached':False}
             metadata=image_gallery.cache_load(item,self.cfg,'metadata')
             # 源图内嵌参数也在高清预览缓存中；没有数据时不假装已获取在线信息。
             if not isinstance(metadata,dict) or not metadata.get('ok'):
@@ -4227,7 +4330,7 @@ class Api:
                     return {"ok": True, "started": False, "reason": "该模型的补帧任务已在进行",
                             "total": running.get("total", 0)}
                 job = {"path": path, "dir": out_dir, "total": len(pending), "done": 0, "downloaded": 0,
-                       "failed": 0, "skipped": 0, "msg": "", "cancel": threading.Event(),
+                       "failed": 0, "skipped": 0, "downscaled": 0, "msg": "", "cancel": threading.Event(),
                        "finished": False, "trigger": reason, "quota": quota}
                 reg["jobs"][key] = job
                 for stale in list(reg["jobs"])[:-32]:   # 只留最近 32 条进度（前端按 path 轮询，历史无需长存）
@@ -4292,7 +4395,8 @@ class Api:
         return json.dumps({"ok": True, "running": not job.get("finished"), "path": job.get("path", ""),
                            "dir": job.get("dir", ""), "total": job.get("total", 0), "done": job.get("done", 0),
                            "downloaded": job.get("downloaded", 0), "failed": job.get("failed", 0),
-                           "skipped": job.get("skipped", 0), "reason": job.get("reason", ""),
+                           "skipped": job.get("skipped", 0), "downscaled": job.get("downscaled", 0),
+                           "reason": job.get("reason", ""),
                            "quota": job.get("quota") or {},
                            "msg": job.get("msg", "")}, ensure_ascii=False)
 
