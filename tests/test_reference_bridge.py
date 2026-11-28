@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import browser_bridge
 import config
+import reference_library
 import webui
 
 PORT = 0   # 由 BridgeBase.setUpClass 写回实际端口（test_browser_bridge.boot_bridge 同款思路）
@@ -563,6 +564,106 @@ class RealFlowTests(BridgeBase):
             hits.extend(f for f in files if f.startswith("777"))
         self.assertEqual(len([f for f in hits if not f.endswith(".json")]), 1)  # 一份原图
         self.assertEqual(len([f for f in hits if f.endswith(".json")]), 1)      # 一份 sidecar
+
+    # ------------------------------------------------------ localPath 分支（v1.2 契约 §5.1）
+    def test_save_localpath_flow_then_already(self):
+        """localPath 全链路：PIL 校验 → 复制（源文件不动）→ sidecar（含 localPath）→ 登记。
+        幂等：同路径+mtime+size 再存 → already:true 且不改已落盘文件。"""
+        src = make_png(os.path.join(self._tmp.name, "comfy_out", "cft_saved_00001_.png"), 320, 200)
+        body = {"localPath": src, "collection": "ComfyUI 出图"}
+        _status, out, _ct = req("/api/reference/save", method="POST", body=body)
+        self.assertEqual(_status, 200, out)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["collection"], "ComfyUI 出图")
+        self.assertFalse(out["hasMeta"])
+        self.assertEqual(out.get("reason"), "no_meta")       # 本地分支恒无 C 站元数据
+        path = out["path"]
+        self.assertTrue(os.path.isfile(path))
+        self.assertTrue(os.path.isfile(src))                 # 只复制不移动
+        # 三级目录形状：<集合>/未标注/<YYYY-MM>/<16位 9 开头 local_id>_image.png
+        rel = os.path.relpath(path, self.refs_root).split(os.sep)
+        self.assertEqual(rel[0], "ComfyUI 出图")
+        self.assertEqual(rel[1], "未标注")
+        self.assertRegex(rel[2], r"^\d{4}-\d{2}$")
+        local_id_str = rel[3].split("_", 1)[0]
+        self.assertTrue(local_id_str.startswith("9"))
+        self.assertEqual(len(local_id_str), 16)
+        self.assertTrue(rel[3].endswith(".png"))
+        expect_id = reference_library.local_id_for_path(src)
+        self.assertEqual(int(local_id_str), expect_id)
+        self.assertGreaterEqual(expect_id, reference_library.LOCAL_ID_BASE)   # 9e15 段：永不撞真实 C 站 id
+        sidecar = json.load(open(path + ".json", encoding="utf-8"))
+        self.assertIsNone(sidecar["meta"])                   # 本地分支不编造 C 站参数
+        self.assertEqual(sidecar["collection"], "ComfyUI 出图")
+        self.assertEqual(sidecar["localPath"], os.path.abspath(src))
+        self.assertEqual(sidecar["width"], 320)
+        # items 行：has_meta=0、尺寸取自 PIL
+        _status, items, _ct = req("/api/reference/items?collection=all")
+        row = [r for r in items["items"] if r["image_id"] == expect_id][0]
+        self.assertEqual(row["has_meta"], 0)
+        self.assertEqual(row["width"], 320)
+        self.assertEqual(row["height"], 200)
+        self.assertEqual(row["base_model"], "未标注")
+        # 幂等：同文件再存 → already:true，落盘文件未被改动
+        st1 = os.stat(path).st_mtime_ns
+        _status, again, _ct = req("/api/reference/save", method="POST", body=dict(body))
+        self.assertTrue(again["ok"], again)
+        self.assertTrue(again["already"])
+        self.assertEqual(again["path"], path)
+        self.assertFalse(again.get("reason"))                # already 响应不带 no_meta（对齐 imageId 分支）
+        self.assertEqual(os.stat(path).st_mtime_ns, st1)
+        # 文件被重新生成（mtime 变）→ 新图新条目
+        make_png(src, 321, 201)
+        _status, fresh, _ct = req("/api/reference/save", method="POST", body=dict(body))
+        self.assertTrue(fresh["ok"], fresh)
+        self.assertNotIn("already", fresh)
+        self.assertNotEqual(fresh["path"], path)
+
+    def test_save_localpath_both_fields_local_wins(self):
+        """localPath 与 imageId 同给：localPath 优先（reason:local_path_priority），
+        绝不触发下载链路（calls==0），imageId 分支语义不受影响。"""
+        calls = self._patch_download()
+        src = make_png(os.path.join(self._tmp.name, "comfy_out", "both_fields.png"))
+        _status, out, _ct = req("/api/reference/save", method="POST",
+                                body={"localPath": src, "imageId": "123", "collection": "双给"})
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["reason"], "local_path_priority")
+        self.assertEqual(out["collection"], "双给")
+        self.assertEqual(len(calls), 0)
+        rel = os.path.relpath(out["path"], self.refs_root).split(os.sep)
+        self.assertEqual(rel[0], "双给")
+        self.assertEqual(rel[1], "未标注")                    # 本地分支不进 Pony XL 段
+
+    def test_save_localpath_errors(self):
+        """显式失败集合：文件不存在 bad_local_path / 非 PIL 图 not_an_image；
+        都缺仍是 bad_ref（imageId 分支语义未动）。"""
+        _status, out, _ct = req("/api/reference/save", method="POST",
+                                body={"localPath": os.path.join(self._tmp.name, "nope.png")})
+        self.assertEqual(out, {"ok": False, "reason": "bad_local_path"})
+        text = os.path.join(self._tmp.name, "not_image.txt")
+        with open(text, "w", encoding="utf-8") as f:
+            f.write("这不是图片")
+        _status, out, _ct = req("/api/reference/save", method="POST", body={"localPath": text})
+        self.assertEqual(out, {"ok": False, "reason": "not_an_image"})
+        _status, out, _ct = req("/api/reference/save", method="POST", body={})
+        self.assertEqual(out, {"ok": False, "reason": "bad_ref"})
+        _status, out, _ct = req("/api/reference/save", method="POST", body={"imageId": "abc!!"})
+        self.assertEqual(out, {"ok": False, "reason": "bad_ref"})
+
+    def test_local_id_for_path_shapes(self):
+        """local_id_for_path：同参数幂等、None 传播、9e15 段不重叠真实 C 站 id 量级。"""
+        p = os.path.join(self._tmp.name, "idkey", "a.png")
+        make_png(p)
+        a = reference_library.local_id_for_path(p)
+        b = reference_library.local_id_for_path(p)
+        self.assertEqual(a, b)
+        self.assertTrue(reference_library.LOCAL_ID_BASE <= a
+                        < reference_library.LOCAL_ID_BASE + reference_library.LOCAL_ID_SPAN)
+        self.assertLess(a, 10 ** 16)
+        self.assertIsNone(reference_library.local_id_for_path(os.path.join(self._tmp.name, "ghost.png")))
+        # 显式传 mtime/size 也能算（stat 之外来源，节点侧/测试侧复用）
+        c = reference_library.local_id_for_path(p, mtime=os.path.getmtime(p), size=os.path.getsize(p))
+        self.assertEqual(c, a)
 
     def test_reveal_whitelist_reference_dir(self):
         """契约 v1.1 第 2 条：realpath 落在 reference_dir 内放行（文件与目录），根外拒绝。"""

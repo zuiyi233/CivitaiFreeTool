@@ -38,6 +38,8 @@ and never talks to any host other than the hard-coded `127.0.0.1:47531`.
 | `downloading` | ⏳ 下载中 42% | `…` 蓝 | 队列里有这个版本（或该模型其他版本，`version_matched=false`）的活动任务 | `Downloader.tasks` |
 | `other_version` | ✓ 已下载其他版本 | `◐` 灰 | 本机有这个模型的其他版本，但没有页面正在看的版本 | 模型库/历史 |
 | `not_downloaded` | ↓ 未下载 | `↓` 灰 | 模型库已扫描完成，且库/历史/任务都没有命中 | 三者全空 + `library.ready=true` |
+| `paid_permanent` | ¥ 永久买断 | `¥` 红 | 曾尝试下载，被付费闸拦下且判定为**永久买断**（不会自动解锁）——别再点进去了 | `model_dispositions.json`（付费闸留痕） |
+| `early_access` | EA 未解锁 | `E` 橙 | 同上，但为 **Early Access 限时**：详情给解锁时间，过期后自动回落为未下载 | `model_dispositions.json` + `deadline` |
 | `unknown` | ? 状态未知 | `?` 灰 | 无法判定：桌面端离线、库未扫描、缺模型/版本 ID、扫描根不可达 | 扩展层/接口 `reason` |
 
 **诚实口径**
@@ -47,6 +49,7 @@ and never talks to any host other than the hard-coded `127.0.0.1:47531`.
 - `update` 为 `null` 只表示「没有这条更新记录」，不等于「已是最新」。只有
   `updates.checked_at > 0` 且该模型有记录时才能显示「已是最新」。
 - `other_base`（最新版换了底模）不算更新，和桌面端既有规则一致；只在详情里说明。
+- 处置标记只在「本机没有」时说话：文件后来真下载下来了，`downloaded` 等正面状态优先；条目仍带 `disposition` 字段供详情展示。EA 到了解锁时间（桌面与扩展双侧判定）自动降级为未下载。标记键先精确版本后模型：永久买断按 C 站规则是模型级购买，桌面端双写两个键。
 
 ## 3. 桌面端数据源与优先级
 
@@ -57,6 +60,7 @@ and never talks to any host other than the hard-coded `127.0.0.1:47531`.
 | `Downloader.history` | `status=done`、`file_path` | 文件已移出模型库根、或改过名时的历史命中 | 本版给历史行补 `model_id/version_id/model_url`；旧行从 `history_assets/<id>.json` 快照回填 |
 | `model_updates.json` | `items[path].has_update/latest_version/...` | 有更新 | 按 `(model_id, local_version)` 建索引；不重新联网判定 |
 | `mm_scan_state` / `_models_roots` | `running/msg/roots` | `library.ready/scanning` | 未就绪时缺席不判“未下载” |
+| `model_dispositions.json` | `kind/deadline/name/at` | `paid_permanent/early_access` 状态覆盖与详情 | 付费闸（`_note_paid_skipped`）写入；文件只在「未下载/未知」时覆盖状态 |
 
 **状态优先级**（从高到低）
 

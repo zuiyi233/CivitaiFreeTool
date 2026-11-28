@@ -23,7 +23,7 @@ class AiToolsTest(unittest.TestCase):
         st, out = ai_tools.execute_tool("cft_capabilities", {}, None, {"version": "2.7.0"}, FakeDispatch())
         self.assertEqual(st, 200)
         self.assertTrue(out["data"]["mcp"]["stdio"])
-        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 24)
+        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 26)
 
     def test_capabilities_reports_extension_and_mcp_http(self):
         def ext():

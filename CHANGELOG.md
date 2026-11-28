@@ -1,4 +1,36 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.4）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.5）
+
+## v2.13.5：模型处置标记（¥ 永久买断 / EA 未解锁）（2026-11-14）
+
+> 桌面端 2.13.4 → 2.13.5；Chrome 扩展 2.8.3 → 2.8.4，Firefox 同步 lib（版本保持 1.9.1）。
+
+### 背景
+
+批量下载运维发现「任务 error ≠ 文件不存在」（429 只限元数据 API）；同时用户明确：永久买断的模型
+不会购买，希望浏览器里再见到时**一眼认出、不再点进去**。「已下载 ✓」标识已有，缺的是付费处置留痕。
+
+### 桌面端
+
+- 新增状态文件 `model_dispositions.json`（进 `STATE_FILES`/`JSON_NAMES` 白名单，备份/迁移跟随）：
+  付费闸（`_note_paid_skipped`）触发时按 kind 持久化——`paid_permanent` 双写 v:/m: 两键（C 站按模型
+  购买）、`early_access` 只写版本键并带 `deadline`；上限 500 条 LRU。
+- `_paid_access_info` 返回值增加 `kind`/`name`（模型名优先），入队流程不变。
+- `/api/model/status` 每条目并入 `disposition`（kind/name/deadline/at/expired）；仅当本地无命中
+  （not_downloaded/unknown）时覆盖状态——文件后来真下下来了，✓ 已下载永远优先。
+- 种子数据：本轮 6 个永久买断 + 1 个 EA（True First-Person POV，2026-11-20 01:58 北京时间解锁）。
+
+### 扩展（lib/model-status.js v2.8.4）
+
+- 新增 `paid_permanent`（¥ 红）与 `early_access`（E 橙）两状态：列表胶囊、标签徽章、弹层行徽章
+  自动生效；处置缓存 TTL 30 天。
+- EA 到了解锁时间双侧降级为未下载（缓存旧条目也会被纠正）；永久买断归入「未下载」筛选桶，
+  popup 筛选与汇总零改动。
+- 顺手修复 README 标题与 manifest 版本漂移（2.8.2/2.8.3 → 2.8.4 对齐）。
+
+### 测试
+
+- `tests/test_model_status.py` +6 处置用例（落盘双键/kind 缺省/覆盖与让位/模型键覆盖/EA 过期回落）；
+  扩展自测 +1 组（¥/EA 文案、TTL、到期降级）。M7 镜像（Firefox 同名文件）同步后 --verify 通过。
 
 ## v2.13.4：参考图体验修复与扩展错误页降噪（2026-11-12）
 

@@ -16,6 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config
 import downloader
+import model_dispositions
 import webui
 
 
@@ -347,6 +348,98 @@ class ModelStatusTests(unittest.TestCase):
         self.assertEqual(item["matched"], "version")
         self.assertTrue(item["version_matched"])
         self.assertEqual(item["local"]["path"], str(self.file))
+
+
+class DispositionTests(unittest.TestCase):
+    """付费闸处置标记：_note_paid_skipped 落盘 + model_status 的状态覆盖（docs/extension-model-status.md §2 扩展）。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.app = Path(self.temp.name)
+        self.patches = [patch.object(config, "APP_DIR", str(self.app))]
+        for p in self.patches:
+            p.start()
+        model_dispositions.reset_cache()
+        self.api = webui.Api.__new__(webui.Api)
+        self.api.cfg = {"models_dirs": [], "site_domain": "civitai.red"}
+        self.api.model_rows = []
+        self.api.mm_scan_state = {"running": False, "rows": [], "msg": "扫描完成：0 个模型"}
+        self.api._updates = {"checked_at": 0, "items": {}}
+        self.api._status_hist_meta = {}
+        self.api._status_scan_started_at = time.time()
+        self.api.dl = FakeDownloader()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        model_dispositions.reset_cache()
+        self.temp.cleanup()
+
+    def _note(self, **over):
+        item = {"model_id": "101", "version_id": "1001", "name": "Demo Paid",
+                "kind": "paid_permanent", "deadline": 0,
+                "msg": "需付费（永久买断，未解锁）"}
+        item.update(over)
+        self.api._note_paid_skipped("https://civitai.red/models/101?modelVersionId=1001", item)
+
+    def _one(self, payload):
+        result = self.api.model_status([payload])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(result["items"]), 1)
+        return result["items"][0]
+
+    def test_paid_gate_persists_version_and_model_keys(self):
+        self._note()
+        self.assertIsNotNone(model_dispositions.lookup("1001", ""))
+        self.assertIsNotNone(model_dispositions.lookup("", "101"), "永久买断要双写模型键")
+        self.assertEqual(model_dispositions.counts_by_kind(), {"paid_permanent": 2})
+
+    def test_note_without_kind_is_memory_only(self):
+        self._note(kind="", deadline=0)
+        self.assertIsNone(model_dispositions.lookup("1001", "101"))
+        self.assertEqual(model_dispositions.all_records(), {})
+
+    def test_disposition_overrides_not_downloaded(self):
+        self._note()
+        item = self._one({"model_id": "101", "version_id": "1001"})
+        self.assertEqual(item["state"], "paid_permanent")
+        self.assertEqual(item["matched"], "disposition")
+        self.assertEqual(item["disposition"]["kind"], "paid_permanent")
+        self.assertEqual(item["disposition"]["name"], "Demo Paid")
+
+    def test_model_key_covers_other_versions_of_paid_model(self):
+        self._note()
+        item = self._one({"model_id": "101", "version_id": "9999"})
+        self.assertEqual(item["state"], "paid_permanent")
+
+    def test_disposition_yields_to_positive_state(self):
+        self._note()
+        # EA 记录 + 模型键买断记录并存时，文件真在盘上就报已下载（正面状态优先）
+        model_dispositions.record("1001", "101", name="Demo", kind="paid_permanent")
+        self.api.model_rows = [{
+            "path": str(self.app / "demo.safetensors"), "size": 7, "modelId": "101", "verId": "1001",
+            "ver": "v1.0", "base": "SDXL", "name": "demo", "civitai_name": "demo", "info": {},
+        }]
+        (self.app / "demo.safetensors").write_bytes(b"weights")
+        item = self._one({"model_id": "101", "version_id": "1001"})
+        self.assertEqual(item["state"], "downloaded")
+        self.assertIsNotNone(item["disposition"], "字段仍随条目返回供详情展示")
+
+    def test_early_access_overrides_until_deadline(self):
+        future = time.time() + 3600
+        self._note(kind="early_access", deadline=int(future), msg="需付费（Early Access，未解锁）")
+        item = self._one({"model_id": "101", "version_id": "1001"})
+        self.assertEqual(item["state"], "early_access")
+        # EA 只写版本键：同模型其他版本不背 EA 标记（库已"扫描完成"→ 如实报未下载）
+        item2 = self._one({"model_id": "101", "version_id": "9999"})
+        self.assertEqual(item2["state"], "not_downloaded")
+
+    def test_expired_early_access_falls_back(self):
+        past = time.time() - 60
+        self._note(kind="early_access", deadline=int(past), msg="需付费（Early Access，未解锁）")
+        item = self._one({"model_id": "101", "version_id": "1001"})
+        self.assertEqual(item["state"], "not_downloaded", "EA 过期后不再标记（此时可正常下载）")
+        self.assertTrue(item["disposition"]["expired"])
 
 
 if __name__ == "__main__":

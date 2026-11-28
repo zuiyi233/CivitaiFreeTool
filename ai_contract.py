@@ -518,6 +518,41 @@ def _build_tools():
         })))
 
     add(_tool(
+        "cft_comfy_lora_catalog", "ComfyUI LoRA catalog",
+        "列出本机 ComfyUI 上 cft-lora-picker 插件维护的 LoRA 目录（GET /cft/loras，回环直连不走代理）。"
+        "每条含 name（CftLoraStack 可用的相对路径）、display、base（底模）、words（触发词）、"
+        "nsfw、fav（收藏）、dl（下载计数）等。base/q/nsfw 三个筛选在本工具侧执行"
+        "（ComfyUI 端点本身返回全量）；选好后用 cft_comfy_lora_run 出图。",
+        "core", "comfy_lora_catalog", annotations=_READ_NET,
+        input_schema=_obj({
+            "base": _str("按底模精确筛选（匹配条目 base 字段，忽略大小写），例如 SDXL 1.0。"),
+            "q": _str("关键词过滤：空格分词 AND 匹配，覆盖 name/display/words/tags/creator。"),
+            "nsfw": _str("NSFW 条目处理。", enum=["show", "hide"], default="hide"),
+            "limit": _int("返回条数上限（过滤后截断，total 仍是过滤后总数）。", 100, 1, 500),
+        })))
+
+    add(_tool(
+        "cft_comfy_lora_run", "Run ComfyUI LoRA generation",
+        "用内置 MOSS Image 4-step 模板工作流在本机 ComfyUI 出图：UNETLoader(moss加速/moss_image_sft_bf16)"
+        "+ CftLoraStack(注入 loras) + CLIPLoader(qwen3.5_9b type=moss_image) + VAELoader(flux2-vae)"
+        "+ KSampler(4步/euler/simple/cfg1.0) + EmptyFlux2LatentImage + VAEDecode + SaveImage。"
+        "提交 POST /prompt 后轮询 /history/<prompt_id> 到完成，返回图片文件名与 /view URL。"
+        "提交前不校验模型在位；ComfyUI 报错（缺模型/缺节点/参数问题）原样透传，绝不静默降级。",
+        "core", "comfy_lora_run", annotations=_WRITE_NET,
+        input_schema=_obj({
+            "prompt": _str("正向提示词。", min_length=1),
+            "loras": _arr(_obj({
+                "name": _str("LoRA 相对路径（取自 cft_comfy_lora_catalog 的 name 字段）。", min_length=1),
+                "sm": _num("模型侧强度。", 1.0, -10.0, 10.0),
+                "sc": _num("CLIP 侧强度；缺省沿用 sm。", None, -10.0, 10.0),
+            }, required=["name"]), description="要加载的 LoRA 列表，按数组顺序应用；缺省/空 = 不加 LoRA。"),
+            "width": _int("画布宽（自动对齐 16 的倍数）。", 1024, 16, 16384),
+            "height": _int("画布高（自动对齐 16 的倍数）。", 1024, 16, 16384),
+            "seed": _int("采样种子；缺省随机。", minimum=0, maximum=2 ** 53 - 1),
+            "timeout_s": _int("等待出图的预算秒数；超时返回 prompt_id 供续查。", 300, 10, 1800),
+        }, required=["prompt"])))
+
+    add(_tool(
         "cft_diagnostics", "Diagnostics",
         "Read error events, automation call events, connectivity, storage and browser-extension status. "
         "storage also lists ComfyUI models-root candidates (suggested_root) when routing is off. "

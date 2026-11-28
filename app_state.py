@@ -40,6 +40,7 @@ STATE_FILES = (
     ("model_archive.json", "模型归档清单", "dict"),
     ("smart_albums.json", "智能相册", "dict"),
     ("ext_archive_history.json", "扩展归档历史", "list"),
+    ("model_dispositions.json", "模型处置标记", "dict"),
 )
 # model_hash_index.json 与 media_posters 不在这里：它们按 include_hash_index / include_posters
 # 开关单独打包（体积上限与符号链接检查在 _backup/_restore 里），audit() 不覆盖。

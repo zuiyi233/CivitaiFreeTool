@@ -51,7 +51,7 @@ API 返回空 items（NSFW/受限图匿名拉不到）＝「拿不到」不是�
 
 | 端点 | 形状 |
 |---|---|
-| POST `/api/reference/save` | body `{imageId, pageUrl?, originalUrl?, collection?}` → `{ok, already?, path, collection, hasMeta, reason?}` |
+| POST `/api/reference/save` | body `{imageId, pageUrl?, originalUrl?, collection?}` → `{ok, already?, path, collection, hasMeta, reason?}`；**v1.2 增补 localPath 分支**：body 改为 `{imageId \| localPath, collection?, ...}`（见下） |
 | GET `/api/reference/check?imageId=` | → `{ok, saved, collection?}` |
 | GET `/api/reference/items` | `collection=<id\|all>&q=&base=&ratio=&starred=&nsfw=show\|hide&sort=saved\|created&page=&page_size=`（默认 100，上限 500；prompt 截 200 字） |
 | GET `/api/reference/collections` | → `{ok, collections:[{id,name,count}]}` |
@@ -59,6 +59,15 @@ API 返回空 items（NSFW/受限图匿名拉不到）＝「拿不到」不是�
 | POST `/api/reference/update` | `{imageId, collection_id?, starred?}`；换集合=物理移动 |
 | POST `/api/reference/delete` | `{imageId}`；索引+文件一并删除，界面上先确认 |
 | GET `/api/reference/thumbnail?imageId=&w=` | 图片字节（`{"body": bytes}` 走桥的二进制通道；w 钳 64..1024；缓存写入必须 tmp + `os.replace` 原子落盘——ThreadingHTTPServer 下并发请求同键会直写冲突） |
+
+### 5.1 save 的 localPath 分支（v1.2 增补，ComfyUI CftSaveToReference 用）
+
+- body 二选一：`localPath`（本地绝对路径）**或** `imageId`；**都缺 → `{"ok":false,"reason":"bad_ref"}`**（原语义不变）；**都给 → localPath 优先**，成功响应带 `reason:"local_path_priority"` 提示语义（imageId 仅作提示，不拉元数据不下载）。
+- localPath 分支**跳过 fetch_meta 与下载**：要求文件存在且 PIL 可开；复用 rel_path_for / sidecar / register 链路复制（**只复制不移动**）落库；`base_family` 固定「未标注」、`has_meta=0`、prompt/生成参数留空；集合语义同 imageId 分支（未填落「未分类」）。来源路径记 sidecar `localPath` 键 + sqlite `extra_json.localPath`。
+- **幂等键**：`reference_library.local_id_for_path = 9e15 + sha1(normcase(绝对路径)+mtime+size)[:64bit] mod 1e15` → 16 位正整数、9 开头。**9e15 起段与真实 C 站 imageId 空间（现量级 ≤11 位且只增）不相交**——localPath 的行永远不会顶掉 imageId 分支的登记。同路径+mtime+size 必得同 id：重复保存 → `{ok:true, already:true, path, collection, hasMeta:false}`（不重复复制）；文件被重新生成（mtime/size 变化）视为新图。同键换集合再存同样 already:true（返回首次入库的集合），与 imageId 分支的 id 键幂等语义一致。
+- 错误 reason 集合增补：`bad_local_path`（路径为空/文件不存在/stat 失败）、`not_an_image`（PIL 打不开）；目录不可写/sidecar/复制失败沿用 `{ok:false, msg:<中文>}` 形状。
+- 并发同键在进程内锁（`_reference_save_guard`）里串行，与 imageId 分支同一把锁机制。
+- imageId 分支的任何行为（解析规则、下载、sidecar 形状、already 语义、错误 reason）**不受本分支影响**。
 
 - **items 行与 facets（v1.1）**：每行新增可选字段 `negative / sampler / steps / cfg / seed / loras（JSON 数组）/ username / path`，**有值才输出**（无 meta 行没有这些键，前端按「字段存在」条件渲染）；顶层新增 `facets: {"base": {"<baseModel名>": 计数}}`，只随 collection 参数收窄（`all`=全库），q/base/ratio/starred/nsfw/sort/page 一概不影响；base_model 缺失/空的行计进 `"未标注"`。
 - **「打开所在目录」白名单（v1.1）**：`POST /api/reveal` → `webui#reveal_registered_path` 在原有「已登记落点」白名单之外，放行 **realpath 落在 reference_dir 内**且路径存在的请求（文件或目录均可；根内链接 realpath 指向根外的不放行）；其余白名单不动。参考图 items 行的 `path` 字段即用于此。

@@ -19,6 +19,8 @@ globalThis.CFT = globalThis.CFT || {};
   const MAX_SEEN_URLS = 5;
   const TTL_DOWNLOADING_MS = 2 * 60 * 1000;
   const TTL_DEFAULT_MS = 5 * 60 * 1000;
+  // 处置标记是长期事实（永久买断不会自己变化），缓存 30 天；EA 到期时 normalizeItem 会降级。
+  const TTL_PAID_MS = 30 * 24 * 60 * 60 * 1000;
 
   const STATES = {
     DOWNLOADED: 'downloaded',
@@ -26,10 +28,12 @@ globalThis.CFT = globalThis.CFT || {};
     DOWNLOADING: 'downloading',
     OTHER: 'other_version',
     NOT: 'not_downloaded',
+    PAID: 'paid_permanent',
+    EA: 'early_access',
     UNKNOWN: 'unknown',
   };
   const STATE_LIST = [STATES.DOWNLOADED, STATES.UPDATE, STATES.DOWNLOADING,
-    STATES.OTHER, STATES.NOT, STATES.UNKNOWN];
+    STATES.OTHER, STATES.NOT, STATES.PAID, STATES.EA, STATES.UNKNOWN];
 
   const INFO = {
     downloaded: { label: '已下载', badge: '✓', color: '#1a7f37', tone: 'ok' },
@@ -37,6 +41,8 @@ globalThis.CFT = globalThis.CFT || {};
     downloading: { label: '下载中', badge: '…', color: '#1a73e8', tone: 'busy' },
     other_version: { label: '其他版本', badge: '◐', color: '#6b7280', tone: 'muted' },
     not_downloaded: { label: '未下载', badge: '↓', color: '#6b7280', tone: 'muted' },
+    paid_permanent: { label: '¥ 永久买断', badge: '¥', color: '#c23d50', tone: 'paid' },
+    early_access: { label: 'EA 未解锁', badge: 'E', color: '#b26a00', tone: 'warn' },
     unknown: { label: '未知', badge: '?', color: '#6b7280', tone: 'muted' },
   };
 
@@ -78,7 +84,14 @@ globalThis.CFT = globalThis.CFT || {};
     const modelId = idOf(r.model_id || r.modelId);
     const versionId = idOf(r.version_id || r.versionId);
     const key = keyOf(modelId, versionId) || str(o.keyHint) || '';
-    const state = stateOf(r.state);
+    let state = stateOf(r.state);
+    const d = r.disposition && typeof r.disposition === 'object' ? r.disposition : null;
+    const disposition = d && (str(d.kind) === 'paid_permanent' || str(d.kind) === 'early_access')
+      ? { kind: str(d.kind), name: str(d.name || ''), deadline: num(d.deadline), at: num(d.at) }
+      : null;
+    // EA 到期后就是普通未下载：桌面端与扩展两侧都做降级（缓存里的旧条目没有新响应也能纠正）。
+    if (state === STATES.EA && disposition && disposition.deadline
+        && disposition.deadline * 1000 <= now) state = STATES.NOT;
     return {
       key,
       modelId,
@@ -91,6 +104,7 @@ globalThis.CFT = globalThis.CFT || {};
       download: r.download && typeof r.download === 'object' ? r.download : null,
       history: r.history && typeof r.history === 'object' ? r.history : null,
       update: r.update && typeof r.update === 'object' ? r.update : null,
+      disposition,
       reason: str(r.reason || ''),
       checkedAt: num(o.cacheAt) || now,
       seenAt: now,
@@ -285,7 +299,10 @@ globalThis.CFT = globalThis.CFT || {};
   }
 
   function ttlOf(entry) {
-    return entry && entry.state === STATES.DOWNLOADING ? TTL_DOWNLOADING_MS : TTL_DEFAULT_MS;
+    if (!entry) return TTL_DEFAULT_MS;
+    if (entry.state === STATES.DOWNLOADING) return TTL_DOWNLOADING_MS;
+    if (entry.state === STATES.PAID || entry.state === STATES.EA) return TTL_PAID_MS;
+    return TTL_DEFAULT_MS;
   }
 
   function isStale(entry, now) {
@@ -348,6 +365,15 @@ globalThis.CFT = globalThis.CFT || {};
           ? ' 等 ' + entry.localVersions.length + ' 个版本' : '');
       case STATES.NOT:
         return entry.history && entry.history.file_exists === false ? '历史文件已不在' : '';
+      case STATES.PAID: {
+        const d = entry.disposition || {};
+        const at = d.at ? clock(d.at * 1000) : '';
+        return (d.name ? d.name + ' · ' : '') + (at ? '标记于 ' + at : 'CFT 付费闸留痕');
+      }
+      case STATES.EA: {
+        const d = entry.disposition || {};
+        return d.deadline ? '解锁 ' + clock(d.deadline * 1000) : '到解锁时间前不可下载';
+      }
       case STATES.UNKNOWN:
         return shortReason(entry.reason);
       default: return '';
@@ -424,7 +450,7 @@ globalThis.CFT = globalThis.CFT || {};
     if (s === STATES.DOWNLOADED) return 'downloaded';
     if (s === STATES.DOWNLOADING) return 'downloading';
     if (s === STATES.OTHER) return 'other';
-    if (s === STATES.NOT) return 'not';
+    if (s === STATES.NOT || s === STATES.PAID || s === STATES.EA) return 'not';
     return 'unknown';
   }
 
@@ -457,7 +483,7 @@ globalThis.CFT = globalThis.CFT || {};
   function keyFor(modelId, versionId) { return keyOf(modelId, versionId); }
 
   root.CFT.modelStatus = {
-    CACHE_KEY, CACHE_VERSION, MAX_ENTRIES, TTL_DOWNLOADING_MS, TTL_DEFAULT_MS,
+    CACHE_KEY, CACHE_VERSION, MAX_ENTRIES, TTL_DOWNLOADING_MS, TTL_DEFAULT_MS, TTL_PAID_MS,
     STATES, STATE_LIST, INFO,
     keyOf, stateOf, normalizeItem, normalizeResponse, offlineResponse,
     buildItem, buildItems, hashesOf, sanitizeCache, mergeCache, getEntry,

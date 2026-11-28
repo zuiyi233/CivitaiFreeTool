@@ -17,7 +17,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.4"
+APP_VERSION = "2.13.5"
 
 from functools import wraps
 
@@ -41,6 +41,7 @@ import config
 import downloader
 import example_media
 import ext_state
+import model_dispositions
 import model_integrity
 import model_manager
 import path_util
@@ -4891,7 +4892,8 @@ class Api:
     def _paid_access_info(version, model_obj=None):
         """付费/未解锁判定：公开页不代表文件可下，真实信号在 paidAccess / hasActivePaidAccess。
 
-        返回 {paid, deadline, msg} 或 None。deadline 是 epoch 秒（拿不到就给 0，前端不猜天数）。
+        返回 {paid, kind, deadline, msg, name} 或 None。deadline 是 epoch 秒（拿不到就给 0，前端不猜
+        天数）；kind 供 model_dispositions 留痕（paid_permanent / early_access / unavailable）。
         """
         v = version or {}
         m = model_obj or {}
@@ -4917,12 +4919,13 @@ class Api:
             except (TypeError, ValueError):
                 ts = 0
         if paid.get("permanent") or (not paid and model_paid):
-            msg = "需付费（永久买断，未解锁）"
+            msg, kind = "需付费（永久买断，未解锁）", "paid_permanent"
         elif paid or avail == "EarlyAccess":
-            msg = "需付费（Early Access，未解锁）"
+            msg, kind = "需付费（Early Access，未解锁）", "early_access"
         else:
-            msg = "模型当前不可下载（Unavailable）"
-        return {"paid": True, "deadline": ts, "msg": msg}
+            msg, kind = "模型当前不可下载（Unavailable）", "unavailable"
+        return {"paid": True, "kind": kind, "deadline": ts, "msg": msg,
+                "name": str((m.get("name") if isinstance(m, dict) else "") or v.get("name") or "")}
 
     @requires_civitai_key("dict")
     def _enqueue_one(self, url, dest_dir=None, skip_if_exists=False, _version=None, _file=None, _model_id=None, dest_subdir="", allow_route=True, allow_paid=False, _model_obj=None):
@@ -5201,7 +5204,11 @@ class Api:
                 self._enqueue_queue.task_done()
 
     def _note_paid_skipped(self, url, item):
-        """付费模型被入队闸拦下的记录：不进任务表，但要在诊断里看得到。"""
+        """付费模型被入队闸拦下的记录：不进任务表，但要在诊断里看得到。
+
+        同时把处置写进 model_dispositions.json（持久、扩展「¥ 永久买断」标识的数据源）：
+        永久买断双写 v:/m: 两键（C 站按模型购买）；EA 是版本级的只写 v: 键。写失败不影响入队流程。
+        """
         rows = getattr(self, "_paid_skipped", None)
         if rows is None:
             rows = self._paid_skipped = []
@@ -5212,6 +5219,18 @@ class Api:
                      "deadline": int(item.get("deadline") or 0),
                      "at": time.time()})
         del rows[:-100]
+        kind = str(item.get("kind") or "")
+        if kind not in model_dispositions.KINDS:
+            return
+        try:
+            mid, vid = str(item.get("model_id") or ""), str(item.get("version_id") or "")
+            model_dispositions.record(vid, mid, name=item.get("name"), kind=kind,
+                                      deadline=item.get("deadline"), url=url)
+            if kind == "paid_permanent" and mid.isdigit() and vid.isdigit():
+                model_dispositions.record("", mid, name=item.get("name"), kind=kind,
+                                          deadline=item.get("deadline"), url=url)
+        except Exception:
+            pass
 
     def download_queue_stats(self):
         self._ensure_enqueue_runtime()
@@ -5412,18 +5431,104 @@ class Api:
         return ok, note
 
     def reference_save(self, body):
-        """POST /api/reference/save 全流程：解析 imageId → 拉元数据 → 下载原图 → sidecar → sqlite。
+        """POST /api/reference/save 全流程，两个分支二选一（契约 §五 save 行）：
 
-        幂等：同 imageId 已入库直接 already:true（不重复下载）；并发同 id 在进程内锁里串行
-        （契约 v1.1 第 6 条，锁内首查即「二次 get」）；API 空 items 时只存图、has_meta=0、
-        reason:"no_meta"；集合未提供落「未分类」，目录形状见 reference_library。
+        · imageId 分支（v1.1 契约原语义，一字未动）：解析 imageId → 拉元数据 → 下载原图
+          → sidecar → sqlite；
+        · localPath 分支（P3 增补）：本地绝对路径直接入库，跳过 fetch_meta 与下载；
+          幂等键 = reference_library.local_id_for_path（sha1(绝对路径+mtime+size) → 9e15 段
+          正整数，与真实 C 站 id 空间不相交）。localPath 与 imageId 同给时 localPath 优先，
+          成功响应带 reason:"local_path_priority" 提示语义。
+
+        幂等：同键已入库直接 already:true（不重复落盘）；并发同键在进程内锁里串行
+        （契约 v1.1 第 6 条，锁内首查即「二次 get」）；集合未提供落「未分类」。
         """
         body = body if isinstance(body, dict) else {}
+        local_path = str(body.get("localPath") or "").strip()
         image_id = reference_library.parse_image_ref(body.get("imageId"))
-        if image_id is None:
+        if not local_path and image_id is None:
             return {"ok": False, "reason": "bad_ref"}
+        if local_path:
+            local_id = reference_library.local_id_for_path(local_path)
+            if local_id is None:
+                return {"ok": False, "reason": "bad_local_path"}
+            with _reference_save_guard(local_id):
+                out = self._reference_save_local(body, local_path, local_id)
+            if out.get("ok"):
+                if image_id is not None:
+                    out["reason"] = "local_path_priority"
+                elif not out.get("already"):
+                    out["reason"] = "no_meta"     # 本地分支恒无 C 站元数据，对齐 no_meta 语义
+            return out
         with _reference_save_guard(image_id):
             return self._reference_save_flow(body, image_id)
+
+    def _reference_save_local(self, body, local_path, local_id):
+        """localPath 分支主体（调用方已持同 local_id 锁）：PIL 校验 → 复制进库 → sidecar → 登记。
+
+        不拉 C 站元数据不下载：base_family 用「未标注」（本地图没有 baseModel 语义）、
+        has_meta=0、prompt/参数留空；来源路径记 sidecar.localPath 与 extra_json 便于溯源。
+        集合语义与 imageId 分支一致（未提供落「未分类」）；源文件只复制不移动。
+        """
+        lib = self._reference_lib()
+        existing = lib.get(local_id)
+        if existing is not None:
+            return {"ok": True, "already": True, "path": existing.get("path") or "",
+                    "collection": existing.get("collection_name") or "", "hasMeta": False}
+        try:
+            from PIL import Image
+            with Image.open(local_path) as im:
+                im.load()
+                width, height = im.size
+        except Exception:
+            return {"ok": False, "reason": "not_an_image"}
+        collection_name = reference_library.sanitize_name(
+            body.get("collection"), reference_library.UNFILED_COLLECTION) \
+            or reference_library.UNFILED_COLLECTION
+        saved_ts = time.time()
+        src_ext = os.path.splitext(local_path)[1].lower()
+        ext = src_ext if src_ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp") else ".jpg"
+        rel = reference_library.rel_path_for(
+            collection_name, reference_library.UNTAGGED_BASE, time.localtime(saved_ts),
+            local_id, reference_library.short_title(""), ext)
+        dest = os.path.join(self._reference_root(), rel)
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+        except OSError as e:
+            return {"ok": False, "msg": "参考图目录不可写: %s" % str(e)[:120]}
+        try:
+            shutil.copyfile(local_path, dest)
+        except OSError as e:
+            try:
+                os.remove(dest)                   # 半截文件不留盘（失败必须显式暴露）
+            except OSError:
+                pass
+            return {"ok": False, "msg": "本地图片复制失败: %s" % str(e)[:120]}
+        ens = lib.ensure_collection(collection_name)
+        collection_name = ens.get("name") or collection_name   # 名字可能被 sanitize 微调
+        try:
+            sidecar = reference_library.build_sidecar(
+                {}, image_id=local_id, url="", collection_name=collection_name,
+                saved_at=reference_library.now_stamp(saved_ts))
+            sidecar["localPath"] = os.path.abspath(local_path)
+            sidecar["width"], sidecar["height"] = width, height
+            reference_library.write_sidecar(dest + ".json", sidecar)
+        except OSError as e:
+            return {"ok": False, "msg": "sidecar 写入失败: %s" % str(e)[:120]}
+        reg = lib.register({
+            "image_id": local_id, "path": dest, "collection_id": ens.get("id"),
+            "base_model": reference_library.UNTAGGED_BASE,
+            "checkpoint": None, "loras": [], "prompt": "", "negative": "",
+            "width": width, "height": height, "seed": None, "steps": None,
+            "cfg": None, "sampler": "", "username": "", "post_id": None,
+            "source_url": "", "nsfw": 0, "created_at": None,
+            "saved_at": reference_library.now_stamp(saved_ts), "has_meta": 0,
+            "extra_json": json.dumps({"localPath": os.path.abspath(local_path)},
+                                     ensure_ascii=False),
+        })
+        if not reg.get("ok"):
+            return {"ok": False, "msg": reg.get("msg") or "登记失败"}
+        return {"ok": True, "path": dest, "collection": collection_name, "hasMeta": False}
 
     def _reference_save_flow(self, body, image_id):
         """save 主体（调用方已持同 imageId 锁）：并发下同 id 只会走完一次下载→登记。"""
@@ -6132,13 +6237,29 @@ class Api:
                     "size": int(group.get("size") or 0), "exists": bool(group.get("exists"))}
 
         results = []
+        disp_all = model_dispositions.all_records()
+        disp_by_ver = {k[2:]: rec for k, rec in disp_all.items() if k.startswith("v:")}
+        disp_by_model = {k[2:]: rec for k, rec in disp_all.items() if k.startswith("m:")}
+        now_ts = time.time()
+
+        def disposition_for(mid, vid):
+            """处置标记视图：先精确版本键后模型键。EA 已过解锁时间时降级为 expired（不下覆盖状态）。"""
+            rec = disp_by_ver.get(str(vid or "")) or disp_by_model.get(str(mid or ""))
+            if not rec:
+                return None
+            view = {"kind": str(rec.get("kind") or ""), "name": str(rec.get("name") or ""),
+                    "deadline": int(rec.get("deadline") or 0), "at": int(rec.get("at") or 0)}
+            if view["kind"] == "early_access" and view["deadline"] and view["deadline"] <= now_ts:
+                view["expired"] = True
+            return view
+
         for raw in items:
             mid, vid = self._status_ids_from_item(raw)
             if not mid and not vid:
                 results.append({"model_id": "", "version_id": "", "state": "unknown",
                                 "version_matched": False, "matched": "none",
                                 "local": None, "local_versions": [], "download": None,
-                                "history": None, "update": None,
+                                "history": None, "update": None, "disposition": None,
                                 "reason": "缺少模型 ID"})
                 continue
 
@@ -6248,6 +6369,14 @@ class Api:
             else:
                 state, matched = "not_downloaded", "none"
 
+            # 处置标记只在「本机没有」时说话：文件后来真下下来了，已下载等正面状态优先。
+            disposition = disposition_for(mid, vid)
+            if disposition and state in ("not_downloaded", "unknown"):
+                if disposition.get("kind") == "paid_permanent":
+                    state, matched = "paid_permanent", "disposition"
+                elif disposition.get("kind") == "early_access" and not disposition.get("expired"):
+                    state, matched = "early_access", "disposition"
+
             reason = ""
             if state == "unknown":
                 reason = miss_reason
@@ -6282,6 +6411,7 @@ class Api:
                 "local": local, "local_versions": local_versions,
                 "download": download, "history": history_view,
                 "update": update, "reason": reason,
+                "disposition": disposition,
             })
 
         return {"ok": True, "generated_at": int(time.time()),

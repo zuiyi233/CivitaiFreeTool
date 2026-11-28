@@ -1,0 +1,107 @@
+# CFT LoRA Picker
+
+CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一个「看得见图、搜得到、能多选」的加载器。
+
+## 功能
+
+- **CFT LoRA 堆栈（选择器）节点**：一个节点按顺序应用多个 LoRA（MODEL + CLIP 直通）。
+  节点上每个已选 LoRA 一行 chips（名称 + 强度 + 启停 + 删除），点名称可重新打开选择器，
+  **悬停名称显示浮动预览卡**（封面缩略图 + 显示名/base/作者/下载量/目录 + 触发词，桌面端同款）。
+  ⏸/▶ 停用条目保留在列表但执行时跳过。
+- **从库中选择**：弹窗选择器，支持
+  - **按当前底模预筛**：打开时沿节点的 MODEL 连线上溯找底模文件名（跳过 LoraLoader 透传链），
+    与库内 baseModel 名模糊匹配（`moss_image_*`→MOSS Image、`minimax_h3*`→MiniMax H3…），
+    命中才预选对应 chip（副标题标明，可点 chip 取消）；猜不到就显示全库，绝不误筛；
+  - **弹窗可调大小**：右下角斜纹把手拖拽宽高（最小 620×480，上限 96vw/92vh），拖完的记忆存
+    localStorage（`cftpk_size`）下次打开恢复；双击把手回默认档（780×640）。网格列数与详情侧栏
+    （≥1080px 展开）随宽度自适应；
+  - **详情侧栏（信息 / 提示词 / 评论 三 tab）**：点卡片迷你 ℹ（或双击卡片 / 右键菜单「打开详情侧栏」）
+    展开右侧 380px 侧栏（滑入动画 180ms，当前卡片蓝描边；✕ 或再点 ℹ 滑出收回）——
+    **信息**：大图 + 缩略图条（本地+远程补图）、作者/下载量/大小/添加日期/所在目录/C 站链接、
+    触发词（点复制）、标签、模型说明（`<主干>.json` 的 description，缺失时整块隐藏）、强度滑条与选中联动；
+    **提示词**：触发词（点复制）、激活词 activation_text（有才显示）、提示词草稿（触发词 + 输入的主体，
+    textarea 按条目记忆）——「📋 复制草稿」一键复制整段，「✚ 插入正向 CLIPTextEncode」把整段草稿
+    追加进已有内容的正向文本节点（已存在不重复插入，toast 告知写入节点）；**评论**：打开该 tab 才按需调
+    `GET /cft/detail`（按条目缓存，失败只报错不阻塞其它 tab）——解析 `<主干>_评论.txt` 归档：
+    【用户名】评分转 ★、推荐徽章、年份、正文，头部抓取时间与 Comments 段结论行一并透明展示；
+    归档结构解析不出时回退展示 txt 原文；无归档时提示桌面端「重新下载 / 修复评论」可更新；
+  - 搜索：名称 / 显示名 / 触发词 / 标签 / 作者 / 所在目录；
+  - 筛选：baseModel chips（自动统计数量）、🔞 NSFW、⭐ 收藏（需桌面端在运行）；
+  - 排序：名称 / 下载量 / 大小 / 最近添加；卡片密度切换；
+  - 卡片：预览图、base 徽章（NSFW 条目带 🔞 前缀）、标签 / 触发词、下载量、大小、所在目录；
+    **v0.6 卡片零按钮**：操作收进三个入口——① hover 显现 15px 迷你 ℹ（贴 base 徽章左缘），
+    悬停 300ms 弹出 **660×500 大预览面板**（左栏主图+缩略条切图+「1/N」计数，右栏元信息+触发词
+    点复制+模型说明全文滚动区，说明按需调 `GET /cft/detail` 且模块级缓存 promise 去重、同一模型
+    第二次秒开，缺失显「无模型说明」；底部「打开详情侧栏 / 📂 文件夹 / 📋 复制触发词」；面板可移入、
+    Esc 关、视口右缘翻左侧下缘上收、滚轮不透传）；②右键卡片自绘菜单（详情 / 📂 打开所在文件夹 /
+    🎯 复制触发词 / 📝 复制文件名，点外部关闭）；③双击卡片直接开详情侧栏（单击延时 250ms 选中，
+    与双击不冲突）；📂 成败都有 toast（「已在资源管理器打开」/「桌面端未运行」）；
+  - 多选 + 逐卡强度滑条；「应用到节点」或「展开为标准 LoraLoader 链」。
+- **NSFW 分级过滤**：侧车里的 C 站模型级 `nsfw` 标记（bool，透传不审查）驱动一个显示开关——
+  默认**关**（NSFW 条目隐藏，副标题会明示隐藏了多少个），点 🔞 NSFW chip 显示它们再选择；
+  开关选择存在 localStorage，下次打开保持。baseModel chips 的计数只数当前开关下可见的条目。
+- **触发词支持**：选择器卡片显示触发词（🎯）；「应用到节点 / 展开为标准链」时——
+  ①每个条目的触发词随 `words` 字段写进 `loras_json`（数据自描述，AI 读工作流即得）；
+  ②勾选「🎯 触发词」（默认开）会把已选 LoRA 的触发词合并去重后追加到图里**已有内容的正向 CLIPTextEncode**
+  （已存在的不重复插入，toast 告知写入的节点；找不到文本节点会提示手动补）。开关选择存 localStorage。
+- **展开为标准链**：把已选 LoRA 铺成 ComfyUI 自带 LoraLoader 串联节点（工作流不再依赖本插件，可分享给没装插件的人）；
+  链上每个节点带 `cft_expanded` 标记（随工作流保存），**右键链上任一 LoRA 节点 →「↩ 收回为 CFT LoRA 堆栈」**
+  可把连续串联段合并回一个堆栈节点并重接两端连线。
+- **数据源**：模型旁的侧车文件（`.civitai.info` / `.preview.png` / `_image_NN.*`，即 CivitaiFreeTool 桌面端下载时写的全套），
+  **不依赖桌面端运行**；桌面端开着时自动增强（收藏星标、更新标记、📂 打开所在文件夹、远程抓图走桌面端代理配置）。
+- 本地没有预览图的 LoRA 自动从 C 站 CDN 补图（改写缩略档宽度，440px JPEG 落盘缓存）。
+
+## 安装
+
+把整个 `cft-lora-picker` 目录复制到 `<ComfyUI>/custom_nodes/`，重启 ComfyUI。无第三方依赖（Pillow 随 ComfyUI 自带）。
+
+开发热更新（本机）：仓库里 `comfyui_plugins/cft-lora-picker` 是源码，部署用 junction 或复制：
+
+```bash
+cp -r comfyui_plugins/cft-lora-picker D:/ComfyUI_Mie_2026_V8.0/ComfyUI/custom_nodes/
+```
+
+## 接口契约（前端 ↔ 后端，全部同源）
+
+| 路由 | 说明 |
+|---|---|
+| `GET /cft/loras` | 全量条目：`{ok, desktop, items:[{name, display, nest, base, tags, words, creator, dl, size_mb, mtime, has_info, description, activation_text, has_comments, n_imgs, preview, fav, upd, nsfw}]}`；`name` 即 LoraLoader 的 `lora_name`；`nsfw` 来自侧车顶层的 C 站标记，缺侧车视为 false；`description`（截 2000 字）/`activation_text`（截 500 字）读 `<主干>.json` 伴生侧车（字段名空格/下划线两种写法都认），`has_comments` 为是否存在 `<主干>_评论.txt`。NSFW 的显示/隐藏由前端开关决定，后端恒返回全量 |
+| `GET /cft/preview?p=<b64url(name)>&k=<n>` | 第 n 张预览，恒定 440px JPEG；本地不够 k 时落去远程补图 |
+| `GET /cft/detail?p=<b64url(name)>` | 单模型详情（选择器打开详情时按需调用）：`{ok, description, activation_text, comments, info:{…与 /cft/loras 条目同形}}`。`comments` 为 `<主干>_评论.txt` 全文（utf-8/replace 容错，读不到回空串）；5s 内存缓存（key=name+评论 mtime），评论/侧车改盘后最多 5s 或 mtime 变化即刷新 |
+| `POST /cft/reveal {p: <b64url(name)>}` | 经桌面端 47531 `/api/reveal` 打开所在文件夹 |
+
+节点 JSON（`loras_json`，即工作流里保存的 widget 值）：
+
+```json
+[{"name": "窝目录/文件名.safetensors", "sm": 0.8, "sc": 1.0, "on": true, "words": ["触发词"]}]
+```
+
+`sm`/`sc` = 模型侧 / CLIP 侧强度；`on:false` 的条目保留在列表但跳过；`words` 是选择器写入的
+触发词快照（节点执行时忽略，供人和 AI 读取；不在库里的条目可无此字段）。
+缺文件或 JSON 损坏时节点显式报错（不静默跳过），错误信息列出缺失的名称。
+
+## AI 调用指南
+
+AI（或自动化脚本）操作本加载器的完整链路，全部走 HTTP 同源接口：
+
+1. **读库**：`GET /cft/loras` → `items[]`，每项含 `name`（即 lora_name）、`display`、`base`、
+   `words`（触发词）、`nsfw`、`fav`、`dl` 等。按 `base` 匹配工作流的底模，按 `nsfw` 遵守显示偏好。
+2. **构造列表**：`loras_json = [{"name": <name>, "sm": 1.0, "sc": 1.0, "on": true, "words": [...]}]`。
+   多个 LoRA 按数组顺序依次应用；`sm/sc` 逐条独立。
+3. **写工作流**：把该 JSON 字符串写进 `CftLoraStack` 节点的 `loras_json` 输入，
+   并把触发词拼进正向 CLIPTextEncode 的 `text`（缺失才插）。
+4. **提交**：`POST /prompt {prompt: {<节点id>: {class_type: "CftLoraStack", inputs: {model, clip, loras_json}}}}`。
+
+实测结论（2026-11-13，MOSS Image 4-step 流程 + 2 LoRA 串联）：`name` 用正斜杠或反斜杠
+**都能执行**（`folder_paths.get_full_path` 容忍混合分隔符）——比原生 LoraLoader 的 combo
+校验宽容，AI 写哪一种都行；但同工作流里 UNETLoader/CLIPLoader 等原生节点的模型名必须
+与 `/object_info` 列出的写法完全一致（Windows 整合包是反斜杠）。
+
+## 已知边界
+
+- 节点本体在 Litegraph 画布上，节点内只渲染文字 chips；预览图只出现在选择器弹窗。
+- `.civitai.info` 缺失的条目只显示文件名与窝目录（约占库的 26%），其余字段为空（含 `nsfw`，按非 NSFW 处理）。
+- 展开为标准链后，原堆栈节点会被移除（输出连线已重接到链尾）；这不是不可撤销操作——右键链上任一
+  LoRA 节点选「↩ 收回为 CFT LoRA 堆栈」即可收回。收回只合并**连续串联段**（沿 MODEL 连线扩展，
+  遇断线 / 非展开节点 / 分叉即停）；展开后被手动改动过连线或强度的，收回时按当前实际链序与现值合并。
+  Ctrl+Z 不覆盖建/删节点，收回前建议自行保存工作流快照。

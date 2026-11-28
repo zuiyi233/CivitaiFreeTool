@@ -296,7 +296,7 @@ POST http://127.0.0.1:47531/api/automation/tool/cft_get_state
 Body: {"compact": true}
 ```
 
-- `profile`：`text` 24 / `vision` 29 / `admin` 30 / `all` 35；默认 text。
+- `profile`：`text` 26 / `vision` 31 / `admin` 32 / `all` 37；默认 text。
 - 每个 operation 是一个具体 path：`POST /api/automation/tool/{cft_name}`；body 只放该工具的
   arguments，不要包 `{name,arguments}`。
 - 图片工具可用 `?content_format=openai|anthropic|mcp`；默认 neutral。

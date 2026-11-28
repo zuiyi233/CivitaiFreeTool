@@ -8,7 +8,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 - Contract API: `1.0`
 - MCP server: `civitai-free-tool` `1.0.0`
 - Minimum app version: `2.7.0`
-- Tools: **35** (core 24, vision 5, admin 6)
+- Tools: **37** (core 26, vision 5, admin 6)
 - Toolsets are opt-in: `core` is the default; multimodal hosts add `vision`; `admin` is explicit only.
 - Profiles: text=core, vision=core+vision, admin=core+admin, all=core+vision+admin.
 - `additionalProperties: false` on every schema: unknown arguments are rejected.
@@ -46,6 +46,8 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_global_search` | core | read · idem · local | text |
 | `cft_save_reference_image` | core | write · net | text |
 | `cft_search_reference` | core | read · idem · local | text |
+| `cft_comfy_lora_catalog` | core | read · idem · net | text |
+| `cft_comfy_lora_run` | core | write · net | text |
 | `cft_diagnostics` | core | read · idem · local | text |
 | `cft_browser_tabs` | core | read · idem · local | text |
 | `cft_describe_model` | core | read · idem · local | text |
@@ -61,7 +63,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_migrate_storage` | admin | write · destructive · local | text |
 | `cft_delete_gallery` | admin | write · destructive · local | text |
 
-## core (24 tools)
+## core (26 tools)
 
 Text-only tools (no image bytes). A text-only host can complete the download, verify, repair, library and gallery-metadata workflows with these.
 
@@ -379,6 +381,38 @@ Read-only search over saved reference images (saved by cft_save_reference_image 
 | `base_model` | string | no | Exact base-model family filter, e.g. SDXL 1.0 |
 | `starred` | boolean | no | Only starred items |
 | `limit` | integer | no | Maximum rows; default: 20; min: 1; max: 100 |
+
+### `cft_comfy_lora_catalog`
+
+列出本机 ComfyUI 上 cft-lora-picker 插件维护的 LoRA 目录（GET /cft/loras，回环直连不走代理）。每条含 name（CftLoraStack 可用的相对路径）、display、base（底模）、words（触发词）、nsfw、fav（收藏）、dl（下载计数）等。base/q/nsfw 三个筛选在本工具侧执行（ComfyUI 端点本身返回全量）；选好后用 cft_comfy_lora_run 出图。
+
+- Safety: read · idem · net
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `base` | string | no | 按底模精确筛选（匹配条目 base 字段，忽略大小写），例如 SDXL 1.0 |
+| `q` | string | no | 关键词过滤：空格分词 AND 匹配，覆盖 name/display/words/tags/creator |
+| `nsfw` | string | no | NSFW 条目处理; enum: "show", "hide"; default: "hide" |
+| `limit` | integer | no | 返回条数上限（过滤后截断，total 仍是过滤后总数）; default: 100; min: 1; max: 500 |
+
+### `cft_comfy_lora_run`
+
+用内置 MOSS Image 4-step 模板工作流在本机 ComfyUI 出图：UNETLoader(moss加速/moss_image_sft_bf16)+ CftLoraStack(注入 loras) + CLIPLoader(qwen3.5_9b type=moss_image) + VAELoader(flux2-vae)+ KSampler(4步/euler/simple/cfg1.0) + EmptyFlux2LatentImage + VAEDecode + SaveImage。提交 POST /prompt 后轮询 /history/<prompt_id> 到完成，返回图片文件名与 /view URL。提交前不校验模型在位；ComfyUI 报错（缺模型/缺节点/参数问题）原样透传，绝不静默降级。
+
+- Safety: write · net
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `prompt` | string | yes | 正向提示词; minLength: 1 |
+| `loras` | array<object> | no | 要加载的 LoRA 列表，按数组顺序应用；缺省/空 = 不加 LoRA |
+| `width` | integer | no | 画布宽（自动对齐 16 的倍数）; default: 1024; min: 16; max: 16384 |
+| `height` | integer | no | 画布高（自动对齐 16 的倍数）; default: 1024; min: 16; max: 16384 |
+| `seed` | integer | no | 采样种子；缺省随机; min: 0; max: 9007199254740991 |
+| `timeout_s` | integer | no | 等待出图的预算秒数；超时返回 prompt_id 供续查; default: 300; min: 10; max: 1800 |
+
+Each `loras` entry is an object with required `name` plus optional `sm` (model strength; default 1.0, min -10, max 10) and `sc` (CLIP strength; defaults to `sm`).
 
 ### `cft_diagnostics`
 

@@ -8,7 +8,11 @@ from __future__ import annotations
 import copy
 import json
 import os
+import random
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from urllib.parse import quote
 
 import ai_contract
@@ -200,6 +204,297 @@ def _bridge_port(ctx):
         return int(os.environ.get("CFT_BRIDGE_PORT") or 47531)
     except (TypeError, ValueError):
         return 47531
+
+
+# ---- ComfyUI LoRA 工具（cft_comfy_lora_catalog / cft_comfy_lora_run） ----
+
+# ComfyUI 回环直连：显式禁掉系统/环境代理。这两个工具面向本机（或局域网）ComfyUI 服务，
+# 若被 Civitai 下载用的系统代理劫走，127.0.0.1 的请求会失败且原因难查——失败必须看得见真实原因。
+_COMFY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_COMFY_TIMEOUT_S = 10            # 单次 HTTP 往返超时（catalog / 提交 / 单次轮询）
+_COMFY_POLL_INTERVAL_S = 1.0     # /history 轮询间隔
+_COMFY_READ_MAX = 32 << 20       # 响应体读取上限（目录类响应可能几 MB）
+_COMFY_DEFAULT_URL = "http://127.0.0.1:8188"
+
+# 内置 MOSS Image 4-step 模板：模型名是 ComfyUI folder_paths 的相对路径（字符串契约，
+# 与 8188 端 models 目录对齐）；4 步/euler/simple/cfg1.0 是 SFT 蒸馏模型的配法。
+_MOSS_UNET = "moss加速/moss_image_sft_bf16.safetensors"
+_MOSS_CLIP = "qwen3.5_9b_int8_convrot.safetensors"
+_MOSS_CLIP_TYPE = "moss_image"
+_MOSS_VAE = "flux2-vae.safetensors"
+_MOSS_SAMPLER = "euler"
+_MOSS_SCHEDULER = "simple"
+_MOSS_STEPS = 4
+_MOSS_CFG = 1.0
+_MOSS_DENOISE = 1.0
+_CFT_SAVE_PREFIX = "cft_ai_lora"
+
+
+def _comfy_base(api):
+    """ComfyUI 基址：取桌面端配置 comfyui_url，未配置回退 http://127.0.0.1:8188。"""
+    cfg = getattr(api, "cfg", None) or {}
+    base = str(cfg.get("comfyui_url") or "").strip() or _COMFY_DEFAULT_URL
+    return base.rstrip("/")
+
+
+def _comfy_http(url, payload=None, timeout=_COMFY_TIMEOUT_S):
+    """对 ComfyUI 的一次 HTTP 往返（回环直连、不走代理）。
+
+    返回 {"ok", "status", "url", "body"(bytes|None), "error"}；ok=False 时 error/status
+    携带可诊断信息（网络错误含类型与截断文本，HTTP 错误含状态码与响应片段）。
+    """
+    data = None
+    headers = {"Accept": "application/json",
+               "User-Agent": "CivitaiFreeTool AI tools (comfy-lora)"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with _COMFY_OPENER.open(req, timeout=timeout) as resp:
+            return {"ok": True, "status": int(getattr(resp, "status", 200) or 200),
+                    "url": url, "body": resp.read(_COMFY_READ_MAX), "error": ""}
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read(4096).decode("utf-8", "replace").strip()
+        except Exception:
+            pass
+        return {"ok": False, "status": int(e.code), "url": url, "body": None,
+                "error": ("HTTP %s %s" % (e.code, e.reason)) + (": " + detail[:400] if detail else "")}
+    except Exception as e:
+        return {"ok": False, "status": None, "url": url, "body": None,
+                "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
+
+def _comfy_lora_entries(args):
+    """规范化 loras 参数 → (entries, failure_msg)。name 必填非空，sm/sc 缺省 1.0。"""
+    raw = args.get("loras")
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list):
+        return None, "loras 必须是数组"
+    entries = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            return None, "loras[%d] 必须是对象 {name, sm, sc}" % i
+        name = str(item.get("name") or "").strip()
+        if not name:
+            return None, "loras[%d].name 不能为空" % i
+        try:
+            sm = float(item.get("sm", 1.0))
+            sc = float(item.get("sc", item.get("sm", 1.0)))
+        except (TypeError, ValueError):
+            return None, "loras[%d] 的 sm/sc 必须是数字" % i
+        entries.append({"name": name, "sm": sm, "sc": sc})
+    return entries, None
+
+
+def _moss_lora_graph(prompt, loras_json, width, height, seed):
+    """MOSS Image 4-step 模板（ComfyUI /prompt 的 API 格式）。
+
+    节点输入名与本机 ComfyUI 源码逐一核对（nodes.py / comfy_extras/nodes_flux.py /
+    comfyui_plugins/cft-lora-picker/nodes.py 的 CftLoraStack）。缺模型/缺节点不在提交前校验，
+    由 ComfyUI 执行时报错并原样透传（Debug-First）。
+    """
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {
+            "unet_name": _MOSS_UNET, "weight_dtype": "default"}},
+        "2": {"class_type": "CftLoraStack", "inputs": {
+            "model": ["1", 0], "clip": ["3", 0], "loras_json": loras_json}},
+        "3": {"class_type": "CLIPLoader", "inputs": {
+            "clip_name": _MOSS_CLIP, "type": _MOSS_CLIP_TYPE}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 1]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 1]}},
+        "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {
+            "width": int(width), "height": int(height), "batch_size": 1}},
+        "7": {"class_type": "KSampler", "inputs": {
+            "model": ["2", 0], "seed": int(seed), "steps": _MOSS_STEPS, "cfg": _MOSS_CFG,
+            "sampler_name": _MOSS_SAMPLER, "scheduler": _MOSS_SCHEDULER,
+            "positive": ["4", 0], "negative": ["5", 0],
+            "latent_image": ["6", 0], "denoise": _MOSS_DENOISE}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["9", 0]}},
+        "9": {"class_type": "VAELoader", "inputs": {"vae_name": _MOSS_VAE}},
+        "10": {"class_type": "SaveImage", "inputs": {
+            "images": ["8", 0], "filename_prefix": _CFT_SAVE_PREFIX}},
+    }
+
+
+def _comfy_execution_errors(status_block):
+    """从 /history 的 status 里摘执行错误（原样透传，不转译不吞）。"""
+    messages = status_block.get("messages") if isinstance(status_block, dict) else None
+    lines = []
+    for msg in (messages if isinstance(messages, list) else []):
+        if isinstance(msg, list) and msg and msg[0] == "execution_error":
+            d = msg[1] if isinstance(msg[1], dict) else {}
+            line = "节点 %s(%s): %s %s" % (d.get("node_id"), d.get("node_type"),
+                                           d.get("exception_type") or "",
+                                           d.get("exception_message") or "")
+            lines.append(line.strip())
+    if not lines:
+        lines.append(json.dumps(status_block, ensure_ascii=False, default=str)[:800])
+    return lines
+
+
+def _comfy_lora_catalog_payload(tool, args, api, t0):
+    """cft_comfy_lora_catalog：GET /cft/loras 全量后在本层过滤（base/q/nsfw/limit）。"""
+    base = _comfy_base(api)
+    url = base + "/cft/loras"
+    r = _comfy_http(url)
+    if not r["ok"]:
+        return _err(tool, 502, {
+            "msg": "读取 ComfyUI LoRA 目录失败: %s" % r["error"],
+            "url": r["url"], "status": r["status"],
+            "hint": "确认 ComfyUI 正在运行、cft-lora-picker 插件已安装（路由 /cft/loras）",
+        }, t0)
+    try:
+        data = json.loads((r["body"] or b"").decode("utf-8", "replace"))
+    except ValueError:
+        return _err(tool, 502, {"msg": "ComfyUI /cft/loras 返回了非 JSON 结果",
+                                "url": r["url"], "status": r["status"]}, t0)
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return _err(tool, 502, {"msg": "ComfyUI /cft/loras 返回格式异常（缺 items 数组）",
+                                "url": r["url"], "status": r["status"]}, t0)
+    base_want = str(args.get("base") or "").strip().casefold()
+    tokens = [t for t in str(args.get("q") or "").casefold().split() if t]
+    hide_nsfw = str(args.get("nsfw") or "hide").strip().lower() != "show"
+    try:
+        limit = max(1, min(500, int(args.get("limit", 100))))
+    except (TypeError, ValueError):
+        limit = 100
+    out, filtered_total = [], 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if hide_nsfw and item.get("nsfw"):
+            continue
+        if base_want and str(item.get("base") or "").casefold() != base_want:
+            continue
+        if tokens:
+            words = item.get("words") if isinstance(item.get("words"), list) else []
+            tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+            hay = " ".join([str(item.get("name") or ""), str(item.get("display") or ""),
+                            str(item.get("creator") or "")]
+                           + [str(w) for w in words] + [str(t) for t in tags]).casefold()
+            if not all(t in hay for t in tokens):
+                continue
+        filtered_total += 1
+        if len(out) < limit:
+            out.append(item)
+    return _ok(tool, {"comfy_url": base, "desktop": bool(data.get("desktop")),
+                      "catalog_total": len(items), "total": filtered_total,
+                      "count": len(out), "base": args.get("base") or "",
+                      "q": args.get("q") or "",
+                      "nsfw": "show" if not hide_nsfw else "hide",
+                      "items": out}, t0=t0)
+
+
+def _comfy_lora_run_payload(tool, args, api, t0):
+    """cft_comfy_lora_run：MOSS 4-step 模板提交 + /history 轮询到完成。
+
+    模型存在性不做提交前校验（任务约定）；ComfyUI 校验/执行错误带 URL 与状态码原样透传。
+    """
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        return _err(tool, 400, {"msg": "prompt 不能为空",
+                                "hint": "正向提示词必填；LoRA 列表见 cft_comfy_lora_catalog"}, t0)
+    entries, failure = _comfy_lora_entries(args)
+    if failure:
+        return _err(tool, 400, {"msg": failure}, t0)
+
+    def dim(value, default):
+        try:
+            n = int(value if value is not None else default)
+        except (TypeError, ValueError):
+            n = int(default)
+        n = max(16, min(16384, n))
+        return n - (n % 16)                     # EmptyFlux2LatentImage 的步长是 16
+    width, height = dim(args.get("width"), 1024), dim(args.get("height"), 1024)
+    try:
+        seed = int(args.get("seed"))
+    except (TypeError, ValueError):
+        seed = random.SystemRandom().randint(0, 2 ** 31 - 1)
+    try:
+        budget = max(10, min(1800, int(args.get("timeout_s", 300))))
+    except (TypeError, ValueError):
+        budget = 300
+
+    base = _comfy_base(api)
+    graph = _moss_lora_graph(prompt, json.dumps(entries, ensure_ascii=False), width, height, seed)
+    r = _comfy_http(base + "/prompt", payload={"prompt": graph, "client_id": "cft-ai-tools"})
+    if not r["ok"]:
+        return _err(tool, 502 if (r["status"] or 0) >= 500 or r["status"] is None else r["status"], {
+            "msg": "提交 ComfyUI 工作流失败: %s" % r["error"],
+            "url": r["url"], "status": r["status"],
+            "hint": "确认 ComfyUI 正在运行；HTTP 400 通常是参数/节点问题，看返回的响应片段",
+        }, t0)
+    try:
+        ack = json.loads((r["body"] or b"").decode("utf-8", "replace"))
+    except ValueError:
+        return _err(tool, 502, {"msg": "ComfyUI /prompt 返回了非 JSON 结果",
+                                "url": r["url"], "status": r["status"]}, t0)
+    prompt_id = str(ack.get("prompt_id") or "")
+    node_errors = ack.get("node_errors") if isinstance(ack.get("node_errors"), dict) else {}
+    if not prompt_id or node_errors:
+        return _err(tool, 400, {"msg": "ComfyUI 拒绝了工作流（prompt_id 缺失或 node_errors 非空）",
+                                "url": r["url"], "status": r["status"],
+                                "node_errors": node_errors, "prompt_id": prompt_id}, t0)
+
+    deadline = time.time() + budget
+    history_url = base + "/history/" + prompt_id
+    while True:
+        r = _comfy_http(history_url)
+        if not r["ok"]:
+            return _err(tool, 502, {"msg": "轮询 ComfyUI 历史失败: %s" % r["error"],
+                                    "url": r["url"], "status": r["status"],
+                                    "prompt_id": prompt_id,
+                                    "hint": "可稍后用 GET %s 续查" % history_url}, t0)
+        try:
+            history = json.loads((r["body"] or b"").decode("utf-8", "replace"))
+        except ValueError:
+            return _err(tool, 502, {"msg": "ComfyUI /history 返回了非 JSON 结果",
+                                    "url": r["url"], "status": r["status"],
+                                    "prompt_id": prompt_id}, t0)
+        entry = history.get(prompt_id) if isinstance(history, dict) else None
+        status_block = entry.get("status") if isinstance(entry, dict) else None
+        completed = bool(isinstance(status_block, dict) and status_block.get("completed"))
+        if completed:
+            break
+        if time.time() >= deadline:
+            return _err(tool, 408, {
+                "msg": "等待出图超时（%d 秒），任务可能仍在 ComfyUI 队列里" % budget,
+                "code": "timeout", "url": history_url, "prompt_id": prompt_id,
+                "hint": "用 GET %s 续查；或加大 timeout_s 重试" % history_url}, t0)
+        time.sleep(_COMFY_POLL_INTERVAL_S)
+
+    if str((status_block or {}).get("status_str") or "") != "success":
+        return _err(tool, 500, {
+            "msg": "ComfyUI 执行失败（错误原样透传，不转译）",
+            "url": history_url, "prompt_id": prompt_id,
+            "comfy_status": (status_block or {}).get("messages"),
+            "errors": _comfy_execution_errors(status_block or {}),
+            "hint": "缺模型/缺自定义节点都会在这里出现；按 exception_message 处理",
+        }, t0)
+
+    images = []
+    outputs = entry.get("outputs") if isinstance(entry.get("outputs"), dict) else {}
+    for _node, out in outputs.items():
+        for img in (out.get("images") if isinstance(out, dict) else []) or []:
+            if not isinstance(img, dict) or not img.get("filename"):
+                continue
+            qs = urllib.parse.urlencode({"filename": img.get("filename"),
+                                         "subfolder": img.get("subfolder") or "",
+                                         "type": img.get("type") or "output"})
+            images.append({"filename": img.get("filename"),
+                           "subfolder": img.get("subfolder") or "",
+                           "type": img.get("type") or "output",
+                           "view_url": base + "/view?" + qs})
+    return _ok(tool, {"comfy_url": base, "prompt_id": prompt_id,
+                      "seed": seed, "width": width, "height": height,
+                      "loras": entries, "images": images,
+                      "count": len(images),
+                      "elapsed_s": round(time.time() - t0, 1)}, t0=t0)
 
 
 def _browser_tabs_payload(tool, args, ctx, t0):
@@ -1013,6 +1308,12 @@ def execute_tool(name, arguments, api, ctx, dispatch_fn):
 
         if handler == "browser_tabs":
             return _browser_tabs_payload(name, args, ctx, t0)
+
+        if handler == "comfy_lora_catalog":
+            return _comfy_lora_catalog_payload(name, args, api, t0)
+
+        if handler == "comfy_lora_run":
+            return _comfy_lora_run_payload(name, args, api, t0)
 
         if handler == "describe_model":
             return _describe_model(dispatch_fn, api, ctx, args, t0)

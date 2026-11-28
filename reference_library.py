@@ -13,6 +13,7 @@ sqlite（reference_images.db，在 APP_DIR）建表风格参照 media_library.py
 sanitize / ratio / parse_ref / sidecar / 短标题都写成模块级纯函数，方便单测。
 """
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -175,6 +176,31 @@ def parse_image_ref(ref):
         if len(seg) == 2 and seg[0] == "images" and seg[1].isdigit() and int(seg[1]):
             return int(seg[1])
     return None
+
+
+# ------------------------------------------------------------------ 纯函数：localPath 分支幂等键
+LOCAL_ID_BASE = 9_000_000_000_000_000    # localPath 派生 id 段起点（16 位、9 开头）
+LOCAL_ID_SPAN = 1_000_000_000_000_000    # 段宽 1e15：sha1 64bit 取模后落 [9e15, 1e16)
+
+
+def local_id_for_path(path, mtime=None, size=None):
+    """localPath 分支（P3）的 image_id 幂等键：sha1(normcase(绝对路径)+mtime+size) → 正整数。
+
+    为什么映射进 9e15 起的固定段：C 站 imageId 现量级 ≤11 位且只增，9e15 段与真实 id 空间
+    不相交——localPath 的行永远不会顶掉 imageId 分支的登记（register 同主键 = already）。
+    同一路径 + 修改时间 + 大小必得同一 id（重复保存 → already:true）；文件被重新生成
+    （mtime/size 变化）则视为新图。文件 stat 不到（不存在/盘符失效）返回 None，由调用方回
+    reason:"bad_local_path"。
+    """
+    try:
+        ap = os.path.normcase(os.path.abspath(path))
+        if mtime is None or size is None:
+            st = os.stat(ap)
+            mtime, size = st.st_mtime, st.st_size
+    except OSError:
+        return None
+    digest = hashlib.sha1(("%s|%r|%d" % (ap, float(mtime), int(size))).encode("utf-8", "ignore"))
+    return LOCAL_ID_BASE + (int(digest.hexdigest()[:16], 16) % LOCAL_ID_SPAN)
 
 
 # ------------------------------------------------------------------ 纯函数：比例

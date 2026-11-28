@@ -163,4 +163,36 @@ const pruned = MS.mergeCache(big, { byKey: {}, offline: false }, { items: [], no
 assert.equal(Object.keys(pruned.entries).length, MS.MAX_ENTRIES, '合并时按 seenAt 淘汰到上限');
 ok('缓存条目有上限，按最近触达淘汰');
 
+// ---- 处置标记（永久买断 / EA 未解锁）----
+const paidRaw = backend({ state: 'paid_permanent', matched: 'disposition', version_matched: false,
+  local: null, local_versions: [], reason: '',
+  disposition: { kind: 'paid_permanent', name: 'Demo Paid', deadline: 0, at: 1760000000 } });
+const paidEntry = MS.normalizeResponse({ ok: true, generated_at: 1760000100,
+  library: { ready: true, scanning: false }, items: [paidRaw] },
+  { items: [{ key: 'version:1001', modelId: '101', versionId: '1001' }], now: 1760000100000 }).byKey['version:1001'];
+assert.equal(paidEntry.state, 'paid_permanent');
+assert.equal(paidEntry.disposition.kind, 'paid_permanent');
+const paidLab = MS.labelOf(paidEntry);
+assert.equal(paidLab.badge, '¥');
+assert(paidLab.text.includes('¥ 永久买断') && paidLab.text.includes('Demo Paid'), paidLab.text);
+assert.equal(MS.categoryOf(paidEntry), 'not', '永久买断归入未下载桶，popup 筛选无需改动');
+assert.equal(MS.ttlOf(paidEntry), MS.TTL_PAID_MS, '处置缓存 30 天');
+
+const future = Math.floor(Date.now() / 1000) + 86400 * 7;
+const eaRaw = backend({ state: 'early_access', matched: 'disposition', version_matched: false,
+  local: null, local_versions: [], reason: '',
+  disposition: { kind: 'early_access', name: 'EA Demo', deadline: future, at: 1760000000 } });
+const eaEntry = MS.normalizeResponse({ ok: true, generated_at: 1760000100,
+  library: { ready: true, scanning: false }, items: [eaRaw] },
+  { items: [{ key: 'version:1001', modelId: '101', versionId: '1001' }], now: 1760000100000 }).byKey['version:1001'];
+assert.equal(eaEntry.state, 'early_access');
+assert(MS.labelOf(eaEntry).text.includes('EA 未解锁') && MS.labelOf(eaEntry).text.includes('解锁'), MS.labelOf(eaEntry).text);
+
+// EA 到期：即使桌面端/缓存还没刷新，扩展侧也降级成未下载
+const eaExpired = MS.normalizeItem({ state: 'early_access', matched: 'disposition',
+  disposition: { kind: 'early_access', name: 'EA Demo', deadline: Math.floor(Date.now() / 1000) - 60, at: 1 } },
+  { keyHint: 'version:1001', now: Date.now() });
+assert.equal(eaExpired.state, 'not_downloaded', 'EA 过期降级为未下载');
+ok('处置标记：¥/EA 状态、详情文案、30 天缓存、EA 到期自动降级');
+
 console.log(`\n${passed} passed`);
