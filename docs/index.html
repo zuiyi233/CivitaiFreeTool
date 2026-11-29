@@ -1,218 +1,128 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
 <head>
-<meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>CivitaiFreeTool · 免费开源模型下载/管理/反向解析工具</title>
-<meta name="description" content="CivitaiFreeTool：Civitai / HuggingFace 模型下载、管理、反向解析工具，免费开源无付费墙。配套 Chrome 扩展一键下载。"/>
-<style>
-:root {
-  --bg: #0f0f11; --card: rgba(255,255,255,0.05); --border: rgba(255,255,255,0.09);
-  --text: #f5f5f7; --dim: #98989d; --accent: #0a84ff; --accent2: #5e5ce6;
-  --ok: #32d74b;
-}
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body {
-  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-  background: radial-gradient(1200px 600px at 20% -10%, rgba(10,132,255,0.18), transparent 60%),
-              radial-gradient(1000px 500px at 90% 10%, rgba(94,92,230,0.14), transparent 60%),
-              var(--bg);
-  color: var(--text); min-height: 100vh; line-height: 1.7;
-}
-.wrap { max-width: 880px; margin: 0 auto; padding: 48px 20px 80px; }
-.logo-row { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }
-.logo { width: 56px; height: 56px; border-radius: 14px; }
-.badge {
-  display: inline-block; font-size: 12px; padding: 3px 10px; border-radius: 999px;
-  background: rgba(50,215,75,0.15); color: var(--ok); border: 1px solid rgba(50,215,75,0.3);
-}
-h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.3px; }
-.sub { color: var(--dim); font-size: 14px; margin-top: 4px; }
-.intro { font-size: 14.5px; color: rgba(245,245,247,0.85); margin-top: 6px; }
-.card {
-  background: var(--card); border: 1px solid var(--border); border-radius: 16px;
-  padding: 24px; margin-top: 22px;
-  backdrop-filter: blur(20px) saturate(1.4);
-  -webkit-backdrop-filter: blur(20px) saturate(1.4);
-}
-.card h2 { font-size: 17px; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
-.card p, .card li { font-size: 14px; color: rgba(245,245,247,0.88); }
-.card ul { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
-.feat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
-.feat {
-  background: rgba(255,255,255,0.05); border: 1px solid var(--border);
-  border-radius: 12px; padding: 12px 14px; font-size: 13px;
-}
-.feat .ft { display: block; font-weight: 700; font-size: 13.5px; margin-bottom: 3px; }
-.feat .fd { color: var(--dim); font-size: 12px; line-height: 1.55; }
-.steps { counter-reset: s; list-style: none; padding-left: 0 !important; }
-.steps li { counter-increment: s; display: flex; gap: 12px; align-items: flex-start; }
-.steps li::before {
-  content: counter(s); flex-shrink: 0; width: 24px; height: 24px; border-radius: 50%;
-  background: var(--accent); color: #fff; font-size: 13px; font-weight: 700;
-  display: flex; align-items: center; justify-content: center; margin-top: 2px;
-}
-.dl-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
-.btn {
-  display: inline-flex; align-items: center; gap: 8px;
-  background: linear-gradient(180deg, var(--accent), #0071e3);
-  color: #fff; text-decoration: none; font-weight: 600; font-size: 14px;
-  padding: 11px 20px; border-radius: 12px; border: none; cursor: pointer;
-  transition: transform 0.08s ease, opacity 0.15s ease;
-}
-.btn:active { transform: scale(0.97); }
-.btn.ghost { background: rgba(127,127,127,0.2); color: var(--text); }
-.btn.violet { background: linear-gradient(180deg, var(--accent2), #4038cc); }
-.ver-tag { font-size: 13px; color: var(--dim); margin-top: 8px; }
-.note { font-size: 12.5px; color: var(--dim); margin-top: 10px; }
-.note a { color: var(--accent); }
-code {
-  background: rgba(255,255,255,0.08); padding: 2px 7px; border-radius: 6px;
-  font-size: 12.5px; font-family: Consolas, monospace;
-}
-.flow { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
-.flow .step-chip {
-  background: rgba(255,255,255,0.07); border: 1px solid var(--border);
-  border-radius: 10px; padding: 8px 12px; font-size: 13px;
-}
-.flow .arrow { color: var(--dim); }
-.faq details { border-top: 1px solid var(--border); padding: 12px 0; }
-.faq summary { cursor: pointer; font-weight: 600; font-size: 14px; list-style: none; position: relative; padding-right: 20px; }
-.faq summary::after { content: "+"; position: absolute; right: 0; color: var(--dim); }
-.faq details[open] summary::after { content: "–"; }
-.faq p { margin-top: 8px; }
-.footer { text-align: center; color: var(--dim); font-size: 12.5px; margin-top: 40px; }
-.footer a { color: var(--dim); }
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f5f5f7; --card: rgba(255,255,255,0.75); --border: rgba(0,0,0,0.08);
-    --text: #1c1c1e; --dim: #86868b;
-  }
-  .card p, .card li { color: rgba(28,28,30,0.85); }
-  code { background: rgba(0,0,0,0.06); }
-  .flow .step-chip, .feat { background: rgba(0,0,0,0.04); }
-}
-</style>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
+<meta name="description" content="CivitaiFreeTool 2.13.5：下载、整理和管理本地 AI 模型，收藏参考图，分析 ComfyUI 工作流。配套 Chrome 2.8.4 / Firefox 1.9.1 扩展。">
+<meta property="og:title" content="CivitaiFreeTool — 模型收藏，从这里开始。"><meta property="og:description" content="下载、归档、反向解析、参考图库与 ComfyUI 工作流分析。你的模型，一个工作台。"><meta property="og:image" content="https://zuiyi233.github.io/CivitaiFreeTool/assets/repository-cover.png">
+<title>CivitaiFreeTool — 模型收藏，从这里开始。</title><link rel="icon" href="icon128.png"><link rel="stylesheet" href="site.css?v=20261129-fork"><link rel="stylesheet" href="site-pages.css?v=20261129-fork"><script src="site-pages.js?v=20261129-fork" defer></script>
 </head>
 <body>
-<div class="wrap">
-
-  <div class="logo-row">
-    <img class="logo" src="icon128.png" alt="CivitaiFreeTool" onerror="this.style.display='none'"/>
-    <div>
-      <h1>CivitaiFreeTool <span class="badge">免费 · 开源 · 无付费墙</span></h1>
-      <div class="sub">Civitai / HuggingFace 模型下载、管理、反向解析工具</div>
-    </div>
-  </div>
-  <p class="intro">开箱即用的 AI 模型管理桌面工具：批量下载、本地模型管理（缩略图 / 改名 / 整理 / 校验）、反向解析、ComfyUI 工作流分析。支持 Windows / Linux / macOS，配套 Chrome 扩展一键下载。</p>
-
-  <div class="card">
-    <h2>🖥️ 下载软件</h2>
-    <div class="dl-row">
-      <a class="btn" id="dlExe" href="#" target="_blank">⬇️ 下载 Windows 版（exe）</a>
-      <a class="btn ghost" href="https://github.com/ADVICEsama/CivitaiFreeTool/releases" target="_blank">🌐 所有版本 / Linux·macOS</a>
-      <a class="btn ghost" href="https://github.com/ADVICEsama/CivitaiFreeTool" target="_blank">🧩 源码仓库</a>
-    </div>
-    <div class="ver-tag" id="verTag">正在获取最新版本…</div>
-    <div class="note"><b>Windows</b>：下载 exe 免安装双击即用（需 Win10/11）。<b>Linux / macOS</b>：见仓库 <a href="https://github.com/ADVICEsama/CivitaiFreeTool/blob/main/LINUX.md" target="_blank">LINUX.md</a> 安装说明。首次启动有新手引导。</div>
-  </div>
-
-  <div class="card">
-    <h2>✨ 功能一览</h2>
-    <div class="feat-grid">
-      <div class="feat"><span class="ft">📥 批量下载</span><span class="fd">civitai.red / civitai.com / HuggingFace 直链；断点续传、并发、自动生成 json + 触发词</span></div>
-      <div class="feat"><span class="ft">📁 下载管理</span><span class="fd">实时进度、暂停重试、缩略图列表、完成自动分类移动</span></div>
-      <div class="feat"><span class="ft">🧩 模型管理</span><span class="fd">多目录扫描、瀑布流/列表视图、改名（C站名/中文）、整理分类、恢复误整理</span></div>
-      <div class="feat"><span class="ft">🔍 反向解析</span><span class="fd">已下载模型自动识别 C 站信息：名字、触发词、类型、封面</span></div>
-      <div class="feat"><span class="ft">🔬 工作流分析</span><span class="fd">ComfyUI json/png 工作流：节点、模型引用、正负面提示词</span></div>
-      <div class="feat"><span class="ft">⚙️ 深度设置</span><span class="fd">10 套主题、代理（C站被墙）、API Key、百度翻译、界面缩放</span></div>
-      <div class="feat"><span class="ft">🔒 隐私安全</span><span class="fd">配置仅存本地 user_config.json；删除走回收站可恢复；开源可审计</span></div>
-      <div class="feat"><span class="ft">🤝 社区共建</span><span class="fd">CI 自动测试 + 分支保护；已有社区贡献者：@guanhaisen、@LckHot</span></div>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>🧩 Chrome 扩展「一键下载」</h2>
-    <div class="dl-row">
-      <a class="btn violet" id="dlZip" href="#" target="_blank">📦 下载扩展 zip</a>
-    </div>
-    <p class="note">浏览 C 站模型页 → 点扩展图标 → 确认小窗 → 一键下载到软件下载管理。</p>
-    <p style="margin-top:10px;font-weight:600">安装步骤：</p>
-    <ul class="steps" style="margin-top:8px">
-      <li>把 zip 解压到一个长期保留的固定位置，得到 <code>CivitaiFreeTool-ChromeExtension</code> 文件夹</li>
-      <li>打开 Chrome，地址栏进入 <code>chrome://extensions/</code></li>
-      <li>右上角开启「开发者模式」→「加载已解压的扩展程序」→ 选择该文件夹</li>
-      <li>工具栏固定图标；需配套 CivitaiFreeTool v2.1.0+</li>
-      <li>以后更新：新版 zip 覆盖解压到同一文件夹，回到本页点扩展卡片的「重新加载」即可，不用移除重加</li>
-    </ul>
-    <div class="flow" style="margin-top:14px">
-      <span class="step-chip">1️⃣ 打开软件</span><span class="arrow">→</span>
-      <span class="step-chip">2️⃣ 浏览模型页</span><span class="arrow">→</span>
-      <span class="step-chip">3️⃣ 点图标</span><span class="arrow">→</span>
-      <span class="step-chip">4️⃣ 确认下载</span><span class="arrow">→</span>
-      <span class="step-chip">5️⃣ 自动切到下载管理 ✅</span>
-    </div>
-  </div>
-
-  <div class="card faq">
-    <h2>❓ 常见问题</h2>
-    <details open>
-      <summary>软件下载模型很慢 / 连接超时？</summary>
-      <p>C 站被墙需要代理：软件「设置」→ 勾选「启用代理」并确认地址（如 127.0.0.1:7897）。插件小窗报 SSL 错误时同样处理（切换代理节点或稍后重试）。</p>
-    </details>
-    <details>
-      <summary>扩展点图标没反应 / 提示未连接？</summary>
-      <p>确认扩展已加载（chrome://extensions 已启用）且 CivitaiFreeTool 已打开（需 v2.1.0+）；页面必须是 civitai.red / civitai.com 模型详情页。</p>
-    </details>
-    <details>
-      <summary>下载的模型没有触发词 / 缩略图？</summary>
-      <p>使用最新版本（v2.1.5+ 已修复触发词与封面代理问题）；旧模型可在模型管理页重新「校验/补全元数据」或重新下载封面。</p>
-    </details>
-    <details>
-      <summary>浏览器提示扩展不受信任？</summary>
-      <p>未上架 Chrome 应用商店的扩展会显示该提示，属正常现象。扩展源码完全开源可审计，只向本机 127.0.0.1:47531 发送下载请求，可放心使用。</p>
-    </details>
-    <details>
-      <summary>如何反馈问题或参与开发？</summary>
-      <p>GitHub Issues 反馈；欢迎提 PR（main 分支有 CI 自动测试 + 分支保护）。作者 B 站：爱德怀斯official；粉丝群：909810278。</p>
-    </details>
-  </div>
-
-  <div class="footer">
-    <a href="https://github.com/ADVICEsama/CivitaiFreeTool" target="_blank">GitHub 仓库</a> ·
-    <a href="https://github.com/ADVICEsama/CivitaiFreeTool/releases" target="_blank">Releases</a> ·
-    <a href="https://github.com/ADVICEsama/CivitaiFreeTool/issues" target="_blank">反馈</a> ·
-    MIT License
-  </div>
+<div class="site-map" aria-hidden="true"><div class="map-contours"></div><div class="map-grid"></div><svg class="map-geometry" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice"><g fill="none" stroke="currentColor"><path d="M-100 820 440 640 980 810 1720 420M100 -100 440 640 140 1100M440 640 1240 210 1720 420M1240 -50v1100"/><circle cx="440" cy="640" r="90"/><circle cx="440" cy="640" r="140"/><circle cx="1240" cy="210" r="36"/><path d="M420 640h40m-20-20v40M1220 210h40m-20-20v40"/></g></svg><span class="map-coordinate">CFT / LOCAL ARCHIVE<br>COLLECTION ENGINEERING</span></div>
+<a class="skip" href="#main">跳到正文</a>
+<header class="top shell">
+<a class="brand" href="#main" aria-label="CivitaiFreeTool 首页"><img class="brand-logo" src="assets/wordmark.svg" width="2048" height="618" alt="CivitaiFreeTool 下载器"><span class="brand-name">YOUR MODELS.<br>YOUR WORKBENCH.</span></a>
+<nav aria-label="站点导航"><a href="#workspace">工作台</a><a href="#analysis">工作流分析</a><a href="#download">下载</a><a class="nav-repo" href="https://github.com/zuiyi233/CivitaiFreeTool">Fork 源码 <span aria-hidden="true">↗</span></a></nav>
+<button id="themeToggle" class="theme-toggle" type="button" aria-label="切换为暗色外观" title="切换外观"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z"/></svg></button>
+</header>
+<main id="main">
+<section id="home" class="hero shell page" aria-labelledby="heroTitle">
+<div class="hero-topline"><p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> LOCAL MODEL WORKBENCH</p><p class="edition">WINDOWS 10 / 11 <span>—</span> FREE TO USE</p></div>
+<div class="hero-layout"><div><h1 id="heroTitle">模型收藏，<br><span>从这里开始。</span><i aria-hidden="true"><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><path d="M13 9h26v26h-8V23L14 40l-6-6 17-17H13Z"/></svg></i></h1></div><div class="hero-aside"><span class="section-index">WORKSPACE / 2.13.5</span><p class="lead">让散落的模型，<br>成为井然有序的收藏。</p><p class="hero-description">下载、整理、检查更新。收藏参考图，再从一张生成图片读懂 ComfyUI 工作流。</p><a class="button primary" href="#download">获取 CivitaiFreeTool <span aria-hidden="true">↗</span></a><a class="inline-link" href="https://github.com/zuiyi233/CivitaiFreeTool">查看 Fork 源码 <span aria-hidden="true">↗</span></a></div></div>
+<div class="workspace" id="workspace"><div class="workspace-bar"><div class="view-tabs" aria-label="工作台预览"><button type="button" class="view-tab active" data-view="models"><span>01</span>模型档案</button><button type="button" class="view-tab" data-view="updates"><span>02</span>版本检查</button><button type="button" class="view-tab" data-view="workflow"><span>03</span>工作流分析</button></div><span class="workspace-label">THE ACTUAL WORKBENCH <span aria-hidden="true">↙</span></span></div>
+<figure class="product-view" id="view-models"><img src="screenshots/overview-models-v3-light.png" data-light-src="screenshots/overview-models-v3-light.png" data-dark-src="screenshots/overview-models-v3.png" width="1440" height="900" alt="模型管理工作台：三种模型视图、筛选与右侧详情预览" fetchpriority="high"><figcaption><span>模型管理 / MODEL ARCHIVE</span><span>隔离示例 · 不含个人模型与账号</span></figcaption></figure>
+<figure class="product-view" id="view-updates"><img src="screenshots/overview-updates-v3-light.png" data-light-src="screenshots/overview-updates-v3-light.png" data-dark-src="screenshots/overview-updates-v3.png" width="1440" height="900" alt="检查更新工作台：左侧批次、右侧模型版本与更新状态" loading="lazy"><figcaption><span>检查更新 / VERSION CHECK</span><span>隔离示例 · 仅提示同底模新版</span></figcaption></figure>
+<figure class="product-view" id="view-workflow"><img src="screenshots/overview-workflow-v3-light.png" data-light-src="screenshots/overview-workflow-v3-light.png" data-dark-src="screenshots/overview-workflow-v3.png" width="1440" height="900" alt="工作流分析：节点沙盘、独立提示词与引用模型" loading="lazy"><figcaption><span>工作流分析 / WORKFLOW ENGINEERING</span><span>合成示例 · 只分析，不执行</span></figcaption></figure>
 </div>
-
+<div class="hero-foot"><span>WINDOWS PORTABLE APPLICATION</span><p>一个工作台。<b>本地能力与上游兼容改进并存。</b></p><a href="#capabilities">向下探索 <span aria-hidden="true">↓</span></a></div>
+</section>
+<section id="capabilities" class="capabilities shell page" aria-labelledby="capTitle"><div class="section-heading"><p class="eyebrow">01 / THE COLLECTION</p><h2 id="capTitle">不只是下载。<br>是收藏的完整秩序。</h2><p>从浏览器里的一个链接，到本地目录里的每一个模型。<br>把参考图、生成过程与常用操作连起来。</p></div>
+<div class="cap-layout"><article class="cap-feature"><span class="large-number" aria-hidden="true">01—03</span><h3>收集。传输。归档。</h3><p>批量提交链接、确认文件与目录；任务完成后自动归入历史。用瀑布流、方格或列表重新认识本地收藏，移动、改名与整理都保留安全边界。</p><div class="cap-tags"><span>批量下载</span><span>模型管理</span><span>更新检查</span></div><div class="archive-diagram" aria-hidden="true"><span>URL</span><i>→</i><span>QUEUE</span><i>→</i><strong>ARCHIVE ↗</strong></div></article><div class="cap-list"><article><span>04</span><div><h3>参考图，连生成信息一起收藏。</h3><p>C 站单图、提示词、负面词、底模、LoRA 与采样参数进入两级参考图集合，可搜索、筛选和跳回模型。</p></div></article><article><span>05</span><div><h3>资源库与 ComfyUI 状态。</h3><p>索引本地图片/视频和生成参数，只读查看队列、设备、历史、节点与模型就绪度；不执行工作流或自定义节点。</p></div></article><article><span>06</span><div><h3>从工作流回到每个模型。</h3><p>2D 连线与 3D 沙盘分析真实连接；ComfyUI 选图 / LoRA 节点把参考图库和模型库接进创作流程。</p></div></article><article><span>07</span><div><h3>处置留痕，不再重复踩坑。</h3><p>永久买断 ¥ 与 EA 未解锁 E 在桌面和扩展中持久显示；已下载文件优先，EA 到期自动回落为可下载。</p></div></article></div></div></section>
+<section id="analysis" class="analysis page"><div class="shell"><div class="analysis-heading"><p class="eyebrow">02 / BEHIND THE IMAGE</p><h2>看见结果。<br><em>也看懂过程。</em></h2><div><p>拖入包含生成数据的图片，拆开它的工作流。</p><p>用 3D 沙盘浏览节点关系，或切回 2D 连线视图。提示词、节点参数、引用模型与本地缺失项各有位置。</p></div></div><figure class="analysis-screen"><img src="screenshots/overview-workflow-v3-light.png" data-light-src="screenshots/overview-workflow-v3-light.png" data-dark-src="screenshots/overview-workflow-v3.png" width="1440" height="900" loading="lazy" alt="工作流节点以沙盘展示，左右显示提示词，底部集中显示引用模型"><figcaption><span>WORKFLOW / INSPECT, NOT EXECUTE</span><span>合成节点示例</span></figcaption></figure><div class="analysis-notes"><p><b>原始信息，独立查看。</b><span>复制提示词，固定节点详情，查看本地缺失模型与 ComfyUI 就绪度。</span></p><p><b>只读分析，不运行工作流。</b><span>不写回原图，不虚构被剥离的数据，不自动安装节点。</span></p></div></div></section>
+<section id="performance" class="performance shell page"><div class="section-heading"><p class="eyebrow">03 / MAKE IT YOURS</p><h2>保留细节。<br>也照顾你的设备。</h2><p>四档性能设置，从完整动效到静态工作台。<br>非前台降低背景占用，隐藏或最小化暂停视觉动效，下载照常进行。</p></div><div class="performance-scale"><article><span>01 / EXTREME</span><h3>极致</h3><p>完整动效<br>跟随屏幕刷新调度</p></article><article><span>02 / HIGH</span><h3>高</h3><p>保留动效<br>背景上限 60 FPS</p></article><article><span>03 / BALANCED</span><h3>均衡</h3><p>降低背景负担<br>背景上限 30 FPS</p></article><article><span>04 / LOW</span><h3>低</h3><p>静态外观<br>关闭界面动画</p></article></div><p class="fine">实际帧率取决于设备、屏幕与 WebView，不保证达到上限。GPU 默认不禁用。亮暗主题、字体回退、快捷键、卡片外观与缓存均可独立设置。</p></section>
+<section id="download" class="download page"><div class="shell"><div class="download-top"><p class="eyebrow">04 / YOUR NEXT WORKBENCH</p><span class="release-label" id="releaseVersion">WINDOWS / v2.13.5</span></div><h2>下一站，<br>你的模型工作台。<span class="download-arrow" aria-hidden="true"><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><path d="M13 9h26v26h-8V23L14 40l-6-6 17-17H13Z"/></svg></span></h2><div class="download-grid"><article class="download-main"><h3>Windows 便携版</h3><p>解压即用，无需安装向导。<br>更新前退出旧版，替换 EXE，保留原配置、任务与历史。</p><div class="actions"><a class="button dark" id="dlWindows" href="https://github.com/zuiyi233/CivitaiFreeTool/releases/download/v2.13.5/CivitaiFreeTool-Windows-v2.13.5.zip">下载便携 ZIP <span aria-hidden="true">↓</span></a><a class="inline-link" id="dlExe" href="https://github.com/zuiyi233/CivitaiFreeTool/releases/download/v2.13.5/CivitaiFreeToolWeb-2.13.5.exe">独立 EXE <span aria-hidden="true">↗</span></a></div><p id="releaseStatus" class="download-status" aria-live="polite">当前文档版本 2.13.5 · Windows 10 / 11 · WebView2</p></article><article class="download-extension"><h3>让浏览器，连接工作台。</h3><p>当前模型页一键提交，多个模型标签页批量发送。<br>Chrome 2.8.4 / Firefox 1.9.1，固定扩展包名，不随版本改名。</p><div class="extension-links"><a id="dlChrome" href="https://github.com/zuiyi233/CivitaiFreeTool/releases/download/v2.13.5/CivitaiFreeTool-ChromeExtension.zip">Chrome / Edge <span aria-hidden="true">↗</span></a><a id="dlFirefox" href="https://github.com/zuiyi233/CivitaiFreeTool/releases/download/v2.13.5/CivitaiFreeTool-FirefoxExtension.zip">Firefox <span aria-hidden="true">↗</span></a></div><p class="fine">Chrome ID 固定为 cljlgpakghbofcdjbimchcmefdfnfdii，manifest key 保留。Firefox 附件未签名，仅支持临时加载，重启需重新载入。</p></div></div><div class="download-bottom"><a id="releasePage" href="https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.5">版本说明、六附件与 SHA256 ↗</a><a href="https://github.com/zuiyi233/CivitaiFreeTool/blob/main/LINUX.md">Linux / macOS 源码运行 ↗</a></div></div></section>
+<section id="start" class="getting-started shell page"><div class="section-heading"><p class="eyebrow">05 / FIRST RUN</p><h2>从你的现有收藏开始。</h2></div><ol><li><span>01</span><h3>指定模型目录</h3><p>加入现有文件夹并扫描。<br>不移动、不重新下载已有模型。</p></li><li><span>02</span><h3>按需配置账号</h3><p>引导可以跳过；联网查询和下载<br>仍需满足来源网站的访问要求。</p></li><li><span>03</span><h3>开始收集与整理</h3><p>粘贴链接，或从扩展发送。<br>确认保存位置，在队列查看实际进度。</p></li></ol></section>
+<div id="questions" class="closing-page page"><section class="faq shell"><div class="section-heading"><p class="eyebrow">06 / GOOD TO KNOW</p><h2>开始之前。</h2></div><div class="faq-list"><details><summary>它能恢复任何图片的提示词吗？</summary><p>不能。分析依赖文件中保留的元数据、工作流及支持的节点。被剥离的数据或无法还原的外部动态输出不会被虚构。</p></details><details><summary>参考图和 ComfyUI 节点会修改我的文件吗？</summary><p>参考图收藏进入独立目录与索引；工作流分析、队列/设备/历史查看和运行前体检均为只读，不执行节点、不自动安装依赖。</p></details><details><summary>扩展会把浏览数据发送到哪里？</summary><p>仅将你选择的模型链接提交给本机 127.0.0.1:47531，不发送 Cookie、API Key 或网页正文。“已提交”表示软件接收链接，不表示下载已完成。</p></details><details><summary>桌面版本和扩展版本是什么？</summary><p>本 fork 当前为桌面 2.13.5、Chrome 2.8.4、Firefox 1.9.1。已同步上游 v3.0.10–v3.0.28 的兼容改进，但不改用上游版本号或发布格式。</p></details><details><summary>软件支持哪些语言？</summary><p>目前有十语言预览，覆盖新手引导和导航；设置及其他页面仍在翻译，不是完整多语言版本。</p></details><details><summary>在哪里反馈问题？</summary><p>前往 <a href="https://github.com/zuiyi233/CivitaiFreeTool/issues">Fork Issues ↗</a>，附版本、操作步骤与脱敏日志。不要上传 API Key、代理凭据、用户配置或私人路径。</p></details></div></section>
+<footer class="footer shell"><div class="footer-brand"><img src="assets/wordmark.svg" width="240" height="72" alt="CivitaiFreeTool 下载器"><p>YOUR MODELS.<br>YOUR WORKBENCH.</p></div><div class="footer-links"><a href="https://github.com/zuiyi233/CivitaiFreeTool">Fork 源码 ↗</a><a href="https://github.com/zuiyi233/CivitaiFreeTool/issues">问题反馈 ↗</a><a href="https://github.com/zuiyi233/CivitaiFreeTool/blob/main/docs/FONT-NOTICES.md">字体与素材声明 ↗</a></div><div class="footer-meta"><span>CFT / MODEL WORKBENCH</span><p>终末地风格为视觉参考，非官方产品。界面截图采用隔离示例数据。</p><a href="#main">回到顶部 ↑</a></div></footer></div></main>
+<nav class="page-rail" aria-label="页面章节"><a href="#home" aria-label="首页" data-page="home"><span>01</span><b>首页</b><i aria-hidden="true"></i></a><a href="#capabilities" aria-label="模型收藏" data-page="capabilities"><span>02</span><b>模型收藏</b><i aria-hidden="true"></i></a><a href="#analysis" aria-label="工作流分析" data-page="analysis"><span>03</span><b>工作流分析</b><i aria-hidden="true"></i></a><a href="#performance" aria-label="性能" data-page="performance"><span>04</span><b>性能</b><i aria-hidden="true"></i></a><a href="#download" aria-label="下载" data-page="download"><span>05</span><b>下载</b><i aria-hidden="true"></i></a><a href="#start" aria-label="开始使用" data-page="start"><span>06</span><b>开始使用</b><i aria-hidden="true"></i></a><a href="#questions" aria-label="常见问题" data-page="questions"><span>07</span><b>常见问题</b><i aria-hidden="true"></i></a></nav><div class="page-guide" aria-hidden="true"><span id="pageNumber">01 / 07</span><span>SCROLL TO EXPLORE ↓</span></div>
 <script>
-// 从最新 Release 自动获取 exe / 扩展 zip 下载链接（失败回退到 v2.1.12）
-(function () {
-  const exeBtn = document.getElementById("dlExe");
-  const zipBtn = document.getElementById("dlZip");
-  const verTag = document.getElementById("verTag");
-  const fbExe = "https://github.com/ADVICEsama/CivitaiFreeTool/releases/download/v2.1.12/CivitaiFreeToolWeb.exe";
-  // 回退链接指的是 v2.1.12 已发布的历史资产，名字带版本号；现行扩展包名不带版本号，别在这里顺手改齐，否则回退链接 404。
-  const fbZip = "https://github.com/ADVICEsama/CivitaiFreeTool/releases/download/v2.1.12/CivitaiFreeTool-ChromeExtension-v2.1.12.zip";
-  fetch("https://api.github.com/repos/ADVICEsama/CivitaiFreeTool/releases/latest")
-    .then((r) => (r.ok ? r.json() : Promise.reject()))
-    .then((rel) => {
-      const assets = rel.assets || [];
-      const exe = assets.find((a) => /Web\.exe$/.test(a.name) || /^CivitaiFreeToolWeb/.test(a.name));
-      const zip = assets.find((a) => /ChromeExtension/.test(a.name));
-      if (exe && exe.browser_download_url) {
-        exeBtn.href = exe.browser_download_url;
-        verTag.textContent = "最新版本：" + rel.tag_name + " · 约 " + Math.round(exe.size / 1048576) + " MB · Win10/11";
-      } else throw 0;
-      if (zip && zip.browser_download_url) zipBtn.href = zip.browser_download_url;
-    })
-    .catch(() => {
-      exeBtn.href = fbExe;
-      zipBtn.href = fbZip;
-      verTag.textContent = "最新版本：v2.1.12 · Win10/11";
+(() => {
+  'use strict';
+  const root = document.documentElement;
+  const button = document.getElementById('themeToggle');
+  const apply = theme => {
+    root.dataset.theme = theme;
+    document.querySelectorAll('img[data-light-src][data-dark-src]').forEach(img => {
+      const src = theme === 'dark' ? img.dataset.darkSrc : img.dataset.lightSrc;
+      if (img.getAttribute('src') !== src) img.src = src;
     });
+    button.setAttribute('aria-label', theme === 'dark' ? '切换为亮色外观' : '切换为暗色外观');
+    button.setAttribute('aria-pressed', String(theme === 'dark'));
+  };
+  let saved;
+  try { saved = localStorage.getItem('cft-site-theme'); } catch {}
+  apply(saved === 'dark' || saved === 'light' ? saved : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  button.addEventListener('click', () => {
+    const theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    apply(theme);
+    try { localStorage.setItem('cft-site-theme', theme); } catch {}
+  });
+  const tabs = [...document.querySelectorAll('.view-tab')];
+  document.querySelector('.view-tabs').setAttribute('role', 'tablist');
+  function select(tab, focus = false) {
+    tabs.forEach(t => {
+      const active = t === tab;
+      t.classList.toggle('active', active);
+      t.setAttribute('aria-selected', String(active));
+      t.tabIndex = active ? 0 : -1;
+      document.getElementById('view-' + t.dataset.view).hidden = !active;
+    });
+    if (focus) tab.focus();
+  }
+  tabs.forEach((tab, i) => {
+    tab.id = 'tab-' + tab.dataset.view;
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-controls', 'view-' + tab.dataset.view);
+    const panel = document.getElementById('view-' + tab.dataset.view);
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', tab.id);
+    tab.addEventListener('click', () => select(tab));
+    tab.addEventListener('keydown', e => {
+      let next;
+      if (e.key === 'ArrowRight') next = (i + 1) % tabs.length;
+      if (e.key === 'ArrowLeft') next = (i + tabs.length - 1) % tabs.length;
+      if (e.key === 'Home') next = 0;
+      if (e.key === 'End') next = tabs.length - 1;
+      if (next !== undefined) { e.preventDefault(); select(tabs[next], true); }
+    });
+  });
+  select(tabs[0]);
+})();
+(() => {
+  'use strict';
+  const repo = 'zuiyi233/CivitaiFreeTool';
+  const base = 'https://github.com/' + repo;
+  const allowed = url => {
+    try {
+      const u = new URL(url);
+      return u.origin === 'https://github.com' && u.pathname.startsWith('/' + repo + '/releases/');
+    } catch { return false; }
+  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  fetch('https://api.github.com/repos/' + repo + '/releases?per_page=15', {
+    signal: controller.signal,
+    headers: { Accept: 'application/vnd.github+json' }
+  }).then(r => {
+    if (!r.ok) throw Error('unavailable');
+    return r.json();
+  }).then(list => {
+    const release = Array.isArray(list) ? list.find(r => !r.draft && !r.prerelease && /^v\d+\.\d+\.\d+$/.test(r.tag_name) && (r.assets || []).some(a => /^CivitaiFreeToolWeb.*\.exe$/i.test(a.name))) : null;
+    if (!release) throw Error('no software release');
+    const assets = release.assets || [];
+    const picks = {
+      dlWindows: assets.find(a => /^CivitaiFreeTool-(Windows|EXE)-.*\.zip$/i.test(a.name)),
+      dlExe: assets.find(a => /^CivitaiFreeToolWeb.*\.exe$/i.test(a.name)),
+      dlChrome: assets.find(a => /ChromeExtension.*\.zip$/i.test(a.name)),
+      dlFirefox: assets.find(a => /FirefoxExtension.*\.zip$/i.test(a.name))
+    };
+    if (!Object.values(picks).every(a => a && allowed(a.browser_download_url))) throw Error('incomplete release');
+    Object.entries(picks).forEach(([id, a]) => { document.getElementById(id).href = a.browser_download_url; });
+    document.getElementById('releaseVersion').textContent = 'WINDOWS / ' + release.tag_name;
+    document.getElementById('releasePage').href = base + '/releases/tag/' + encodeURIComponent(release.tag_name);
+    document.getElementById('releaseStatus').textContent = '已获取 Fork 最新 Windows 稳定版 ' + release.tag_name;
+  }).catch(() => {
+    document.getElementById('releaseStatus').textContent = document.getElementById('releaseVersion').textContent + ' · 未能获取在线更新，以下链接仍可使用';
+  }).finally(() => clearTimeout(timer));
 })();
 </script>
-</body>
-</html>
+</body></html>

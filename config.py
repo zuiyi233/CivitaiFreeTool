@@ -134,6 +134,11 @@ DEFAULTS = {
     "metro_accent": "#0078D4",          # Metro 主题强调色，保留存储值
     "frameless": False,                 # 无边框窗口（自绘标题栏）
     "site_domain": "civitai.red",       # 站点域名（展示/打开链接用；API 仍走 civitai.com）
+    "translation_provider": "",  # 空值兼容旧百度配置；新用户默认 MyMemory
+    "translation_protocol": "chat",
+    "translation_base_url": "",
+    "translation_model": "",
+    "translation_api_key": "",
     "baidu_appid": "",                  # 百度翻译开放平台 APP ID
     "baidu_key": "",                    # 百度翻译开放平台密钥
     "translate_filename": False,        # 下载时把模型名翻译成中文作为文件名
@@ -152,6 +157,7 @@ DEFAULTS = {
     "model_glow_opacity": 100,       # Inner-light opacity, 0..100
     "model_grid_size": 220,
     "model_list_hover": "thumbnail",
+    "model_share_theme": "dark",
     "model_pagination": False,
     "model_page_size": 60,
     "model_card_styles": {},            # Per-type underlight and square-view shell pool
@@ -166,6 +172,7 @@ DEFAULTS = {
     "ui_text_size": "standard",         # small / standard / large / xlarge / huge；不改变界面缩放
     "integrated_titlebar": True,        # 应用内窗口栏；失败保留标准系统框
     "window_appearance": "theme",       # theme / mica / mica_alt / system / external
+    "ui_language": "zh-CN",          # Interface locale; independent from model text
     "ui_font": "",                    # 空=软件默认；其他=已安装的本地字体族
     "ui_font_scripts": {},             # 各文字用途的独立字体回退列表
     "ui_font_picker_view": {"expanded": False, "scope": "default"},  # 字库分配视图，不包含字体草稿
@@ -329,6 +336,7 @@ def normalize_model_card_styles(value):
 
 def normalize_ui_preferences(cfg):
     normalize_theme_preferences(cfg)
+    if cfg.get("ui_language") not in ("zh-CN", "zh-TW", "en", "ja", "ko", "de", "fr", "es", "pt-BR", "ru"): cfg["ui_language"] = "zh-CN"
     profile = cfg.get("performance_profile")
     cfg["performance_profile"] = {"full": "high", "static": "low"}.get(profile, profile) if isinstance(profile, str) else "custom"
     if cfg.get("performance_profile") not in ("extreme", "high", "balanced", "low", "custom"): cfg["performance_profile"] = "custom"
@@ -370,6 +378,7 @@ def normalize_ui_preferences(cfg):
     for key in ("download_hud_x", "download_hud_y"):
         try: cfg[key] = max(-100000, min(100000, int(cfg.get(key, 40))))
         except (ValueError, TypeError, OverflowError): cfg[key] = 40
+    if cfg.get("model_share_theme") not in ("light","dark"):cfg["model_share_theme"]="dark"
     if cfg.get("model_list_hover","thumbnail") not in ("thumbnail","text","both","none"):cfg["model_list_hover"]="thumbnail"
     if cfg.get("masonry_info_mode","always") not in ("always","slide","fade"):cfg["masonry_info_mode"]="always"
     if cfg.get("masonry_overlay_size","partial") not in ("partial","full"):cfg["masonry_overlay_size"]="partial"

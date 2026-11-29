@@ -522,7 +522,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
     assert.equal(await page.locator('#ivReport').count(),0);ok('图片查看器已移除举报功能');
     const centered=await page.locator('.iv-more summary').evaluate(e=>{const a=e.getBoundingClientRect(),b=e.querySelector('svg').getBoundingClientRect();return Math.abs((a.left+a.right-b.left-b.right)/2)<1 && Math.abs((a.top+a.bottom-b.top-b.bottom)/2)<1;});assert(centered);ok('更多图片操作图标水平和垂直居中');
     await page.locator('#ivImage').click({button:'right'});await page.locator('#ivContext').waitFor({state:'visible'});
-    assert.equal(await page.locator('#ivContext button').count(),6);ok('图片右键提供复制保存、原图页和生成数据操作');
+    assert.equal(await page.locator('#ivContext button').count(),7);ok('图片右键提供设为封面、复制保存、原图页和生成数据操作');
     await page.locator('#ivContext [data-act=iv_copy]').click();await page.waitForFunction(()=>window.fixtureCalls.some(c=>c.method==='copy_gallery_image'));ok('图片右键复制请求正确类型的原生图片剪贴板 API');
     await page.locator('#ivImage').click();assert.equal(await page.locator('#imageViewer').isVisible(),true);ok('点击图片本身不关闭图片查看器');
     await page.locator('#ivImage').click({button:'right'});await page.keyboard.press('Escape');assert.equal(await page.locator('#ivContext').isVisible(),false);assert.equal(await page.locator('#imageViewer').isVisible(),true);ok('Escape 先关闭图片右键菜单');
@@ -550,7 +550,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
     const controls=page.locator('#windowControls');assert.equal(await controls.isVisible(),true);
     assert.equal(await controls.locator('button').count(),3);assert.equal(await controls.locator('img').count(),0);ok('窗口仅有三个网页按钮，不重复 Logo 或添加顶栏');
     for(const theme of logoThemes){
-      await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);await page.waitForTimeout(200);
+      await page.evaluate(t=>{document.documentElement.dataset.theme=t;getComputedStyle(document.querySelector('.window-control')).color;},theme);await page.waitForTimeout(200);
       const style=await page.evaluate(t=>{document.documentElement.dataset.theme=t;const button=document.querySelector('.window-control');return {bg:getComputedStyle(button).backgroundColor,color:getComputedStyle(button).color,theme:getComputedStyle(document.querySelector('.sidebar-name small')).color,panel:getComputedStyle(document.querySelector('#windowControls')).backgroundColor,endfield:document.documentElement.dataset.endfield};},theme);
       assert.equal(style.bg,'rgba(0, 0, 0, 0)');assert.equal(style.panel,'rgba(0, 0, 0, 0)');if(style.endfield!=='true')assert.equal(style.color,style.theme);ok(theme+' 窗口按钮无底色并使用主题次级文字色');
     }
@@ -570,10 +570,10 @@ function ok(name) { passed++; console.log('OK ' + name); }
     await page.evaluate(()=>{window.fixtureAppearance={integrated:true,maximized:true};syncWindowControls(window.fixtureAppearance);});assert.equal(await page.locator('[data-resize-edge=bottom-right]').isVisible(),false);ok('最大化后不出现缩放边缘');
     await page.evaluate(()=>{window.fixtureAppearance={integrated:true,maximized:false};syncWindowControls(window.fixtureAppearance);});
     const modelCard=page.locator('.ms-card').first();await modelCard.click({button:'right'});
-    assert.equal(await page.locator('#ctxMenu .ctx-group').count(),3);assert.equal(await page.locator('#ctxMenu [data-act]:visible').count(),6);ok('模型右键显示六个常用动作（含单模型移动），低频功能按三个用途分组');
+    assert.equal(await page.locator('#ctxMenu .ctx-group').count(),3);assert.equal(await page.locator('#ctxMenu [data-act]:visible').count(),7);ok('模型右键显示七个常用动作（含单模型移动与分享），低频功能按三个用途分组');
     await page.locator('#ctxMenu .ctx-group summary').first().click();assert.equal(await page.locator('#ctxMenu [data-act=copy_cname]').isVisible(),true);ok('复制分组可展开，复制 C站名功能保留');
     await page.locator('#ctxMenu .ctx-group summary').nth(1).click();await page.locator('#ctxMenu [data-act=copy_cname]').waitFor({state:'hidden'});assert.equal(await page.locator('#ctxMenu [data-act=rename_c]').isVisible(),true);assert.equal(await page.locator('#ctxMenu [data-act=copy_cname]').isVisible(),false);ok('改名与整理分组展开时收起其他分组');
-    assert.equal(await page.locator('#ctxMenu [data-act]').count(),15);ok('模型右键原有十三项仍保留并添加模型信息及收藏入口');
+    assert.equal(await page.locator('#ctxMenu [data-act]').count(),19);ok('模型右键原有十三项仍保留并添加模型信息、收藏、分享及链接复制入口');
     await page.locator('#ctxMenu .ctx-group summary').first().click();await page.locator('#ctxMenu [data-act=copy_name]').click();assert((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='copy_text').at(-1))).args[0].includes('Model'));ok('折叠菜单操作仍作用于右键指定的模型');
     await page.evaluate(()=>{state.mmView='list';renderMm();});await page.locator('#mmTable tbody tr[data-path]').first().click({button:'right'});assert.equal(await page.locator('#ctxMenu .ctx-group').count(),3);ok('模型列表和瀑布流共用同一分组右键菜单');
     await page.keyboard.press('Escape');await page.evaluate(()=>$('#ctxMenu').style.display='none');
@@ -673,7 +673,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
       assert.equal(await page.evaluate(()=>state.mmChecked.size),2);ok(view+' 再单击另一模型继续选中并切换右侧信息');
       const count=await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='get_model_detail').length);
       if(view==='masonry'){await rows.nth(0).focus();await page.keyboard.press('Space');}else await rows.nth(0).locator('.cell-sel').click();assert.equal(await page.evaluate(p=>state.mmChecked.has(p),first),false);assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='get_model_detail').length),count);assert.equal(await page.evaluate(()=>detailRow.path),second);ok(view+' 勾选格只调整批量选择，不切换正在查看的详情');
-      await rows.nth(0).locator(view==='masonry'?'.ms-name':'.ml-1').dblclick();await page.waitForFunction(p=>detailRow?.path===p,first);assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='get_model_detail').length),count+1);assert.equal(await page.evaluate(p=>state.mmChecked.has(p),first),true);ok(view+' 双击不重复请求详情或抵消第一次选中');
+      await rows.nth(0).locator(view==='masonry'?'.ms-name':'.ml-1').dblclick();await page.waitForFunction(p=>detailRow?.path===p,first);assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='get_model_detail').length),count+1);assert.equal(await page.evaluate(p=>state.mmChecked.has(p),first),true);ok(view+' 双击不重复请求详情或抵消第一次选中');if(view==='masonry')await page.evaluate(()=>closeDetail());
     }
     await page.evaluate(()=>{state.mmView='masonry';state.mmChecked.clear();state.mmSel.clear();renderMm();});
     const pinPath=await page.evaluate(()=>state.display.at(-1).path);

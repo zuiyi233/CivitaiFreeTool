@@ -15,10 +15,10 @@ const SETTINGS_CATEGORIES = [
 const PERFORMANCE_SETTING_KEYS = new Set(["performance_profile","ui_animations","pause_effects_while_dragging","endfield_parallax","show_fps","effects_fps_limit","webview_disable_gpu","cache_detail_images","cache_original_images","gallery_cache_mb","download_hud_motion","ambient_bg","model_pagination","model_page_size"]);
 const ADVANCED_SETTING_KEYS = new Set(["ui_mode", "window_wait_seconds", "browser_fallback_enabled", "close_action", "webview_disable_gpu", "tray_icon", "exit_when_page_closed", "default_page", "confirm_buttons_flip", "rename_menu_default"]);
 const WORKBENCH_SETTING_HELP = {
-  download_hud_enabled: "独立桌面小窗，不抢焦点。关闭小窗不会停止下载；重新显示请关闭再开启此项。当前需要 Windows 软件窗口模式。",
+  download_hud_enabled: "独立桌面小窗，不抢焦点。关闭小窗不会停止下载；可用下载管理顶部的桌面悬浮窗按钮显示或隐藏。当前需要 Windows 软件窗口模式。",
   download_hud_dock: "拖到屏幕左右边缘后，移出鼠标收成小进度环，移入恢复；展开任务时不收起。",
   download_hud_scale: "75–150%，独立于软件界面缩放。",
-  download_hud_motion: "线条展开、进度弧平滑推进、悬停图标淡入；隐藏时停止动画，系统减少动画设置优先。",
+  download_hud_motion: "线条展开、进度线平滑推进、窗口入场；隐藏时停止动画，系统减少动画设置优先。",
   download_hud_theme: "可跟随软件亮暗模式，或固定使用终末地亮色、暗色；使用细长平面胶囊布局。",
   endfield_parallax: "终末地侧栏与背景的等高线缓慢流动，背景随鼠标呈现分层透视。文字和控件不动；关闭或系统减少动画时静止，隐藏窗口暂停绘制。",
   theme: "只提供终末地亮色和暗色，强调色统一使用黄色。等高线替代顶部氛围背景，自动关闭 Mica；字体、字号、信息密度和圆角可独立调整。旧主题配置会按原亮暗迁移。",
@@ -92,7 +92,8 @@ function settingCategory(key, oldGroup) {
 // Fallback for older/sparse configs as well as the isolated preview. Keep in sync with config.DEFAULTS.
 const SETTING_NUMBER_DEFAULTS=Object.freeze({max_concurrent_downloads:5,download_connections_per_file:4,download_timeout:300,download_retry:5,hash_threads:4,name_scroll_speed:70,name_scroll_start_pause:350,name_scroll_end_pause:250,window_wait_seconds:30,effects_fps_limit:60,gallery_cache_mb:1024});
 function settingRow(key, label, type, opts, tip) {
-  const value = state.cfg[key] ?? ({...SETTING_NUMBER_DEFAULTS,ui_text_size:"standard",window_appearance:"theme",performance_profile:"custom",ui_animations:true,pause_effects_while_dragging:true})[key];
+  if(String(key||'').startsWith('translation_')){label=CFTI18n.t('translation.'+key);tip=CFTI18n.t('translation.help');}
+  const value = (key==='translation_provider'?(state.cfg[key]||(state.cfg.baidu_appid&&state.cfg.baidu_key?'baidu':'mymemory')):state.cfg[key]) ?? ({...SETTING_NUMBER_DEFAULTS,ui_text_size:"standard",window_appearance:"theme",performance_profile:"custom",ui_animations:true,pause_effects_while_dragging:true,download_cover:true})[key];
   const numberDefault=SETTING_NUMBER_DEFAULTS[key];
   const numericHint=type==='number'&&numberDefault!==undefined?' data-default="'+numberDefault+'" placeholder="默认 '+numberDefault+'"':'';
   const id = "setting-" + key;
@@ -130,7 +131,7 @@ function settingRow(key, label, type, opts, tip) {
   if(key === "window_appearance") input += '<p id="windowAppearanceStatus" role="status"></p>';
   const help = tip || "保持默认即可，按需要调整。";
   return '<div class="setting-row" data-setting-key="' + key + '" data-setting-search="' + esc((label + " " + help + " " + key).toLowerCase()) + '">' +
-    '<div class="setting-copy"><label for="' + id + '">' + esc(label) + '</label><p id="' + id + '-help">' + esc(help) + '</p></div><div class="setting-control">' + input + '</div></div>';
+    '<div class="setting-copy"><label '+(key==='download_cover'?'data-i18n="settings.cover.local" ':'')+'for="' + id + '">' + esc(key==='download_cover'?CFTI18n.t('settings.cover.local'):label) + '</label><p '+(key==='download_cover'?'data-i18n="settings.cover.localHelp" ':'')+'id="' + id + '-help">' + esc(key==='download_cover'?CFTI18n.t('settings.cover.localHelp'):help) + '</p></div><div class="setting-control">' + input + '</div></div>';
 }
 
 function parseOrganizeRules(raw) {
@@ -202,10 +203,10 @@ function closeMasonrySizeMenu(){
 
 function setMasonrySize(value,save=false) {
   const width=Math.max(140,Math.min(420,Math.round((Number(value)||220)/10)*10));
-  const previousWidth=state.cfg.masonry_card_width;
+  const previousWidth=(state.cfg||{}).masonry_card_width;   // state.cfg 可能尚未加载
   document.documentElement.style.setProperty('--model-card-width',width+'px');
-  if(Number(previousWidth)!==width)window.dispatchEvent(new Event('cft:model-card-size'));
   if(typeof state!=='undefined' && state.cfg)state.cfg.masonry_card_width=width;
+  if(Number(previousWidth)!==width)window.dispatchEvent(new Event('cft:model-card-size'));
   const control=$('#mmImageSizeControl');if(control){control.hidden=typeof state==='undefined' || !['masonry','grid'].includes(state.mmView);if(control.hidden)closeMasonrySizeMenu();}
   for(const id of ['mmImageSize','setting-masonry_card_width']){const input=document.getElementById(id);if(input&&(id!=='mmImageSize'||state.mmView!=='grid'))input.value=width;}
   for(const id of ['mmImageSizeValue','masonrySizeSettings']){const label=document.getElementById(id);if(label&&(id!=='mmImageSizeValue'||state.mmView!=='grid'))label.textContent=width+' px';}
@@ -263,7 +264,7 @@ function bindModelListSize(){
   anchor.addEventListener('click',()=>setTimeout(openListSizeMenu,0));
   anchor.addEventListener('keydown',e=>{if(e.key==='ArrowDown'){openListSizeMenu();$('#mmListSize').focus();e.preventDefault();}});
   menu.addEventListener('input',e=>{if(e.target.id==='mmListSize')setModelListSize(e.target.value,true);});
-  menu.addEventListener('wheel',e=>{if(e.ctrlKey || e.metaKey || e.altKey)return;e.preventDefault();setModelListSize(Number(state.cfg.model_list_size || 3)+(e.deltaY<0?1:-1),true);},{passive:false});
+  for(const surface of [anchor,menu])surface.addEventListener('wheel',e=>{if(e.ctrlKey || e.metaKey || e.altKey)return;e.preventDefault();setModelListSize(Number(state.cfg.model_list_size || 3)+(e.deltaY<0?1:-1),true);},{passive:false});
   document.addEventListener('pointerdown',e=>{if(!e.target.closest('#mmViewSeg'))closeListSizeMenu();});
   document.addEventListener('focusin',e=>{if(!e.target.closest('#mmViewSeg'))closeListSizeMenu();});
   document.addEventListener('keydown',e=>{if(e.key==='Escape' && $('#mmViewSeg').classList.contains('list-size-menu-open')){anchor.focus();closeListSizeMenu();e.preventDefault();e.stopImmediatePropagation();}},true);
@@ -336,6 +337,10 @@ function showSettingsCategory(id) {
 // Keep dormant preferences intact, but do not offer controls whose effect is overridden.
 function isWorkbenchSettingRelevant(key) {
   const theme=document.documentElement.dataset.theme,endfield=['dark_endfield','light_endfield'].includes(theme);
+  if(String(key||'').startsWith('download_hud_')&&key!=='download_hud_enabled'&&key!=='download_hud_motion')return state.cfg.download_hud_enabled!==false;
+  if(key==='download_hud_motion'&&state.cfg.download_hud_enabled===false)return false;
+  if(String(key||'').startsWith('translation_')&&key!=='translation_provider')return ['deepseek','opencode','custom'].includes(document.getElementById('setting-translation_provider')?.value||state.cfg.translation_provider);
+  if(['baidu_appid','baidu_key'].includes(key))return (document.getElementById('setting-translation_provider')?.value||state.cfg.translation_provider||((state.cfg.baidu_appid&&state.cfg.baidu_key)?'baidu':'mymemory'))==='baidu';
   if(key==='endfield_parallax')return endfield;
   if(['window_appearance','ambient_bg'].includes(key))return !endfield;
   if(['custom_accent_enabled','custom_accent'].includes(key)&&endfield)return false;
@@ -413,7 +418,7 @@ function renderDownloadHistory() {
   if(signature===historyRenderSignature&&$("#dlHistoryTable tbody").children.length)return;
   historyRenderSignature=signature;
   const renderHistoryRow = row =>
-    '<tr data-history-id="' + esc(row.id) + '" data-ef-complete="'+String(row.status==='done'&&row.verification_status!=='mismatch'&&!/SHA256 校验失败/.test(row.error||''))+'" data-history-group="'+esc(window.CFTDownloadPresentation?.groupKey(row).key||'legacy')+'"'+(window.CFTDownloadPresentation?.isGroupCollapsed(window.CFTDownloadPresentation.groupKey(row).key)?' hidden':'')+'><td class="c-file" title="' + esc(row.filename) + '"><div class="history-thumb" data-history-thumb="' + esc(row.id) + '">' + _icon('image') + '</div><div class="history-file-copy"><div class="history-file-name">' + esc(row.filename) + '</div><div class="history-file-meta"><div class="file-subpath" title="' + esc(row.dest_dir) + '">' + esc(row.dest_dir || "") + '</div>' + (row.modelName ? '<div class="history-model">' + esc(row.modelName) + '</div>' : "") + '</div></div></td><td><span class="history-result ' + esc(row.status) + '">' + esc(row.verification_status==='mismatch' || /SHA256 校验失败/.test(row.error||'') ? (row.manual_binding ? '已关联 · 校验不一致' : '已下载 · 校验不一致') : status[row.status] || row.status) + '</span>' + (row.error || row.partial_cleanup_error ? '<div class="history-error" title="' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '">' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '</div>' : "") + '</td><td>' + fmtSize(row.total || row.downloaded) + '</td><td>' + (row.finished_at ? fmtTime(row.finished_at) : '时间未记录') + '</td><td><button class="btn btn-tiny" data-history-open="' + esc(row.id) + '"' + (row.dest_dir ? "" : " disabled") + '>' + _icon("folder") + '打开目录</button><button class="btn btn-tiny" data-history-save="' + esc(row.id) + '"' + (row.file_exists === false || row.status !== 'done' ? ' disabled' : '') + '>' + _icon('folder') + '保存到…</button><button class="btn btn-tiny" data-history-site="' + esc(row.id) + '"' + (row.model_url ? '' : ' disabled') + '>' + _icon('external') + '打开 C 站</button><button class="btn btn-tiny" data-history-info="' + esc(row.id) + '">' + _icon('info') + '模型信息</button><button class="btn btn-tiny" data-history-del="' + esc(row.id) + '" title="只删除记录与缩略图缓存，不删除模型文件">' + _icon('trash') + '删除</button></td></tr>';
+    '<tr data-history-id="' + esc(row.id) + '" data-ef-complete="'+String(row.status==='done'&&row.verification_status!=='mismatch'&&!/SHA256 校验失败/.test(row.error||''))+'" data-history-group="'+esc(window.CFTDownloadPresentation?.groupKey(row).key||'legacy')+'"'+(window.CFTDownloadPresentation?.isGroupCollapsed(window.CFTDownloadPresentation.groupKey(row).key)?' hidden':'')+'><td class="c-file" title="' + esc(row.filename) + '"><div class="history-thumb" data-history-thumb="' + esc(row.id) + '">' + _icon('image') + '</div><div class="history-file-copy"><div class="history-file-name">' + esc(row.filename) + '</div><div class="history-file-meta"><div class="file-subpath" title="' + esc(row.dest_dir) + '">' + esc(row.dest_dir || "") + '</div>' + (row.modelName ? '<div class="history-model">' + esc(row.modelName) + '</div>' : "") + '</div></div></td><td><span class="history-result ' + esc(row.status) + '">' + esc(row.verification_status==='mismatch' || /SHA256 校验失败/.test(row.error||'') ? (row.manual_binding ? '已关联 · 校验不一致' : '已下载 · 校验不一致') : status[row.status] || row.status) + '</span>' + (row.error || row.partial_cleanup_error ? '<div class="history-error" title="' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '">' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '</div>' : "") + '</td><td>' + fmtSize(row.total || row.downloaded) + '</td><td>' + (row.finished_at ? fmtTime(row.finished_at) : '时间未记录') + '</td><td>' + (row.status !== 'done' ? '<button class="btn btn-tiny primary" data-i18n="downloads.retry" data-history-retry="' + esc(row.id) + '">' + _icon('refresh') + esc(CFTI18n.t('downloads.retry')) + '</button>' + (row.model_url ? '<button class="btn btn-tiny" data-history-site="' + esc(row.id) + '">' + _icon('external') + '打开 C 站</button>' : '') : '<button class="btn btn-tiny" data-history-open="' + esc(row.id) + '"' + (row.dest_dir ? "" : " disabled") + '>' + _icon("folder") + '打开目录</button><button class="btn btn-tiny" data-history-save="' + esc(row.id) + '"' + (row.file_exists === false || row.status !== 'done' ? ' disabled' : '') + '>' + _icon('folder') + '保存到…</button><button class="btn btn-tiny" data-history-site="' + esc(row.id) + '"' + (row.model_url ? '' : ' disabled') + '>' + _icon('external') + '打开 C 站</button><button class="btn btn-tiny" data-history-info="' + esc(row.id) + '">' + _icon('info') + '模型信息</button>') + '<button class="btn btn-tiny" data-history-del="' + esc(row.id) + '" title="只删除记录与缩略图缓存，不删除模型文件">' + _icon('trash') + '删除</button></td></tr>';
   const pageRows=rows.slice((historyPage-1)*100,historyPage*100);let historyHtml='';
   if(document.documentElement.dataset.endfield==='true'&&window.CFTDownloadPresentation){
     const batches=new Map();for(const row of pageRows){const meta=CFTDownloadPresentation.groupKey(row);if(!batches.has(meta.key))batches.set(meta.key,{meta,items:[]});batches.get(meta.key).items.push(row);}
@@ -437,7 +442,7 @@ function renderDownloadHistory() {
         if(!historyThumbRequests.has(key))historyThumbRequests.set(key,api.call("get_history_thumbnail",item.id));
         try{b64=await historyThumbRequests.get(key);if(b64){if(historyThumbCache.size>=200)historyThumbCache.clear();historyThumbCache.set(key,b64);}}finally{historyThumbRequests.delete(key);}
       }
-      if (b64 && cell.isConnected) cell.innerHTML = '<img alt="历史封面" src="data:image/jpeg;base64,' + b64 + '"/>';
+      if (b64 && cell.isConnected) cell.innerHTML = '<img alt="历史封面" loading="lazy" decoding="async" src="data:image/jpeg;base64,' + b64 + '"/>';
     } catch (e) {}
   });
   $("#dlHistoryCount").textContent = rows.length + " / " + historyItems.length + " 条记录";
@@ -447,13 +452,13 @@ function renderDownloadHistory() {
   $("#historyNext").disabled = historyPage >= pages;
 }
 function updateDownloadQueueCount() {
-  $("#dlQueueTab").dataset.count = document.querySelectorAll("#dlTable tbody tr[data-task-id]").length;
-  if (!$("#dlHistoryPanel").hidden) refreshDownloadHistory();
+  $("#dlQueueTab").dataset.count = state.dlPresentedCount??state.dlTasks?.length??0;
+  if ($("#page-dlmanager").classList.contains("active")&&!$("#dlHistoryPanel").hidden) refreshDownloadHistory();
 }
 
 const WORKBENCH_ICON_IDS = {
   btnParse:"play", btnClearUrls:"x", btnDlTarget:"folder", btnDlTargetReset:"refresh", dlHistoryTab:"clock", dlQueueTab:"list", dlHistoryRefresh:"refresh",
-  dlStartSel:"play", dlPauseSel:"pause", dlRetrySel:"refresh", dlRemoveSel:"x", mmViewToggle:"layers", mmUpdOnly:"refresh", mmScan:"scan", mmRefresh:"refresh", mmVerify:"shield", mmCheckUpd:"refresh", mmUpdate:"refresh", mmUpdDl:"download", mmRename:"pencil", mmLocalize:"file", mmJson:"file", mmSite:"external", mmCovers:"image", mmTranslate:"file", mmSendRp:"search", mmOrganize:"folder", mmCleanup:"trash", mmDedupe:"layers", mmFolders:"folder", mmRecover:"refresh", mmRestore:"refresh", mmFilterClear:"x", mmSelAll:"check", mmSelNone:"x", mmSelInv:"refresh", rpAddFiles:"file", rpAddDir:"folder", rpRemoveSel:"x", rpStart:"play", rpPause:"pause", rpStop:"x", btnSaveSettings:"check", btnTestApi:"globe", btnTestBaidu:"file", btnOnboarding:"info", openLogs:"folder", wfAddFiles:"file", wfAddFile:"file", wfChoose:"file", wfActionSelect:"pointer"
+  dlStartSel:"play", dlPauseSel:"pause", dlRetrySel:"refresh", dlRemoveSel:"x", mmViewToggle:"layers", mmUpdOnly:"update", mmPinnedOnly:"pin", mmScan:"scan", mmRefresh:"refresh", mmVerify:"shield", mmCheckUpd:"refresh", mmUpdate:"refresh", mmUpdDl:"download", mmRename:"pencil", mmLocalize:"file", mmJson:"file", mmSite:"external", mmCovers:"image", mmTranslate:"file", mmSendRp:"search", mmOrganize:"folder", mmCleanup:"trash", mmDedupe:"layers", mmFolders:"folder", mmRecover:"refresh", mmRestore:"refresh", mmFilterClear:"x", mmSelAll:"check", mmSelNone:"x", mmSelInv:"refresh", rpAddFiles:"file", rpAddDir:"folder", rpRemoveSel:"x", rpStart:"play", rpPause:"pause", rpStop:"x", btnSaveSettings:"check", btnTestApi:"globe", btnTestBaidu:"file", btnOnboarding:"info", openLogs:"folder", wfAddFiles:"file", wfAddFile:"file", wfChoose:"file", wfActionSelect:"pointer"
 };
 function syncModelInspector(active) {
   applyModelToolbarLock();
@@ -479,7 +484,7 @@ function applyModelToolbarLock(){
   const locked=state.cfg?.model_toolbar_locked===true;
   document.body.classList.toggle('model-toolbar-locked',locked);
   const viewport=$('#mmMasonryViewport');if(viewport)viewport.hidden=state.mmView==='list';
-  const button=$('#mmToolbarLock');if(button){button.setAttribute('aria-pressed',String(locked));button.innerHTML=_icon('pin')+(locked?'取消固定':'固定菜单');}
+  const button=$('#mmToolbarLock');if(button&&button.getAttribute('aria-pressed')!==String(locked)){button.setAttribute('aria-pressed',String(locked));button.innerHTML=_icon('pin')+(locked?'取消固定':'固定菜单');}
 }
 document.addEventListener('click',async e=>{
   if(e.target.closest('#mmToolbarLock')){
@@ -506,7 +511,7 @@ function decorateWorkbenchIcons(root = document) {
     button.innerHTML = _icon(button.dataset.navIcon) + '<span class="nav-label">' + esc(label) + '</span>';
   });
   root.querySelectorAll("button").forEach(button => {
-    if (button.matches(".font-choice,.window-control,.shortcut-key,.ef-footer-action") || button.closest('#fontMenu')) return;
+    if (button.matches(".font-choice,.window-control,.shortcut-key,.ef-footer-action,.model-fav-toggle,.sp-caret") || button.closest('#fontMenu')) return;
     const emoji=button.textContent.match(/[\p{Extended_Pictographic}▶]/u)?.[0];
     Array.from(button.childNodes).filter(node => node.nodeType === Node.TEXT_NODE).forEach(node => {
       const clean = node.data.replace(/^[\s\p{Extended_Pictographic}\uFE0F\u200D▶►]+/u, " ");
@@ -538,7 +543,7 @@ function decorateWorkbenchIcons(root = document) {
   });
 }
 function decorateModelActionHelp(){
-  const help={mmScan:'读取已配置模型目录中的文件、元数据和封面，不下载或移动模型。',mmRefresh:'重新扫描本地模型，刷新改名或移动后的路径，不移动文件。',mmSelAll:'勾选当前筛选结果中显示的全部模型，不包含隐藏模型。',mmSelNone:'取消模型勾选，不清空搜索或改变筛选。',mmSelInv:'只对当前筛选结果反转勾选，不包含隐藏模型。',mmCheckUpd:'查询 C站版本并标记有更新的模型；不会自动下载新版本或移动旧模型。',mmUpdDl:'把当前可见、勾选且有更新的模型加入下载队列；旧版处理遵循下载设置。',mmVerify:'为选中的可见模型计算哈希并比对 C站记录，不移动或删除模型。',mmJson:'生成 SD WebUI 可读的附属 JSON，不修改模型主文件。',mmCovers:'为选中的可见模型下载示例封面；这是明确的联网下载操作。',mmTranslate:'翻译模型简介并写入附属元数据，保留原文，不翻译触发词。',mmOrganize:'按设置里的分类规则移动模型及附属文件。不是刷新列表；手动模式逐个选择位置，自动模式需先配置目标环境和规则。',mmMoveTo:'将当前筛选中勾选的模型及附属文件、图片目录移动到同一文件夹。同名冲突不覆盖，不包含隐藏模型。',mmFolders:'仅筛选哪些目录的模型显示，不移动或删除文件。子目录选择优先。',mmCleanup:'清理失效的元数据、孤立封面等冗余文件；不是取消勾选，执行前请确认当前模型选择。',mmSendRp:'将当前可见的选中模型加入反向解析队列，按文件哈希查询 C站信息。'};
+  const help={mmScan:'读取已配置模型目录中的文件、元数据和封面，不下载或移动模型。',mmRefresh:'重新扫描本地模型，刷新改名或移动后的路径，不移动文件。',mmSelAll:'勾选当前筛选结果中显示的全部模型，不包含隐藏模型。',mmSelNone:'取消模型勾选，不清空搜索或改变筛选。',mmSelInv:'只对当前筛选结果反转勾选，不包含隐藏模型。',mmCheckUpd:'查询 C站版本并标记有更新的模型；不会自动下载新版本或移动旧模型。',mmUpdOnly:'只显示已检查出有同底模新版的模型；与置顶模型筛选可独立叠加。',mmPinnedOnly:'只显示已收藏置顶的模型；与有更新筛选可独立叠加。',mmUpdDl:'把当前可见、勾选且有更新的模型加入下载队列；旧版处理遵循下载设置。',mmVerify:'为选中的可见模型计算哈希并比对 C站记录，不移动或删除模型。',mmJson:'生成 SD WebUI 可读的附属 JSON，不修改模型主文件。',mmCovers:'为选中的可见模型下载示例封面；这是明确的联网下载操作。',mmTranslate:'翻译模型简介并写入附属元数据，保留原文，不翻译触发词。',mmOrganize:'按设置里的分类规则移动模型及附属文件。不是刷新列表；手动模式逐个选择位置，自动模式需先配置目标环境和规则。',mmMoveTo:'将当前筛选中勾选的模型及附属文件、图片目录移动到同一文件夹。同名冲突不覆盖，不包含隐藏模型。',mmFolders:'仅筛选哪些目录的模型显示，不移动或删除文件。子目录选择优先。',mmCleanup:'清理失效的元数据、孤立封面等冗余文件；不是取消勾选，执行前请确认当前模型选择。',mmSendRp:'将当前可见的选中模型加入反向解析队列，按文件哈希查询 C站信息。'};
   document.querySelectorAll('#page-models [data-proxy]').forEach(item=>{const id=item.dataset.proxy;const button=document.getElementById(id);item.dataset.tip=help[id]||button?.dataset.tip||button?.textContent?.trim()||item.textContent.trim();});
   for(const [id,tip] of Object.entries(help)){const button=document.getElementById(id);if(button)button.dataset.tip=tip;}
   document.querySelectorAll('#page-models button[data-menu]').forEach(button=>{button.dataset.tip=button.dataset.tip||'展开'+button.textContent.trim()+'操作菜单；菜单项可悬停查看用途。';});
@@ -581,7 +586,7 @@ function initializeWorkbench() {
   }
   let queued = false;
   new MutationObserver(records => {
-    if (!records.some(record => record.addedNodes.length) || queued) return;
+    if (!records.some(record => [...record.addedNodes].some(n=>n.nodeType===1&&!n.matches?.('.ms-card,.ms-stable-column')&&(n.matches?.('button,.page-title,.shortcut-row')||n.querySelector?.('button,.page-title,.shortcut-row')))) || queued) return;
     queued = true;
     queueMicrotask(() => { queued = false; decorateWorkbenchIcons(); });
   }).observe(document.body, {childList:true, subtree:true});
@@ -663,13 +668,16 @@ function initializeWorkbench() {
     await openHistoryModel(item);
   });
   $("#dlHistoryTable").addEventListener("click", async e => {
-    const button = e.target.closest("[data-history-open], [data-history-save], [data-history-site], [data-history-info], [data-history-del]");
+    const button = e.target.closest("[data-history-retry], [data-history-open], [data-history-save], [data-history-site], [data-history-info], [data-history-del]");
     if (!button) return;
-    const id = button.dataset.historyOpen || button.dataset.historySave || button.dataset.historySite || button.dataset.historyInfo || button.dataset.historyDel;
+    const id = button.dataset.historyRetry || button.dataset.historyOpen || button.dataset.historySave || button.dataset.historySite || button.dataset.historyInfo || button.dataset.historyDel;
     const item = historyItems.find(row => row.id === id);
     if (!item) return;
     try {
-      if (button.hasAttribute("data-history-del")) {
+      if (button.hasAttribute("data-history-retry")) {
+        button.disabled=true;
+        try {const result=await api.call("history_retry",id);setStatus(result?.msg||"重试失败");if(result?.ok){await dlRefresh();await refreshDownloadHistory();}}finally{button.disabled=false;}
+      } else if (button.hasAttribute("data-history-del")) {
         if (!(await confirmBox("删除这条下载历史记录？\n" + item.filename +
             "\n\n只删除记录和缩略图缓存，模型文件不会被删除；该任务也会从下载列表移除。"))) return;
         const result = await api.call("remove_download_history", id);

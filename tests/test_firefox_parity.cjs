@@ -280,8 +280,8 @@ function popupWorld(opt = {}) {
   }
   ok('firefox-extension 的 tabs-common.js / lib/tabrows.js / lib/enrich.js / lib/model-status.js / lib/tab-index.js / lib/page-deps.js 与 chrome 版逐字节相同');
   // Firefox 侧不该把归档链路那套（civitai-api/pageFetch/util）拖进来：能力集不同，拖进来就是假功能
-  same(fs.readdirSync(path.join(root, 'firefox-extension', 'lib')).sort(), ['enrich.js', 'model-status.js', 'page-deps.js', 'tab-index.js', 'tabrows.js'],
-    'firefox-extension/lib 只该有这五个共用模块');
+  same(fs.readdirSync(path.join(root, 'firefox-extension', 'lib')).filter(f=>f.endsWith('.js')).sort(), ['enrich.js', 'model-status.js', 'page-deps.js', 'tab-index.js', 'tabrows.js'],
+    'firefox-extension/lib 只该有这五个共用运行模块');
   for (const f of ['content', 'offscreen', 'sidepanel']) {
     assert(!fs.existsSync(path.join(root, 'firefox-extension', f)), 'Firefox 侧不该有 ' + f + ' 目录');
   }

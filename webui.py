@@ -21,6 +21,130 @@ APP_VERSION = "2.13.5"
 
 from functools import wraps
 
+# ===== 封面路径索引：模型路径 -> 封面路径（落盘复用，避免每次 15 次文件探测）=====
+def _cover_index_path():
+    return os.path.join(config.APP_DIR, "cover_index.json")
+
+_cover_index = None
+_cover_index_dirty = False
+
+
+def _cover_index_load():
+    global _cover_index
+    if _cover_index is None:
+        try:
+            with open(_cover_index_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            _cover_index = {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        except Exception:
+            _cover_index = {}
+    return _cover_index
+
+
+def _cover_index_remember(model_path, cover_path):
+    global _cover_index_dirty
+    if not cover_path:
+        return
+    idx = _cover_index_load()
+    key = os.path.normcase(model_path)
+    if idx.get(key) != cover_path:
+        idx[key] = cover_path
+        _cover_index_dirty = True
+
+
+def _cover_index_save():
+    global _cover_index_dirty
+    if not _cover_index_dirty:
+        return
+    idx = _cover_index_load()
+    try:
+        tmp = _cover_index_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(idx, fh, ensure_ascii=False)
+        os.replace(tmp, _cover_index_path())
+        _cover_index_dirty = False
+    except Exception:
+        pass
+
+
+# ===== 封面写盘：同时满足 SD WebUI 的预览命名与 CFT 自己的 .cover.png =====
+_WEBUI_PREVIEW_EXTS = ("png", "jpg", "jpeg", "webp", "gif")
+
+
+def _save_cover_image(image, dest):
+    low = dest.lower()
+    if low.endswith((".jpg", ".jpeg")):
+        image.save(dest, "JPEG", quality=95)
+    elif low.endswith(".webp"):
+        image.save(dest, "WEBP", quality=95)
+    else:
+        image.save(dest, "PNG")
+
+
+def _write_cover_everywhere(model_path, image):
+    """同步自定义封面：只覆盖已存在的 WebUI 预览，并始终写 CFT 的 .cover.png。
+
+    SD WebUI 只认 <模型>.<ext> / <模型>.preview.<ext>。这里不会新建 .preview.png：
+    没有 WebUI 预览的模型只新增 .cover.png。所有落点都必须留在可写、非重解析点的
+    模型目录内；已有目标是符号链接/junction 时跳过，绝不跟随到目录外。
+    """
+    model_path = os.path.abspath(str(model_path or ""))
+    base, _ = os.path.splitext(model_path)
+    model_dir = os.path.dirname(base)
+    if not base or not _fill_root_writable(model_dir):
+        return []
+    written = []
+    for ext in _WEBUI_PREVIEW_EXTS:
+        for cand in ("%s.%s" % (base, ext), "%s.preview.%s" % (base, ext)):
+            if not os.path.isfile(cand):
+                continue
+            if _is_reparse_path(cand) or os.path.islink(cand):
+                continue
+            try:
+                _save_cover_image(image, cand)
+                written.append(cand)
+            except Exception:
+                pass
+    cft_target = base + ".cover.png"
+    if not _is_reparse_path(cft_target) and not os.path.islink(cft_target):
+        try:
+            _save_cover_image(image, cft_target)
+            written.append(cft_target)
+        except Exception:
+            pass
+    return written
+
+
+def _cover_index_forget(model_path):
+    """封面文件被改写后，删掉索引里的旧记录，下一次 _cover_for 会重新探测。"""
+    idx = _cover_index_load()
+    if idx.pop(os.path.normcase(model_path), None) is not None:
+        _cover_index_save()
+
+
+def _cover_memory_forget(client, model_path):
+    """丢掉该模型在内存里的封面缓存（键形如 (path, mtime, size, edge)）。"""
+    try:
+        with client._cover_cache_lock:
+            for k in [k for k in client._cover_cache if k[0] == model_path]:
+                client._cover_cache.pop(k, None)
+    except Exception:
+        pass
+
+
+def _cover_for(model_path):
+    """优先用索引里的封面路径（一次 stat），失效才退回完整探测。"""
+    idx = _cover_index_load()
+    key = os.path.normcase(model_path)
+    cover = idx.get(key)
+    if cover and os.path.isfile(cover):
+        return cover
+    cover = model_manager.find_cover(model_path)
+    if cover:
+        _cover_index_remember(model_path, cover)
+    return cover
+
+
 API_KEY_REQUIRED_MSG = "请先在设置 → 目录与账号填写并保存 Civitai API Key"
 
 def requires_civitai_key(kind="dict"):
@@ -1065,6 +1189,8 @@ class Api:
     def __init__(self):
         self._file_choices = FileChoiceBroker()
         self.cfg = config.load()
+        from system_proxy import enable_detected_proxy
+        if enable_detected_proxy(self.cfg):config.save(self.cfg)
         self.api = self._new_api()
         self.dl = downloader.Downloader(self.cfg, on_update=self._on_dl_update)
         # 批量入队与下载线程解耦：桥/扩展一次提交几百条 URL 时，不能每条起一个线程。
@@ -1113,6 +1239,7 @@ class Api:
         self._model_scan_cache = {}
         # 封面缩略图缓存：{(path, mtime_ns, size, edge): b64} —— 删除/刷新后无需重算重传
         self._cover_cache = {}
+        self._cover_cache_lock = threading.RLock()
         self.mm_checked_paths = []
         self.mm_progress = {"running": False, "total": 0, "done": 0, "msg": "", "result": None}
         self._mm_cancel = False          # 长任务的中断标志（检查更新/查重/扫描共用）
@@ -1347,8 +1474,7 @@ class Api:
                         self.log_error("comments", "评论归档异常（已跳过，不影响下载）: %s" % e)
                     except Exception:
                         pass
-            # 2) 封面下载（后台，已存在则跳过；走代理，直连 C 站图片 CDN 会被墙）
-            #    + 视频项 mp4 落盘（后台 daemon 线程，不阻塞完成回调；跳过已存在）
+            # 2) 封面：先复用队列历史/详情缓存，没有再走本地代理下载；视频 mp4 同批落盘。
             if (_want("cover") or _want("video")) and self.cfg.get("download_cover", True):
                 imgs = (meta.get("info") or {}).get("images") or []
                 cover_url = _pick_cover_url(imgs)
@@ -1356,8 +1482,19 @@ class Api:
                 verify_cfg = self.cfg.get("ssl_verify", True)
                 if cover_url and _want("cover"):
                     try:
-                        _download_image(cover_url, base + ".preview.png",
-                                        proxy=proxy_cfg, verify=verify_cfg, cfg=self.cfg)
+                        saved = self._ensure_download_preview(
+                            dest, meta.get("info") or {}, getattr(task, "id", ""),
+                            allow_network=False)
+                        if not saved:
+                            target = base + ".preview.png"
+                            if not _fill_root_writable(os.path.dirname(os.path.abspath(dest))):
+                                raise OSError("模型目录是符号链接/junction 或不可写，已拒绝写入封面")
+                            if _is_reparse_path(target) or os.path.islink(target):
+                                raise OSError("封面目标是符号链接/junction，已拒绝")
+                            if _download_image(cover_url, target,
+                                               proxy=proxy_cfg, verify=verify_cfg, cfg=self.cfg):
+                                _cover_index_forget(dest)
+                                _cover_memory_forget(self, dest)
                     except Exception as e:
                         self._note_postprocess_error(task, "cover", e)
                 has_video = any(_is_video_entry(im) and _video_source_url(im) for im in imgs)
@@ -1376,13 +1513,10 @@ class Api:
                         _fetch_videos()
                     else:
                         threading.Thread(target=_fetch_videos, daemon=True).start()
-            # 3) 示例图补齐（落权重同窝）：以前只有「打开详情」或手点「下载全部示例图」才会落盘，
-            #    而扩展/桥发起的下载从不打开详情 —— 于是 info 里 10 张示例图只留下 1 张封面。
-            #    张数按设置 max_images_per_model 限，走同一条有闸门、串行、已存在即跳过的补帧链路。
+            # 3) 示例图补齐（落权重同窝）：扩展/桥发起的下载也走同一套补帧链路。
             if _want("examples"):
                 try:
-                    # mp4 归上面 video 那段管（同一条视频不能被两条链路各拉一遍，
-                    # 单条实测 8.8~19MB，重复拉就是白烧带宽），这里只补静帧与首帧。
+                    # mp4 归上面 video 那段管，避免同一条视频被两条链路各拉一遍。
                     videos_covered = _want("video") and bool(self.cfg.get("download_cover", True))
                     if repair:
                         fill = self._fill_examples_now(dest, want_videos=not videos_covered)
@@ -1888,6 +2022,15 @@ class Api:
     def download_hud_control(self, action="show"):
         hud = getattr(self, "_download_hud", None)
         if hud is None: return {"ok":False,"msg":"桌面悬浮窗需要 Windows 软件窗口模式；浏览器页面不能置顶桌面"}
+        if action == "toggle":
+            if hud.window is not None and not hud._hidden_requested:
+                hud.hide()
+                return {"ok":True,"visible":False}
+            result = hud.show()
+            return {**result,"visible":bool(result.get("ok"))}
+        if action == "hide":
+            hud.hide()
+            return {"ok":True,"visible":False}
         if action == "show": return hud.show()
         if action == "sync":
             hud.sync()
@@ -2844,6 +2987,62 @@ class Api:
         except (OSError, ValueError, TypeError) as e:
             return {"ok": False, "msg": str(e)}
 
+    def _ensure_download_preview(self, path, info, task_id='', allow_network=True):
+        """复用历史/详情缓存落一张真实预览；不覆盖用户已有封面，也不跟随链接写盘。"""
+        import io,base64
+        from PIL import Image,ImageOps
+        if not os.path.isfile(path):return None
+        model_dir=os.path.dirname(os.path.abspath(path))
+        if not _fill_root_writable(model_dir):return None
+        info=info if isinstance(info,dict) else {}
+        existing=model_manager.find_cover(path)
+        if existing and os.path.dirname(os.path.abspath(existing))==model_dir:
+            try:
+                if not _is_reparse_path(existing) and not os.path.islink(existing):
+                    with Image.open(existing) as im:im.verify()
+                    return existing
+                return None
+            except (OSError,ValueError):return None
+        target=os.path.splitext(path)[0]+'.preview.png'
+        if os.path.lexists(target):return None
+        images=[i for i in (info.get('images') or [])
+                if isinstance(i,dict) and i.get('url') and not _is_video_entry(i)]
+        candidates=[]
+        if existing:candidates.append(existing)
+        if task_id:candidates.append(self._history_asset(task_id,'.jpg'))
+        for item in images:
+            for size in (1024,512,256,160):candidates.append(self._detail_cache_path(item['url'],size))
+        def persist(data):
+            # Exclusive create protects covers added by the user while this task was running.
+            if os.path.lexists(target):raise FileExistsError(target)
+            if _is_reparse_path(target) or os.path.islink(target) or not _fill_root_writable(model_dir):
+                raise OSError('cover target is not writable')
+            with Image.open(io.BytesIO(data)) as source:
+                source.draft('RGB',(2048,2048))
+                im=ImageOps.exif_transpose(source).convert('RGB')
+                im.thumbnail((2048,2048),Image.Resampling.LANCZOS)
+                out=io.BytesIO();im.save(out,'PNG');payload=out.getvalue();im.close()
+            with open(target,'xb') as f:f.write(payload)
+            _cover_index_forget(path)
+            _cover_memory_forget(self,path)
+            return target
+        for candidate in candidates:
+            if not os.path.isfile(candidate):continue
+            try:
+                if os.path.lexists(target):return None
+                with open(candidate,'rb') as f:return persist(f.read(32*1024*1024))
+            except FileExistsError:return None
+            except (OSError,ValueError):continue
+        if allow_network:
+            for item in images[:3]:
+                try:
+                    if os.path.lexists(target):return None
+                    thumb=self.get_cover_b64(item['url'],1024,timeout=8)
+                    if thumb:return persist(base64.b64decode(thumb,validate=True))
+                except FileExistsError:return None
+                except (OSError,ValueError,TypeError):continue
+        return None
+
     def _prefetch_task_cover(self, task):
         """Fetch thumbnail before enqueuing model data. Never write into model folders."""
         if not self.cfg.get("download_cover", True): return
@@ -3172,6 +3371,43 @@ class Api:
             return json.dumps(live,ensure_ascii=False)
         return json.dumps({"ok":True,"path":path,"name":row["filename"],"info":info,"cached_history":True,
                            "covers":[{"b64":thumb,"local":False}] if thumb else []},ensure_ascii=False)
+
+    def history_retry(self, task_id):
+        """Retry the exact archived file; never silently choose a different primary file."""
+        row = next((r for r in self.dl.get_history() if r["id"] == task_id), None)
+        if not row or row.get("status") not in (downloader.ST_ERROR, downloader.ST_CANCELED):
+            return {"ok":False,"msg":"只有失败或取消的记录可以重试"}
+        with self.dl._lock:
+            task = next((t for t in self.dl.tasks if t.id == task_id), None)
+        if task:
+            if task.status not in (downloader.ST_ERROR, downloader.ST_CANCELED):
+                return {"ok":False,"msg":"任务已在队列中"}
+            self.dl.retry_task(task)
+            return {"ok":True,"msg":"已重新加入下载队列"}
+        model_id, version_id, file_id = row.get("model_id"), row.get("version_id"), row.get("file_id")
+        # Older archives did not persist IDs; recover only provable identity from
+        # the existing metadata snapshot and recorded hash, never the latest file.
+        if not model_id or not version_id:
+            try:
+                with open(self._history_asset(task_id, ".json"), encoding="utf-8") as f: cached = json.load(f)
+                model_id = model_id or cached.get("modelId") or cached.get("id")
+                version_id = version_id or cached.get("versionId") or (cached.get("version") or {}).get("id")
+            except (OSError, ValueError, AttributeError): pass
+        if not model_id or not version_id:
+            return {"ok":False,"msg":"旧记录缺少准确文件信息，请从原模型页面重新下载"}
+        try:
+            version = self.api.get_model_version(version_id)
+            files = self.api.model_files(version)
+            if file_id:
+                file = next((f for f in files if str(f.get("id")) == str(file_id)), None)
+            else:
+                digest = str(row.get("expected_sha256") or "").lower()
+                matches = [f for f in files if digest and str((f.get("hashes") or {}).get("SHA256") or "").lower() == digest]
+                file = matches[0] if len(matches) == 1 else None
+            if not file: return {"ok":False,"msg":"原文件已不可用，未改为下载其他文件"}
+            return self._enqueue_one(self._site_url(model_id, version_id), row.get("dest_dir"), True, version, file, model_id)
+        except Exception as e:
+            return {"ok":False,"msg":str(e)[:200]}
 
     def history_move_to(self, task_id, dest_dir):
         row = next((r for r in self.dl.get_history() if r["id"] == task_id), None)
@@ -3503,6 +3739,11 @@ class Api:
             self._mm_dirty = False   # 扫描开始即清脏位；失败在 except 里恢复，下次进入模型页重试
             try:
                 with_status = self._model_roots_with_status()
+                if not with_status:
+                    # 没有显式 models_dir(s) 时，_models_roots 仍可能保留有效的 ComfyUI 根；
+                    # 同时兼容只提供 _models_roots 的旧调用方/测试替身。
+                    with_status = [{"path": root, "status": "ok", "error": ""}
+                                   for root in self._models_roots() if os.path.isdir(root)]
                 # 不可达根直接进状态，不中断其他根
                 self.mm_scan_state["roots"] = list(with_status)
                 files = []
@@ -3578,6 +3819,7 @@ class Api:
                         "url": meta.get("url", ""),
                         "trainedWords": tw,
                         "civitai_name": meta.get("name", ""),
+                        "has_cover": bool(_cover_for(f["path"])),
                         "author": _cre,
                         "has_cover": has_cover,
                         "info": meta,
@@ -3589,6 +3831,7 @@ class Api:
                 self._model_index_cache = None
                 self._model_index_key = None
                 self._model_index_rows = None
+                _cover_index_save()
                 self.mm_scan_state["msg"] = "扫描完成：%d 个模型（共 %d 个）" % (len(self.mm_scan_state['rows']), len(rows))
             except Exception as e:
                 self.mm_scan_state["msg"] = "扫描失败: %s" % e
@@ -3639,6 +3882,7 @@ class Api:
                 "modelId": r.get("modelId", ""), "url": r.get("url", ""),
                 "trainedWords": r.get("trainedWords", []),
                 "civitai_name": r.get("civitai_name", ""),
+                "has_cover": bool(r.get("has_cover", False)),
                 "author": r.get("author", ""),
                 "has_cover": bool(r.get("has_cover", False)),
                 "update": r.get("update", ""), "hash": r.get("hash", ""),
@@ -3646,6 +3890,30 @@ class Api:
         return json.dumps(rows, ensure_ascii=False)
 
     def get_model_detail(self, path):
+        """Bounded metadata/preview cache; invalidate on sidecar, cover or gallery changes."""
+        try:
+            base=os.path.splitext(path)[0];info=model_manager.find_info_file(path);cover=model_manager.find_cover(path)
+            assets=[p for p in (path,info,cover) if p]
+            # 上游缓存只扫历史 .images；本 fork 的摊平帧/视频也必须进入签名，
+            # 否则补帧新增、修改或删除后详情会继续命中旧 JSON。
+            assets.extend(fp for fp,_kind,_idx in example_media.collect(path) if os.path.isfile(fp))
+            stamp=(getattr(self,'cfg',{}).get('api_key',''),self._site_base(),
+                   bool(getattr(self,'cfg',{}).get('cache_detail_images',True)),
+                   tuple((p,os.stat(p).st_mtime_ns,os.stat(p).st_size) for p in assets if os.path.isfile(p)))
+            cache=getattr(self,'_model_detail_cache',None)
+            if cache is None:self._model_detail_cache=cache={}
+            cached=cache.get(path)
+            if cached and cached[0]==stamp:
+                self._remember_gallery_detail(path,json.loads(cached[1]).get('covers',[]))
+                return cached[1]
+            result=self._get_model_detail_uncached(path)
+            if len(result)<2_000_000:
+                if len(cache)>=12:cache.pop(next(iter(cache)))
+                cache[path]=(stamp,result)
+            return result
+        except (OSError,ValueError,TypeError):return self._get_model_detail_uncached(path)
+
+    def _get_model_detail_uncached(self, path):
         """模型详情（C 站风格二级界面）：完整 info + 封面画廊"""
         info = {}
         info_path = model_manager.find_info_file(path)
@@ -3715,6 +3983,8 @@ class Api:
                 still_files.append(fp)
         if still_files:
             cover = still_files[0]
+        elif cover and _frame_slot(cover) in video_idx:
+            cover = None   # 视频首帧只作为 poster，不再重复成独立静帧
         # 本地优先：本地已落盘的帧先出，同序号 info 的远程 URL 不再出现（避免同帧重复）。
         # 按序号精确匹配而不是按张数计数；一个编号名都对不上才退回按位置猜。
         local_img_slots = {k for k in map(_frame_slot, still_files) if k >= 0}
@@ -3957,6 +4227,57 @@ class Api:
             return result
         except Exception:return {'ok':False,'msg':'生成数据不可用，保留原图参数；可打开 C站原图页查看'}
 
+    def share_model_card(self, path, labels=None, preview_thumbs=None):
+        """Render A-layout locally; never claim clipboard success without a successful write."""
+        import base64, model_share, image_gallery
+        try:
+            detail=json.loads(self.get_model_detail(path))
+            if not detail.get('ok'):return {'ok':False}
+            cover=None
+            if detail.get('covers'):
+                preview=self.get_gallery_image(path,0)
+                if preview.get('ok') and preview.get('b64'):cover=base64.b64decode(preview['b64'],validate=True)
+            safe={key:str((labels or {}).get(key,'—'))[:160] for key in ('noDescription','noLink','downloadModel')}
+            previews=[]
+            supplied={}
+            for entry in (preview_thumbs or [])[:4]:
+                if isinstance(entry,dict) and isinstance(entry.get('b64'),str) and len(entry['b64'])<=1_400_000:
+                    supplied[entry.get('index')]=entry['b64']
+            # Prefer already loaded previews. Only missing auxiliary images may request
+            # a 160px thumbnail, concurrently and within a shared short budget.
+            missing=[];ordered={}
+            for index,item in enumerate((detail.get('covers') or [])[1:5],1):
+                try:
+                    thumb=item.get('b64') or supplied.get(index)
+                    if thumb:ordered[index]=base64.b64decode(thumb,validate=True);continue
+                    url=item.get('url','')
+                    if self.cfg.get('cache_detail_images',True):
+                        for size in (160,256,512,1024):
+                            cached=self._detail_cache_path(url,size)
+                            if os.path.isfile(cached):
+                                with open(cached,'rb') as f:ordered[index]=f.read(1_000_000)
+                                break
+                    if index not in ordered and url:missing.append((index,url))
+                except (OSError,ValueError,TypeError):continue
+            if missing:
+                from concurrent.futures import ThreadPoolExecutor,wait
+                pool=ThreadPoolExecutor(max_workers=4,thread_name_prefix='share-preview')
+                jobs={pool.submit(self.get_cover_b64,url,160,timeout=2):index for index,url in missing}
+                done,_=wait(jobs,timeout=2.4)
+                for job in done:
+                    try:
+                        thumb=job.result()
+                        if isinstance(thumb,str) and thumb:ordered[jobs[job]]=base64.b64decode(thumb,validate=True)
+                    except Exception:pass
+                pool.shutdown(wait=False,cancel_futures=True)
+            previews=[ordered[i] for i in sorted(ordered)]
+            data=model_share.render(detail,cover,self.cfg.get('model_share_theme','dark'),safe,previews,font_config={key:self.cfg.get(key) for key in ('ui_font','ui_font_stack','ui_font_scripts')})
+            controller=getattr(self,'_window_appearance_controller',None)
+            form=getattr(getattr(controller,'window',None),'native',None)
+            copied=bool(form is not None and image_gallery.copy_clipboard_image(data,form.Handle.ToInt64()))
+            return {'ok':True,'copied':copied,'b64':base64.b64encode(data).decode('ascii')}
+        except Exception:return {'ok':False}
+
     def copy_gallery_image(self, path, index, history_id=''):
         import image_gallery,base64
         try:
@@ -4013,51 +4334,69 @@ class Api:
         except Exception:return {'ok':False,'msg':'改名失败，请检查名称冲突或文件权限；不会改动其他模型'}
 
     def set_model_cover(self, path, img_path, img_url=""):
-        """把图片设为模型缩略图。img_path 为本地图；本地没有时用 img_url 自动下载一张再设置。"""
+        """把图片设为模型缩略图；在线取图仍落模型窝，所有写盘均过 junction 守卫。"""
         try:
             import os as _os
-            from PIL import Image
-            if not path or not _os.path.exists(path):
+            import io
+            from PIL import Image, ImageOps
+            if not path or not _os.path.isfile(path):
                 return {"ok": False, "msg": "模型文件不存在"}
             base, _ = _os.path.splitext(path)
             mdir = _os.path.dirname(_os.path.abspath(path))
+            if not _fill_root_writable(mdir):
+                return {"ok": False, "msg": "模型目录是符号链接/junction 或不可写，已拒绝"}
+            cached_data=None
             if (not img_path or not _os.path.exists(img_path)) and img_url:
-                # 在线取图会往模型目录写文件：摊平后它落在窝里，名字 `<主干>_image_cover.png`
-                # 自带归属（example_media.collect 认它，详情里看得见）。守卫查目录本身是不是
-                # 重解析点——旧形状靠 `.images` 那层子目录挡 junction，现在没那层了。
-                if not _fill_root_writable(mdir):
-                    return {"ok": False, "msg": "模型目录是符号链接/junction 或不可写，已拒绝"}
-                dl = _os.path.join(mdir, _os.path.basename(base) + "_image_cover.png")
-                okd = _download_image(img_url, dl,
-                                      proxy=self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
-                                      verify=self.cfg.get("ssl_verify", True), cfg=self.cfg)
-                if not okd:
-                    return {"ok": False, "msg": "在线获取这张图失败（网络/代理问题），稍后再试"}
-                img_path = dl
-            if not img_path or not _os.path.exists(img_path):
-                return {"ok": False, "msg": "图片文件不存在"}
-            idir = _os.path.abspath(img_path)
-            bimg = _os.path.abspath(base + ".images")
-            same_dir = _os.path.dirname(idir) == mdir
-            in_imgs = idir.lower().startswith((bimg + _os.sep).lower())
-            if not (same_dir or in_imgs):
-                return {"ok": False, "msg": "图片不在该模型目录内，已拒绝"}
-            target = model_manager.find_cover(path) or (base + ".preview.png")
-            # 落点同样要过守卫：目标文件本身或所在目录是重解析点就拒绝（os.path.islink 认不出 junction）。
-            tdir = _os.path.dirname(_os.path.abspath(target))
-            if _is_reparse_path(target) or not _fill_dir_writable(tdir):
+                # 先复用画廊原图缓存；未命中才按本地代理链路落一张带归属的在线封面。
+                import image_gallery
+                cached_data=image_gallery.cache_load({'url':img_url},self.cfg,'original')
+                if cached_data:
+                    try:
+                        with Image.open(io.BytesIO(cached_data)) as cached: cached.verify()
+                    except Exception: cached_data=None
+                if not cached_data:
+                    dl = _os.path.join(mdir, _os.path.basename(base) + "_image_cover.png")
+                    if _is_reparse_path(dl) or _os.path.islink(dl):
+                        return {"ok": False, "msg": "在线图片落点是符号链接/junction，已拒绝"}
+                    okd = _download_image(img_url, dl,
+                                          proxy=self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
+                                          verify=self.cfg.get("ssl_verify", True), cfg=self.cfg)
+                    if not okd:
+                        return {"ok": False, "msg": "在线获取这张图失败（网络/代理问题），稍后再试"}
+                    img_path = dl
+            if cached_data is not None:
+                source=io.BytesIO(cached_data)
+            else:
+                if not img_path or not _os.path.exists(img_path):
+                    return {"ok": False, "msg": "图片文件不存在"}
+                idir = _os.path.abspath(img_path)
+                bimg = _os.path.abspath(base + ".images")
+                same_dir = _os.path.normcase(_os.path.dirname(idir)) == _os.path.normcase(mdir)
+                in_imgs = _os.path.normcase(idir).startswith(_os.path.normcase(bimg + _os.sep))
+                if not (same_dir or in_imgs):
+                    return {"ok": False, "msg": "图片不在该模型目录内，已拒绝"}
+                source=img_path
+            with Image.open(source) as original:
+                image = ImageOps.exif_transpose(original).convert('RGB')
+            try:
+                written = _write_cover_everywhere(path, image)
+            finally:
+                image.close()
+            cft_target = _os.path.abspath(base + ".cover.png")
+            cft_written = any(_os.path.normcase(w) == _os.path.normcase(cft_target) for w in written)
+            _cover_index_forget(path)
+            _cover_memory_forget(self, path)
+            if not cft_written:
                 return {"ok": False, "msg": "封面目标位置是符号链接/junction 或目录不可写，已拒绝"}
-            ext = _os.path.splitext(target)[1].lower()
-            fmt = {".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}.get(ext, "PNG")
-            im = Image.open(img_path)
-            if fmt == "JPEG":
-                im = im.convert("RGB")
-            im.save(target, fmt)
-            return {"ok": True, "msg": "已设为缩略图：" + _os.path.basename(target), "cover": target}
+            for row in (getattr(self, '_model_inventory', None) or []) + (getattr(self, 'model_rows', None) or []):
+                if row.get('path') == path:
+                    row['has_cover'] = True
+            names = "、".join(_os.path.basename(w) for w in written) or "无"
+            return {"ok": True, "msg": "已更新缩略图：" + names, "cover": cft_target}
         except Exception as e:
             return {"ok": False, "msg": "设置失败: %s" % str(e)[:120]}
 
-    def get_local_img_b64(self, path):
+    def get_local_img_b64(self, path, size=4096):
         """读取本地图片原图 → base64（用于复制图片到剪贴板）。超大图限制 4096px"""
         try:
             if not path or not os.path.exists(path):
@@ -4065,9 +4404,10 @@ class Api:
             from PIL import Image
             import io
             import base64 as _b64
+            size = max(64, min(4096, int(size)))
             im = Image.open(path)
-            if max(im.size) > 4096:
-                im.thumbnail((4096, 4096), Image.LANCZOS)
+            if max(im.size) > size:
+                im.thumbnail((size, size), Image.LANCZOS)
             buf = io.BytesIO()
             if im.mode in ("RGBA", "LA"):
                 im.save(buf, "PNG")
@@ -4079,6 +4419,15 @@ class Api:
                                "mime": "image/png" if im.mode in ("RGBA", "LA") else "image/jpeg"})
         except Exception as e:
             return json.dumps({"ok": False, "msg": str(e)})
+
+    def check_app_update(self):
+        """Read official stable release metadata; never download or execute an updater."""
+        import app_updates
+        try:
+            proxy=self.cfg.get('proxy_address') if self.cfg.get('proxy_enabled') else None
+            opener=civitai_api.build_opener(proxy,verify=self.cfg.get('ssl_verify',True))
+            return app_updates.check(APP_VERSION,opener)
+        except Exception:return {'ok':False}
 
     def get_version(self):
         """当前软件版本号（关于弹窗/更新说明用）"""
@@ -4961,7 +5310,7 @@ class Api:
                 mid = version.get("modelId")
                 if isinstance(mid, (int, str)) and str(mid).strip().isdigit():
                     model_id = str(mid).strip()
-            if _version is None and not allow_paid:
+            if not allow_paid:
                 if _model_obj is None and model_id:
                     try:
                         _model_obj = api.get_model(model_id)
@@ -9141,65 +9490,133 @@ class Api:
         return ordered[0]
 
     def _cover_thumb(self, p, cover, size, seq=0, thumb_dir=None):
-        """单张封面缩略图（复用内存/磁盘缓存；seq>0 时缓存 key 追加 _seq 防止多图串项）。
-        seq=0 与 get_covers 共享同一条缓存。失败返回 ''（调用方决定忽略）。"""
+        """单张封面缩略图：融合本地 cache_dir/多帧签名与上游锁、LRU 和持久磁盘缓存。
+
+        seq>0 的内存键包含帧序号；本地显式 cache_dir 仍按历史命名落盘。seq=0 额外写
+        detail_thumb_cache，重启后可直接复用。失败返回 ''，由调用方决定忽略。
+        """
         try:
             stt = os.stat(cover)
-            key = (p, int(stt.st_mtime_ns), stt.st_size, int(size)) + ((seq,) if seq else ())
-            hit = self._cover_cache.get(key)
+            edge = int(size)
+            source = os.path.normcase(os.path.abspath(cover))
+            key = (p, source, int(stt.st_mtime_ns), int(stt.st_size), edge) + ((int(seq),) if seq else ())
+            if not hasattr(self, "_cover_cache_lock"):
+                self._cover_cache_lock = threading.RLock()
+            if getattr(self, "_cover_cache", None) is None:
+                self._cover_cache = {}
+            with self._cover_cache_lock:
+                hit = self._cover_cache.pop(key, None)
+                if hit:
+                    self._cover_cache[key] = hit
             if hit:
                 return hit
-            from PIL import Image
+
             import hashlib
             import io
             import base64
-            cache_path = None
+            import tempfile
+            disk_paths = []
+            persistent_path = None
+            if not seq:
+                disk_dir = os.path.join(config.APP_DIR, "detail_thumb_cache")
+                sig = "%s|%d|%d|%d" % (source, int(stt.st_mtime_ns), int(stt.st_size), edge)
+                persistent_path = os.path.join(
+                    disk_dir, "cov-%d-%s.jpg" % (edge, hashlib.sha1(sig.encode("utf-8")).hexdigest()[:32]))
+                disk_paths.append(persistent_path)
             if thumb_dir:
                 try:
-                    mtime = int(os.path.getmtime(cover))
+                    mtime = int(stt.st_mtime)
                 except Exception:
                     mtime = 0
-                cache_key = hashlib.sha1(os.path.normcase(
-                    os.path.abspath(cover)).encode("utf-8")).hexdigest()
-                cache_sub = "_%d" % seq if seq else ""
-                cache_path = os.path.join(
-                    thumb_dir, "%s_%d_%d%s.jpg" % (cache_key, mtime, size, cache_sub))
+                cache_key = hashlib.sha1(source.encode("utf-8")).hexdigest()
+                cache_sub = "_%d" % int(seq) if seq else ""
+                disk_paths.append(os.path.join(
+                    thumb_dir, "%s_%d_%d%s.jpg" % (cache_key, mtime, edge, cache_sub)))
+
+            def remember(raw):
+                b64s = base64.b64encode(raw).decode()
+                with self._cover_cache_lock:
+                    self._cover_cache[key] = b64s
+                    cache_bytes = sum(len(v) for v in self._cover_cache.values())
+                    while len(self._cover_cache) > 192 or cache_bytes > 96 * 1024 * 1024:
+                        oldest = next(iter(self._cover_cache))
+                        cache_bytes -= len(self._cover_cache.pop(oldest))
+                return b64s
+
+            for cache_path in disk_paths:
                 try:
-                    if os.path.exists(cache_path):
-                        with open(cache_path, "rb") as f:
-                            return base64.b64encode(f.read()).decode()
+                    if os.path.isfile(cache_path) and not os.path.islink(cache_path):
+                        with open(cache_path, "rb") as fh:
+                            raw = fh.read(_THUMB_FETCH_CAP + 1)
+                        if raw and len(raw) <= _THUMB_FETCH_CAP:
+                            return remember(raw)
                 except Exception:
                     pass
-            im = Image.open(cover).convert("RGB")
-            im.thumbnail((size, size))
-            buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=(96 if int(size) >= 1024 else 88 if int(size) > 320 else 82), subsampling=(0 if int(size) >= 1024 else 2))
-            raw = buf.getvalue()
-            # 未命中：写入磁盘缓存（写失败/磁盘满静默，不破坏原逻辑）
-            if cache_path:
+
+            from PIL import Image
+            with Image.open(cover) as original:
+                original.draft("RGB", (edge, edge))
+                original.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                im = original.convert("RGB")
+            try:
+                buf = io.BytesIO()
+                im.save(buf, "JPEG",
+                        quality=(96 if edge >= 1024 else 88 if edge > 320 else 82),
+                        subsampling=(0 if edge >= 1024 else 2))
+                raw = buf.getvalue()
+            finally:
+                im.close()
+
+            for cache_path in disk_paths:
                 try:
-                    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-                    with open(cache_path, "wb") as f:
-                        f.write(raw)
+                    if cache_path == persistent_path:
+                        with self._cover_cache_lock:
+                            if getattr(self, "_cover_disk_root", None) != os.path.dirname(cache_path):
+                                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                                self._cover_disk_count = len([
+                                    n for n in os.listdir(os.path.dirname(cache_path)) if n.startswith("cov-")])
+                                self._cover_disk_root = os.path.dirname(cache_path)
+                            if getattr(self, "_cover_disk_count", 0) >= 20000:
+                                continue
+                            existed = os.path.exists(cache_path)
+                        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cache_path), suffix=".tmp")
+                        try:
+                            with os.fdopen(fd, "wb") as fh:
+                                fh.write(raw)
+                            os.replace(tmp, cache_path)
+                        finally:
+                            if os.path.exists(tmp):
+                                os.unlink(tmp)
+                        if not existed:
+                            with self._cover_cache_lock:
+                                self._cover_disk_count = getattr(self, "_cover_disk_count", 0) + 1
+                    else:
+                        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cache_path), suffix=".tmp")
+                        try:
+                            with os.fdopen(fd, "wb") as fh:
+                                fh.write(raw)
+                            os.replace(tmp, cache_path)
+                        finally:
+                            if os.path.exists(tmp):
+                                os.unlink(tmp)
                 except Exception:
                     pass
-            b64s = base64.b64encode(raw).decode()
-            if len(self._cover_cache) > 4000:
-                self._cover_cache.clear()
-            self._cover_cache[key] = b64s
-            return b64s
+            return remember(raw)
         except Exception:
             return ""
 
     def get_covers(self, paths, size=64, cache_dir=None):
-        """批量返回封面（JSON 字符串：{path: base64}），size 为缩略边长（列表 64 / 瀑布流 320）。
+        """批量返回封面（JSON：{path: base64}），融合索引、示例帧回退与两套磁盘缓存。
 
-        cache_dir 为空时取 posix_compat.thumb_cache_dir()；None/空则不缓存（原逻辑直读）。
-        find_cover 未命中时回退读取 <base>.images/ 下字典序第一个图片文件作封面。"""
+        cache_dir 为空时取 posix_compat.thumb_cache_dir()；显式传入时保留本地缓存目录契约。
+        size 夹取 64..1280，避免失控请求把原图解码进内存。
+        """
         out = {}
         try:
-            size = int(size or 64)
-        except Exception:
+            size = max(64, min(1280, int(size)))
+        except (TypeError, ValueError, OverflowError):
             size = 64
         if cache_dir:
             thumb_dir = cache_dir
@@ -9209,7 +9626,7 @@ class Api:
             except Exception:
                 thumb_dir = None
         for p in (paths or [])[:80]:
-            cover = model_manager.find_cover(p)
+            cover = _cover_for(p)
             if not cover or not os.path.exists(cover):
                 cover = self._images_dir_first(p)
             if not cover or not os.path.exists(cover):
@@ -9217,6 +9634,7 @@ class Api:
             thumb = self._cover_thumb(p, cover, size, 0, thumb_dir)
             if thumb:
                 out[p] = thumb
+        _cover_index_save()
         return json.dumps(out, ensure_ascii=False)
 
     def _remote_frame_thumb(self, url, size=_WATERFALL_THUMB_W):
@@ -9302,7 +9720,9 @@ class Api:
                     else:
                         unnumbered.append(fp)
                 video_idx = {i for i, im in remote.items() if _is_video_entry(im)}
-                cover = model_manager.find_cover(p)
+                cover = _cover_for(p)
+                if cover and _frame_slot(cover) in video_idx:
+                    cover = None   # 视频首帧只归视频项，不能另立静帧封面
                 if not cover or not os.path.exists(cover):
                     stills = [local_by_idx[k] for k in sorted(local_by_idx) if k not in video_idx]
                     cover = (stills or unnumbered or [""])[0]
@@ -9372,6 +9792,7 @@ class Api:
                     out[p] = items
             except Exception:
                 continue
+        _cover_index_save()
         return json.dumps(out, ensure_ascii=False)
 
     def get_settings_dirty(self):
@@ -10071,16 +10492,31 @@ class Api:
             list(warnings) + list(plan.get("warnings") or [])))
         return plan
 
+    def get_dedupe_result(self):
+        """Last completed review, independent of the shared operation progress."""
+        try:
+            with open(os.path.join(config.APP_DIR, "dedupe_result.json"), encoding="utf-8") as source:
+                result = json.load(source)
+            if isinstance(result, dict) and isinstance(result.get("groups"), list) and isinstance(result.get("model_groups"), list):
+                return result
+        except (OSError, ValueError, TypeError):
+            pass
+        return {"groups": [], "model_groups": [], "completed_at": None}
+
     def mm_dedupe(self, paths=None):
         """SHA256 查重（后台线程）：同哈希且多于 1 个文件的为一组。
 
         结果放 self.mm_progress["result"]：每组的 keep（建议保留，路径层级最浅的）与 dups（可清理）。
         删除走前端调用 rm_file（移入回收站），本方法只算不删。"""
-        rows = [r for r in self.model_rows if (not paths or r["path"] in paths)]
+        if not paths:
+            return {"started": False, "msg": "请先选择需要查重的模型"}
+        if getattr(self, "mm_progress", {}).get("running"):
+            return {"started": False, "msg": "请等待当前模型操作完成后再查重"}
+        rows = [r for r in self.model_rows if r["path"] in paths]
         if not rows:
             return {"started": False, "msg": "请先在模型管理页扫描模型"}
         self._mm_cancel = False
-        self.mm_progress = {"running": True, "total": len(rows), "done": 0, "msg": "计算哈希…", "result": None}
+        self.mm_progress = {"operation": "dedupe", "running": True, "total": len(rows), "done": 0, "msg": "计算哈希…", "result": None}
 
         def work():
             import collections
@@ -10216,6 +10652,22 @@ class Api:
 
             self.mm_progress["result"] = groups
             self.mm_progress["model_groups"] = model_groups
+            snapshot = {"groups": groups, "model_groups": model_groups, "completed_at": time.time(), "paths": [r["path"] for r in rows]}
+            target = os.path.join(config.APP_DIR, "dedupe_result.json")
+            temporary = target + "." + uuid.uuid4().hex + ".tmp"
+            try:
+                os.makedirs(config.APP_DIR, exist_ok=True)
+                with open(temporary, "w", encoding="utf-8") as output:
+                    json.dump(snapshot, output, ensure_ascii=False)
+                os.replace(temporary, target)
+            except OSError:
+                self.mm_progress["cache_warning"] = "查重结果未能保存到本地"
+            finally:
+                try:
+                    if os.path.exists(temporary):
+                        os.remove(temporary)
+                except OSError:
+                    pass
             self.mm_progress["running"] = False
             waste_all = waste + sum(o["size"] for g in model_groups for o in g["olds"])
             parts = []
@@ -11678,7 +12130,7 @@ class Api:
                 if act == "localize":
                     nm = (info.get("name") or "").strip()
                     if nm and not translator._is_cjk(nm):
-                        info["name"] = translator.translate(nm, appid, key) or nm
+                        info["name"] = translator.translate(nm, appid, key, cfg=self.cfg) or nm
                 newp, msgs = model_manager.rename_to_civitai(
                     r["path"], info, dry_run=True, clean_rules=self.cfg.get("rename_clean_rules") or "", include_version=self.cfg.get("filename_include_version",False))
                 out.append({"path": r["path"], "old": old,
@@ -11736,7 +12188,7 @@ class Api:
                 try:
                     zh = name
                     if name and not translator._is_cjk(name):
-                        zh = translator.translate(name, appid, key) or name
+                        zh = translator.translate(name, appid, key, cfg=self.cfg) or name
                     if zh and zh != name:
                         meta2 = dict(info)
                         meta2["name"] = zh
@@ -11797,38 +12249,50 @@ class Api:
             api = self._new_api()
             ok = 0
             for r in rows:
-                imgs = []
                 try:
-                    if r.get("verId"):
-                        imgs = (api.get_model_version(r["verId"]).get("images") or [])
-                    elif r.get("modelId"):
-                        m = api.get_model(r["modelId"])
-                        vs = m.get("modelVersions") or []
-                        if vs:
-                            imgs = (api.get_model_version(vs[0]["id"]).get("images") or [])
-                except Exception:
-                    imgs = []
-                b, _ = os.path.splitext(r["path"])
-                dest = b + ".preview.png"
-                if not os.path.exists(dest):
-                    cover_url = _pick_cover_url(imgs)
-                    if cover_url:
-                        for _ in range(3):
-                            if _download_image(cover_url, dest,
-                                               proxy=self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
-                                               verify=self.cfg.get("ssl_verify", True), cfg=self.cfg):
-                                ok += 1
-                                break
-                # 视频项 mp4 一并落盘（跳过已存在；与「下载封面」同批，进度不细分）
-                if imgs:
+                    local={};imgs=[]
                     try:
-                        _ensure_local_videos(b, imgs,
-                                             proxy=self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
-                                             verify=self.cfg.get("ssl_verify", True),
-                                             limit=_video_limit_per_model(self.cfg),
-                                             max_bytes=_video_cap_bytes(self.cfg))
-                    except Exception:
-                        pass
+                        source=model_manager.find_info_file(r['path'])
+                        if source:
+                            with open(source,encoding='utf-8') as f:local=json.load(f)
+                            if not isinstance(local,dict):local={}
+                    except (OSError,ValueError):pass
+                    # 先吃本地信息/历史缓存；确实缺图时才请求 C站，保留本地代理与三次重试兜底。
+                    saved=self._ensure_download_preview(r['path'],local,allow_network=False)
+                    imgs=local.get('images') or []
+                    if not imgs:
+                        try:
+                            if r.get('verId'):imgs=api.get_model_version(r['verId']).get('images') or []
+                            elif r.get('modelId'):
+                                versions=api.get_model(r['modelId']).get('modelVersions') or []
+                                if versions:imgs=api.get_model_version(versions[0]['id']).get('images') or []
+                        except Exception:imgs=[]
+                    if not saved:
+                        saved=self._ensure_download_preview(r['path'],{'images':imgs})
+                    if not saved:
+                        b,_=os.path.splitext(r['path']);target=b+'.preview.png';cover_url=_pick_cover_url(imgs)
+                        if cover_url and _fill_root_writable(os.path.dirname(os.path.abspath(r['path']))) \
+                                and not _is_reparse_path(target) and not os.path.islink(target):
+                            for _ in range(3):
+                                if _download_image(cover_url,target,
+                                                   proxy=self.cfg.get('proxy_address') if self.cfg.get('proxy_enabled') else None,
+                                                   verify=self.cfg.get('ssl_verify',True),cfg=self.cfg):
+                                    saved=target
+                                    _cover_index_forget(r['path']);_cover_memory_forget(self,r['path'])
+                                    break
+                    if saved:ok+=1
+                    # 视频项 mp4 一并落盘（跳过已存在；与「下载封面」同批，进度不细分）
+                    if imgs:
+                        try:
+                            _ensure_local_videos(os.path.splitext(r['path'])[0],imgs,
+                                                 proxy=self.cfg.get('proxy_address') if self.cfg.get('proxy_enabled') else None,
+                                                 verify=self.cfg.get('ssl_verify',True),
+                                                 limit=_video_limit_per_model(self.cfg),
+                                                 max_bytes=_video_cap_bytes(self.cfg))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
                 self.mm_progress["done"] += 1
             self.mm_progress["running"] = False
             self.mm_progress["result"] = ok
@@ -11877,14 +12341,7 @@ class Api:
                         info["description_zh"] = zh_in_sd
                         changed = True
                     elif not translator._is_cjk(desc):
-                        # 翻译前把 HTML 转成带段落换行的纯文本（标签不喂翻译接口，避免译文混入标签）
-                        _d2 = re.sub(r"<\s*br\s*/?>|</\s*(?:p|div|li|h[1-6]|tr)\s*>", "\n", desc, flags=re.IGNORECASE)
-                        _d2 = re.sub(r"<[^>]+>", " ", _d2)
-                        for _a, _b in (("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&#39;", "'")):
-                            _d2 = _d2.replace(_a, _b)
-                        _d2 = re.sub(r"[ \t]+", " ", _d2)
-                        _d2 = re.sub(r"\n\s*\n+", "\n", _d2).strip()
-                        zh = translator.translate(_d2 or desc, appid, key)
+                        zh = translator.translate(desc, appid, key, cfg=self.cfg)
                         if zh and zh != desc:
                             info["description_zh"] = zh
                             sd["description_zh"] = zh
@@ -12117,7 +12574,7 @@ class Api:
 
     # ---------------- 自定义封面 ----------------
     def set_custom_cover(self, path, b64):
-        """上传本地图片覆盖为模型封面（<模型名>.preview.png）"""
+        """上传本地图片覆盖为模型封面；只改已有 WebUI 预览并同步 .cover.png。"""
         import base64
         if not path or not b64:
             return {"ok": False, "msg": "缺少参数"}
@@ -12127,18 +12584,27 @@ class Api:
             return {"ok": False, "msg": "图片数据无效"}
         if len(raw) > 20 * 1048576:
             return {"ok": False, "msg": "图片过大（>20MB）"}
-        base, _ = os.path.splitext(path)
-        dest = base + ".preview.png"
+        if not os.path.isfile(path):
+            return {"ok": False, "msg": "模型文件不存在"}
+        if not _fill_root_writable(os.path.dirname(os.path.abspath(path))):
+            return {"ok": False, "msg": "模型目录是符号链接/junction 或不可写，已拒绝"}
         try:
-            from PIL import Image
+            from PIL import Image, ImageOps
             import io as _io
-            im = Image.open(_io.BytesIO(raw))
-            im = im.convert("RGB")
-            im.thumbnail((1024, 1024), Image.LANCZOS)
-            im.save(dest, "PNG")
+            with Image.open(_io.BytesIO(raw)) as source:
+                im = ImageOps.exif_transpose(source).convert("RGB")
+                im.thumbnail((1024, 1024), Image.LANCZOS)
+                written = _write_cover_everywhere(path, im)
+                im.close()
         except Exception as e:
             return {"ok": False, "msg": "图片处理失败: %s" % e}
-        return {"ok": True, "msg": "封面已更新: %s" % os.path.basename(dest)}
+        cft_target = os.path.abspath(os.path.splitext(path)[0] + ".cover.png")
+        if not any(os.path.normcase(w) == os.path.normcase(cft_target) for w in written):
+            return {"ok": False, "msg": "封面目标位置是符号链接/junction 或目录不可写，已拒绝"}
+        _cover_index_forget(path)
+        _cover_memory_forget(self, path)
+        names = "、".join(os.path.basename(w) for w in written) or "无"
+        return {"ok": True, "msg": "封面已更新（含已有 WebUI 预览）：" + names, "cover": cft_target}
 
     def mm_restore_organize(self, preview=True):
         """恢复误整理：日志反向 + 非标准目录扫描。preview=True 只列不执行。
@@ -12380,6 +12846,9 @@ class Api:
                                 r["version"] = (res["version"] or {}).get("name", "")
                                 try:
                                     with open(res['info_path'],encoding='utf-8') as f: info=json.load(f)
+                                    if self.cfg.get('download_cover',True):
+                                        try:self._ensure_download_preview(r['path'],info)
+                                        except Exception:pass  # Cover failure must not undo a successful identification.
                                     creator=info.get('creator');creator=creator.get('username','') if isinstance(creator,dict) else creator or ''
                                     version=info.get('version');version=version.get('name','') if isinstance(version,dict) else version or ''
                                     for row in self.model_rows:
@@ -12427,6 +12896,17 @@ class Api:
             return {"ok": True, "msg": "API 正常，返回模型数: %d" % len(d.get("items", []))}
         except Exception as e:
             return {"ok": False, "msg": _friendly_api_error(e)}
+
+    def test_translation_service(self, settings=None):
+        allowed = ("translation_provider", "translation_protocol", "translation_base_url", "translation_model", "translation_api_key", "baidu_appid", "baidu_key")
+        cfg = dict(self.cfg)
+        if isinstance(settings, dict):
+            cfg.update({k: str(v) for k, v in settings.items() if k in allowed})
+        try:
+            result = translator.translate("Hello, world.", cfg=cfg, strict=True)
+            return {"ok": True, "text": result}
+        except Exception:
+            return {"ok": False, "error": "translation.failed"}
 
     def test_baidu(self):
         appid = self.cfg.get("baidu_appid", "").strip()

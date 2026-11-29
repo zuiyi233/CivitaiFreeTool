@@ -80,6 +80,15 @@ class PaidGateTests(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         a.dl.add_task.assert_called_once()
 
+    def test_exact_version_retry_still_enforces_paid_gate(self):
+        a = self.api(version(paidAccess={"permanent": True}),
+                     model(hasActivePaidAccess=True))
+        r = a._enqueue_one(URL, _version=version(paidAccess={"permanent": True}),
+                           _file=copy.deepcopy(FILE), _model_id=456)
+        self.assertTrue(r["paid"])
+        self.assertFalse(r["ok"])
+        a.dl.add_task.assert_not_called()
+
     def test_older_free_version_under_paid_latest_is_allowed(self):
         # 模型最新版有付费访问，但本次要的是更早的免费版本：不能拿模型级信号一刀切
         a = self.api(version(id=123),

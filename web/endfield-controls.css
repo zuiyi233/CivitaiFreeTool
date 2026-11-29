@@ -1,8 +1,3 @@
-/* User-provided Geource Sans Alt, SIL OFL 1.1. Only default Latin/digits; custom stacks win. */
-@font-face{font-family:'CFT Endfield Latin';src:url('fonts/GeourceAltCHS-Regular.ttf') format('truetype');font-weight:400;font-style:normal;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF}
-@font-face{font-family:'CFT Endfield Latin';src:url('fonts/GeourceAltCHS-Medium.ttf') format('truetype');font-weight:500;font-style:normal;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF}
-@font-face{font-family:'CFT Endfield Latin';src:url('fonts/GeourceAltCHS-Bold.ttf') format('truetype');font-weight:600 900;font-style:normal;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF}
-html[data-endfield=true]{--font:'CFT Endfield Latin','HarmonyOS Sans SC','Microsoft YaHei UI',sans-serif;--ef-settings-font:var(--font)}
 /* Shared secondary capsules: pale against dark pages, charcoal against light pages. */
 html[data-endfield=true]{--ef-band-stripe:linear-gradient(90deg,#fffd1f 0 50%,#00d0fd 50% 75%,#f954fd 75% 100%);--ef-secondary-bg:#d1d3cf;--ef-secondary-text:#51564e;--ef-secondary-border:#50554d;--ef-secondary-icon:#434a40;--ef-secondary-edge:#d1d3cf;--ef-secondary-texture-filter:none}
 html[data-theme=light_endfield]{--ef-secondary-bg:#484b47;--ef-secondary-text:#f0f1eb;--ef-secondary-border:#9ca199;--ef-secondary-icon:#f0f1e9;--ef-secondary-edge:#f0f1e9;--ef-secondary-texture-filter:invert(1)}
@@ -84,3 +79,27 @@ html[data-endfield=true] .ef-footer-action>.ef-action-circle{justify-self:end}
 html[data-endfield=true] body .ef-footer-action:hover:not(:disabled){outline:2px solid var(--ef-yellow)!important;outline-offset:2px!important}
 html[data-endfield=true] body :is(#settingsActions,.font-picker-footer,.rd-actions,.ms-footer,.ob-actions,.ob-actions2,.upd-footer,.model-style-actions):has(.ef-footer-action:hover) .ef-footer-action:focus-visible:not(:hover){outline:none!important}
 html[data-endfield=true] .ef-footer-action .ef-source-icon{display:none!important}
+
+/* Original Bold fonts used at every default UI weight; custom stacks still win. */
+@font-face{font-family:'CFT LINE Latin';src:url('fonts/LINESeedSans_Bd.otf') format('opentype');font-weight:100 900;font-style:normal;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF,U+FF10-FF19}
+html[data-endfield=true]{--font:'CFT LINE Latin','CFT Harmony Bold','Microsoft JhengHei UI','Microsoft YaHei UI',sans-serif}
+
+@font-face{font-family:'CFT Harmony Bold';src:url('fonts/HarmonyOS_Sans_SC_Bold.ttf') format('truetype');font-weight:100 900;font-style:normal;font-display:swap}
+
+/* Settings pills: anchor discs to the button, not to a text grid row. */
+html[data-endfield=true] #settingsForm .ef-footer-action>.ef-action-circle{
+ position:absolute;right:7px;top:50%;transform:translateY(-50%);margin:0;align-self:center;
+}
+
+/* Independent pinned-model filter mirrors the existing update-filter selection state. */
+#mmPinnedOnly.active{background:rgba(255,170,0,.25);border-color:rgba(255,170,0,.6)}
+html[data-endfield=true] body #mmPinnedOnly.active{color:var(--ef-yellow)!important;background:color-mix(in srgb,var(--text) 5%,transparent);box-shadow:inset 0 -2px var(--ef-yellow)}
+
+/* Keep the compact inspector title in the heading lane instead of crossing the cover. */
+html[data-endfield=true] body #detailPanel .ef-inspector-hero>.detail-title{justify-self:start;width:auto;max-width:calc((100% - 10px)/2)}
+
+/* The merged renderer uses native responsive grid lanes in every local theme. */
+#mmMasonry[data-model-view=masonry]{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(var(--model-card-width,220px)*.9)),1fr));grid-auto-rows:8px;grid-auto-flow:row;column-gap:12px;row-gap:0;align-content:start;align-items:start;column-width:auto;column-count:auto;box-sizing:border-box}
+#mmMasonry[data-model-view=masonry]>.ms-card{width:100%;margin:0!important;align-self:start;contain:none;content-visibility:visible}
+#mmMasonry .ms-card[data-model-visible=false],#mmMasonry .ms-card[data-model-visible=false] *{visibility:hidden!important}
+#mmMasonry .ms-card[data-model-visible=false]:is(:before,:after){animation-play-state:paused!important}

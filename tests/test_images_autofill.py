@@ -901,7 +901,8 @@ class SetModelCoverGuardTests(unittest.TestCase):
             local=Path(d)/'pick.png';Image.new('RGB',(50,50),'red').save(local)
             r=api.set_model_cover(model,str(local))
             self.assertTrue(r['ok'],r)
-            self.assertTrue(os.path.isfile(base+'.preview.png'))
+            self.assertTrue(os.path.isfile(base+'.cover.png'))
+            self.assertFalse(os.path.isfile(base+'.preview.png'),'自定义封面不得新建 WebUI preview')
 
 class ExclusiveTmpTests(unittest.TestCase):
     """finding #3 的落地口径：独占创建要挡的是「目录 / 链接」这类预置陷阱；上次中断留下的普通 .tmp

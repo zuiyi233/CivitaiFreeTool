@@ -436,7 +436,7 @@ class ThumbTests(LibRPCTestBase):
                 self.assertEqual(mix[vids[0]], "data:image/jpeg;base64," + base64.b64encode(b"jpgbytes").decode())
                 self.assertEqual(json.loads(a.lib_get_thumbs("坏JSON")), {})
             # 复用 _cover_thumb 的内存缓存与磁盘缓存（与模型封面共 thumb_cache_dir）
-            self.assertTrue(any(k[3] == 96 for k in a._cover_cache))
+            self.assertTrue(any(k[0] == pngs[0] and k[-1] == 96 for k in a._cover_cache))
             self.assertTrue(os.listdir(td))
 
     def test_thumbs_serialized_by_sem(self):

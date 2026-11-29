@@ -9,7 +9,7 @@ const out=path.resolve('.test_tmp/endfield-settings-preview');
   page.on('pageerror',e=>errors.push(e.message));
   await page.goto('http://127.0.0.1:'+server.address().port+'/?models=grid');await page.waitForSelector('.ms-card');
   await page.evaluate(t=>{state.cfg.theme=t;applyUiAppearance();},theme);
-  const card=page.locator('.ms-card').first();await card.click();await page.waitForSelector('#dMain');const box=await card.boundingBox();assert((await card.locator('.ms-img-wrap').evaluate(e=>getComputedStyle(e).boxShadow)).includes('22px 0px'));
+  const card=page.locator('.ms-card').first();await card.click();await page.waitForSelector('#dMain');const box=await card.boundingBox();const glow=await card.locator('.ms-img-wrap').evaluate(e=>getComputedStyle(e).boxShadow);assert(glow.includes('18px 4px'));
   await page.mouse.move(box.x+box.width*.25,box.y+box.height*.3);
   await page.waitForSelector('.cover-hover-preview');
   const hover=await page.locator('.cover-hover-preview').boundingBox();assert(hover.x>=box.x+box.width*.25+10);assert(hover.y>=box.y+box.height*.3+10);assert.equal(await page.locator('.cover-hover-preview').evaluate(e=>getComputedStyle(e).pointerEvents),'none');

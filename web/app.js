@@ -106,10 +106,10 @@ function applyZoom(v) {
   window.dispatchEvent(new Event("cft:zoom"));
 }
 document.addEventListener("wheel", (e) => {
-  if (e.altKey && !e.ctrlKey && !e.metaKey && state.mmView === "list" && e.target.closest && e.target.closest("#mmTableWrap, #mmListSizeControl")) {
+  if (e.altKey && !e.ctrlKey && !e.metaKey && state.mmView === "list" && e.target.closest && e.target.closest("#mmTableWrap, #mmListSizeControl, #mmViewList")) {
     e.preventDefault(); setModelListSize(Number(state.cfg.model_list_size || 3) + (e.deltaY < 0 ? 1 : -1), true); return;
   }
-  if (e.altKey && !e.ctrlKey && e.target.closest && e.target.closest("#mmMasonry, #mmImageSizeControl")) {
+  if (e.altKey && !e.ctrlKey && e.target.closest && e.target.closest("#mmMasonry, #mmImageSizeControl, #mmViewMasonry, #mmViewGrid")) {
     e.preventDefault(); if(state.mmView==='grid')window.CFTModelManagement?.setGridSize(Number(state.cfg.model_grid_size||220)+(e.deltaY<0?20:-20),true);else setMasonrySize(Number(state.cfg.masonry_card_width || 220) + (e.deltaY < 0 ? 20 : -20), true); return;
   }
   if (!e.ctrlKey) return;
@@ -262,7 +262,7 @@ async function loadDdThumbs(rootEl, paths, size) {
 
 // 复制到剪贴板（走后端 Win32；WebView2 file:// 下 navigator.clipboard 不可用）
 window.__copyText = async function (t) {
-  try { await api.call("copy_text", String(t == null ? "" : t)); return true; }
+  try { return (await api.call("copy_text", String(t == null ? "" : t))) !== false; }
   catch (e) { return false; }
 };
 
@@ -295,6 +295,7 @@ const state = {
   mmSort: { col: "name", rev: false },
   mmTypeF: "", mmBaseF: "", mmStF: "", mmFolderF: "", mmAuthorF: "", mmCoverF: "",   // Metro 筛选：底模 / 更新状态 / 文件夹 / 作者 / 封面
   mmUpdOnly: false,          // 只看有更新的模型（更新检测筛选）
+  mmPinnedOnly: false,       // 只看收藏置顶的模型（与更新筛选独立）
   mmUpdItems: null,          // 更新检测结果（path → 记录），「更新」页面用
   mmUpdCheckedAt: 0,
   updBatches: [], updBatchId: "current", updProgress: null,
@@ -333,7 +334,7 @@ function switchPage(name) {
   if (name === "reference") refScanIfNeeded();
   if (name === "download") refreshDlTarget();
   if (name === "updates") renderUpdatesPage();
-  if (name === "dlmanager") { if (typeof dlRefresh === "function") dlRefresh(); if (typeof refreshDownloadHistory === "function") refreshDownloadHistory(); }
+  if (name === "dlmanager") { if (typeof refreshDownloadHistory === "function") refreshDownloadHistory(); if (typeof dlRefresh === "function") dlRefresh(); }
   window.dispatchEvent(new CustomEvent("cft:page-changed",{detail:{page:name}}));
 }
 let navWheelDelta=0,navWheelLast=0,navWheelDirection=0,navWheelEventAt=0;
@@ -893,20 +894,18 @@ function fmtBytes(n) {
   return (i === 0 ? n + " B" : n.toFixed(1) + " " + u[i]);
 }
 
+let mmDedupeSnapshot = null;
 async function mmDedupeFlow() {
-  const r = await api.call("mm_dedupe", null);
-  if (!r || !r.started) { setStatus((r && r.msg) || "查重未开始"); return; }
-  setStatus("查重中：正在计算文件哈希并整理新旧版本（大库需要一会儿）…");
-  const timer = setInterval(async () => {
-    const p = await api.call("get_mm_progress");
-    if (!p) return;
-    if (p.running) { setStatus("查重中 " + (p.done || 0) + "/" + (p.total || 0) + (p.msg ? " · " + p.msg : "")); return; }
-    clearInterval(timer);
-    setStatus(p.msg || "查重完成");
-    const dupGroups = Array.isArray(p.result) ? p.result : [];
-    const modelGroups = Array.isArray(p.model_groups) ? p.model_groups : [];
-    if (dupGroups.length || modelGroups.length) showDedupeDialog(dupGroups, modelGroups);
-  }, 800);
+  if (document.querySelector('.dedup-dialog')) return;
+  const paths = (state.display || []).filter(row => state.mmChecked.has(row.path)).map(row => row.path);
+  try {
+    const saved = await api.call('get_dedupe_result'),savedPaths=Array.isArray(saved?.paths)?saved.paths:[];
+    const selected=new Set(paths),savedSet=new Set(savedPaths);
+    const sameScope=savedPaths.length===paths.length&&savedSet.size===savedPaths.length&&paths.every(path=>savedSet.has(path));
+    mmDedupeSnapshot=saved?.completed_at&&Array.isArray(saved?.paths)&&sameScope?saved:null;
+  } catch (_) { mmDedupeSnapshot=null; }
+  const saved=mmDedupeSnapshot;
+  showDedupeDialog(saved?.groups || [],saved?.model_groups || [],{paths,completedAt:saved?.completed_at});
 }
 
 function fmtDate(ts) {
@@ -915,7 +914,7 @@ function fmtDate(ts) {
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 }
 
-async function showDedupeDialog(groups, modelGroups) {
+async function showDedupeDialog(groups, modelGroups, options={}) {
   groups = groups || [];
   modelGroups = modelGroups || [];
   const totalDups = groups.reduce((s, g) => s + g.dups.length, 0);
@@ -959,26 +958,61 @@ async function showDedupeDialog(groups, modelGroups) {
         '<div class="dedup-dir">' + esc(o.dir) + ' · <a href="#" class="dd-link" data-url="' + esc(o.url) + '">这一版</a></div></div></label>').join("") +
       "</div>").join("")) : "";
 
-  const mask = document.createElement("div");
-  mask.className = "rd-mask";
-  const dlg = document.createElement("div");
-  dlg.className = "rename-dialog";
-  dlg.style.width = "720px";
+  let dlg=document.querySelector('.dedup-dialog'),mask=document.querySelector('.dedup-mask');
+  const fresh=!dlg;
+  if(fresh){mask=document.createElement('div');mask.className='rd-mask dedup-mask';dlg=document.createElement('section');dlg.className='rename-dialog dedup-dialog';}
+  dlg.setAttribute('role','dialog');dlg.setAttribute('aria-modal','true');dlg.setAttribute('aria-labelledby','ddTitle');
+  dlg._events?.abort();dlg._events=new AbortController();
+  const signal=dlg._events.signal;
+  const alive=()=>dlg.isConnected&&!dlg.inert&&!signal.aborted;
+  const paths=options.paths || (state.display || []).filter(row=>state.mmChecked.has(row.path)).map(row=>row.path);
+  const text=key=>esc(CFTI18n.t('models.dedupe.'+key));
+
   dlg.innerHTML =
-    '<div class="rd-title">查重结果：' + groups.length + " 组完全相同 + " + modelGroups.length + " 组同模型多版本（可清理约 " + fmtBytes(sizeA + sizeB) + "）</div>" +
+    '<div class="dedup-contours" aria-hidden="true"></div><header class="dedup-header"><div><small>COLLECTION / DUPLICATE REVIEW</small><h2 id="ddTitle">'+text('title')+'</h2></div><button type="button" class="dedup-close" id="ddExit" aria-label="'+esc(CFTI18n.t('models.close'))+'">'+_icon('x')+'</button></header>'+
+    '<div class="dedup-run"><div><strong>'+text('scope')+' '+paths.length+'</strong><p>'+text('selectionOnly')+'</p></div><button class="btn btn-primary" id="ddStart" data-action-icon="scan">'+text('start')+'</button></div>'+
+    '<p id="ddProgress" role="status">'+(options.completedAt ? text('previous')+' · '+esc(new Date(options.completedAt*1000).toLocaleString()) : text('empty'))+'</p>'+
+    '<div class="dedup-results"><div class="rd-title">查重结果：' + groups.length + " 组完全相同 + " + modelGroups.length + " 组同模型多版本（可清理约 " + fmtBytes(sizeA + sizeB) + "）</div>" +
     '<div class="dd-hint" style="border:1px solid var(--border);border-radius:8px;padding:6px 8px;margin-bottom:8px">' +
     "<b>勾选 = 移入回收站</b>（可在回收站还原，不会真删）。「<b>删旧留新</b>」= 把所有旧版都勾上；「<b>旧版共存</b>」= 全部取消勾选、什么都不删。</div>" +
-    '<div style="max-height:400px;overflow:auto">' + secA + secB + "</div>" +
-    '<div class="rd-actions"><button class="btn" id="ddSelAll">全选</button><button class="btn" id="ddSelNone">全不选</button>' +
-    '<button class="btn" id="ddOldsAll" title="把所有旧版都勾上（只保留最新版）">删旧留新（勾选旧版）</button>' +
-    '<button class="btn" id="ddCoexist" title="取消勾选全部旧版 = 新旧版本都留着，什么都不删">旧版共存（不删）</button>' +
-    '<button class="btn" id="ddClose">关闭</button>' +
-    '<button class="btn btn-danger" id="ddDel">移入回收站</button></div>';
-  document.body.appendChild(mask);
-  document.body.appendChild(dlg);
-  const close = () => { CFTModalMotion.remove(mask); CFTModalMotion.remove(dlg); };
-  mask.addEventListener("click", close);
-  $("#ddClose", dlg).addEventListener("click", close);
+    '<div class="dedup-result-list">' + (secA + secB || '<p class="dedup-empty">'+text(options.completedAt?'noDuplicates':'empty')+'</p>') + "</div></div>" +
+    '<div class="rd-actions dedup-actions"><div class="dedup-selection" role="group" aria-label="选择待清理文件">' +
+    [['ddSelAll','models.dedupe.all','check'],['ddSelNone','models.dedupe.clear','x'],['ddOldsAll','models.dedupe.latest','refresh'],['ddCoexist','models.dedupe.keep','folder']].map(([id,key,icon])=>'<button type="button" class="btn dedup-selection-action" id="'+id+'" data-action-icon="'+icon+'" data-i18n="'+key+'">'+esc(CFTI18n.t(key))+'</button>').join('') +
+    '</div><div class="dedup-confirm"><button class="btn" id="ddClose">关闭</button>' +
+    '<button class="btn btn-danger" id="ddDel">移入回收站</button></div></div>';
+  if(fresh){document.body.appendChild(mask);document.body.appendChild(dlg);}
+  const close = () => { dlg._events?.abort();clearInterval(dlg._poll);CFTModalMotion.remove(mask);CFTModalMotion.remove(dlg); };
+  if(fresh)mask.addEventListener('click',close);
+  $('#ddClose',dlg).addEventListener('click',close);$('#ddExit',dlg).addEventListener('click',close);
+  $('#ddStart',dlg).disabled=!paths.length;
+  if(!paths.length)$('#ddProgress',dlg).textContent+=' · '+CFTI18n.t('models.dedupe.selectFirst');
+  let polling=false;
+  const poll=async()=>{
+    if(!alive()||polling)return;
+    polling=true;
+    try{
+      const progress=await api.call('get_mm_progress');if(!alive()||!progress||progress.operation!=='dedupe')return;
+      $('#ddProgress',dlg).textContent=(progress.msg||'')+' '+(progress.done||0)+' / '+(progress.total||0);
+      if(progress.running)return;
+      clearInterval(dlg._poll);dlg._poll=null;
+      const saved=await api.call('get_dedupe_result');if(!alive())return;
+      mmDedupeSnapshot=!progress.cache_warning&&saved?.completed_at?saved:{groups:progress.result||[],model_groups:progress.model_groups||[],completed_at:Date.now()/1000};
+      showDedupeDialog(mmDedupeSnapshot.groups,mmDedupeSnapshot.model_groups,{paths,completedAt:mmDedupeSnapshot.completed_at});
+    }finally{polling=false;}
+  };
+  const observe=()=>{clearInterval(dlg._poll);dlg._poll=setInterval(()=>poll().catch(()=>{if(alive())$('#ddProgress',dlg).textContent=CFTI18n.t('models.dedupe.failed');}),800);};
+  $('#ddStart',dlg).addEventListener('click',async()=>{
+    const start=$('#ddStart',dlg);start.disabled=true;
+    try{
+      const result=await api.call('mm_dedupe',paths);if(!alive())return;
+      if(!result?.started){$('#ddProgress',dlg).textContent=result?.msg||CFTI18n.t('models.dedupe.failed');start.disabled=!paths.length;return;}
+      dlg.setAttribute('aria-busy','true');$('#ddDel',dlg).disabled=true;$('#ddProgress',dlg).textContent=CFTI18n.t('models.dedupe.running');observe();
+    }catch(_){if(alive()){$('#ddProgress',dlg).textContent=CFTI18n.t('models.dedupe.failed');start.disabled=!paths.length;}}
+  });
+  dlg.removeAttribute('aria-busy');
+  if(fresh)api.call('get_mm_progress').then(progress=>{if(!alive()||progress?.operation!=='dedupe'||!progress.running)return;$('#ddStart',dlg).disabled=true;$('#ddDel',dlg).disabled=true;dlg.setAttribute('aria-busy','true');observe();}).catch(()=>{});
+  dlg.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();close();}if(event.key==='Tab'){const items=[...dlg.querySelectorAll('button,input,a[href]')].filter(el=>!el.disabled&&el.getClientRects().length);const first=items[0],last=items.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last?.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus();}}},{signal:dlg._events.signal});
+  if(fresh)$('#ddExit',dlg).focus({preventScroll:true});
   dlg.querySelectorAll(".dd-link").forEach((a) => a.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -990,8 +1024,9 @@ async function showDedupeDialog(groups, modelGroups) {
       if (c.dataset.mg !== undefined || c.dataset.g !== undefined) n++;
     });
     $("#ddDel", dlg).textContent = n ? "移入回收站（" + n + " 个）" : "移入回收站";
+    $('#ddDel',dlg).disabled=!n || dlg.getAttribute('aria-busy')==='true';
   }
-  dlg.addEventListener("change", updCount);
+  dlg.addEventListener("change", updCount,{signal:dlg._events.signal});
   $("#ddSelAll", dlg).addEventListener("click", () => { dlg.querySelectorAll("input[type=checkbox]").forEach((c) => (c.checked = true)); updCount(); });
   $("#ddSelNone", dlg).addEventListener("click", () => { dlg.querySelectorAll("input[type=checkbox]").forEach((c) => (c.checked = false)); updCount(); });
   $("#ddOldsAll", dlg).addEventListener("click", () => { dlg.querySelectorAll("input[data-mg]").forEach((c) => (c.checked = true)); updCount(); setStatus("已勾选全部旧版：确认后只保留每个模型的最新版"); });
@@ -1017,6 +1052,9 @@ async function showDedupeDialog(groups, modelGroups) {
       }
     });
     if (!picked.length) { setStatus("没有勾选任何要清理的文件"); return; }
+    const allowedPaths=new Set(paths);
+    for(let i=picked.length-1;i>=0;i--)if(!allowedPaths.has(picked[i].path))picked.splice(i,1);
+    if (!picked.length) { setStatus("勾选内容已超出本次查重范围，未执行清理"); return; }
     // 带缩略图 + 排版的确认框（confirmBox 会转义 HTML，所以这里用不转义的版本）
     const totalSize = picked.reduce((s, d) => s + (d.size || 0), 0);
     const rows = picked.map((d) =>
@@ -1193,12 +1231,17 @@ async function dlRefresh() {
     if(removeCompleted)removeCompleted.disabled=!state.dlTasks.some(t=>t.status==="done");
     const preparedTasks=window.CFTDownloadPresentation?.prepareTasks(state.dlTasks)||state.dlTasks;
     const presentedTasks=dlSortTasks(preparedTasks);
+    state.dlPresentedCount=presentedTasks.length;
     // 每秒轮询不必重建 344 行：请求数据没变就跳过整表 HTML 解析与 DOM 比对。
     // 任务页不在前台时也不碰表格，只维护状态/计数/弹窗；回到页面时签名已不同就会补渲染。
     const endfield=document.documentElement.dataset.endfield==="true";
     const renderSig=(state.dlSort?.key||"status")+":"+(state.dlSort?.dir||1)+":"+(endfield?1:0)+":"+presentedTasks.map(t=>[t.id,t.status,t.hash_mismatch?1:0,t.manual_binding?1:0,(Number(t.progress)||0).toFixed(1),Math.round(Number(t.speed)||0),Number(t.downloaded)||0,Number(t.total)||0,t.filename||"",t.dest_dir||"",t.routed_dir||"",t.error||"",(t.postprocess_errors||[]).map(e=>(e.stage||"")+":"+(e.error||"")).join("|"),t.visibility_warning||""].join("\u0001")).join("\u0002");
     const pageActive=!!document.getElementById("page-dlmanager")?.classList.contains("active");
-    if(pageActive&&(renderSig!==dlRenderSig||endfield)){
+    if(!pageActive||document.hidden){
+      if(typeof updateDownloadQueueCount==='function')updateDownloadQueueCount();
+      maybeAskRestricted(tasks||[]);maybeAskMove(tasks||[]);return;
+    }
+    if(renderSig!==dlRenderSig||endfield){
     const tbody = $("#dlTable tbody");
     const selPaths = new Set(Array.from(tbody.querySelectorAll("tr.sel-row")).map((tr) => tr.dataset.taskId));
     const rowsHtml = presentedTasks.map((t) => {
@@ -1236,7 +1279,7 @@ async function dlRefresh() {
       const destTip = (destFull ? destFull : (effFull + "\n（全局目标）"))
         + (routed ? "\n按类型分流：" + (t.route_reason || "") : "") + "\n点击选择该文件的保存文件夹";
       const destLeaf = String(destShow || effFull || "未设置").replace(/[\\/]$/, "").split(/[\\/]/).pop();
-      const destCell = "<td class='c-dest cell-dest' data-task='" + esc(t.id) + "' title='" + esc(destTip) + "'><button type='button' class='dest-picker' aria-label='保存到 " + esc(destLeaf) + "'>" + _icon("folder") + "<span>" + esc(destLeaf) + "</span>" + _icon("chevron-down") + "</button>" + (destFull ? (routed ? " <span class='dest-def'>分流</span>" : "") : " <span class='dest-def'>默认</span>") + "</td>";
+      const destCell = "<td class='c-dest cell-dest' data-task='" + esc(t.id) + "' title='" + esc(destTip) + "'><button type='button' class='dest-picker' aria-label='保存到 " + esc(destLeaf) + "'>" + _icon("folder") + "<span>" + esc(destLeaf) + "</span>" + _icon("chevron-down") + "</button></td>";
       const efProgress=Math.max(0,Math.min(100,t.status==='done'?100:Number(t.progress)||0));
       return '<tr data-ef-progress="'+efProgress+'" data-ef-complete="'+String(t.status==='done'&&!t.hash_mismatch)+'" data-ef-status="'+esc(t.status)+'" style="--ef-progress:'+efProgress+'%" data-task-id="'+esc(t.id)+'" tabindex="0" aria-selected="'+String(selPaths.has(t.id))+'" data-fn="' + esc(t.filename) + '" class="' + (selPaths.has(t.id) ? "sel-row" : "") + '">' +
         '<td class="dl-check-col"><span class="dl-check-controls"><button type="button" class="dl-drag-handle" draggable="true" aria-label="拖动调整下载顺序" data-tip="拖动排序：前面的等待任务优先，不中断当前下载">'+ '<svg class="ic dl-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.7"/><circle cx="16" cy="6" r="1.7"/><circle cx="8" cy="12" r="1.7"/><circle cx="16" cy="12" r="1.7"/><circle cx="8" cy="18" r="1.7"/><circle cx="16" cy="18" r="1.7"/></svg>' +'</button>'+(endfield?'':'<input type="checkbox" class="dl-task-check" aria-label="选择下载任务 ' + esc(t.filename) + '"'+(selPaths.has(t.id)?' checked':'')+'/>')+'</span></td>' + "<td class='c-thumb'>" + thumb + "</td><td class='c-file'><div>" + esc(t.filename) + "</div>" +
@@ -1583,13 +1626,15 @@ function pollMmScan() {
   mmScanPolling = true;
   (async()=>{try{
     for (;;) {
-      await new Promise(r=>setTimeout(r,700));
+      await new Promise(r=>setTimeout(r,350));
       const s = await api.call("get_scan_state");
       if (!s) throw Error("scan state");
       if (s.running) { if (s.msg) setStatus(s.msg); continue; }
       let loaded = false;
       try {
-        state.models = JSON.parse((await api.call("get_scan_rows")) || "[]");
+        const rows=JSON.parse((await api.call("get_scan_rows")) || "[]");
+        if(!Array.isArray(rows))throw Error('scan rows');
+        state.models = rows;
         loaded = true;
         const cfg=await api.call("get_config");if(cfg?.model_favorites)state.cfg.model_favorites=cfg.model_favorites;
       } catch (e) {
@@ -1606,6 +1651,7 @@ function pollMmScan() {
         if (u && u.items) { if (typeof applyUpdatePayload === "function") applyUpdatePayload(u); else applyUpdatesToRows(u.items); }
       } catch (e) { /* 忽略 */ }
       applyMmFilter();
+      try{mmPrefetchAllCovers();}catch(_){}
       if (loaded) {
         // 局域网增强：扫描根状态上报——不可达目录明确警告，不用"0 个模型"误导
         const badRoots = Array.isArray(s.roots) ? s.roots.filter((r) => r && r.status !== "ok") : [];
@@ -1660,13 +1706,14 @@ function renderMm() {
   $("#mmMasonry").style.display = "none";
   const root = (state.cfg && state.cfg.models_dir) || "";
   const tbody = $("#mmTable tbody");
-  tbody.innerHTML = rows.map((r, i) => {
+  const listKey=mmViewStamp(rows);if(tbody.dataset.cacheKey===listKey&&tbody.dataset.rendering==='false'&&tbody.children.length){mmSyncCachedSelection(tbody);mmApplyCols();return;}tbody.dataset.cacheKey=listKey;
+  const rowHtml = (r, i) => {
     const rel = root ? r.path.replace(root.replace(/\\/g, "/"), "").replace(/^\//, "") : r.path;
     return '<tr '+(window.CFTModelCards?.cardAttributes(r)||'')+' data-idx="' + (i+(window.CFTModelManagement?.offset()||0)) + '" data-path="' + esc(r.path) + '" class="' + (state.mmChecked.has(r.path) ? "sel-row" : "") + (normalizedModelPath(state.historyFocusPath)===normalizedModelPath(r.path)?" history-focus":"") + '">' +
       '<td class="cell-sel" data-col="sel">' + (state.mmChecked.has(r.path) ? '<span class="cbox on"></span>' : '<span class="cbox"></span>') + "</td>" +
       "<td class='c-name' data-col='name'><div class='ml-wrap'>" +
-        '<img data-idx="' + (i+(window.CFTModelManagement?.offset()||0)) + '" data-path="' + esc(r.path) + '" class="thumb ml-thumb" alt=""/>' +
-        (r.upd && r.upd.has_update ? '<a href="#" class="mm-upd" data-url="' + esc(r.upd.url || "") + '" title="' + esc(updTip(r.upd)) + '">' + _icon("alert") + '</a>' : "") +
+        '<span class="ml-cover" aria-hidden="true"><img data-idx="' + (i+(window.CFTModelManagement?.offset()||0)) + '" data-path="' + esc(r.path) + '" class="thumb ml-thumb" alt=""/></span>' +
+        (r.upd && r.upd.has_update ? modelUpdateBadge(r.upd,'mm-upd') : "") +
         '<div class="ml-txt">' +
           '<div class="ml-1" data-tip="' + esc((r.civitai_name || r.name) + "\n" + String(r.name || "")) + '">' + (isModelFavorite(r.path)?window.CFTModelCards.favoriteIcon():"")+esc(r.civitai_name || r.name) + "</div>" +
           ((r.civitai_name && r.name && String(r.civitai_name) !== String(r.name)) ? '<div class="ml-2" data-tip="本地文件名">' + esc(r.name) + "</div>" : "") +
@@ -1679,10 +1726,13 @@ function renderMm() {
       "<td data-col='hash'>" + esc(r.hash || "-") + "</td>" +
       "<td data-col='size'>" + fmtSize(r.size) + "</td><td class='c-time' data-col='mtime'>" + fmtTime(r.mtime) + "</td>" +
       "<td class='c-path' data-col='path' data-full='" + esc(rel.replace(/[^\\/]+$/, "")) + "' data-tip='" + esc(r.path) + "'>" + esc(short(rel.replace(/[^\\/]+$/, ""), 26) || "\\") + "</td></tr>";
-  }).join("");
+  };
+  const listVersion=mmMasonryRenderVersion;let listOffset=0;tbody.replaceChildren();tbody.dataset.rendering='true';if(rows.length>32){const height=({1:42,2:58,3:78})[document.documentElement.dataset.modelListSize]||78;tbody.style.minHeight=(rows.length*(height+8)+25)+'px';}mmStartThumbs(tbody);
+  const appendRows=()=>{if(listVersion!==mmMasonryRenderVersion||state.mmView!=='list')return;const end=Math.min(rows.length,listOffset+8),part=document.createElement('tbody');part.innerHTML=rows.slice(listOffset,end).map((r,i)=>rowHtml(r,listOffset+i)).join('');const created=[...part.children];tbody.append(...created);const hidden=new Set(JSON.parse($('#mmTable').dataset.hiddenColumns||'[]'));for(const row of created){for(const td of row.querySelectorAll('[data-col]'))if(hidden.has(td.dataset.col))td.style.display='none';mmObserveThumbs(row);}listOffset=end;
+    if(listOffset<rows.length)requestAnimationFrame(appendRows);else{tbody.dataset.rendering='false';tbody.style.minHeight='';window.dispatchEvent(new Event('cft:model-layout-ready'));if($('#mmTableWrap'))$('#mmTableWrap').scrollTop=_scT;}
+  };appendRows();
   tbody.querySelectorAll("td[data-col]:not([data-col=sel]):not([data-col=name]):not([data-col=path])").forEach(td=>td.title=td.textContent.trim());
   $("#mmCheckLabel").textContent = "已勾选 " + state.mmChecked.size + " 个";
-  loadThumbs(0);
   mmApplyCols();
   if ($("#mmMasonry")) $("#mmMasonry").scrollTop = _scM;
   if ($("#mmTableWrap")) $("#mmTableWrap").scrollTop = _scT;
@@ -1694,7 +1744,7 @@ async function loadUpdThumbs() {
   const paths = imgs.map((i) => i.dataset.path).filter(Boolean);
   if (!paths.length) return;
   try {
-    const json = await api.call("get_covers", Array.from(new Set(paths)));
+    const json = await api.call("get_covers", Array.from(new Set(paths)),256);
     const covers = JSON.parse(json || "{}");
     imgs.forEach((i) => { const b = covers[i.dataset.path]; if (b) i.src = "data:image/jpeg;base64," + b; });
   } catch (e) { /* 缩略图失败不影响 */ }
@@ -1714,13 +1764,134 @@ function _applyCoverCache(root) {
     }
   });
 }
-const mmMissingCovers=new Set();let mmThumbObserver=null,mmThumbQueue=new Map(),mmThumbNodes=new Map(),mmThumbBusy=false;
-function mmApplyThumb(path,source,phase){for(const img of mmThumbNodes.get(path)||[]){if(!img.isConnected)continue;const wrap=img.closest('.ms-img-wrap');if(source&&img.getAttribute('src')!==source){img.onload=()=>{if(wrap)wrap.dataset.ph='ok';};img.onerror=()=>{if(wrap)wrap.dataset.ph='fail';};img.src=source;}if(wrap)wrap.dataset.ph=phase;}}
-function mmTrimCoverCache(){let bytes=0;for(const v of state.coverCache.values())bytes+=v.length*2;while(state.coverCache.size>256||bytes>48*1024*1024){const key=state.coverCache.keys().next().value;if(key===undefined)break;bytes-=state.coverCache.get(key).length*2;state.coverCache.delete(key);}}
-async function mmPumpThumbs(){if(mmThumbBusy)return;mmThumbBusy=true;try{while(mmThumbQueue.size){const batch=[...mmThumbQueue.keys()].slice(0,16);batch.forEach(p=>mmThumbQueue.delete(p));const missing=batch.filter(p=>!state.coverCache.has(p)&&!mmMissingCovers.has(p));for(const p of batch)if(state.coverCache.has(p))mmApplyThumb(p,state.coverCache.get(p),'ok');if(missing.length){try{const edge=Math.min(960,Math.round(320*Math.max(1,devicePixelRatio||1))),raw=await api.call('get_covers',missing,edge),covers=typeof raw==='string'?JSON.parse(raw||'{}'):raw||{};for(const p of missing){if(covers[p]){const source='data:image/jpeg;base64,'+covers[p];state.coverCache.delete(p);state.coverCache.set(p,source);mmApplyThumb(p,source,'ok');}else{mmMissingCovers.add(p);mmApplyThumb(p,null,'none');}}mmTrimCoverCache();}catch(_){for(const p of missing)mmApplyThumb(p,null,'fail');}}await new Promise(r=>setTimeout(r,0));}}finally{mmThumbBusy=false;if(mmThumbQueue.size)mmPumpThumbs();}}
-function mmObserveThumbs(scope){for(const img of scope.querySelectorAll('img.ms-img[data-path],img.thumb[data-path]')){img.loading='lazy';img.decoding='async';const path=img.dataset.path;if(!mmThumbNodes.has(path))mmThumbNodes.set(path,new Set());mmThumbNodes.get(path).add(img);mmThumbObserver.observe(img);}}
-function mmStartThumbs(scope){mmThumbObserver?.disconnect();mmThumbQueue.clear();mmThumbNodes=new Map();mmThumbObserver=new IntersectionObserver(entries=>{for(const e of entries){if(!e.isIntersecting)continue;const img=e.target,path=img.dataset.path;mmThumbObserver.unobserve(img);if(state.coverCache.has(path)){const source=state.coverCache.get(path);state.coverCache.delete(path);state.coverCache.set(path,source);mmApplyThumb(path,source,'ok');}else if(mmMissingCovers.has(path))mmApplyThumb(path,null,'none');else mmThumbQueue.set(path,true);}mmPumpThumbs();},{rootMargin:'350px'});mmObserveThumbs(scope);}
+const mmMissingCovers=new Set(),mmCoverEdges=new Map(),mmCoverRevisions=new Map();
+function mmInvalidateCover(path){state.coverCache.delete(path);mmMissingCovers.delete(path);mmCoverEdges.delete(path);mmCoverRevisions.set(path,(mmCoverRevisions.get(path)||0)+1);}let mmThumbObserver=null,mmThumbQueue=new Map(),mmThumbNodes=new Map(),mmThumbBusy=false;
+function mmRequiredCoverEdge(){const zoom=Number(document.documentElement.style.zoom)||1,dpr=Math.max(1,devicePixelRatio||1),width=state.mmView==='list'?Math.max(1024,($('#mmTableWrap')?.clientWidth||1200)*.65):Number(state.cfg.masonry_card_width||320);return Math.min(1280,Math.max(320,Math.ceil(width*zoom*dpr/64)*64));}
+function mmApplyThumb(path,source,phase){for(const img of mmThumbNodes.get(path)||[]){if(!img.isConnected||img.dataset.coverNear!=='true')continue;const wrap=img.closest('.ms-img-wrap');if(source&&img.getAttribute('src')!==source){img.onload=()=>{if(img.naturalWidth&&img.naturalHeight)img.style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;if(wrap)wrap.dataset.ph='ok';};img.onerror=()=>{img.removeAttribute('src');mmInvalidateCover(path);if(wrap)wrap.dataset.ph='fail';};img.src=source;}if(wrap)wrap.dataset.ph=phase;}}
+function mmTrimCoverCache(){let bytes=0;for(const v of state.coverCache.values())bytes+=v.length*2;while(state.coverCache.size>mmPlan().cacheEntries||bytes>mmPlan().cacheMB*1024*1024){const key=state.coverCache.keys().next().value;if(key===undefined)break;bytes-=state.coverCache.get(key).length*2;state.coverCache.delete(key);mmCoverEdges.delete(key);}}
+async function mmPumpThumbs(){if(mmThumbBusy)return;mmThumbBusy=true;try{while(mmThumbQueue.size){if(!$('#page-models.active')||document.hidden){mmThumbQueue.clear();break;}const batch=[...mmThumbQueue.keys()].slice(0,4);batch.forEach(p=>mmThumbQueue.delete(p));const edge=mmRequiredCoverEdge(),missing=batch.filter(p=>(!state.coverCache.has(p)||(mmCoverEdges.get(p)||0)<edge)&&!mmMissingCovers.has(p));for(const p of batch)if(state.coverCache.has(p))mmApplyThumb(p,state.coverCache.get(p),'ok');if(missing.length){try{const revisions=new Map(missing.map(p=>[p,mmCoverRevisions.get(p)||0]));const raw=await api.call('get_covers',missing,edge),covers=typeof raw==='string'?JSON.parse(raw||'{}'):raw||{};for(const p of missing){if((mmCoverRevisions.get(p)||0)!==revisions.get(p))continue;if(covers[p]){const source='data:image/jpeg;base64,'+covers[p];state.coverCache.delete(p);state.coverCache.set(p,source);mmCoverEdges.set(p,edge);mmApplyThumb(p,source,'ok');}else{mmMissingCovers.add(p);mmApplyThumb(p,null,'none');}}mmTrimCoverCache();}catch(_){for(const p of missing)mmApplyThumb(p,null,'fail');}}await new Promise(r=>requestAnimationFrame(()=>setTimeout(r,0)));}}finally{mmThumbBusy=false;}}
+function mmObserveThumbs(scope){for(const img of scope.querySelectorAll('img.ms-img[data-path],img.thumb[data-path]')){img.loading='lazy';img.decoding='async';const path=img.dataset.path;if(!mmThumbNodes.has(path))mmThumbNodes.set(path,new Set());mmThumbNodes.get(path).add(img);mmThumbObserver.observe(img.closest('.ms-card,tr[data-path]')||img);}}
+function mmStartThumbs(scope){mmThumbObserver?.disconnect();mmThumbQueue.clear();mmThumbNodes=new Map();mmThumbObserver=new IntersectionObserver(entries=>{for(const e of entries)for(const img of e.target.matches('img')?[e.target]:e.target.querySelectorAll('img.ms-img[data-path],img.thumb[data-path]')){const path=img.dataset.path;img.dataset.coverNear=String(e.isIntersecting);if(!e.isIntersecting){if(mmKeepCoversInMemory())continue;if(!e.target.isConnected||!$('#page-models').classList.contains('active'))continue;if(img.naturalWidth&&img.naturalHeight)img.style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;img.removeAttribute('src');mmThumbQueue.delete(path);continue;}if(state.coverCache.has(path)){mmApplyThumb(path,state.coverCache.get(path),'ok');}if(!mmMissingCovers.has(path)&&(!state.coverCache.has(path)||(mmCoverEdges.get(path)||0)<mmRequiredCoverEdge()))mmThumbQueue.set(path,true);}mmPumpThumbs();},{rootMargin:'250px'});mmObserveThumbs(scope);}
 async function loadThumbs(start){if(!start)mmStartThumbs($('#mmTable'));}
+
+// ===== 全量封面预取 + 首次启动自动扫描 =====
+// 原管线只给视口附近（rootMargin 250px）的卡片加载封面，滚动离开还会把 src 去掉，
+// 所以远一点的卡片永远是空的。这里在扫描完成后按批把【全部】模型的封面取回来放进缓存。
+let mmPrefetchToken = 0;
+
+// ===== 按性能档位分级：档位越高，封面预取越激进、缓存越大、占位缓冲越宽 =====
+const MM_PROFILE_PLAN = {
+  // keepInMemory：为 true 时封面常驻内存，卡片滚出视口也不清 src，滚回来立刻可见
+  // keepInMemory：封面数据常驻内存（滚动回来不再向后端取图）；
+  // keepPad 控制实际挂在 DOM 里的图数量——挂得越多滚动越慢，实测 0.5~0.6 屏最平衡。
+  // virtualize：视口外占位。滚回上方时恢复不可靠（会出现空白卡），默认关闭；
+  // 需要时可加 ?virtual=1 或把下面改成 true 做实验。
+  extreme:  { prefetch: true,  batch: 32, gap: 8,  cacheEntries: 4096, cacheMB: 256, keepPad: 0.6, keepInMemory: true,  virtualize: false },
+  high:     { prefetch: true,  batch: 24, gap: 12, cacheEntries: 2048, cacheMB: 192, keepPad: 0.55, keepInMemory: true,  virtualize: false },
+  balanced: { prefetch: true,  batch: 16, gap: 24, cacheEntries: 512,  cacheMB: 48,  keepPad: 0.45, keepInMemory: true,  virtualize: false },
+  low:      { prefetch: false, batch: 8,  gap: 32, cacheEntries: 256,  cacheMB: 64,  keepPad: 0.35, keepInMemory: false, virtualize: false },
+};
+function mmKeepCoversInMemory(){ return mmPlan().keepInMemory === true; }
+function mmPlan(){
+  const name = document.documentElement.dataset.performanceProfile || '';
+  return MM_PROFILE_PLAN[name] || MM_PROFILE_PLAN.high;
+}
+function mmPlanLabel(){
+  const name = document.documentElement.dataset.performanceProfile || '';
+  return ({ extreme: '极致', high: '高', balanced: '均衡', low: '低' })[name] || '自定义';
+}
+
+function mmAllCoverPaths(){
+  const rows = (Array.isArray(state.display) && state.display.length) ? state.display : (state.models || []);
+  return rows.map(r => r && r.path).filter(Boolean);
+}
+
+async function mmPrefetchAllCovers(){
+  const token = ++mmPrefetchToken;
+  if(document.hidden) return { skipped: true };
+  const plan = mmPlan();
+  if(!plan.prefetch){
+    setStatus(`性能档位「${mmPlanLabel()}」：封面仅在滚动到卡片时按需加载`);
+    return { total: 0, skipped: "profile" };
+  }
+  const edge = mmRequiredCoverEdge();
+  const all = mmAllCoverPaths();
+  if(!all.length) return { total: 0 };
+  const todo = all.filter(p => (!state.coverCache.has(p) || (mmCoverEdges.get(p) || 0) < edge) && !mmMissingCovers.has(p));
+  if(!todo.length){
+    setStatus(`封面已就绪：${all.length} 个模型`);
+    return { total: all.length, done: 0 };
+  }
+  const BATCH = plan.batch;
+  let done = 0;
+  for(let i = 0; i < todo.length; i += BATCH){
+    if(token !== mmPrefetchToken) return { cancelled: true, done, total: todo.length };
+    if(document.hidden) return { paused: true, done, total: todo.length };
+    const batch = todo.slice(i, i + BATCH);
+    try{
+      const raw = await api.call('get_covers', batch, edge);
+      const covers = typeof raw === 'string' ? JSON.parse(raw || '{}') : (raw || {});
+      for(const p of batch){
+        if(covers[p]){
+          const src = 'data:image/jpeg;base64,' + covers[p];
+          state.coverCache.set(p, src);
+          mmCoverEdges.set(p, edge);
+          mmApplyThumb(p, src, 'ok');
+        }else{
+          mmMissingCovers.add(p);
+          mmApplyThumb(p, null, 'none');
+        }
+      }
+    }catch(_){ /* 单批失败不影响其它批 */ }
+    done = Math.min(i + batch.length, todo.length);
+    setStatus(`正在加载封面 ${done} / ${todo.length}（${mmPlanLabel()}）`);
+    await new Promise(r => setTimeout(r, plan.gap));
+  }
+  mmTrimCoverCache();
+  _applyCoverCache(document);
+  const ok = all.length - mmMissingCovers.size;
+  setStatus(`封面加载完成：${ok} / ${all.length}`);
+  return { total: all.length, done };
+}
+
+// 首次打开（本地还没有扫描结果）时自动扫描一次，并把进度写在左下角状态栏
+let mmAutoScanDone = false;
+async function mmAutoScanIfEmpty(){
+  if(mmAutoScanDone) return;
+  mmAutoScanDone = true;
+  if(state.cfg && state.cfg.onboarding_done === false) return;   // 引导未完成时不打扰
+  const rows = Array.isArray(state.models) ? state.models : [];
+  if(rows.length){
+    mmPrefetchAllCovers();                                       // 有缓存：直接补封面
+    return;
+  }
+  setStatus('正在自动扫描模型 ...');
+  try{
+    await api.call('scan_models');
+    pollMmScan();                                                // 完成后会自动触发全量封面
+  }catch(_){
+    setStatus('自动扫描未开始，可手动点「扫描模型」');
+  }
+}
+
+// 切性能档位后立即生效：调下限、换批大小，必要时重新预取
+let mmPlanSnapshot = null;
+function mmSyncPlanOnProfileChange(){
+  const name = document.documentElement.dataset.performanceProfile || '';
+  if(name === mmPlanSnapshot) return;
+  mmPlanSnapshot = name;
+  mmTrimCoverCache();                              // 换到低档时把缓存收回来
+  if(mmPlan().prefetch) mmPrefetchAllCovers();     // 换到高档时补预取
+}
+window.addEventListener('cft:config-saved', () => setTimeout(mmSyncPlanOnProfileChange, 250));
+window.addEventListener('cft:ui-ready', () => {
+  setTimeout(() => { mmAutoScanIfEmpty(); }, 700);
+});
+window.addEventListener('cft:model-layout-ready', () => {
+  // 渲染完成后补一次可见封面的应用（缓存里已有的话立刻上屏）
+  _applyCoverCache(document);
+});
+
 
 // ===== 表头列宽拖拽（v2.1.74 重做）=====
 // 规则：拖动某列右缘的分隔线 → 调整【该列】；若该列是"模型信息"（弹性 auto 列），则调整它右边那一列。
@@ -1859,6 +2030,7 @@ function mmApplyCols() {
     }
   } catch (e) { hidden = DEFAULT_HIDDEN.slice(); }
   const hs = new Set(hidden);
+  $('#mmTable').dataset.hiddenColumns=JSON.stringify([...hs]);
   // 档位只调整模型信息单元格；类型/基础/版本/更新/大小/时间/路径依用户列设置保留。
   // 表头与数据行必须用同一份清单、同步隐藏（否则表头 A 位置/数据 B 位置）
   document.querySelectorAll("#mmTable thead [data-col], #mmTable tbody [data-col]").forEach((el) => {
@@ -1926,6 +2098,12 @@ document.addEventListener("keydown", (e) => {
 // 渲染后应用列显隐（在 renderMm 列表分支后调用）
 
 // ===== 瀑布流视图 =====
+// Model update markers share the same unboxed, bold corner language as Favorite.
+function modelUpdateBadge(update,className){
+  const name=window.CFTI18n.t('models.update.available');
+  return '<a href="#" class="'+className+' model-update-marker" data-url="'+esc(update.url||'')+'" data-i18n-aria-label="models.update.available" aria-label="'+esc(name)+'" title="'+esc(updTip(update))+'">'+_icon('update','ef-model-update-icon')+'</a>';
+}
+
 function modelCardHtml(r,i,options={}){
     const checked = options.checked ? "checked" : "";
     const _cn = String(r.civitai_name || "").trim();
@@ -1934,10 +2112,9 @@ function modelCardHtml(r,i,options={}){
     const _meta = [r.base, r.type].filter(Boolean).map((x) => short(String(x), 16)).join(" · ");
     const _meta2 = options.selectionOnly&&!r.path?'未在本地模型库中':[r.ver ? short(String(r.ver), 16) : "", fmtSize(r.size)].filter(Boolean).join(" · ");
     return '<div class="ms-card' + (checked ? " checked" : "") + (!options.selectionOnly&&normalizedModelPath(state.historyFocusPath)===normalizedModelPath(r.path)?' history-focus':'') + '" '+(window.CFTModelCards?.cardAttributes(r)||'')+' role="'+(options.role||'option')+'" aria-'+(options.role==='checkbox'?'checked':'selected')+'="'+!!checked+'" tabindex="0" data-idx="' + i + '" data-path="' + esc(r.path) + '" aria-label="' + esc(String(r.name || "") + " · " + String(r.path || "")) + '">' +
-      '<span class="ms-check">' + (checked ? '<span class="cbox on"></span>' : '<span class="cbox"></span>') + "</span>" +
       (options.decoration??(window.CFTModelCards?.cardDecoration(r)||'')) +
       _msTag(r) +
-      (!options.selectionOnly && r.upd && r.upd.has_update ? '<a href="#" class="ms-upd" data-url="' + esc(r.upd.url || "") + '" title="' + esc(updTip(r.upd)) + '">' + _icon("alert") + '</a>' : "") +
+      (!options.selectionOnly && r.upd && r.upd.has_update ? modelUpdateBadge(r.upd,'ms-upd') : "") +
       '<div class="ms-img-wrap" data-ph="loading"><img class="ms-img" data-idx="' + i + '" data-path="' + esc(r.path) + '" alt=""/><span class="model-underlight" aria-hidden="true"></span></div>' +
       '<div class="ms-info"><div class="ms-titles"><div class="ms-name" data-civitai-name="' + (_cn ? 'true' : 'false') + '">' + (isModelFavorite(r.path)?window.CFTModelCards.favoriteIcon():'') + esc(_disp) + "</div>" +
       (_sub ? '<div class="ms-sub">' + esc(_sub) + "</div>" : "") +
@@ -1948,68 +2125,30 @@ function modelCardHtml(r,i,options={}){
 }
 
 let mmMasonryRenderVersion=0;
+function mmMasonryColumns(root){
+ const columns=getComputedStyle(root).gridTemplateColumns;
+ return columns&&columns!=='none'?columns.split(' ').length:1;
+}
+const mmViewCache=new Map();let mmFilterRevision=0;let mmFilterSignature=null;
+// 缓存键只放真正影响卡片外观的字段；has_cover / mtime / type_filter 也要放，
+// 否则换封面或替换文件后不会重绘。
+function mmViewStamp(rows){return mmFilterRevision+'|'+JSON.stringify(rows.map(r=>[r.path,r.name,r.civitai_name,r.base,r.ver,r.size,r.author,r.type,r.upd,r.has_cover,r.mtime,r.type_filter]))+'|'+JSON.stringify(Object.fromEntries(Object.entries(state.cfg||{}).filter(([k])=>k.startsWith('model_')||k.startsWith('masonry_'))));}
+function mmSyncCachedSelection(root){for(const card of root.querySelectorAll('.ms-card')){const on=state.mmChecked.has(card.dataset.path);card.classList.toggle('checked',on);card.setAttribute('aria-selected',String(on));}for(const row of root.querySelectorAll('tr[data-path]'))row.classList.toggle('sel-row',state.mmChecked.has(row.dataset.path));$('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';}
 function renderMasonry(rows,restore={}) {
-  $('#mmTableWrap').style.display='none';const root=$('#mmMasonry');root.style.display=state.mmView==='masonry'?'flex':'grid';const version=++mmMasonryRenderVersion;
-  root.replaceChildren();mmStartThumbs(root);let offset=0;root.dataset.rendering='true';
-  const masonry=state.mmView==='masonry',gap=12,width=Math.max(140,Number(state.cfg.masonry_card_width)||220),count=masonry?Math.max(1,Math.floor((root.clientWidth+gap)/(width+gap))):0,lanes=[];
-  root.dataset.stableColumns=String(count);if(masonry)for(let i=0;i<count;i++){const lane=document.createElement('div');lane.className='ms-stable-column';root.append(lane);lanes.push(lane);}
-  const append=()=>{if(version!==mmMasonryRenderVersion||!['masonry','grid'].includes(state.mmView))return;const end=Math.min(rows.length,offset+(rows.length>300?120:rows.length));const template=document.createElement('template');template.innerHTML=rows.slice(offset,end).map((r,i)=>modelCardHtml(r,offset+i+(window.CFTModelManagement?.offset()||0),{checked:state.mmChecked.has(r.path)})).join('');
-   if(masonry){for(const card of [...template.content.children]){const index=Number(card.dataset.idx)-(window.CFTModelManagement?.offset()||0);lanes[index%count].append(card);}}else root.append(template.content);
-   offset=end;root.dataset.renderedCount=String(offset);if(offset<rows.length)requestAnimationFrame(append);else{root.dataset.rendering='false';mmStartThumbs(root);window.CFTModelCards?.observeCards();if(restore.mv!==undefined&&$('#mmMasonryViewport'))$('#mmMasonryViewport').scrollTop=restore.mv;if(restore.m!==undefined)root.scrollTop=restore.m;}
-  };
-  append();
-  // 首屏多图帧要在渲染完成时就开始取：以前只靠滚动/hover 触发，模型没有本地封面时
-  // 卡片默认是一块空占位，直到鼠标移过去才亮——这正是用户报的「默认不显示示例图」。
-  try { prefetchMultiForCards(_visibleMasonryCards()); } catch (e) { /* 预取失败不影响单图链路 */ }
-  $('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';
+ $('#mmTableWrap').style.display='none';const root=$('#mmMasonry'),view=state.mmView,key=mmViewStamp(rows),version=++mmMasonryRenderVersion;
+ const warmFrames=()=>requestAnimationFrame(()=>requestAnimationFrame(()=>{try{prefetchMultiForCards(_visibleMasonryCards());}catch(_){/* 预取失败不影响单图链路 */}}));
+ if(root.dataset.rendering==='false'&&root.dataset.renderedView&&root.dataset.cacheKey===key&&root.dataset.renderedView!==view){window.CFTModelManagement?.releaseCards([...root.children]);const fragment=document.createDocumentFragment();fragment.append(...root.children);mmViewCache.set(root.dataset.renderedView,{key,fragment});}
+ root.style.display='grid';
+ if(root.dataset.renderedView===view&&root.dataset.cacheKey===key&&root.dataset.rendering==='false'&&root.children.length){mmSyncCachedSelection(root);window.CFTModelManagement?.ensureLayout();warmFrames();return;}
+ const cached=mmViewCache.get(view);window.CFTModelManagement?.releaseCards([...root.children]);root.replaceChildren();mmStartThumbs(root);root.dataset.renderedView=view;root.dataset.cacheKey=key;
+ if(cached?.key===key){root.append(cached.fragment);mmViewCache.delete(view);root.dataset.rendering='false';mmSyncCachedSelection(root);window.CFTModelManagement?.observeCards([...root.children]);mmStartThumbs(root);window.CFTModelCards?.observeCards();window.dispatchEvent(new Event('cft:model-layout-ready'));warmFrames();return;}
+ let offset=0;root.dataset.rendering='true';
+ const append=()=>{if(version!==mmMasonryRenderVersion||!['masonry','grid'].includes(state.mmView))return;const began=performance.now(),template=document.createElement('template');let end=offset;while(end<rows.length&&end<offset+6){const part=document.createElement('template');part.innerHTML=modelCardHtml(rows[end],end+(window.CFTModelManagement?.offset()||0),{checked:state.mmChecked.has(rows[end].path)});template.content.append(part.content);end++;if(performance.now()-began>=4)break;}const created=[...template.content.children];root.append(template.content);window.CFTModelManagement?.observeCards(created);
+ offset=end;root.dataset.renderedCount=String(offset);if(offset<rows.length)requestAnimationFrame(append);else{root.dataset.rendering='false';window.CFTModelManagement?.ensureLayout();mmStartThumbs(root);window.CFTModelCards?.observeCards();window.dispatchEvent(new Event('cft:model-layout-ready'));if(restore.mv!==undefined&&$('#mmMasonryViewport'))$('#mmMasonryViewport').scrollTop=restore.mv;if(restore.m!==undefined)root.scrollTop=restore.m;warmFrames();}
+ };append();$('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';
 }
 
-async function loadMasonryThumbs(start) {
-  const batch = state.display.slice(start, start + 40);
-  if (!batch.length) {
-    // 所有批次跑完：仍处 loading 的标记为"暂无封面"（保证高度稳定、不再是白块）
-    document.querySelectorAll('.ms-img-wrap[data-ph="loading"]').forEach((w) => { w.dataset.ph = "none"; });
-    return;
-  }
-  const _markBatch = (paths, ph) => {
-    paths.forEach((pp) => {
-      document.querySelectorAll(".ms-img[data-path]").forEach((img) => {
-        if (img.dataset.path === pp) {
-          const w = img.closest(".ms-img-wrap");
-          if (w && w.dataset.ph === "loading") w.dataset.ph = ph;
-        }
-      });
-    });
-  };
-  const miss = batch.filter((r) => !state.coverCache.has(r.path));
-  if (miss.length) {
-    const _dpr = Math.max(1, window.devicePixelRatio || 1);
-    const _edge = Math.min(960, Math.round(320 * _dpr));   // 高缩放屏按物理像素取图，避免放大发糊
-    try {
-      const json = await api.call("get_covers", miss.map((r) => r.path), _edge);
-      const covers = JSON.parse(json || "{}");
-      if (state.coverCache.size > 4000) state.coverCache.clear();
-      for (const [p, b64] of Object.entries(covers)) {
-        const du = "data:image/jpeg;base64," + b64;
-        state.coverCache.set(p, du);
-        document.querySelectorAll(".ms-img").forEach((img) => {
-          if (img.dataset.path === p) {
-            const w = img.closest(".ms-img-wrap");
-            img.onload = () => { if (w) w.dataset.ph = "ok"; };
-            img.onerror = () => { if (w) w.dataset.ph = "fail"; };
-            img.src = du;
-          }
-        });
-      }
-      _markBatch(miss.filter((r) => !covers[r.path]).map((r) => r.path), "none");
-    } catch (e) {
-      _markBatch(miss.map((r) => r.path), "fail");     // 拉取失败：统一显示"封面加载失败"
-    }
-  }
-  // 多图 hover 轮播预取：视口可见的未缓存模型批量请求 1-3 张；滚动时由 _onMmScroll 节流补充
-  prefetchMultiForCards(_visibleMasonryCards());
-  loadMasonryThumbs(start + 40);
-}
+async function loadMasonryThumbs(start){if(!start)mmStartThumbs($('#mmMasonry'));}
 // ===== 瀑布流多图预取（渲染批 + 滚动节流共用）与卡片 hover 轮播：仅用已缓存 dataURI 叠层淡入（不发新请求），列表视图不参与 =====
 let _multiPrefetching = false, _multiScrollTimer = null, _multiPending = null;
 const _multiTried = new Set();   // 本轮会话已请求过的路径：没有多图可给的模型也不该被反复问（滚动一次问一次就是刷屏）
@@ -2467,12 +2606,175 @@ document.addEventListener("mouseout", (e) => {
   if (e.relatedTarget && card.contains(e.relatedTarget)) return;   // 仍在卡片内移动
   _stopCarousel(card);
 });
+// ===== 瀑布流视口外占位（保留盒子与列高，只把内容挪到离屏片段） =====
+// 卡片节点本身不动，孩子节点移入 DocumentFragment 保存；回来时原样塞回，
+// 所以 img 引用、勾选状态、事件委托全部不受影响。
+// 盒子高度按实测值钉死，多列布局的列高与滚动长度因此完全不变。
+// 拆解成每帧少量处理，避免"一次性占位 300 张"自己变成新的卡顿。
+const mmVirtFragments = new Map();   // path -> { frag, card }
+let mmVirtIndex = null;              // [{ el, top, height }]
+let mmVirtIndexDirty = true;
+let mmVirtTick = 0;
+let mmVirtEnabled = !(window.CFT_VIRT_DISABLE === true || /[?&]novirtual=1/.test(location.search));
+let mmVirtQueue = [];                // 待占位的条目
+
+function mmVirtSupported(){
+  const root = $('#mmMasonry'), vp = $('#mmMasonryViewport');
+  if(!root || !vp) return false;
+  if(state.mmView !== 'masonry') return false;
+  if(root.dataset.rendering === 'true') return false;
+  const forced = /[?&]virtual=1/.test(location.search);
+  if(!forced && mmPlan().virtualize !== true) return false;
+  return true;
+}
+function mmVirtInvalidate(){ mmVirtIndexDirty = true; }
+
+function mmVirtBuildIndex(){
+  const root = $('#mmMasonry'), vp = $('#mmMasonryViewport');
+  const vpTop = vp.getBoundingClientRect().top;
+  const base = vp.scrollTop;
+  const idx = [];
+  for (const el of root.children){
+    if(!el.classList || !el.classList.contains('ms-card')) continue;
+    const stub = el.dataset.stub === '1';
+    const r = el.getBoundingClientRect();
+    const h = stub ? (parseFloat(el.style.height) || r.height) : r.height;   // 均为精确值
+    idx.push({ el, top: r.top - vpTop + base, height: h });
+  }
+  mmVirtIndex = idx;
+  mmVirtIndexDirty = false;
+}
+
+function mmVirtStub(entry){
+  const el = entry.el, path = el.dataset.path;
+  if(!path || el.dataset.stub === '1') return false;
+  const h = entry.height || el.getBoundingClientRect().height;
+  if(!(h > 0)) return false;
+  const frag = document.createDocumentFragment();
+  frag.append(...el.childNodes);
+  mmVirtFragments.set(path, { frag, card: el });
+  el.style.height = h.toFixed(3) + 'px';
+  el.style.overflow = 'hidden';
+  el.style.contain = 'layout paint style';
+  el.dataset.stub = '1';
+  window.CFTModelManagement?.releaseCards([el]);
+  return true;
+}
+
+function mmVirtRestore(entry){
+  const el = entry.el, path = el.dataset.path;
+  if(!path || el.dataset.stub !== '1') return false;
+  el.dataset.stub = '';
+  el.style.height = '';
+  el.style.overflow = '';
+  el.style.contain = '';
+  const saved = mmVirtFragments.get(path);
+  if(saved && saved.card === el){ el.append(saved.frag); mmVirtFragments.delete(path); }
+  window.CFTModelManagement?.observeCards([el]);
+  entry.height = el.getBoundingClientRect().height || entry.height;
+  return true;
+}
+
+// 每帧最多处理这么多张，剩下的下一帧继续
+const MM_VIRT_PER_TICK = 48;
+
+function mmVirtDrain(){
+  mmVirtTick = 0;
+  if(!mmVirtEnabled || !mmVirtSupported()) { mmVirtQueue = []; return; }
+  const vp = $('#mmMasonryViewport');
+  const top = vp.scrollTop, h = vp.clientHeight;
+  let done = 0;
+  while(mmVirtQueue.length && done < MM_VIRT_PER_TICK){
+    const entry = mmVirtQueue.shift();
+    if(!entry.el.isConnected) continue;
+    const start = entry.top, end = entry.top + entry.height;
+    const far = end < top - h * 2 || start > top + h * 2;
+    if(!far) continue;                      // 已经不算远了，跳过
+    const live = entry.el.getBoundingClientRect();
+    if(live.bottom > -h * 2 && live.top < h + h * 2) continue;   // 实时复核：其实不远，不动
+    if(mmVirtStub(entry)) { done++; mmVirtIndexDirty = true; }
+  }
+  if(mmVirtQueue.length) mmVirtTick = requestAnimationFrame(mmVirtDrain);
+}
+
+function mmVirtScan(){
+  mmVirtTick = 0;                      // 本函数由 rAF 调度，先清标记，否则后续占位永远排不上
+  if(!mmVirtEnabled || !mmVirtSupported()) return;
+  const vp = $('#mmMasonryViewport');
+  if(mmVirtIndexDirty || !mmVirtIndex) mmVirtBuildIndex();
+  // 回收已脱离文档的缓存，避免重渲染后把旧内容塞回新卡片
+  for(const [path, saved] of mmVirtFragments){
+    if(!saved.card.isConnected) mmVirtFragments.delete(path);
+  }
+  const top = vp.scrollTop, h = vp.clientHeight;
+  const keepPad = h * mmPlan().keepPad;   // 内容保留缓冲按性能档位调节（越大越少恢复，但挂载的图更多）
+  let restored = false;
+  mmVirtQueue = [];
+  for(const entry of mmVirtIndex){
+    const start = entry.top, end = entry.top + entry.height;
+    const near = end > top - keepPad && start < top + h + keepPad;
+    if(entry.el.dataset.stub === '1'){
+      // 索引只用于缩小检查范围；最终是否恢复以实时矩形为准（索引会因封面加载过期）
+      if(end > top - h * 3 && start < top + h * 3){
+        const live = entry.el.getBoundingClientRect();
+        if(live.bottom > -keepPad && live.top < h + keepPad){
+          if(mmVirtRestore(entry)) restored = true;
+        }
+      }
+    } else if(end < top - h * 2 || start > top + h * 2){
+      mmVirtQueue.push(entry);
+    }
+  }
+  if(restored){
+    // 恢复会触发封面加载/高度变化，索引随即过期；再补一次扫描直到收敛（最多几轮，不会自激）
+    mmVirtIndexDirty = true;
+    setTimeout(() => { mmVirtInvalidate(); mmVirtSchedule(); }, 120);
+  }
+  if(mmVirtQueue.length && !mmVirtTick) mmVirtTick = requestAnimationFrame(mmVirtDrain);
+}
+
+function mmVirtSchedule(){
+  if(mmVirtTick) return;
+  mmVirtTick = requestAnimationFrame(mmVirtScan);
+}
+
+window.addEventListener('cft:model-layout-ready', () => { mmVirtInvalidate(); mmVirtSchedule(); });
+window.addEventListener('resize', () => { mmVirtInvalidate(); mmVirtSchedule(); });
+// 绑定滚动监听：脚本可能在 DOMContentLoaded 之后才执行，所以立即绑一次，
+// 并在布局就绪/重渲染后再绑（元素可能被替换），保证滚动一定能触发占位与恢复。
+let mmVirtIdleTimer = 0;
+function mmVirtBindScroll(){
+  const vp = document.getElementById('mmMasonryViewport');
+  if(!vp || vp.dataset.virtBound === '1') return;
+  vp.dataset.virtBound = '1';
+  vp.addEventListener('scroll', () => {
+    mmVirtSchedule();
+    clearTimeout(mmVirtIdleTimer);
+    mmVirtIdleTimer = setTimeout(() => { mmVirtInvalidate(); mmVirtSchedule(); }, 250);
+  }, { passive: true });
+}
+if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mmVirtBindScroll);
+else mmVirtBindScroll();
+window.addEventListener('cft:model-layout-ready', mmVirtBindScroll);
+window.CFTMasonryVirtual = {
+  scan: () => { mmVirtInvalidate(); mmVirtScan(); },
+  setEnabled: (v) => { mmVirtEnabled = !!v; if(!v){ mmVirtQueue = []; } else { mmVirtInvalidate(); mmVirtSchedule(); } },
+  enabled: () => mmVirtEnabled,
+  stats: () => ({ stubbed: mmVirtFragments.size, indexed: mmVirtIndex ? mmVirtIndex.length : 0, queued: mmVirtQueue.length }),
+};
+
+
 $("#mmViewToggle").addEventListener("click", () => {
   state.mmView = state.mmView === "masonry" ? "list" : "masonry";
   $("#mmViewToggle").textContent = state.mmView === "masonry" ? "列表视图" : "瀑布流";
   try { syncViewSeg(); } catch (e) { /* 忽略 */ }
   renderMm();
 });
+// Keep the card stationary during a double-click; selection feedback stays immediate.
+let mmDetailClickTimer=null;
+function mmCancelDetailPreview(){clearTimeout(mmDetailClickTimer);mmDetailClickTimer=null;}
+function mmQueueDetailPreview(path){mmCancelDetailPreview();mmDetailClickTimer=setTimeout(()=>{mmDetailClickTimer=null;if($('#page-models.active')&&!document.body.classList.contains('large-model-open'))showModelDetail(path);},300);}
+document.addEventListener('keydown',e=>{if(e.key==='Escape')mmCancelDetailPreview();});
 // 瀑布流：单击卡片打开详情；勾选走卡片角标按钮
 $("#mmMasonry").addEventListener("click", (e) => {
   const favorite=e.target.closest("[data-model-favorite]");
@@ -2491,7 +2793,7 @@ $("#mmMasonry").addEventListener("click", (e) => {
   }
   const card = e.target.closest(".ms-card");
   if (!card) return;
-  if(e.detail>1)return;
+  if(e.detail>1){mmCancelDetailPreview();return;}
   const p = card.dataset.path;
   const cardChk = card.querySelector(".ms-check");
   if (state.mmChecked.has(p)) state.mmChecked.delete(p);
@@ -2500,10 +2802,10 @@ $("#mmMasonry").addEventListener("click", (e) => {
   card.setAttribute("aria-selected",String(state.mmChecked.has(p)));state.mmSel=new Set(state.mmChecked);
   if (cardChk) cardChk.innerHTML = state.mmChecked.has(p) ? '<span class="cbox on"></span>' : '<span class="cbox"></span>';
   $("#mmCheckLabel").textContent = "已勾选 " + state.mmChecked.size + " 个";
-  showModelDetail(p);
+  mmQueueDetailPreview(p);
 });
 $("#mmMasonry").addEventListener("contextmenu",e=>{
-  const card=e.target.closest('.ms-card');if(!card)return;
+  const card=e.target.closest('.ms-card');if(!card)return;mmCancelDetailPreview();
   showModelContextMenu(e,state.display.find(r=>r.path===card.dataset.path));
 });
 
@@ -2513,7 +2815,7 @@ $("#mmTable tbody").addEventListener("click", (e) => {
   if (!tr) return;
   const path = tr.dataset.path;
   const checkboxClick=!!e.target.closest(".cell-sel");
-  if(e.detail>1 && !checkboxClick)return;
+  if(e.detail>1 && !checkboxClick){mmCancelDetailPreview();return;}
   const idx = Number(tr.dataset.idx);
   let targets = [path];
   if (e.shiftKey) {
@@ -2546,17 +2848,32 @@ $("#mmTable tbody").addEventListener("click", (e) => {
   });
   state.mmSel = new Set(state.mmChecked);
   $("#mmCheckLabel").textContent = "已勾选 " + state.mmChecked.size + " 个";
-  if(!e.shiftKey && !checkboxClick)showModelDetail(path);
+  if(!e.shiftKey && !checkboxClick)mmQueueDetailPreview(path);
 });
 
 // 筛选
 let mmFilterTimer = null;
 // 统一过滤：关键词 + 「只看有更新」
 function applyMmFilter() {
+  // 只有过滤条件本身变化时才让缓存键失效。
+  // 以前每次调用都 ++mmFilterRevision，导致"数据没变的重复扫描"也要把
+  // 362 张卡片整体重建一遍（实测卡顿 700~860ms）。
+  const signature = [
+    ($("#mmFilter").value || "").trim().toLowerCase(),
+    state.mmTypeF, state.mmBaseF, state.mmAuthorF, state.mmFolderF, state.mmStF, state.mmCoverF,
+    !!state.mmPinnedOnly, !!state.mmUpdOnly,
+    !!(state.cfg || {}).model_pagination, Number((state.cfg || {}).model_page_size || 0),
+  ].join("\u0001");
+  if (signature !== mmFilterSignature) {
+    mmFilterSignature = signature;
+    ++mmFilterRevision;
+    mmViewCache.clear();
+  }
   const kw = $("#mmFilter").value.trim().toLowerCase();
   window.CFTModelManagement?.filterChanged();
   let rows = state.models;
   if (state.mmUpdOnly) rows = rows.filter((r) => r.upd && r.upd.has_update);
+  if (state.mmPinnedOnly) rows = rows.filter(r=>isModelFavorite(r.path));
   if (kw) {
     rows = rows.filter((r) =>
       (r.name || "").toLowerCase().includes(kw) ||
@@ -2576,6 +2893,7 @@ function applyMmFilter() {
   if (state.mmAuthorF) rows = rows.filter((r) => String(r.author || "") === state.mmAuthorF);
   if (state.mmStF) {
     rows = rows.filter((r) => {
+      if(state.mmStF==="nocover")return r.has_cover===false;
       const u = r.upd || {};
       const st = u.has_update ? "upd" : (r.upd ? (u.other_base ? "other" : "latest") : "none");
       return st === state.mmStF;
@@ -2597,7 +2915,10 @@ function applyMmFilter() {
   fillMmBaseOptions();
   fillMmFolderOptions();
   fillMmAuthorOptions();
+  $("#mmUpdOnly")?.classList.toggle("active",!!state.mmUpdOnly);$("#mmUpdOnly")?.setAttribute("aria-pressed",String(!!state.mmUpdOnly));
+  $("#mmPinnedOnly")?.classList.toggle("active",!!state.mmPinnedOnly);$("#mmPinnedOnly")?.setAttribute("aria-pressed",String(!!state.mmPinnedOnly));
   if (state.mmUpdOnly) setStatus("筛选：有更新的模型 " + state.display.length + " 个（点「有更新」可取消）");
+  else if (state.mmPinnedOnly) setStatus(CFTI18n.t("models.pinned")+" · "+state.display.length);
 }
 $("#mmFilter").addEventListener("input", () => {
   clearTimeout(mmFilterTimer);
@@ -2606,7 +2927,12 @@ $("#mmFilter").addEventListener("input", () => {
 $("#mmFilterClear").addEventListener("click", () => { $("#mmFilter").value = ""; applyMmFilter(); });
 if ($("#mmUpdOnly")) $("#mmUpdOnly").addEventListener("click", () => {
   state.mmUpdOnly = !state.mmUpdOnly;
-  $("#mmUpdOnly").classList.toggle("active", !!state.mmUpdOnly);
+  state.mmPage = 1;
+  applyMmFilter();
+});
+if ($("#mmPinnedOnly")) $("#mmPinnedOnly").addEventListener("click", () => {
+  state.mmPinnedOnly = !state.mmPinnedOnly;
+  state.mmPage = 1;
   applyMmFilter();
 });
 
@@ -2947,7 +3273,7 @@ async function renderUpdatesPage() {
       cursor=row.nextElementSibling;
     }
   loadUpdThumbs();
-    loadDdThumbs(tbody, pageRows.map((x) => x.path), 64);
+    loadDdThumbs(tbody, pageRows.map((x) => x.path), 256);
   }
 
   // 表头排序指示
@@ -3411,9 +3737,7 @@ async function showUpdateResults(items) {
   $("#updClose", box).addEventListener("click", close);
   $("#updFilter", box).addEventListener("click", () => {
     close();
-    state.mmUpdOnly = true;
-    const b = $("#mmUpdOnly");
-    if (b) b.classList.add("active");
+    state.mmStF="upd";$("#mmStF").value="upd";
     applyMmFilter();
     setStatus("已筛选出有更新的模型");
   });
@@ -3593,7 +3917,7 @@ function mmOp(name, fn) {
     setStatus(name + " 开始 ...");
     fn(paths).then(result=>{
       if(!result?.started){setStatus(result?.msg||"操作未开始");return;}
-      pollMmProgress();
+      pollMmProgress(name === "mmCovers" ? paths : null);
     }).catch(()=>setStatus("操作未开始，请重试"));
   });
 }
@@ -3638,7 +3962,7 @@ function fmRender() {
 }
 // 独立弹层：锁定工具栏的 overflow 不再裁切文件夹菜单。
 let fmAnchor = null, fmProxyAnchor = null, fmRequest = 0, fmSaving = false;
-document.addEventListener('click',e=>{if(e.target.closest('[data-proxy="mmFolders"]'))fmProxyAnchor=$('[data-menu="mmMoreMenu"]');},true);
+document.addEventListener('click',e=>{if(e.target.closest('[data-proxy="mmFolders"]'))fmProxyAnchor=e.target.closest('[data-proxy="mmFolders"]');},true);
 function fmClose(restoreFocus = false) {
   ++fmRequest;
   $("#mmFoldersPanel").classList.remove("open");
@@ -3648,7 +3972,8 @@ function fmClose(restoreFocus = false) {
 function fmPosition() {
   const panel = $("#mmFoldersPanel");
   if (!panel.classList.contains("open") || !fmAnchor) return;
-  if (!fmAnchor.getClientRects().length || !$("#page-models").classList.contains("active")) { fmClose(); return; }
+  if (!fmAnchor.getClientRects().length) fmAnchor=$("[data-menu='mmMoreMenu']");
+  if (!fmAnchor?.getClientRects().length || !$("#page-models").classList.contains("active")) { fmClose(); return; }
   const z = Number(document.documentElement.style.zoom) || 1;
   const rect = fmAnchor.getBoundingClientRect(), gap = 8;
   panel.style.minWidth = "0";
@@ -4002,13 +4327,21 @@ async function loadModelUsageInline(path, token) {
     (coverage.unused_reliable === false ? '<div class="usage-inline-note">覆盖范围不完整，未引用结论仅供参考。</div>' : "");
 }
 
-async function showModelDetail(path, historyId = "") {
+async function revealManagedModel(path){
+ switchPage('models');const key=normalizedModelPath(path),row=state.models.find(r=>normalizedModelPath(r.path)===key);
+ if(row){$('#mmFilter').value='';for(const name of ['mmTypeF','mmBaseF','mmFolderF','mmAuthorF','mmStF','mmCoverF'])state[name]='';state.mmPinnedOnly=false;state.mmUpdOnly=false;applyMmFilter();const index=state.display.findIndex(r=>normalizedModelPath(r.path)===key);if(state.cfg.model_pagination)state.mmPage=Math.floor(Math.max(0,index)/(Number(state.cfg.model_page_size)||60))+1;state.historyFocusPath=row.path;state.mmChecked.add(row.path);state.mmSel=new Set([row.path]);renderMm();
+  await new Promise(resolve=>{const wait=()=>{const root=state.mmView==='list'?$('#mmTable tbody'):$('#mmMasonry');if(root?.dataset.rendering==='true'){requestAnimationFrame(wait);return;}const node=[...root.querySelectorAll('.ms-card,tr[data-path]')].find(n=>normalizedModelPath(n.dataset.path)===key);if(node){node.scrollIntoView({block:'center',inline:'nearest'});node.focus({preventScroll:true});}resolve();};requestAnimationFrame(wait);});}
+ await showModelDetail(path);
+}
+async function showModelDetail(path, historyId = "", options = {}) {
   const generation = ++detailGeneration, originPage=document.querySelector(".page.active")?.id;
   let json;try{json = await api.call(historyId ? "get_history_detail" : "get_model_detail", historyId || path);}catch(_){if(generation===detailGeneration)setStatus('详情读取异常，请检查元数据或刷新后重试');return;}
   let d;
   try { d = typeof json==='object' && json!==null?json:JSON.parse(json || "{}"); } catch (e) { d = {}; }
   if (generation !== detailGeneration || document.querySelector(".page.active")?.id!==originPage) return;
   if (!d.ok) { setStatus(d.msg||"详情获取失败：元数据格式异常或文件不可读取"); return; }
+  const fullRequested=options.full ?? (originPage!=="page-models"||document.body.classList.contains("large-model-open"));
+  document.body.classList.toggle("large-model-open",fullRequested);
   detailRow = d;
   detailRow.history_id = historyId;
   document.body.classList.add("model-detail-open");
@@ -4095,6 +4428,7 @@ async function showModelDetail(path, historyId = "") {
     '<div class="dt-sec"><div class="dt-sec-h">' + _icon("settings") + '操作</div>' +
       '<div class="dt-ag"><div class="dt-ag-h">主要操作</div><div class="dt-ag-b">' +
         '<button class="btn btn-primary" id="dEditInfo">' + _icon("pencil") + '编辑信息</button>' +
+        '<button class="btn" id="dShare" data-action-icon="external"><span data-i18n="share.action">'+esc(CFTI18n.t('share.action'))+'</span></button>'+
         '<button class="btn" id="dSite" data-tip="在浏览器打开该模型在 C 站的主页">' + _icon("external") + '打开 C 站</button>' +
       "</div></div>" +
       '<div class="dt-ag"><div class="dt-ag-h">文件</div><div class="dt-ag-b">' +
@@ -4178,32 +4512,23 @@ async function showModelDetail(path, historyId = "") {
     const choice=++imageChoiceGeneration;detailImgIdx=i;detailImgLocalPath=c.local?d.path:null;
     panel.querySelectorAll('.detail-thumb').forEach(t=>t.classList.toggle('on',Number(t.dataset.i)===i));
     const current=()=>generation===detailGeneration && detailImgIdx===i && choice===imageChoiceGeneration;
-    const prevMain=$("#dMain",panel);
-    // 视频项：主图换 <video controls>，mp4 直连远程（不走 b64），poster 用首帧图；切走前先停旧视频
-    if(c.type==='video'&&c.url){
-      if(prevMain&&prevMain.tagName==='VIDEO')prevMain.pause();
-      let video=$("#dMain",panel);
-      if(!video||video.tagName!=='VIDEO'){
-        video=document.createElement('video');video.className='detail-main-img';video.id='dMain';
-        if(prevMain)prevMain.replaceWith(video);
-        video=$("#dMain",panel)||video;
-      }
-      video.controls=true;video.preload='metadata';video.autoplay=true;
-      video.src=_playableMediaUri(c.url);video.poster=c.poster||'';
-      video.setAttribute('title','放大观看视频（播放器自带全屏）');video.tabIndex=0;
-      if(video.onclick)video.onclick=null;
-      delete video.dataset.empty;delete video.dataset.hdIndex;
-      if(!c.poster)captureModelVideoPoster(video,d.path,_coverVideoInfoIndex(info,c)).then(du=>{if(du)c.poster=du;});
+    let image=$("#dMain",panel);
+    const video=c.type==='video';
+    if(image.tagName!==(video?'VIDEO':'IMG')){
+      image.pause?.();
+      const replacement=document.createElement(video?'video':'img');replacement.className='detail-main-img';replacement.id='dMain';
+      if(video){replacement.controls=true;replacement.preload='metadata';replacement.playsInline=true;replacement.title='放大观看视频（播放器自带全屏）';}
+      else replacement.alt='示例图片';
+      image.replaceWith(replacement);image=replacement;
+    }
+    delete image.dataset.hdIndex;
+    if(video){
+      image.src=_playableMediaUri(c.url);image.poster=c.poster||'';image.style.opacity='1';delete image.dataset.empty;
+      if(!c.poster)captureModelVideoPoster(image,d.path,_coverVideoInfoIndex(info,c)).then(du=>{if(du&&current())image.poster=du;});
       return;
     }
-    // 图片项：先停掉并移除主图区的视频
-    if(prevMain&&prevMain.tagName==='VIDEO'){
-      prevMain.pause();
-      const img=document.createElement('img');img.className='detail-main-img';img.id='dMain';
-      prevMain.replaceWith(img);
-    }
-    const image=$("#dMain",panel);delete image.dataset.hdIndex;
     if(image.tagName==='IMG')bindMainImage();
+    if(c.b64){image.src='data:image/jpeg;base64,'+c.b64;image.style.opacity='1';delete image.dataset.empty;}
     const warm=typeof warmViewedGallery==='function'?await warmViewedGallery(detailRow,i):null;
     if(!current())return;
     if(warm){image.src=warm.url;image.dataset.hdIndex=String(i);image.style.opacity='1';delete image.dataset.empty;return;}
@@ -4213,7 +4538,7 @@ async function showModelDetail(path, historyId = "") {
     // data: 直接当 src：get_cover_b64 只认 http(s)，把 data: 喂进去只会拿到空串
     else if(/^data:/i.test(c.url||'')){image.src=c.url;delete image.dataset.empty;}
     else if(c.url){
-      image.style.opacity='.5';const b64=await api.call('get_cover_b64',c.url);
+      image.style.opacity='.5';const b64=await api.call('get_cover_b64',c.url,1024);
       if(!current())return;
       if(b64){image.src='data:image/jpeg;base64,'+b64;c.b64=b64;delete image.dataset.empty;}image.style.opacity='1';
     }
@@ -4257,6 +4582,10 @@ async function showModelDetail(path, historyId = "") {
         setStatus("上传封面中 …");
         const res = await api.call("set_custom_cover", path, b64);
         setStatus(res && res.msg ? res.msg : "封面已更新");
+        if (res && res.ok !== false) {
+          // 清掉旧封面并让当前卡片立刻重新取图
+          try { mmInvalidateCover(path); if (typeof mmThumbQueue !== "undefined") { mmThumbQueue.set(path, true); mmPumpThumbs(); } } catch (e) {}
+        }
         showModelDetail(path);
       };
       reader.readAsDataURL(f);
@@ -4417,7 +4746,7 @@ async function showModelDetail(path, historyId = "") {
   });
   loadModelUsageInline(d.path, generation);
   if (window.CftIntegrity) CftIntegrity.mountDetail($("#dIntegrityBody", panel), d.path);
-  window.CFTModelCards?.finalizeInspector(panel);
+  panel.selectDetailImage=loadB64;window.CFTModelCards?.finalizeInspector(panel);window.CFTFullModel?.mount(panel,d,fullRequested);panel.scrollTop=0;
   // 只准备本地已有缓存的在线图；未知在线图不会后台下载。串行、空闲调度，避免同时解码整组图片。
   if(typeof warmViewedGallery==='function'){
     const prepare=async i=>{
@@ -4433,15 +4762,16 @@ async function showModelDetail(path, historyId = "") {
 }
 // 详情图片右键：复制/打开文件夹/复制提示词/打开原图（document 级委托）
 let detailImgCtx = null;
-document.addEventListener("contextmenu", (e) => {
+function showDetailImageContext(e) {
   const img = e.target && e.target.closest ? e.target.closest(".detail-main-img, .detail-thumb") : null;
   if (!img || !detailRow) return;
   e.preventDefault();
   const idx = img.classList.contains("detail-main-img") ? (detailImgIdx || 0) : Number(img.dataset.i);
-  const c = detailRow.covers ? detailRow.covers[idx] : null;
+  const c = detailRow.covers?.[idx] || (String(img.src||'').startsWith('data:')?{b64:img.src.split(',')[1]}:null);
   if (!c) return;
   detailImgCtx = { c, idx };
   const menu = $("#ctxMenu");
+  document.body.append(menu);menu.style.position='fixed';menu.style.zIndex='25000';
   menu.innerHTML =
     '<div class="ctx-item" data-act="img_copy" data-tip="把图片本身复制到剪贴板（可直接粘贴）">复制图片到剪贴板</div>' +
     '<div class="ctx-item" data-act="img_prompt" data-tip="复制该图片的正面提示词（本地 PNG 元数据 / C 站 info）">复制正面提示词</div>' +
@@ -4452,21 +4782,9 @@ document.addEventListener("contextmenu", (e) => {
     '<div class="ctx-item" data-act="img_folder" data-tip="打开资源管理器并选中该图片">打开图片所在文件夹</div>' +
     '<div class="ctx-item" data-act="img_orig" data-tip="在浏览器打开该图片在 C 站的原页">打开原图片网站</div>';
   menu.style.display = "block";
-  const zf = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-  menu.style.left = (e.clientX / zf) + "px";
-  menu.style.top = (e.clientY / zf) + "px";
-  for (let k = 0; k < 4; k++) {
-    const got = menu.getBoundingClientRect();
-    const dx = e.clientX - got.left;
-    const dy = e.clientY - got.top;
-    if (Math.abs(dx) < 2 && Math.abs(dy) < 2) break;
-    menu.style.left = (parseFloat(menu.style.left) + dx) + "px";
-    menu.style.top = (parseFloat(menu.style.top) + dy) + "px";
-  }
-  const mr = menu.getBoundingClientRect();
-  if (mr.right > window.innerWidth) menu.style.left = Math.max(0, window.innerWidth - mr.width) + "px";
-  if (mr.bottom > window.innerHeight) menu.style.top = Math.max(0, window.innerHeight - mr.height) + "px";
-});
+  placeContextMenu(menu,e.clientX,e.clientY);
+}
+document.addEventListener('contextmenu',showDetailImageContext,true);
 $("#ctxMenu").addEventListener("click", async (e) => {
   const item = e.target.closest("[data-act^=img_]");
   if (!item || !detailImgCtx) return;
@@ -4503,7 +4821,7 @@ $("#ctxMenu").addEventListener("click", async (e) => {
       }
     } else if (act === "img_ascover") {
       // 设为模型缩略图：本地图直接设；只有在线地址的先自动下载到本地再设
-      const srcCov = c.local_path || (c.local ? detailRow.path : null);
+      const srcCov = c.local_path || null;
       const urlCov = c.orig_url || c.url || "";
       if (!srcCov && !urlCov) { showToast("这张图既没有本地文件也没有在线地址，无法设置"); }
       else {
@@ -4512,7 +4830,7 @@ $("#ctxMenu").addEventListener("click", async (e) => {
         if (rCov && rCov.ok) {
           showToast("已把这张图设为模型缩略图");
           setStatus("已设为模型缩略图：" + (detailRow.name || detailRow.path || ""));
-          try { state.coverCache.delete(detailRow.path); } catch (e) { }
+          try { mmInvalidateCover(detailRow.path); } catch (e) { }
           try { await loadThumbs(0); } catch (e) { }
           try { if (state.mmView !== "list") await loadMasonryThumbs(0); } catch (e) { }
         } else {
@@ -4575,7 +4893,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 function closeDetail() {
-  document.body.classList.remove("model-detail-open","external-model-detail-open");
+  document.body.classList.remove("model-detail-open","external-model-detail-open","large-model-open");window.CFTFullModel?.dispose();
   detailGeneration++;
   _autofillStop();   // 离开详情页就停轮询：后端任务继续跑，进度不再打扰
   const dvd=$("#detailPanel video");if(dvd&&dvd.pause)dvd.pause();
@@ -4747,23 +5065,26 @@ async function showAbout() {
         <summary id="aboutDetailsToggle">字体许可与社区鸣谢 <span aria-hidden="true">＋</span></summary>
         <div class="about-details-body">
           <section class="ef-credits" aria-label="字体与设计出处">
-            
+
             <div class="about-credit"><b>鸿蒙黑体 / HarmonyOS Sans</b><a id="aboutDisplayFontSource" href="https://developer.huawei.com/consumer/cn/design/resource/">原始发布与授权记录 ↗</a></div>
-            <div class="about-credit"><b>圆构黑体 Alt / howlingFounts</b><a id="aboutBodyFontSource" href="https://github.com/howlingFounts/GeourceSans/">字体与许可 ↗</a></div>
-            <p class="about-legal">终末地为非官方视觉参考。圆构黑体 Alt 按 SIL OFL 1.1 使用；字体与许可记录见源码 docs/FONT-NOTICES.md。</p>
+            <div class="about-credit"><b>LINE Seed Sans Bold / Dalton Maag Ltd</b><a id="aboutBodyFontSource" href="https://seed.line.me/">字体与许可 ↗</a></div>
+            <p class="about-legal">终末地为非官方视觉参考。LINE Seed Sans Bold 1.002（© LINE 2020）按 SIL OFL 1.1 使用；字体与许可记录见源码 docs/FONT-NOTICES.md。</p>
           </section>
           <section class="about-thanks" aria-label="社区贡献者"><h4>感谢社区贡献者</h4><div class="about-contribs" id="aboutContribs" role="status" aria-live="polite">正在读取贡献者…</div></section>
         </div>
       </details>
     </div>
     <div class="rd-actions about-actions">
-      <div class="about-action-base"><button class="btn" id="aboutGithub">GitHub 仓库</button></div>
+      <div class="about-action-base"><button class="btn" id="aboutWebsite" data-action-icon="globe" data-i18n="about.website">软件官网</button></div><div class="about-action-base"><button class="btn" id="aboutGithub">GitHub 仓库</button></div><div class="about-action-base"><button class="btn" id="aboutReportBug" data-i18n="about.bug.report">上报问题</button></div><div class="about-action-base"><button class="btn" id="aboutCheckUpdate" data-i18n="about.update.check">检测更新</button></div>
       <div class="about-action-base"><button class="btn btn-primary" id="aboutOk">知道了</button></div>
     </div>`;
   document.body.appendChild(mask);
   document.body.appendChild(dlg);
   mask.dataset.aiOverlay = "1";
   const contributorsRequest=new AbortController(),entryAnimations=[];let closed=false,aiOff=null;
+  const updateStatus=document.createElement('span');updateStatus.className='about-update-status';updateStatus.setAttribute('role','status');dlg.querySelector('.about-actions').before(updateStatus);const report=text=>{updateStatus.textContent=text;setStatus(text);};
+  dlg.querySelector('#aboutCheckUpdate').onclick=async()=>{const button=dlg.querySelector('#aboutCheckUpdate');button.disabled=true;report(CFTI18n.t('about.update.checking'));try{const result=await api.call('check_app_update');if(!result?.ok)throw Error('check');if(result.available){report(CFTI18n.t('about.update.available')+' '+result.version);delete button.dataset.i18n;const caption=button.querySelector('.ef-action-caption')||button;caption.dataset.i18n='about.update.open';caption.textContent=CFTI18n.t('about.update.open');button.onclick=()=>api.call('open_url',result.url);}else report(CFTI18n.t('about.update.current'));}catch{report(CFTI18n.t('about.update.failed'));}finally{button.disabled=false;}};
+
   const close = () => {if(closed)return;closed=true;if(aiOff)aiOff();contributorsRequest.abort();entryAnimations.forEach(a=>a.cancel());document.removeEventListener('keydown',onKey,true);if(window.CFTModalMotion)CFTModalMotion.remove(mask);else mask.remove();if(window.CFTModalMotion)CFTModalMotion.remove(dlg);else dlg.remove();if(previousFocus?.isConnected)previousFocus.focus();};
   if(document.documentElement.dataset.endfield==='true'&&!(window.CFTMotion?.reduced()||matchMedia('(prefers-reduced-motion: reduce)').matches)){
     dlg.querySelectorAll('.about-poster-head,.about-poster-copy,.about-stage,.about-poster-caption').forEach((el,i)=>{const a=el.animate([{opacity:0,transform:'translateY(-14px)'},{opacity:1,transform:'translateY(0)'}],{duration:230,delay:i*18,easing:'cubic-bezier(.2,.75,.25,1)',fill:'backwards'});a.id='ef-about-enter';entryAnimations.push(a);});
@@ -4778,15 +5099,17 @@ async function showAbout() {
   $("#aboutClose",dlg).addEventListener("click", close);
   mask.addEventListener("click", close);
   dlg.querySelectorAll("#aboutBodyFontSource,#aboutDisplayFontSource,#rdHome,#rdGroup").forEach(link=>link.addEventListener("click", e => { e.preventDefault(); api.call("open_url", e.currentTarget.href); }));
-  $("#aboutGithub").addEventListener("click", () => api.call("open_url", "https://github.com/ADVICEsama/CivitaiFreeTool"));
+  for(const [id,url] of [['aboutWebsite','https://zuiyi233.github.io/CivitaiFreeTool/'],['aboutGithub','https://github.com/zuiyi233/CivitaiFreeTool'],['aboutReportBug','https://github.com/zuiyi233/CivitaiFreeTool/issues/new']]){
+    dlg.querySelector('#'+id).onclick=async()=>{const copied=await window.__copyText(url);try{await api.call('open_url',url);report(CFTI18n.t(copied?'about.link.copied':'about.link.copyFailed'));}catch{report(CFTI18n.t('about.link.openFailed'));}};
+  }
   // 贡献者：动态拉取 GitHub contributors（排除作者本人），失败回退静态致谢
   const box = $("#aboutContribs", dlg);
   const fallback = '<a class="about-contrib" href="https://github.com/guanhaisen" data-gh="guanhaisen">@guanhaisen</a><a class="about-contrib" href="https://github.com/LckHot" data-gh="LckHot">@LckHot</a>';
-  fetch("https://api.github.com/repos/ADVICEsama/CivitaiFreeTool/contributors?per_page=10",{signal:contributorsRequest.signal})
+  fetch("https://api.github.com/repos/zuiyi233/CivitaiFreeTool/contributors?per_page=10",{signal:contributorsRequest.signal})
     .then((r) => (r.ok ? r.json() : Promise.reject()))
     .then((list) => {
       if(closed)return;
-      const others = (Array.isArray(list)?list:[]).filter((c) => typeof c.login==="string"&&c.login !== "ADVICEsama");
+      const others = (Array.isArray(list)?list:[]).filter((c) => typeof c.login==="string"&&c.login !== "zuiyi233");
       if (!others.length) { box.innerHTML = fallback; return; }
       box.innerHTML = others.map((c) =>
         '<a class="about-contrib" href="#" data-gh="' + esc(c.login) + '" title="' + c.contributions + ' 次提交">' +
@@ -4844,7 +5167,9 @@ if (_logoEl) _logoEl.addEventListener("click", showAbout);
 // ===== 模型管理右键菜单 =====
 let ctxRow = null;
 function placeContextMenu(menu,x,y){
-  const z=Number(document.documentElement.style.zoom)||1;
+  const z=parseFloat(getComputedStyle(document.documentElement).zoom)||1;
+  if(menu.parentElement!==document.body)document.body.append(menu);
+  menu.style.position='fixed';menu.style.zIndex='210000';menu.style.width=Math.min(300,(innerWidth-16)/z)+'px';menu.style.maxWidth=menu.style.width;menu.style.minWidth='0';
   menu.style.display='block';menu.style.maxHeight=Math.max(100,(innerHeight-16)/z)+'px';
   const rect=menu.getBoundingClientRect();
   menu.style.left=Math.max(8,Math.min(x,innerWidth-rect.width-8))/z+'px';
@@ -4859,8 +5184,8 @@ function showModelContextMenu(e,row){
   const action=(act,label,icon,tip)=>contextAction(act,label,icon,tip);
   const group=(label,icon,items)=>'<details class="ctx-group"><summary class="ctx-group-label" data-tip="展开'+esc(label)+'功能；菜单项可悬停查看用途">'+_icon(icon)+label+_icon('chevron-down','ic ctx-chevron')+'</summary><div>'+items+'</div></details>';
   menu.innerHTML='<div class="ctx-caption">'+esc(row.civitai_name||row.name||'模型操作')+'</div>'+
-    action('detail','查看模型信息','info')+action('favorite',isModelFavorite(row.path)?'取消收藏置顶':'收藏并置顶','star')+action('folder','打开所在文件夹','folder')+action('move','移动到…文件夹','folder','只移动当前右键模型及附属文件、图片文件夹，不包含其它勾选模型')+action('site','打开 C站','external')+
-    '<hr class="ctx-sep"/>'+group('复制','copy',action('copy_name','复制文件名','copy')+action('copy_cname','复制 C站模型名','copy'))+
+    action('detail','查看模型信息','info')+action('share',CFTI18n.t('share.action'),'external')+action('favorite',isModelFavorite(row.path)?'取消收藏置顶':'收藏并置顶','star')+action('folder','打开所在文件夹','folder')+action('move','移动到…文件夹','folder','只移动当前右键模型及附属文件、图片文件夹，不包含其它勾选模型')+action('site','打开 C站','external')+
+    '<hr class="ctx-sep"/>'+group('复制','copy',action('copy_name','复制文件名','copy')+action('copy_cname','复制 C站模型名','copy')+action('copy_path',CFTI18n.t('models.copyPath'),'copy')+action('copy_site',CFTI18n.t('models.copySite'),'copy')+action('copy_cover',CFTI18n.t('models.copyCover'),'copy'))+
     group('改名与整理','pencil',action('rename','自定义改名','pencil')+action('rename_c','文件名 → C站名称','pencil')+action('localize','文件名翻译为中文','file')+action('organize','按分类规则整理','folder','按设置里的分类规则移动此模型及附属文件；不是刷新或扫描，需先配置目标环境'))+
     group('元数据与更新','settings',action('rp','识别模型信息','search')+action('sdjson','生成 SD 元数据 JSON','file')+action('wl','不再提醒此模型更新','refresh'))+
     '<hr class="ctx-sep"/>'+action('del','移入回收站','trash','可从系统回收站恢复');
@@ -4888,8 +5213,19 @@ $("#ctxMenu").addEventListener("click", async (e) => {
   $("#ctxMenu").style.display = "none";
   const path = ctxRow.path;
   try {
+    if(act==='share'){await window.CFTModelShare.create(ctxRow.path);return;}
+    if(['copy_path','copy_site','copy_cover'].includes(act)){
+      const row=ctxRow;let value=act==='copy_path'?row.path:'';
+      if(act!=='copy_path'){
+        const raw=await api.call('get_model_detail',row.path);const detail=typeof raw==='string'?JSON.parse(raw):raw||{};
+        if(act==='copy_site'){const info=detail.info||{};const mid=row.modelId||info.modelId||info.id;value=row.url||info.url||(mid?'https://civitai.com/models/'+encodeURIComponent(mid):'');if(!/^https:\/\/(?:www\.)?civitai\.(?:com|red)\/models\//i.test(value))value='';}
+        else {const cover=(detail.covers||[]).find(c=>/^https?:\/\//i.test(c.orig_url||c.url||''));value=cover&&(cover.orig_url||cover.url)||'';}
+      }
+      if(!value){showToast(CFTI18n.t('models.noLink'));return;}
+      await window.__copyText(value);showToast(CFTI18n.t('models.copied'));return;
+    }
     if (act === "favorite") {await toggleModelFavorite(path);return;}
-    if (act === "detail") {await showModelDetail(path);return;}
+    if (act === "detail") {await showModelDetail(path,"",{full:true});return;}
     if (act === "folder") { api.call("open_in_folder", path); return; }
     if (act === "copy_name") {
       try { await window.__copyText(ctxRow.name || ""); setStatus("已复制文件名: " + ctxRow.name); }
@@ -4994,7 +5330,7 @@ async function showMoveDialog(path) {
   finally{mmMoving=false;}
 }
 
-function pollMmProgress() {
+function pollMmProgress(coverPaths = null) {
   const t = setInterval(async () => {
     const p = await api.call("get_mm_progress");
     if (p && p.running) {
@@ -5006,6 +5342,7 @@ function pollMmProgress() {
       if (p.result && typeof p.result === "object" && !Array.isArray(p.result) && p.result.ok !== undefined) {
         setStatus(p.msg + "（成功 " + p.result.ok + "，跳过 " + (p.result.skip || 0) + "）");
       }
+      if (coverPaths) for (const path of coverPaths) mmInvalidateCover(path);
       await api.call("scan_models");
       pollMmScan();
     }
@@ -5018,6 +5355,7 @@ $("#mmHashIndex").addEventListener("click", () => {
   CftIntegrity.openIndex();
 });
 mmOp("mmJson", (p) => api.call("mm_gen_json", p, true));
+document.addEventListener('click',e=>{if(e.target.closest('#mmBatchCovers'))$('#mmCovers').click();});
 mmOp("mmCovers", (p) => api.call("mm_download_covers", p));
 mmOp("mmTranslate", (p) => api.call("mm_translate_descs", p));
 $("#mmOrganize").addEventListener("click", async () => {
@@ -5326,7 +5664,7 @@ function pollRp() {
 }
 
 // ================= 设置 =================
-// 只保留终末地亮/暗；旧主题配置按原亮暗迁移，不会复活已移除的主题。
+// 保留本地十六套主题；旧主题配置按原亮暗迁移，不会复活未知主题。
 const THEME_VALUES = new Set(["dark","dark_purple","dark_blue","dark_green","dark_red","dark_graphite","dark_pink","dark_rose","light","light_blue","light_pink","light_green","metro","modern","dark_endfield","light_endfield"]);
 function normalizeEndfieldTheme(value, cfg = {}) {
   const theme = String(value || "");
@@ -5371,6 +5709,11 @@ const SETTING_FIELDS = [
   ["下载", "comfyui_url", "ComfyUI 地址（运行体检用，默认 127.0.0.1:8188）", "text"],
   ["下载", "rename_clean_rules", "文件名清理符号", "select", [["", "不清理"], ["comma", "去逗号（推荐）"], ["comma,paren", "去逗号 + 括号"], ["comma,paren,dash", "去逗号+括号，横线/下划线→空格"]]],
   ["下载", "metadata_format", "metadata 格式", "select", ["sd", "civitai", "both"]],
+  ["翻译", "translation_provider", "翻译服务", "select", [["mymemory","MyMemory"],["baidu","Baidu"],["deepseek","DeepSeek"],["opencode","OpenCode Zen"],["custom","OpenAI-compatible API"]]],
+  ["翻译", "translation_protocol", "API 协议", "select", [["chat","OpenAI Chat Completions"],["responses","OpenAI Responses"],["anthropic","Anthropic Messages"],["gemini","Google Gemini"]]],
+  ["翻译", "translation_base_url", "API 地址", "text"],
+  ["翻译", "translation_model", "模型 ID", "text"],
+  ["翻译", "translation_api_key", "API Key", "password"],
   ["翻译", "baidu_appid", "百度翻译 APP ID", "text"],
   ["翻译", "baidu_key", "百度翻译密钥", "password"],
   ["翻译", "auto_translate", "反向解析自动翻译", "bool"],
@@ -5419,6 +5762,7 @@ const SETTING_FIELDS = [
   ["界面", "name_scroll_start_pause", "名称滚动：开头停顿（毫秒）", "number"],
   ["界面", "name_scroll_end_pause", "名称滚动：末尾停顿（毫秒）", "number"],
   ["界面", "masonry_card_width", "瀑布流图片大小", "range", [140,420,10]],
+  ["界面", "model_share_theme", CFTI18n.t("share.theme"), "select", [["dark",CFTI18n.t("share.dark")],["light",CFTI18n.t("share.light")]]],
   ["界面", "model_list_hover", "列表悬停预览", "select", [["thumbnail","仅缩略图（默认）"],["text","仅文字"],["both","文字和缩略图"],["none","关闭"]]],
   ["界面", "model_grid_size", "方格图片大小", "range", [100,500,10]],
   ["界面", "model_pagination", "模型管理翻页模式", "bool"],
@@ -5523,6 +5867,7 @@ function applyCustomUi() {
 function applyUiAppearance() {
   if(!state.cfg)return;
   normalizeThemeConfig(state.cfg);
+  window.CFTI18n?.apply(state.cfg.ui_language);
   const root = document.documentElement;
   root.dataset.theme = state.cfg.theme;
   delete root.dataset.scheme;
@@ -5616,8 +5961,6 @@ function buildSettingsForm() {
   normalizeThemeConfig(state.cfg);
   buildWorkbenchSettings();
 }
-
-
 
 // 密码框小眼睛（切换明文显示）
 $("#settingsForm").addEventListener("click", (e) => {
@@ -5777,6 +6120,7 @@ $("#settingsForm").addEventListener("change", (e) => {
     const previous=state.cfg[key];state.cfg[key]=val;
     api.call('save_config',{[key]:val}).then(async ok=>{
       if(!ok)throw new Error('保存失败');
+      if(typeof filterWorkbenchSettings==='function')filterWorkbenchSettings();
       const r=await api.call('download_hud_control','sync');
       setStatus(r?.ok?'悬浮窗设置已保存':r?.msg||'当前无法显示悬浮窗');
     }).catch(()=>{state.cfg[key]=previous;setStatus('悬浮窗设置保存失败');});
@@ -5830,8 +6174,9 @@ $("#btnTestApi").addEventListener("click", async () => {
   setStatus(r.ok ? "API 正常" : "API 失败");
 });
 $("#btnTestBaidu").addEventListener("click", async () => {
-  const r = await api.call("test_baidu");
-  infoBox("<p>" + esc(r.msg || "") + "</p>", r.ok ? "百度翻译正常" : "百度翻译失败");
+  const button=document.getElementById('btnTestBaidu');button.disabled=true;
+  try{const fields={};for(const key of ['translation_provider','translation_protocol','translation_base_url','translation_model','translation_api_key','baidu_appid','baidu_key'])fields[key]=document.getElementById('setting-'+key)?.value||'';
+  const r=await api.call('test_translation_service',fields);showToast(r?.ok?CFTI18n.t('translation.test.ok')+' '+r.text:CFTI18n.t('translation.test.failed'));}catch{showToast(CFTI18n.t('translation.test.failed'));}finally{button.disabled=false;}
 });
 $("#btnOnboarding").addEventListener("click", () => showOnboarding());
 
@@ -5906,7 +6251,7 @@ async function init() {
 }
 
 // ===== 首次使用引导（主题 / 下载目录 / API key / 模型目录 / 反向解析） =====
-const OB_STEPS = ["申请 API Key", "页面介绍", "主题", "下载目录", "模型目录", "反向解析"];
+const OB_STEPS = ["ob.step.0", "ob.step.1", "ob.step.2", "ob.step.3", "ob.step.4", "ob.step.5"];
 let obStep = 0;
 let obTheme = "dark_endfield";
 let obDirVal = "";   // 跨步骤保存（输入框只在对应步骤渲染）
@@ -5922,7 +6267,7 @@ function setObMini(mini) {
   mask.classList.toggle("mini", mini);
   setOnboardingBackground(!mini);
   if (mini) {
-    $("#obMiniTitle").textContent = OB_STEPS[obStep] + "（第 " + (obStep + 1) + "/" + OB_STEPS.length + " 步）";
+    $("#obMiniTitle").textContent = window.CFTI18n.t("ob.stepSummary",{step:window.CFTI18n.t("ob.step."+obStep),current:obStep+1,total:OB_STEPS.length});
   }
 }
 $("#obMiniContinue").addEventListener("click", () => setObMini(false));
@@ -5932,7 +6277,7 @@ $("#obMiniClose").addEventListener("click", async () => {
 });
 // 引导类弹窗统一收起：AI 不需要人类的新手引导/教程，后端一条命令即可关闭。
 let _obAiOff = null;
-function setOnboardingBackground(blocked){for(const element of document.querySelectorAll("body>.nav-wrap,body>.content"))element.inert=blocked;}
+function setOnboardingBackground(blocked){document.documentElement.dataset.onboardingOpen=String(blocked);for(const element of document.querySelectorAll("body>.nav-wrap,body>.content"))element.inert=blocked;}
 function hideOnboardingOverlay() {
   const mask = $("#obMask");
   if (mask && mask.style.display !== "none") {
@@ -5994,106 +6339,54 @@ function showOnboarding() {
   renderOnboarding();
 }
 function renderOnboarding() {
-  if($("#obStepNumber"))$("#obStepNumber").textContent=String(obStep+1).padStart(2,"0");
-  $("#obSteps").innerHTML = OB_STEPS.map((s, i) =>
-    '<div class="ob-step ' + (i === obStep ? "active" : i < obStep ? "done" : "") + '">' + s + "</div>").join("");
-  $("#obPrev").style.display=obStep===0?"none":"inline-block";
-  $("#obNext").disabled=obStep===0&&!obKeyVal.trim();
-  $("#obNext").textContent = obStep === OB_STEPS.length - 1 ? "完成 " : "下一步";
-  const body = $("#obBody");
-  if (obStep === 1) {
-    const pages=[
-      ['download','download','批量下载','粘贴模型链接，解析后选择文件和保存位置，再开始下载。'],
-      ['dlmanager','list','下载管理','查看进度，暂停或重试；已结束任务可收进历史，打开实际文件位置。'],
-      ['models','layers','模型管理','扫描本地目录；单击选中并更新右侧详情，星标收藏置顶。'],
-      ['library','image','资源库','索引 ComfyUI 产出的图片与视频；按底模、文件夹、标签筛选，单击看提示词与参数。'],
-      ['updates','refresh','检查更新','检查已有模型的新版本，选择需要更新的文件，不会自动删除旧版。'],
-      ['reverse','search','反向解析','已有文件但缺少封面、名称或触发词？从这里识别 C站模型信息。'],
-      ['workflow','workflow','工作流分析','打开 ComfyUI 的 JSON / PNG，查看节点、参数与缺少的模型。'],
-      ['settings','settings','设置','目录、账号、字体、主题、启动方式与分类规则；关键词可搜索。']
-    ];
-    body.innerHTML='<p class="ob-label">先认识这些页面。点击任意页面直接体验，引导会缩到右下角，随时可以继续。</p><div class="ob-page-grid">'+pages.map(([page,icon,title,text])=>'<button class="ob-page-card" data-page="'+page+'">'+_icon(icon)+'<span><b>'+title+'</b><small>'+text+'</small></span></button>').join('')+'</div>';
+  const tr=(key,params)=>window.CFTI18n.t(key,params);
+  const text=(key,tag='span')=>`<${tag} data-i18n="${key}">${esc(tr(key))}</${tag}>`;
+  if($('#obStepNumber'))$('#obStepNumber').textContent=String(obStep+1).padStart(2,'0');
+  $('#obSteps').innerHTML=OB_STEPS.map((_,i)=>`<div class="ob-step ${i===obStep?'active':i<obStep?'done':''}" data-i18n="ob.step.${i}">${esc(tr('ob.step.'+i))}</div>`).join('');
+  $('#obPrev').hidden=obStep===0;$('#obPrev').style.display=obStep===0?'none':'inline-block';
+  $('#obNext').disabled=obStep===0&&!obKeyVal.trim();
+  const body=$('#obBody');
+  if(obStep===0){
+    body.innerHTML=`<div class="ob-label">${text('ob.key.heading')}</div>
+      <input class="input" id="obKey" type="password" value="${esc(obKeyVal)}" data-i18n-placeholder="ob.key.placeholder" placeholder="${esc(tr('ob.key.placeholder'))}"/>
+      <div class="ob-guide" id="obGuide"><div style="font-weight:600;margin-bottom:6px">${text('ob.key.guide')}</div>
+      <div>${text('ob.key.open')} <a class="ob-link" id="obApiPage">civitai.red/user/account</a> ${text('ob.key.account')}</div>
+      <div>${text('ob.key.generate')}</div><div>${text('ob.key.paste')}</div></div>
+      <div class="ob-actions2"><button class="btn" id="obToggleGuide" data-action-icon="check">${text('ob.key.help')}</button>
+      <button class="btn" id="obOpenApi" data-action-icon="check">${text('ob.key.openPage')}</button></div>
+      <div class="ob-local-note">${text('ob.key.offline')}</div>`;
+    $('#obKey').oninput=()=>{obKeyVal=$('#obKey').value;$('#obNext').disabled=!obKeyVal.trim();};
+    $('#obToggleGuide').onclick=()=>{const g=$('#obGuide');g.hidden=false;const zoom=parseFloat(getComputedStyle(document.documentElement).zoom)||1;const top=(g.getBoundingClientRect().top-body.getBoundingClientRect().top)/zoom+body.scrollTop;body.scrollTo({top,behavior:'instant'});};
+    $('#obOpenApi').onclick=$('#obApiPage').onclick=()=>api.call('open_url','https://civitai.red/user/account');
+  }else if(obStep===1){
+    const pages=[['download','download'],['dlmanager','list'],['models','layers'],['library','image'],['updates','refresh'],['reverse','search'],['workflow','workflow'],['settings','settings']];
+    body.innerHTML=`<p class="ob-label">${text('ob.pages.intro')}</p><div class="ob-page-grid">`+pages.map(([page,icon])=>`<button class="ob-page-card" data-page="${page}">${_icon(icon)}<span>${text('nav.'+page,'b')}${text('ob.page.'+page,'small')}</span></button>`).join('')+'</div>';
     body.querySelectorAll('[data-page]').forEach(button=>button.onclick=()=>{obStartPage=button.dataset.page;switchPage(obStartPage);setObMini(true);});
-  } else if (obStep === 2) {
+  }else if(obStep===2){
     const options=SETTING_FIELDS.find(field=>field[1]==='theme')[4];
-    body.innerHTML='<p class="ob-label">选择终末地亮色或暗色，设置里还能调整字体、字号和布局。</p><div class="ob-themes">'+options.map(([value,label])=>'<button class="btn ob-theme" data-t="'+esc(value)+'">'+esc(label)+'</button>').join('')+'</div>';
+    body.innerHTML=`<p class="ob-label">${text('ob.theme.intro')}</p><div class="ob-themes">`+options.map(([value,label])=>`<button class="btn ob-theme" data-t="${esc(value)}">${['dark_endfield','light_endfield'].includes(value)?text('ob.theme.'+value):esc(label)}</button>`).join('')+'</div>';
     body.querySelectorAll('[data-t]').forEach(button=>{button.classList.toggle('sel',button.dataset.t===obTheme);button.onclick=()=>{obTheme=button.dataset.t;state.cfg.theme=obTheme;document.documentElement.dataset.theme=obTheme;applyUiAppearance();body.querySelectorAll('[data-t]').forEach(b=>b.classList.toggle('sel',b===button));};});
-  } else if (obStep === 3) {
-    body.innerHTML =
-      '<div class="ob-label">下载目录（模型下载后存放位置，可修改）</div>' +
-      '<div style="display:flex;gap:8px"><input class="input" id="obDir" style="flex:1" value="' + esc(obDirVal) + '"/>' +
-      '<button class="btn" id="obBrowse">浏览</button></div>' +
-      '<div style="color:var(--text-dim);font-size:calc(12px * var(--type-scale, 1));margin-top:6px">默认：软件根目录下的 downloads/models 文件夹</div>';
-    $("#obDir").addEventListener("input", () => { obDirVal = $("#obDir").value; });
-    $("#obBrowse").addEventListener("click", async () => {
-      const picked = await api.call("pick_dir");
-      if (picked) { obDirVal = picked; $("#obDir").value = picked; }
-    });
-    $("#obBrowse2") && null;
-  } else if (obStep === 0) {
-    body.innerHTML =
-      '<div class="ob-label">第一步：先申请 Civitai API Key（免费申请，用于查询模型信息与下载）</div>' +
-      '<input class="input" id="obKey" type="password" value="' + esc(obKeyVal) + '" placeholder="粘贴你的 API Key"/>' +
-      '<div class="ob-guide" id="obGuide">' +
-      '<div style="font-weight:600;margin-bottom:6px">如何注册 API Key：</div>' +
-      '<div>1. 打开 <a class="ob-link" id="obApiPage">civitai.red/user/account</a>（登录后点 Account Settings 生成 API Keys）</div>' +
-      '<div>2. 登录账号后点击「New API Key」生成</div>' +
-      '<div>3. 复制生成的 Key 粘贴到上方输入框即可</div></div>' +
-      '<div class="ob-actions2"><button class="btn" id="obToggleGuide">如何注册 API？</button>' +
-      '<button class="btn" id="obOpenApi">打开注册页</button></div>' +
-      '<div style="color:var(--text-dim);font-size:calc(12px * var(--type-scale, 1));margin-top:6px">可先跳过引导使用离线功能；联网查询与下载时再补填 API Key。Key 仅保存到本地。</div>';
-    $("#obKey").addEventListener("input", () => { obKeyVal = $("#obKey").value;$("#obNext").disabled=!obKeyVal.trim(); });
-    $("#obToggleGuide").addEventListener("click", () => {
-      const g = $("#obGuide");
-      g.style.display = g.style.display === "none" ? "block" : "none";
-    });
-    $("#obOpenApi").addEventListener("click", () => api.call("open_url", "https://civitai.red/user/account"));
-    $("#obApiPage").addEventListener("click", () => api.call("open_url", "https://civitai.red/user/account"));
-  } else if (obStep === 4) {
-    // 模型管理目录：手把手选择（可多目录）
-    body.innerHTML =
-      '<div class="ob-label">模型管理目录 —— 你本地存放模型的地方</div>' +
-      '<div class="ob-hint">软件从这里扫描模型、显示封面和触发词。WebUI 与 ComfyUI 分开存放的，把两个目录都填上（每行一个）：</div>' +
-      '<textarea class="input" id="obModelDirs" rows="3" style="width:100%;box-sizing:border-box">' + esc(obModelDirs.join("\n")) + '</textarea>' +
-      '<div class="ob-actions2"><button class="btn" id="obBrowseModels">选择文件夹</button>' +
-      '<button class="btn" id="obBrowseModels2">再添加一个</button></div>' +
-      '<div style="color:var(--text-dim);font-size:calc(12px * var(--type-scale, 1));margin-top:6px">常见路径：D:\\sd-webui-forge-neo\\webui\\models（WebUI）、D:\\ComfyUI\\models（ComfyUI）</div>';
-    const sync = () => { obModelDirs = $("#obModelDirs").value.split("\n").map((s) => s.trim()).filter(Boolean); };
-    $("#obModelDirs").addEventListener("input", sync);
-    const addDir = async () => {
-      const picked = await api.call("pick_dir");
-      if (!picked) return;
-      sync();
-      if (!obModelDirs.includes(picked)) obModelDirs.push(picked);
-      $("#obModelDirs").value = obModelDirs.join("\n");
-    };
-    $("#obBrowseModels").addEventListener("click", async () => {
-      const picked = await api.call("pick_dir");
-      if (!picked) return;
-      obModelDirs = [picked];
-      $("#obModelDirs").value = picked;
-    });
-    $("#obBrowseModels2").addEventListener("click", addDir);
-  } else {
-    // 反向解析：推荐但可跳过
-    body.innerHTML =
-      '<div class="ob-label">反向解析（强烈推荐，也可跳过）</div>' +
-      '<div class="ob-hint">把你已下载的模型文件识别出 C 站信息：自动匹配模型名、触发词（tags）、类型和基础模型，并生成封面。</div>' +
-      '<div class="ob-hint" style="margin-top:4px">做完后，模型管理里每个模型才有名字和触发词可复制；<b>跳过也不影响其他功能</b>。</div>' +
-      '<div class="ob-actions2"><button class="btn btn-primary" id="obGoRp">立即体验（推荐）</button>' +
-      '<button class="btn" id="obSkipRp">跳过（以后在 反向解析 页随时可用）</button></div>';
-    $("#obGoRp").addEventListener("click", async () => {
-      if(await finishOnboarding()!==true)return;
-      startReverseTutorial();
-    });
-    $("#obSkipRp").addEventListener("click", async () => {
-      await finishOnboarding();
-    });
+  }else if(obStep===3){
+    body.innerHTML=`<div class="ob-label">${text('ob.download.heading')}</div><div style="display:flex;gap:8px"><input class="input" id="obDir" style="flex:1;min-width:0" value="${esc(obDirVal)}"/><button class="btn" id="obBrowse" data-action-icon="folder">${text('ob.browse')}</button></div><div class="ob-local-note">${text('ob.download.default')}</div>`;
+    $('#obDir').oninput=()=>{obDirVal=$('#obDir').value;};
+    $('#obBrowse').onclick=async()=>{const picked=await api.call('pick_dir');if(picked){obDirVal=picked;$('#obDir').value=picked;}};
+  }else if(obStep===4){
+    body.innerHTML=`<div class="ob-label">${text('ob.models.heading')}</div><div class="ob-hint">${text('ob.models.intro')}</div><textarea class="input" id="obModelDirs" rows="3" style="width:100%;box-sizing:border-box">${esc(obModelDirs.join('\n'))}</textarea><div class="ob-actions2"><button class="btn" id="obBrowseModels" data-action-icon="folder">${text('ob.models.choose')}</button><button class="btn" id="obBrowseModels2" data-action-icon="plus">${text('ob.models.add')}</button></div><div class="ob-local-note">${text('ob.models.paths')} <bdi>D:\\sd-webui-forge-neo\\webui\\models</bdi> (WebUI)、<bdi>D:\\ComfyUI\\models</bdi> (ComfyUI)</div>`;
+    const sync=()=>{obModelDirs=$('#obModelDirs').value.split('\n').map(s=>s.trim()).filter(Boolean);};
+    $('#obModelDirs').oninput=sync;
+    $('#obBrowseModels').onclick=async()=>{const picked=await api.call('pick_dir');if(picked){obModelDirs=[picked];$('#obModelDirs').value=picked;}};
+    $('#obBrowseModels2').onclick=async()=>{const picked=await api.call('pick_dir');if(!picked)return;sync();if(!obModelDirs.includes(picked))obModelDirs.push(picked);$('#obModelDirs').value=obModelDirs.join('\n');};
+  }else{
+    body.innerHTML=`<div class="ob-label">${text('ob.reverse.heading')}</div><div class="ob-hint">${text('ob.reverse.intro')}</div><div class="ob-hint" style="margin-top:4px">${text('ob.reverse.note')} <b>${text('ob.reverse.optional')}</b></div><div class="ob-actions2"><button class="btn btn-primary" id="obGoRp" data-action-icon="right">${text('ob.reverse.try')}</button><button class="btn" id="obSkipRp" data-action-icon="right">${text('ob.reverse.skip')}</button></div>`;
+    $('#obGoRp').onclick=async()=>{if(await finishOnboarding()!==true)return;startReverseTutorial();};
+    $('#obSkipRp').onclick=()=>finishOnboarding();
   }
   body.scrollTop=0;
-  $('#obSkipAll')?.remove();$('#obNext').insertAdjacentHTML('beforebegin','<button class="btn" id="obSkipAll">跳过引导，直接使用</button>');
-  $('#obSkipAll').disabled=false;$('#obSkipAll').title='无需填写 Key，可先使用离线功能';
+  $('#obSkipAll')?.remove();$('#obNext').insertAdjacentHTML('beforebegin','<button class="btn" id="obSkipAll" data-action-icon="info"></button>');
+  $('#obSkipAll').append(document.createTextNode(tr('skip')));
+  $('#obSkipAll').disabled=false;$('#obSkipAll').dataset.i18nTitle='ob.skipHint';$('#obSkipAll').title=tr('ob.skipHint');
   $('#obSkipAll').onclick=()=>finishOnboarding({skip:true});
+  window.CFTEndfieldControls?.refresh();window.CFTI18n.refresh();
 }
 
 // 引导完成：检测 ComfyUI 模型根，用户确认后才开启按类型分流
@@ -6119,7 +6412,7 @@ async function maybeOfferComfyRouting(dirs) {
 // 引导完成：保存全部配置
 async function finishOnboarding(options={}) {
   const skip=options.skip===true;
-  if(!skip&&!obKeyVal.trim()){obStep=0;renderOnboarding();showToast("请先申请并填写 Civitai API Key");return false;}
+  if(!skip&&!obKeyVal.trim()){obStep=0;renderOnboarding();showToast(window.CFTI18n.t("ob.key.required"));return false;}
   state.cfg.onboarding_done = true;
   state.cfg.api_key = (obKeyVal || "").trim() || (skip ? state.cfg.api_key || "" : "");
   state.cfg.download_dir = (obDirVal || state.cfg.download_dir || "").trim();
@@ -6130,7 +6423,7 @@ async function finishOnboarding(options={}) {
   await maybeOfferComfyRouting(dirs);
   document.documentElement.dataset.theme = obTheme;
         applyUiAppearance();
-  if(!await api.call("save_config", state.cfg)){showToast("设置保存失败，请重试");return;}
+  if(!await api.call("save_config", state.cfg)){showToast(window.CFTI18n.t("ob.saveFailed"));return;}
   state.cfg = await api.call("get_config");
   buildSettingsForm();
   applyZoom(Number(state.cfg.ui_zoom) || 100);
@@ -6181,7 +6474,7 @@ function _icon(name, cls) {
 
 function _msTag(r) {
   // 卡片上不再显示「已最新」等文字标签（无更新默认不显示任何标记）；
-  // 有更新的模型用右上角 ❗ 角标（.ms-upd，点击去 C 站）
+  // 有更新的模型用右上角无底色直角循环角标（.ms-upd，点击去 C 站）
   return "";
 }
 
@@ -6260,26 +6553,42 @@ function fillMmBaseOptions() {
   bf.value = cur;
 }
 
-function _closeMmMenus() {
+function _closeMmMenus(force=false) {
   document.querySelectorAll(".btn-group.open").forEach((g) => {
+    if(!force&&g._menu?.classList.contains("ef-model-inline-menu"))return;
     g.classList.remove("open");
     const m = g._menu;
     if (m) m.classList.remove("open");
+    g._trigger?.setAttribute("aria-expanded","false");
   });
 }
 
 // 打开菜单：把菜单移到 body（portal），用 fixed 定位 + 完全不透明背景 —— 任何祖先的
 // overflow / transform / stacking context 都影响不到它
 function _mmOpenMenu(grp, menu, btn) {
+  fmClose();
+  _closeMmMenus(true);
+  if(document.documentElement.dataset.endfield==='true'&&btn.closest('.ef-model-icon-strip')){
+    const tools=btn.closest('.ef-model-tools'),strip=tools.querySelector('.ef-model-icon-strip');strip.after(menu);
+    menu.classList.add('ef-model-inline-menu');menu.style.cssText='';menu.setAttribute('role','menu');menu.setAttribute('aria-label',btn.textContent.trim());
+    for(const item of menu.querySelectorAll('.mm-item')){
+      if(!item.dataset.iconRow||!item.querySelector(':scope>.ef-model-subcaption')){const label=item.textContent.trim();const icon=item.dataset.icon||({custom:'pencil',rename_c:'tag',localize:'globe'})[item.dataset.ract]||({logs:'file'})[item.dataset.act]||({mmSelAll:'check',mmSelNone:'x',mmSelInv:'refresh'})[item.id]||(item.dataset.goto?'settings':item.dataset.proxy?.includes('Covers')?'image':'settings');item.replaceChildren();item.insertAdjacentHTML('afterbegin',_icon(icon));const caption=document.createElement('span');caption.className='ef-model-subcaption';caption.textContent=label;if(item.dataset.i18n){caption.dataset.i18n=item.dataset.i18n;delete item.dataset.i18n;}item.append(caption);item.dataset.iconRow='true';item.classList.add('ef-model-subtool','ef-model-tool-button');item.classList.remove('ef-pill-action','ef-footer-action');if(item.tagName!=='BUTTON'){item.tabIndex=0;item.setAttribute('role','menuitem');item.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();item.click();}});}}
+      const source=item.dataset.proxy?document.getElementById(item.dataset.proxy):null;item.setAttribute('aria-disabled',String(!!source?.disabled));
+    }
+    menu.classList.add('open');grp.classList.add('open');grp._menu=menu;grp._trigger=btn;menu._owner=grp;btn.setAttribute('aria-expanded','true');return;
+  }
+
   if (menu.parentElement !== document.body) document.body.appendChild(menu);
   menu.style.position = "fixed";
   menu.style.background = "var(--surface, #fff)";   // 暗色模式下跟随主题面
   menu.style.zIndex = "var(--z-dropdown, 340)";
-  const r = btn.getBoundingClientRect();
-  const w = menu.offsetWidth || 220;
-  menu.style.left = Math.max(8, Math.min(r.left, (window.innerWidth || 1920) - w - 8)) + "px";
-  menu.style.top = (r.bottom + 2) + "px";
   menu.classList.add("open");
+  const z = Number(document.documentElement.style.zoom) || 1;
+  const r = btn.getBoundingClientRect(), box = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(r.left, innerWidth - box.width - 8));
+  const top = r.bottom + box.height + 2 <= innerHeight - 8 ? r.bottom + 2 : Math.max(8, r.top - box.height - 2);
+  menu.style.left = left / z + "px";
+  menu.style.top = top / z + "px";
   grp.classList.add("open");
   grp._menu = menu;
   menu._owner = grp;
@@ -6308,7 +6617,7 @@ function bindMmMetro() {
       // 菜单首次打开后会 portal 到 body，此时 grp.querySelector 找不到它 → 用记住的引用兜底（否则第二次点不开）
       const menu = grp.querySelector(".mm-menu") || grp._menu || null;
       const wasOpen = grp.classList.contains("open");
-      _closeMmMenus();
+      _closeMmMenus(true);
       if (!wasOpen && menu) _mmOpenMenu(grp, menu, btn);   // 箭头翻转由 CSS 负责（.btn-group.open .car svg）
     });
   });
@@ -6340,7 +6649,7 @@ function bindMmMetro() {
     if (e.target && e.target.closest && e.target.closest(".mm-menu")) return;   // 点在菜单里不关
     _closeMmMenus();
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") _closeMmMenus(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") {const trigger=document.querySelector(".btn-group.open")?._trigger;_closeMmMenus(true);trigger?.focus({preventScroll:true});} });
   // 窗口尺寸变化时，已打开的菜单重新定位（避免飘走）
   window.addEventListener("resize", () => {
     document.querySelectorAll(".btn-group.open").forEach((g) => {
@@ -6361,7 +6670,7 @@ function bindMmMetro() {
   const af2 = document.getElementById("mmAuthorF");
   if (af2) af2.addEventListener("change", () => { state.mmAuthorF = af2.value; applyMmFilter(); });
   const cf = document.getElementById("mmCoverF");
-  if (cf) cf.addEventListener("change", () => { state.mmCoverF = cf.value; applyMmFilter(); });
+  if (cf) cf.addEventListener("change", () => { state.mmCoverF = cf.value; state.mmPage = 1; applyMmFilter(); });
   if (sf) sf.addEventListener("change", () => { state.mmStF = sf.value; applyMmFilter(); });
   if (so) so.addEventListener("change", () => {
     if (!so.value) state.mmSort = { col: null, rev: false };
@@ -6391,7 +6700,9 @@ function bindMmMetro() {
       const raw = String(src.textContent || "");
       const lbl = _clean(raw);       // SVG 代理标签不重复显示装饰符号。
       const ic = el.dataset.icon ? _icon(el.dataset.icon) : "";
-      if (el.innerHTML !== (ic + lbl)) el.innerHTML = ic + lbl;
+      const caption=el.querySelector(':scope>.ef-model-subcaption');
+      if(caption){if(caption.textContent!==lbl)caption.textContent=lbl;}
+      else if (el.innerHTML !== (ic + lbl)) el.innerHTML = ic + lbl;
       el.disabled = !!src.disabled;
       el.style.display = (src.style.display === "none") ? "none" : "";
     };
@@ -8775,7 +9086,7 @@ function libInit() {
 }
 try { libInit(); } catch (e) { /* 资源库标记未就位时不影响其它页面 */ }
 // Manual recovery entry: hiding the HUD never stops downloads.
-document.getElementById("dlShowHud")?.addEventListener("click",async()=>{try{const r=await api.call("download_hud_control","show");setStatus(r?.ok?"桌面悬浮窗已显示":r?.msg||"悬浮窗不可用");}catch{setStatus("悬浮窗打开失败");}});
+document.getElementById("dlShowHud")?.addEventListener("click",async()=>{try{const r=await api.call("download_hud_control","toggle");if(r?.ok)document.getElementById("dlShowHud").setAttribute("aria-pressed",String(r.visible));setStatus(r?.ok?(r.visible?"桌面悬浮窗已显示":"桌面悬浮窗已隐藏"):r?.msg||"悬浮窗不可用");}catch{setStatus("悬浮窗打开失败");}});
 
 /* ============================================================================
    参考图库（C 站单图收藏 + 生成元数据）

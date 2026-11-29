@@ -4,7 +4,8 @@ from pathlib import Path
 import urllib.request,urllib.error
 from urllib.parse import quote,urlsplit
 ROOT=Path(__file__).resolve().parents[1]
-DEFAULT_REPO='ADVICEsama/CivitaiFreeTool'      # 默认仍指官方；二开自测发布用 --repo 指定自己的 fork
+FORK_REPO='zuiyi233/CivitaiFreeTool'          # 本 fork 只发布到这里，不碰官方 upstream
+DEFAULT_REPO=FORK_REPO
 
 def git(*args):
     return subprocess.check_output(['git','-c','safe.directory='+str(ROOT),'-C',str(ROOT),*args],text=True).strip()
@@ -44,10 +45,12 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('version');parser.add_argument('notes');parser.add_argument('--assets-dir',type=Path,required=True)
-    parser.add_argument('--repo',default=DEFAULT_REPO,help='发布目标仓库 owner/name（二开发布填自己的 fork；默认官方）')
+    parser.add_argument('--repo',default=DEFAULT_REPO,help='发布目标仓库 owner/name（本 fork 固定为 zuiyi233/CivitaiFreeTool）')
     parser.add_argument('--remote',default='origin',help='源码推送的 git remote 名，用来强制"代码与发布同一个仓库"')
     args=parser.parse_args();version=args.version.lstrip('v');tag='v'+version
-    repo=normalize_repo(args.repo);api='https://api.github.com/repos/'+repo
+    repo=normalize_repo(args.repo)
+    if repo.lower()!=FORK_REPO.lower():raise RuntimeError('本 fork 只允许发布到 '+FORK_REPO+'，禁止发布到官方 upstream')
+    api='https://api.github.com/repos/'+repo
     head=git('rev-parse','HEAD');remote=git('ls-remote',args.remote,'refs/heads/main').split()[0]
     if remote!=head:raise RuntimeError(args.remote+'/main 未包含当前提交；请先安全推送源码')
     # 发布目标必须就是源码推过去的那个仓库：以前 API 地址写死官方、remote 却是 fork，两边对不上也没人报警
