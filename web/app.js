@@ -349,7 +349,7 @@ function switchPage(name) {
     // 页面可能在隐藏状态下渲染过（rect 全 0），切回来补一次首屏多图预取，主位不再空等 hover
     requestAnimationFrame(() => { try { prefetchMultiForCards(_visibleMasonryCards()); } catch (e) {} });
   }
-  if (name === "library") libScanIfNeeded();
+  if (name === "library") { libScanIfNeeded(); libVirtSchedule(); }
   if (name === "reference") refScanIfNeeded();
   if (name === "download") refreshDlTarget();
   if (name === "updates") renderUpdatesPage();
@@ -7278,6 +7278,11 @@ function libCardHtml(it) {
     '</div><div class="ms-footer"><span class="ms-size">' + esc(fmtSize(it.size)) + '</span><span class="lib-time">' + esc(libDay(it.mtime)) + "</span></div></div></div>";
 }
 const LIB_RENDER_CHUNK = 120;          // 每帧最多建多少张卡；避免一次 innerHTML 把 10 万行全塞进 DOM
+const LIB_VIRT_MIN = 240;              // 低于这个数量不做内容占位，避免小列表多一层调度
+const LIB_VIRT_PER_TICK = 36;          // 每帧最多占位/恢复多少张，避免清理本身变成卡顿
+const LIB_VIRT_RESTORE_RATIO = 1.2;    // 视口上下各留 1.2 屏，滚回近区先还原内容
+const LIB_VIRT_STUB_RATIO = 2;         // 离视口超过 2 屏的卡片才摘内容，避免来回抖
+const LIB_VIRT_RESCAN_MS = 120;        // 还原会改变实测高度，稍等布局稳定后再重建索引
 function libRenderChunked(grid, rows, reset, token, done) {
   if (reset) { grid.innerHTML = ""; grid.dataset.rendering = "true"; }
   let index = 0, last = "";
@@ -7291,9 +7296,13 @@ function libRenderChunked(grid, rows, reset, token, done) {
       if (g) { last = it.group; html += g; }
       html += libCardHtml(it);
     }
-    if (html) grid.insertAdjacentHTML("beforeend", html);
-    libApplyCachedThumbs(grid);
-    libHookCardVideos(grid);
+    if (html) {
+      const batch = document.createElement("div");
+      batch.innerHTML = html;
+      libApplyCachedThumbs(batch);
+      libHookCardVideos(batch);
+      grid.append(...batch.children);
+    }
     if (index < rows.length) { requestAnimationFrame(step); return; }
     grid.dataset.rendering = "false";
     libHookCardVideos(grid);
@@ -7306,6 +7315,7 @@ function libRenderGrid() {
   const grid = libEl("libGrid"); if (!grid) return;
   const vp = libEl("libViewport"), keepTop = vp ? vp.scrollTop : 0;   // 重绘不回顶部（收藏/删标签都会重绘）
   if (lib.vObs) lib.vObs.disconnect();                                 // 旧节点全部作废：先解绑再重挂，避免观察器攥着已丢弃的元素
+  libVirtReset();
   libTeardownVideos(grid);
   // 多选态是网格上的一个类，重绘（含切页回来）都要照着 lib.selectMode 补回来，
   // 不靠「切开关时重绘一次」——卡片 HTML 里的勾选框一直渲着，只由它决定可见与否。
@@ -7313,12 +7323,169 @@ function libRenderGrid() {
   lib.renderToken = (lib.renderToken || 0) + 1;
   libRenderChunked(grid, lib.rows, true, lib.renderToken, () => {
     if (vp) vp.scrollTop = keepTop;   // 等卡片建完再恢复，避免首帧内容不足时把深滚动位置截断
+    libVirtInvalidate();
+    libVirtSchedule();
   });
 }
 function libAppendCards(items) {
   const grid = libEl("libGrid"); if (!grid) return;
-  libRenderChunked(grid, items || [], false, lib.renderToken || 0);
+  libRenderChunked(grid, items || [], false, lib.renderToken || 0, () => {
+    libVirtInvalidate();
+    libVirtSchedule();
+  });
 }
+
+// ===== 资源库内容窗口化：保留卡片盒子与列高，只把离屏卡片的子节点移入片段 =====
+// 与模型瀑布流的 mmVirt 同一手法：CSS 多列布局依赖真实卡片高度，不能直接删卡片；
+// 把卡片内容摘走、用实测高度钉住盒子，既保持滚动长度与列宽，又把布局/绘制的节点数压到视口附近。
+// 卡片节点本身仍按分页创建；内容在滚回近区时原样恢复。
+const libVirtFragments = new Map();
+let libVirtIndex = null, libVirtIndexDirty = true, libVirtTick = 0, libVirtQueue = [], libVirtPending = false;
+
+function libVirtInvalidate() { libVirtIndexDirty = true; }
+function libVirtReset() {
+  libVirtFragments.clear();
+  libVirtIndex = null;
+  libVirtIndexDirty = true;
+  libVirtQueue = [];
+  libVirtPending = false;
+  if (libVirtTick) { cancelAnimationFrame(libVirtTick); libVirtTick = 0; }
+}
+function libVirtSupported() {
+  const grid = libEl("libGrid"), vp = libEl("libViewport");
+  if (!grid || !vp || !libPageActive()) return false;
+  if (grid.dataset.rendering === "true") return false;
+  return (lib.rows || []).length >= LIB_VIRT_MIN;
+}
+function libVirtBuildIndex() {
+  const grid = libEl("libGrid"), vp = libEl("libViewport");
+  if (!grid || !vp) return;
+  const vpTop = vp.getBoundingClientRect().top, base = vp.scrollTop, idx = [];
+  for (const el of grid.children) {
+    if (!el.classList || !el.classList.contains("lib-card")) continue;
+    const stub = el.dataset.libStub === "1";
+    const r = el.getBoundingClientRect();
+    const h = stub ? (parseFloat(el.style.height) || r.height) : r.height;
+    idx.push({ el, top: r.top - vpTop + base, height: h });
+  }
+  libVirtIndex = idx;
+  libVirtIndexDirty = false;
+}
+function libVirtStub(entry) {
+  const el = entry && entry.el;
+  if (!el || el.dataset.libStub === "1") return false;
+  const h = entry.height || el.getBoundingClientRect().height;
+  if (!(h > 0)) return false;
+  if (lib.vObs) el.querySelectorAll("video.lib-vid").forEach((v) => lib.vObs.unobserve(v));
+  libTeardownVideos(el);
+  const frag = document.createDocumentFragment();
+  frag.append(...el.childNodes);
+  libVirtFragments.set(el, frag);
+  el.style.height = h.toFixed(3) + "px";
+  el.style.overflow = "hidden";
+  el.style.contain = "layout paint";
+  el.dataset.libStub = "1";
+  return true;
+}
+function libVirtRestore(entry) {
+  const el = entry && entry.el;
+  if (!el || el.dataset.libStub !== "1") return false;
+  const frag = libVirtFragments.get(el);
+  delete el.dataset.libStub;
+  el.style.height = "";
+  el.style.overflow = "";
+  el.style.contain = "";
+  if (frag) {
+    el.append(frag);
+    libVirtFragments.delete(el);
+  }
+  libApplyCachedThumbs(el);
+  libHookCardVideos(el);
+  libPaintCard(el);
+  entry.height = el.getBoundingClientRect().height || entry.height;
+  return true;
+}
+function libVirtDrain() {
+  libVirtTick = 0;
+  if (!libVirtSupported()) { libVirtQueue = []; return; }
+  const vp = libEl("libViewport");
+  if (!vp) return;
+  const top = vp.scrollTop, h = vp.clientHeight, stubGap = h * LIB_VIRT_STUB_RATIO;
+  let done = 0;
+  while (libVirtQueue.length && done < LIB_VIRT_PER_TICK) {
+    const entry = libVirtQueue.shift();
+    if (!entry.el.isConnected) continue;
+    if (!(entry.top + entry.height < top - stubGap || entry.top > top + h + stubGap)) continue;
+    if (libVirtStub(entry)) done++;
+  }
+  if (libVirtQueue.length) libVirtTick = requestAnimationFrame(libVirtDrain);
+  else if (libVirtPending) { libVirtPending = false; libVirtSchedule(); }
+}
+function libVirtScan() {
+  libVirtTick = 0;
+  libVirtPending = false;
+  if (!libVirtSupported()) return;
+  const vp = libEl("libViewport");
+  if (!vp) return;
+  if (libVirtIndexDirty || !libVirtIndex) libVirtBuildIndex();
+  for (const [el] of libVirtFragments) {
+    if (!el.isConnected) libVirtFragments.delete(el);
+  }
+  const top = vp.scrollTop, h = vp.clientHeight;
+  const pad = h * LIB_VIRT_RESTORE_RATIO, stubGap = h * LIB_VIRT_STUB_RATIO;
+  let restored = false;
+  libVirtQueue = [];
+  for (const entry of libVirtIndex || []) {
+    const start = entry.top, end = entry.top + entry.height;
+    if (entry.el.dataset.libStub === "1") {
+      if (end > top - pad && start < top + h + pad) {
+        if (libVirtRestore(entry)) restored = true;
+      }
+    } else if (end < top - stubGap || start > top + h + stubGap) {
+      libVirtQueue.push(entry);
+    }
+  }
+  if (restored) {
+    libVirtIndexDirty = true;
+    libPrefetchThumbs();
+    setTimeout(() => { libVirtInvalidate(); libVirtSchedule(); }, LIB_VIRT_RESCAN_MS);
+  }
+  if (libVirtQueue.length && !libVirtTick) libVirtTick = requestAnimationFrame(libVirtDrain);
+  else if (libVirtPending) { libVirtPending = false; libVirtSchedule(); }
+}
+function libVirtSchedule() {
+  if (libVirtTick) { libVirtPending = true; return; }
+  libVirtTick = requestAnimationFrame(libVirtScan);
+}
+function libVirtWake(card) {
+  if (!card || card.dataset.libStub !== "1" || !libVirtFragments.has(card)) return;
+  libVirtRestore({ el: card, height: 0 });
+  libVirtInvalidate();
+  libVirtSchedule();
+}
+function libVirtBindScroll() {
+  const vp = libEl("libViewport");
+  if (!vp || vp.dataset.libVirtBound === "1") return;
+  vp.dataset.libVirtBound = "1";
+  vp.addEventListener("scroll", libVirtSchedule, { passive: true });
+  vp.addEventListener("pointerdown", (e) => {
+    const card = e.target && e.target.closest ? e.target.closest(".lib-card") : null;
+    if (card) libVirtWake(card);
+  }, true);
+  vp.addEventListener("focusin", (e) => {
+    const card = e.target && e.target.closest ? e.target.closest(".lib-card") : null;
+    if (card) libVirtWake(card);
+  });
+}
+window.addEventListener("resize", () => { libVirtInvalidate(); libVirtSchedule(); });
+window.CFTLibraryVirtual = {
+  scan: () => { libVirtInvalidate(); libVirtScan(); },
+  stats: () => ({ stubbed: libVirtFragments.size,
+                  indexed: libVirtIndex ? libVirtIndex.length : 0,
+                  queued: libVirtQueue.length }),
+};
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", libVirtBindScroll);
+else libVirtBindScroll();
 function libSetLoading(on) {
   const el = libEl("libLoading"); if (!el) return;
   el.hidden = !(on && !lib.rows.length);

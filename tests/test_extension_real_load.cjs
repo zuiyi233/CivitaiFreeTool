@@ -81,6 +81,31 @@ catch (e) { console.log('SKIP 真扩展：playwright 不可用（' + pwPath + '�
       await page.close();
     }
 
+    // 离线队列：只保存链接、恢复连接后逐条确认；真扩展里不能自动提交。
+    {
+      await sw.evaluate(async () => {
+        await chrome.storage.local.set({ cftExtTasks: { at: Date.now(), items: [{
+          key: 'offline-1', url: 'https://civitai.red/models/2998224?modelVersionId=3400711',
+          modelId: '2998224', versionId: '3400711', name: 'Offline Model',
+          sent: false, offline: true, status: 'offline', msg: '未连接 CFT',
+        }] } });
+      });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.goto(base + '/popup.html');
+      await page.waitForFunction(() => document.querySelector('#offlineQueue')
+        && !document.querySelector('#offlineQueue').hidden, null, { timeout: 15000 });
+      const text = await page.locator('#offlineQueue').innerText();
+      assert(text.includes('Offline Model') && text.includes('确认提交'),
+        '离线队列应显示待提交 URL 与逐条确认按钮：' + text);
+      assert.equal(await page.locator('#offlineList button').count(), 1, '一条离线记录只给一个确认按钮');
+      assert.equal(errors.length, 0, '离线队列脚本错误：' + errors.join('\n'));
+      await page.close();
+      await sw.evaluate(async () => chrome.storage.local.remove('cftExtTasks'));
+      ok('真扩展：离线队列显示待确认 URL，恢复连接前不自动提交');
+    }
+
     // 免点击这一路的真 Chrome 环节：不点图标也有胶囊、心跳真的在册、状态能推给已打开的页面、
     // 重复注入不会长出第二个胶囊。
     // 为什么不在这里跑 chrome.runtime.reload()：实测在这套 Playwright 临时 profile 里，reload() 之后
