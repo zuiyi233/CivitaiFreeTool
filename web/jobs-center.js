@@ -54,6 +54,14 @@
     const label = kinds()[job.kind] || job.label || job.kind || "";
     const time = fmtTime(job.finished_at || job.created_at);
     const actions = [];
+    if (status === "running" || status === "queued") {
+      actions.push('<button class="btn" data-job-pause="' + esc(job.id) + '">' +
+        esc(t("jobs.pause")) + "</button>");
+    }
+    if (status === "paused") {
+      actions.push('<button class="btn" data-job-resume="' + esc(job.id) + '">' +
+        esc(t("jobs.resume")) + "</button>");
+    }
     if (status === "running" || status === "queued" || status === "paused") {
       actions.push('<button class="btn" data-job-cancel="' + esc(job.id) + '">' +
         esc(t("jobs.cancel")) + "</button>");
@@ -65,6 +73,7 @@
       '<div class="jc-head"><b>' + esc(label) + "</b>" +
       '<span class="jc-badge jc-' + esc(status) + '">' + esc(statusLabel(status)) + "</span></div>" +
       '<div class="jc-meta">' + (total ? done + " / " + total + " · " : "") + esc(time) +
+      (job.queue_position ? " · " + esc(t("jobs.queuePosition", { position: job.queue_position })) : "") +
       (job.message ? " · " + esc(job.message) : "") +
       (job.error ? " · " + esc(job.error) : "") + "</div>" +
       (total ? '<div class="jc-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' +
@@ -94,6 +103,22 @@
         btn.disabled = true;
         const res = await call("job_cancel", btn.dataset.jobCancel);
         note(res.msg || (res.ok ? t("jobs.cancelRequested") : t("jobs.failed")), !res.ok);
+        render();
+      };
+    });
+    body.querySelectorAll("[data-job-pause]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        const res = await call("job_pause", btn.dataset.jobPause);
+        note(res.msg || (res.ok ? t("jobs.paused") : t("jobs.failed")), !res.ok);
+        render();
+      };
+    });
+    body.querySelectorAll("[data-job-resume]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        const res = await call("job_resume", btn.dataset.jobResume);
+        note(res.msg || (res.ok ? t("jobs.resumed") : t("jobs.failed")), !res.ok);
         render();
       };
     });

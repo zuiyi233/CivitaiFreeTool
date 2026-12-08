@@ -198,6 +198,29 @@ class AppStateTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(raw["pre_backup"]))
         self.assertIn("media_library.db", raw["restored"])
 
+    def test_selective_restore_only_writes_selected_files(self):
+        made = self.make_backup("selective.zip")
+        self.assertTrue(made.get("ok"), made)
+        self.write_json("user_config.json", {"theme": "light", "api_key": "CURRENT"})
+        self.write_json("analyzed_workflows.json", [])
+        self.write_json("smart_albums.json", {"version": 1, "albums": []})
+        out = app_state.restore(made["path"], confirm=True,
+                                names=["analyzed_workflows.json"])
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out.get("restored"), ["analyzed_workflows.json"])
+        with open(os.path.join(self.data, "user_config.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["api_key"], "CURRENT")
+        with open(os.path.join(self.data, "analyzed_workflows.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), ["D:/wf/a.json"])
+        self.assertIn("post_check", out)
+        self.assertIn("summary", out["post_check"])
+
+    def test_selective_restore_rejects_unknown_file(self):
+        made = self.make_backup("selective-bad.zip")
+        out = app_state.restore(made["path"], confirm=True, names=["nope.json"])
+        self.assertFalse(out.get("ok"))
+        self.assertIn("备份里没有", out.get("msg", ""))
+
     def test_restore_can_clear_secrets_by_choice(self):
         made = self.make_backup()
         self.assertTrue(made["ok"], made)

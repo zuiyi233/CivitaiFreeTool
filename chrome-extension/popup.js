@@ -1121,7 +1121,7 @@ function recordSubmission(items, sourceRows) {
     byKey.set(key, {
       key, url: raw.url || row.url || '', modelId: String(raw.id || row.id || modelIdOf(raw.url || '') || ''),
       versionId, name: (row.meta && row.meta.name) || raw.title || row.title || ('ID ' + (raw.id || '')),
-      sent: raw.status === 'sent', msg: raw.msg || '',
+      sent: raw.status === 'sent', pending: raw.status !== 'sent', msg: raw.msg || '',
       // 已经跑完的结论只在“这次没提交成功”时保留；重新提交成功必须清空，否则新任务落地不会通知
       cft: prev && prev.cft && TERMINAL.has(prev.cft.phase) && raw.status !== 'sent' ? prev.cft : null,
       checkedAt: 0,
@@ -1219,7 +1219,8 @@ function cftOfItem(item, list, state) {
     const terminal = fin.length === mine.length && mine.length > 0;
     return { phase: terminal ? (done.length ? 'done' : 'failed') : 'downloading', terminal,
       filename: (run && run.filename) || '', dest_dir: (run && run.dest_dir) || '',
-      task_id: (run && run.id) || '', text };
+      status: (run && run.status) || '',
+      task_id: (run && (run.task_id || run.id)) || '', text };
   }
   if (item.cft && item.cft.phase === 'library') return item.cft;
   if (p && p.ok) return { phase: 'queued', terminal: false, text: 'CFT 已解析并回报入队：' + (p.msg || '已加入队列'), waiting: true };
@@ -1235,6 +1236,11 @@ function summarizeTasks(list, queried, queryError) {
   el.textContent = [offline + head, when].filter(Boolean).join(' · ');
 }
 let taskQueriedAt = 0, taskError = '';
+async function taskAction(taskId, action) {
+  const r = await rpc('download_task_action', [taskId, action, true]);
+  if (r.ok && r.result && r.result.ok === false) return { ok: false, error: r.result.msg || '任务操作失败' };
+  return r;
+}
 function renderTasks() {
   const panel = $('taskPanel'), list = taskState.items || [];
   if (!panel) return;
@@ -1267,6 +1273,41 @@ function renderTasks() {
         open.disabled = false;
       });
       grow.append(open);
+    }
+    if (!it.sent && it.url) {
+      const retry = document.createElement('button');
+      retry.className = 'quiet'; retry.type = 'button'; retry.textContent = '重新提交';
+      retry.title = '离线时只保存了链接，没有自动提交；回到 CFT 后由你确认再发一次';
+      retry.addEventListener('click', async () => {
+        retry.disabled = true;
+        $('feedback').textContent = '正在重新提交…';
+        await send([it.url], [], { skipConfirm: true });
+        retry.disabled = false;
+      });
+      grow.append(retry);
+    }
+    if (cft.task_id) {
+      const act = (label, action, title) => {
+        const btn = document.createElement('button');
+        btn.className = 'quiet'; btn.type = 'button'; btn.textContent = label; btn.title = title;
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          const r = await taskAction(cft.task_id, action);
+          $('feedback').textContent = r.ok ? (r.result && r.result.msg || action + ' 已提交') : (r.error || '任务操作失败');
+          if (r.ok) await pollTasks();
+          btn.disabled = false;
+        });
+        grow.append(btn);
+      };
+      if (!cft.terminal && ['pending', 'downloading', 'retrying'].includes(cft.status)) {
+        act('暂停', 'pause', '让 CFT 暂停这个下载（已写入的分片保留）');
+        act('取消', 'cancel', '取消后 CFT 队列移除该任务，历史记录保留');
+      } else if (cft.status === 'paused') {
+        act('继续', 'resume', '从已下载的分片继续');
+        act('取消', 'cancel', '取消后 CFT 队列移除该任务，历史记录保留');
+      } else if (cft.status === 'error' || cft.status === 'canceled') {
+        act('重试', 'retry', '按原 URL 重新生成下载任务，旧记录保留');
+      }
     }
     div.append(dot, grow); box.append(div);
   }
@@ -1559,12 +1600,14 @@ async function send(urls, pickedRows, opts) {
     }
   }
   busy=true;updateButtons();$('feedback').textContent='正在提交…';
-  try {const r=await ext.runtime.sendMessage({type:'cft-batch-start',urls});if(!r.ok){$('feedback').textContent=needsApiKey(r)?KEY_HINT:r.msg;return;}renderJob(r.job);$('results').open=true;
+  try {const r=await ext.runtime.sendMessage({type:'cft-batch-start',urls});if(!r.ok){$('feedback').textContent=needsApiKey(r)?KEY_HINT:r.msg;
+      recordSubmission(urls.map(u=>({url:u,status:'offline',msg:r.msg||''})),pickedRows);
+      return;}renderJob(r.job);$('results').open=true;
     // 提交完立刻挂上跟踪：job.items 里就是"用户勾的那些 URL"，一条不多一条不少
     recordSubmission((r.job && r.job.items) || urls.map(u => ({ url: u, status: 'waiting' })), pickedRows);
     pollTasks(); startTaskPolling();
     setTimeout(() => refreshStatuses({ force: true }), 1200);}
-  catch(_){$('feedback').textContent='未收到扩展确认，请重新打开小窗核对提交结果，勿重复点击。';}
+  catch(_){recordSubmission(urls.map(u=>({url:u,status:'offline',msg:'未收到扩展确认'})),pickedRows);$('feedback').textContent='未收到扩展确认，链接已保留；核对后可点「重新提交」，不会自动发送。';}
   finally{busy=false;updateButtons();}
 }
 document.addEventListener('DOMContentLoaded',async()=>{

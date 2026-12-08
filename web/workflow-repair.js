@@ -17,6 +17,7 @@
   };
   let dlg = null, mask = null, body = null, noteEl = null, current = null, currentPath = "", opener = null;
   let session = {};
+  let installArmed = false;
 
   function close() {
     if (mask) { mask.remove(); mask = null; }
@@ -140,9 +141,37 @@
           escText(item.msg || item.kind) + '</div><div class="wr-dim">' +
           escText(item.hint || "") + "</div></div></div>").join("") + "</div>" : "") +
       (steps.length ? '<div style="margin-top:10px"><b>' + escText(t("repair.steps")) + "</b>" +
-        steps.map(stepHtml).join("") + "</div>" : "") +
+        steps.map(stepHtml).join("") +
+        (steps.some((step) => step.kind === "node_pack" && step.repo)
+          ? '<div style="margin-top:8px"><button class="btn" type="button" data-wr-install>' +
+            escText(installArmed ? t("repair.installConfirm") : t("repair.install")) +
+            "</button></div>" : "") + "</div>" : "") +
       ((data.warnings || []).length ? '<div class="wr-dim" style="margin-top:8px">' +
         data.warnings.map((item) => "· " + escText(item)).join("<br>") + "</div>" : "");
+    const install = body.querySelector("[data-wr-install]");
+    if (install) install.addEventListener("click", async () => {
+      install.disabled = true;
+      try {
+        const preview = asJson(await api.call("comfy_install_preview", currentPath));
+        if (!preview.ok) { note(preview.msg || t("repair.installFailed"), true); return; }
+        const count = (preview.executable || []).length;
+        if (!count) { note(t("repair.installNone"), true); return; }
+        if (!installArmed) {
+          installArmed = true;
+          install.textContent = t("repair.installConfirm");
+          note(t("repair.installPreview", { count }));
+          return;
+        }
+        const raw = asJson(await api.call("comfy_install_execute", currentPath, null, true));
+        installArmed = false;
+        note(raw.ok ? t("repair.installDone", { count }) : (raw.msg || t("repair.installFailed")), !raw.ok);
+        await load(currentPath);
+      } catch (e) {
+        note(t("common.backendDown", { msg: (e && e.message) || e }), true);
+      } finally {
+        install.disabled = false;
+      }
+    });
     body.querySelectorAll("[data-wr-step]").forEach((box) => {
       box.addEventListener("change", async () => {
         const stepId = box.dataset.wrStep;

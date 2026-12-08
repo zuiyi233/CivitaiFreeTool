@@ -13,6 +13,11 @@
   };
   const list = (v) => Array.isArray(v) ? v : [];
   const num = (v) => Number(v || 0) || 0;
+  const tr = (key, fallback) => {
+    const value = window.CFTI18n && typeof window.CFTI18n.t === "function"
+      ? window.CFTI18n.t(key) : "";
+    return value && value !== key ? value : (fallback || key);
+  };
 
   let current = null;
 
@@ -127,6 +132,26 @@
       "</div>";
   }
 
+  function serviceHtml(st) {
+    const svc = st.service;
+    if (!svc) return "";
+    if (!svc.root_found) {
+      return '<div class="appst-warn">' + escText(tr("comfyService.rootMissing",
+        "没有找到 ComfyUI 根目录；请先在设置里填写 ComfyUI 根目录或 models 根目录")) + "</div>";
+    }
+    const managed = svc.managed ? tr("comfyService.managed", "本应用启动") :
+      (svc.reachable ? tr("comfyService.external", "已在运行（非本应用启动）") :
+        tr("comfyService.stopped", "未运行"));
+    return '<div class="appst-row"><span class="appst-name">' + escText(svc.root) +
+      "<small>" + escText(svc.python || "") + "</small></span>" +
+      '<span class="appst-badge ' + (svc.reachable ? "ok" : "dim") + '">' +
+      escText(managed) + "</span></div>" +
+      '<div class="appst-dim">' + escText(svc.url) + " · " +
+      escText(tr("comfyService.port", "端口 {port}")).replace("{port}", String(svc.port)) +
+      (svc.port_open ? " · " + escText(tr("comfyService.portBusy", "端口已被占用")) : "") + "</div>" +
+      (st.serviceMessage ? '<div class="appst-message">' + escText(st.serviceMessage) + "</div>" : "");
+  }
+
   function render() {
     const st = current;
     if (!st) return;
@@ -138,12 +163,21 @@
         "模型、节点数与设备显存/内存。不会取消任务、不会清队列，也不执行任何节点。</p>" +
       '<div class="appst-body">' + (st.error
         ? '<div class="appst-error">' + escText(st.error) + "</div>"
-        : summaryHtml(st) + queueHtml(st)) +
+        : summaryHtml(st) + serviceHtml(st) + queueHtml(st)) +
       "</div>" +
       (st.message ? '<div class="appst-message">' + escText(st.message) + "</div>" : "") +
-      '<div class="rd-actions"><button class="btn" type="button" data-cs-act="refresh"' +
-        (st.busy ? " disabled" : "") + ">刷新</button>" +
-        '<button class="btn appst-close" type="button">关闭</button></div>';
+      '<div class="rd-actions">' +
+        '<button class="btn" type="button" data-cs-act="start"' +
+        (st.busy || !st.service || !st.service.root_found || st.service.port_open ? " disabled" : "") +
+        ">" + escText(st.confirmStart ? tr("comfyService.confirmStart", "再次点击确认启动")
+          : tr("comfyService.start", "启动 ComfyUI")) + "</button>" +
+        '<button class="btn btn-danger" type="button" data-cs-act="stop"' +
+        (st.busy || !st.service || !st.service.managed ? " disabled" : "") + ">" +
+        escText(st.confirmStop ? tr("comfyService.confirmStop", "再次点击确认停止")
+          : tr("comfyService.stop", "停止 ComfyUI")) + "</button>" +
+        '<button class="btn" type="button" data-cs-act="refresh"' +
+        (st.busy ? " disabled" : "") + ">" + escText(tr("comfyService.refresh", "刷新")) + "</button>" +
+        '<button class="btn appst-close" type="button">' + escText(tr("comfyService.close", "关闭")) + "</button></div>";
     bind();
   }
 
@@ -152,6 +186,10 @@
     if (!st) return;
     const refresh = st.dlg.querySelector('[data-cs-act="refresh"]');
     if (refresh) refresh.addEventListener("click", () => load(st));
+    const start = st.dlg.querySelector('[data-cs-act="start"]');
+    if (start) start.addEventListener("click", () => serviceAction(st, "start"));
+    const stop = st.dlg.querySelector('[data-cs-act="stop"]');
+    if (stop) stop.addEventListener("click", () => serviceAction(st, "stop"));
     st.dlg.querySelectorAll(".appst-close").forEach((el) => el.addEventListener("click", close));
   }
 
@@ -166,6 +204,11 @@
       if (current !== st) return;
       st.data = raw;
       if (!raw.ok) st.error = "";
+      try {
+        st.service = asJson(await api.call("comfy_service_status"));
+      } catch (_) {
+        st.service = null;
+      }
     } catch (e) {
       if (current !== st) return;
       st.data = null;
@@ -173,6 +216,44 @@
     }
     st.busy = false;
     render();
+  }
+
+  async function serviceAction(st, action) {
+    if (!st || current !== st) return;
+    if (action === "start" && !st.confirmStart) {
+      st.confirmStart = true;
+      st.serviceMessage = tr("comfyService.confirmStart", "再次点击确认启动");
+      render();
+      return;
+    }
+    if (action === "stop" && !st.confirmStop) {
+      st.confirmStop = true;
+      st.serviceMessage = tr("comfyService.confirmStop", "再次点击确认停止");
+      render();
+      return;
+    }
+    st.busy = true;
+    st.confirmStart = false;
+    st.confirmStop = false;
+    st.serviceMessage = action === "start"
+      ? tr("comfyService.starting", "正在启动 ComfyUI…")
+      : tr("comfyService.stopping", "正在停止 ComfyUI…");
+    render();
+    try {
+      const raw = asJson(await api.call(action === "start" ? "comfy_service_start"
+        : "comfy_service_stop", true));
+      if (current !== st) return;
+      st.busy = false;
+      st.serviceMessage = raw.ok
+        ? tr(action === "start" ? "comfyService.started" : "comfyService.stopped",
+          action === "start" ? "ComfyUI 已启动" : "ComfyUI 已停止")
+        : (raw.msg || tr("comfyService.failed", "操作失败"));
+    } catch (e) {
+      if (current !== st) return;
+      st.busy = false;
+      st.serviceMessage = String((e && e.message) || e);
+    }
+    await load(st);
   }
 
   function open() {
@@ -184,7 +265,9 @@
     dlg.setAttribute("role", "dialog");
     dlg.setAttribute("aria-modal", "true");
     dlg.setAttribute("aria-label", "ComfyUI 运行状态");
-    const st = { mask, dlg, data: null, error: "", busy: false, message: "", aiOff: null };
+    const st = { mask, dlg, data: null, service: null, serviceMessage: "",
+      confirmStart: false, confirmStop: false,
+      error: "", busy: false, message: "", aiOff: null };
     current = st;
     document.body.appendChild(mask);
     document.body.appendChild(dlg);

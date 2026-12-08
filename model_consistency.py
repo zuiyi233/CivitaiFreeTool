@@ -5,6 +5,7 @@
 import os
 
 WEIGHT_EXT = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".sft")
+MAX_ORPHAN_FILES = 50000
 SIDECAR_SUFFIXES = (".civitai.info", ".json", ".preview.png", ".preview.jpg",
                     ".preview.webp", ".txt")
 
@@ -75,16 +76,23 @@ def report(rows, hashes=None, roots=None, limit=500):
 
     orphans = []
     seen_dirs = set()
-    for row in rows[:limit]:
-        folder = os.path.dirname(str(row.get("path") or ""))
+    scanned_files = 0
+    capped = False
+
+    def scan_folder(folder):
+        nonlocal scanned_files, capped
         key = norm(folder)
         if not folder or key in seen_dirs or not os.path.isdir(folder):
-            continue
+            return
         seen_dirs.add(key)
         try:
             names = os.listdir(folder)
         except OSError:
-            continue
+            return
+        scanned_files += len(names)
+        if scanned_files > MAX_ORPHAN_FILES:
+            capped = True
+            return
         stems = {_stem(name) for name in names if is_weight(name)}
         for name in names:
             if not name.lower().endswith(SIDECAR_SUFFIXES):
@@ -94,6 +102,17 @@ def report(rows, hashes=None, roots=None, limit=500):
             path = os.path.join(folder, name)
             if os.path.isfile(path):
                 orphans.append(path)
+
+    for row in rows[:limit]:
+        scan_folder(os.path.dirname(str(row.get("path") or "")))
+    for root in roots or []:
+        if not root or not os.path.isdir(root):
+            continue
+        for current, dirs, _names in os.walk(root):
+            if capped:
+                break
+            scan_folder(current)
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
     deleted = set()
     unique_orphans = []
     for path in orphans:
@@ -103,4 +122,6 @@ def report(rows, hashes=None, roots=None, limit=500):
     return {"ok": True, "items": items[:limit], "duplicates": duplicates[:200],
             "orphans": unique_orphans[:500], "counters": counters,
             "total": len(weights), "scanned": min(len(weights), limit),
+            "roots_scanned": len([root for root in roots or [] if os.path.isdir(root)]),
+            "orphan_scan_capped": capped,
             "truncated": len(weights) > limit}

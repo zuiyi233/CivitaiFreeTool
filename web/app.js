@@ -8988,6 +8988,11 @@ document.addEventListener("click", (e) => {
     else setStatus("运行状态脚本未加载，请刷新页面");
     return;
   }
+  if (t.closest("#libHealthBtn")) {
+    if (window.CftMediaHealth && typeof window.CftMediaHealth.open === "function") window.CftMediaHealth.open();
+    else setStatus("媒体健康脚本未加载，请刷新页面");
+    return;
+  }
   if (t.closest("#libRecipeBtn")) {
     if (!window.CftRecipe) { setStatus("配方脚本未加载，请刷新页面"); return; }
     CftRecipe.openImport();

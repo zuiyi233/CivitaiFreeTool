@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import time
+import tracemalloc
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,14 +48,24 @@ def main():
         started = time.perf_counter()
         sync = model_index.sync(path, rows)
         sync_s = time.perf_counter() - started
-        started = time.perf_counter()
-        result = model_index.search(path, "model_00", limit=50)
-        search_s = time.perf_counter() - started
+        tracemalloc.start()
+        timings = []
+        for index in range(20):
+            query = "model_%03d" % (index * 7)
+            started = time.perf_counter()
+            result = model_index.search(path, query, limit=50)
+            timings.append(time.perf_counter() - started)
+        current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        timings.sort()
+        p95 = timings[min(len(timings) - 1, int(len(timings) * 0.95))]
         stats = model_index.stats(path)
-    out = {"models": len(rows), "sync_s": round(sync_s, 3), "search_s": round(search_s, 3),
-           "count": stats.get("count"), "total": result.get("total"), "ok": sync.get("ok")}
+    out = {"models": len(rows), "sync_s": round(sync_s, 3),
+           "search_p95_s": round(p95, 4), "search_s": round(timings[len(timings) // 2], 4),
+           "peak_kb": round(peak / 1024), "count": stats.get("count"),
+           "total": result.get("total"), "ok": sync.get("ok")}
     print(json.dumps(out, ensure_ascii=False))
-    if args.check and (not out["ok"] or sync_s > 30 or search_s > 2):
+    if args.check and (not out["ok"] or sync_s > 30 or p95 > 0.5):
         return 1
     return 0
 

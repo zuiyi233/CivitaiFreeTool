@@ -46,6 +46,7 @@ STATE_FILES = (
     ("storage_move_journal.json", "迁移日志", "dict"),
     ("operation_journal.json", "操作历史", "dict"),
     ("saved_searches.json", "保存的搜索", "dict"),
+    ("comfy_install_journal.json", "ComfyUI 安装记录", "dict"),
 )
 # model_hash_index.json 与 media_posters 不在这里：它们按 include_hash_index / include_posters
 # 开关单独打包（体积上限与符号链接检查在 _backup/_restore 里），audit() 不覆盖。
@@ -688,11 +689,25 @@ def _restore_sqlite(zf, info):
             pass
 
 
-def restore(zip_path, confirm=False, keep_current_secrets=True):
+def restore(zip_path, confirm=False, keep_current_secrets=True, names=None):
     inspected = _inspect_zip(zip_path)
     if not inspected.get("ok"):
         return inspected
     preview = _preview(inspected)
+    selected = None
+    if names is not None:
+        requested = {_text(name, 200) for name in (names if isinstance(names, (list, tuple, set)) else [names])}
+        available = {_text(row.get("name"), 200) for row in preview.get("files") or []}
+        unknown = sorted(requested - available)
+        if unknown:
+            return {"ok": False, "msg": "备份里没有这些文件：%s" % "、".join(unknown[:10]),
+                    "preview": preview}
+        selected = requested
+        if not selected:
+            return {"ok": False, "msg": "没有选择要恢复的文件", "preview": preview}
+        preview = dict(preview)
+        preview["files"] = [row for row in preview.get("files") or []
+                            if _text(row.get("name"), 200) in selected]
     if not confirm:
         return {"ok": False, "need_confirm": True, "preview": preview}
     entries = inspected.get("entries") or {}
@@ -709,6 +724,8 @@ def restore(zip_path, confirm=False, keep_current_secrets=True):
     redacted = set(manifest.get("redacted_keys") or [])
     try:
         for name, label, kind in STATE_FILES:
+            if selected is not None and name not in selected:
+                continue
             info = entries.get("data/" + name)
             if info is None:
                 continue
@@ -725,7 +742,7 @@ def restore(zip_path, confirm=False, keep_current_secrets=True):
                 raise OSError("写入 %s 失败" % name)
             restored.append(name)
         db_info = entries.get("data/media_library.db")
-        if db_info is not None:
+        if db_info is not None and (selected is None or "media_library.db" in selected):
             with zipfile.ZipFile(inspected["zip"], "r") as zf:
                 ok, msg = _restore_sqlite(zf, db_info)
             if not ok:
@@ -733,6 +750,8 @@ def restore(zip_path, confirm=False, keep_current_secrets=True):
             restored.append("media_library.db")
         for opt, prefix in (("model_hash_index.json", "data/model_hash_index.json"),
                             ("media_posters", "data/media_posters/")):
+            if selected is not None and opt not in selected:
+                continue
             matches = [name for name in entries if name == prefix or name.startswith(prefix)]
             if not matches:
                 continue
@@ -770,5 +789,12 @@ def restore(zip_path, confirm=False, keep_current_secrets=True):
                 "preview": preview, "warnings": warnings}
     if not keep_current_secrets:
         warnings.append("已按选择清空备份中的密钥字段")
+    post = audit()
+    summary = post.get("summary") or {}
+    if int(summary.get("invalid") or 0) or int(summary.get("missing") or 0):
+        warnings.append("恢复后自检发现 %s 个无效、%s 个缺失状态文件" % (
+            int(summary.get("invalid") or 0), int(summary.get("missing") or 0)))
     return {"ok": True, "restored": restored, "pre_backup": pre.get("path", ""),
-            "files": preview.get("files") or [], "warnings": warnings}
+            "files": preview.get("files") or [], "warnings": warnings,
+            "selected": sorted(selected) if selected is not None else "all",
+            "post_check": {"summary": summary, "sqlite": post.get("sqlite") or {}}}

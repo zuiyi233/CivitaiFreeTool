@@ -47,6 +47,15 @@ class ConsistencyTests(unittest.TestCase):
         self.assertTrue(first["duplicate"])
         self.assertTrue(first["sidecar"])
 
+    def test_orphan_scan_covers_subdirs_without_model_rows(self):
+        sub = self.root / "nested"
+        sub.mkdir()
+        orphan = sub / "lonely.preview.png"
+        orphan.write_bytes(b"png")
+        data = model_consistency.report(self.rows, self.hashes, [str(self.root)])
+        self.assertIn(str(orphan), data["orphans"])
+        self.assertEqual(data["roots_scanned"], 1)
+
     def test_repair_trashes_only_orphans(self):
         api = webui.Api.__new__(webui.Api)
         api.operation_journal_path = os.path.join(self.tmp.name, "ops.json")

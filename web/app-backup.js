@@ -12,6 +12,11 @@
     return raw || {};
   };
   const list = (v) => Array.isArray(v) ? v : [];
+  const tr = (key, fallback) => {
+    const value = window.CFTI18n && typeof window.CFTI18n.t === "function"
+      ? window.CFTI18n.t(key) : "";
+    return value && value !== key ? value : (fallback || key);
+  };
   const fmtBytes = (n) => {
     const value = Number(n || 0);
     if (!value) return "0 B";
@@ -80,21 +85,30 @@
   function previewHtml(st) {
     if (!st.preview) return "";
     const p = st.preview;
-    const rows = list(p.files).map((row) =>
-      '<div class="appst-row"><span class="appst-name">' + escText(row.label || row.name) +
-        '<small>' + escText(row.name) + "</small></span>" +
+    const sel = st.restoreSel || new Set();
+    const rows = list(p.files).map((row) => {
+      const name = String(row.name || "");
+      return '<label class="appst-row appst-check"><input type="checkbox" data-app-restore="' +
+        escText(name) + '"' + (sel.has(name) ? " checked" : "") + '/><span class="appst-name">' +
+        escText(row.label || row.name) + "<small>" + escText(row.name) + "</small></span>" +
         '<span class="appst-dim">' + fmtBytes(row.size) + "</span>" +
-        '<span class="appst-dim">' + (row.current_exists ? "本机已有，将先备份" : "本机新增") + "</span></div>").join("");
+        '<span class="appst-dim">' + (row.current_exists ? "本机已有，将先备份" : "本机新增") +
+        "</span></label>";
+    }).join("");
     const redacted = list(p.redacted_keys);
     return '<div class="appst-preview"><strong>恢复预览</strong>' +
       '<div class="appst-dim">' + escText(p.zip || st.zip) + "</div>" +
       (redacted.length ? '<div class="appst-note">脱敏密钥：' + redacted.map(escText).join("、") +
         "；默认保留本机当前值。</div>" : "") +
+      '<div class="appst-dim">已选 ' + sel.size + " / " + list(p.files).length +
+        " 个文件；默认不恢复 user_config.json，避免覆盖本机设置。</div>" +
       '<div class="appst-list">' + rows + "</div>" +
       '<label class="appst-check"><input type="checkbox" data-app-keep' + (st.keepSecrets ? " checked" : "") +
         "/>保留本机当前 API Key / webhook 地址与密钥 / 代理凭据 / 百度翻译密钥</label>" +
-      '<div class="appst-actions"><button class="btn btn-danger" type="button" data-app-act="restore-yes"'
-        + (st.busy ? " disabled" : "") + ">确认恢复</button>" +
+      '<div class="appst-actions"><button class="btn" type="button" data-app-act="restore-all">全选</button>' +
+        '<button class="btn" type="button" data-app-act="restore-none">清空</button>' +
+        '<button class="btn btn-danger" type="button" data-app-act="restore-yes"'
+        + (st.busy || !sel.size ? " disabled" : "") + ">确认恢复</button>" +
         '<button class="btn" type="button" data-app-act="restore-cancel">取消</button></div></div>';
   }
 
@@ -489,6 +503,24 @@
       '<div class="appst-list">' + (rows || '<div class="appst-dim">还没有恢复点。</div>') + "</div>";
   }
 
+  function diagnosticsHtml(st) {
+    const rows = list(st.slow).slice(0, 8).map((row) =>
+      '<div class="appst-row"><span class="appst-name">' + escText(row.name) +
+        '<small>' + escText(clock(row.at)) + "</small></span>" +
+        '<span class="appst-dim">' + Number(row.ms || 0) + " ms</span></div>").join("");
+    return '<p class="appst-note">' + escText(tr("diagnostics.note",
+      "生成脱敏支持包：应用版本、系统、配置摘要、最近错误、作业与慢操作；不含 API Key、Token、Cookie 或模型/媒体内容。")) + "</p>" +
+      '<div class="appst-actions"><button class="btn btn-primary" type="button" data-app-act="diag-support"' +
+        (st.diagBusy ? " disabled" : "") + ">" + escText(tr("diagnostics.support", "生成诊断包")) + "</button>" +
+        '<button class="btn" type="button" data-app-act="diag-slow"' + (st.diagBusy ? " disabled" : "") + ">" +
+        escText(tr("diagnostics.slow", "查看慢操作")) + "</button></div>" +
+      (st.diagMessage ? '<div class="appst-message">' + escText(st.diagMessage) + "</div>" : "") +
+      (st.slow ? ('<div class="appst-dim">' + escText(tr("diagnostics.threshold", "超过阈值（毫秒）")) +
+        "：" + Number(st.slow.threshold_ms || 0) + "</div>" +
+        '<div class="appst-list">' + (rows || '<div class="appst-dim">' +
+          escText(tr("diagnostics.empty", "还没有达到阈值的慢操作。")) + "</div>") + "</div>") : "");
+  }
+
   function render() {
     const st = current;
     if (!st) return;
@@ -512,6 +544,9 @@
         dbHtml(st) + "</section>" +
       '<section class="appst-sec"><div class="appst-sec-head"><h3>模型归档</h3></div>' +
         archiveHtml(st) + "</section>" +
+      '<section class="appst-sec"><div class="appst-sec-head"><h3>' +
+        escText(tr("diagnostics.title", "诊断与支持包")) + "</h3></div>" +
+        diagnosticsHtml(st) + "</section>" +
       '<section class="appst-sec"><div class="appst-sec-head"><h3>导出备份</h3></div>' +
         '<p class="appst-note">只导出应用状态与资源库标注；默认剔除密钥、模型/媒体本体和海报缓存。</p>' +
         '<div class="appst-options">' +
@@ -560,6 +595,14 @@
         if (key === "enabled") st.rec.enabled = el.checked;
         else if (key === "keep") st.rec.keep = el.value;
         else if (key === "interval") st.rec.interval = el.value;
+      });
+    });
+    st.dlg.querySelectorAll("[data-app-restore]").forEach((box) => {
+      box.addEventListener("change", () => {
+        if (!st.restoreSel) st.restoreSel = new Set();
+        const name = box.dataset.appRestore || "";
+        if (box.checked) st.restoreSel.add(name); else st.restoreSel.delete(name);
+        render();
       });
     });
     st.dlg.querySelectorAll("[data-app-cache]").forEach((box) => {
@@ -667,6 +710,9 @@
         st.message = raw.msg || "备份预览失败";
       } else {
         st.preview = raw.preview || {};
+        st.restoreSel = new Set(list(st.preview.files)
+          .map((row) => String(row.name || ""))
+          .filter((name) => name && name !== "user_config.json"));
         st.message = "请核对下方文件，确认后才写入";
       }
     } catch (e) {
@@ -677,13 +723,58 @@
     render();
   }
 
+  function selectAllRestore(st, on) {
+    if (!st.preview) return;
+    st.restoreSel = on ? new Set(list(st.preview.files).map((row) => String(row.name || ""))) : new Set();
+    render();
+  }
+
+  async function makeSupport(st) {
+    st.diagBusy = true;
+    st.diagMessage = tr("diagnostics.building", "正在生成诊断包…");
+    render();
+    try {
+      const raw = asJson(await api.call("diagnostics_support_package", ""));
+      if (current !== st) return;
+      st.diagBusy = false;
+      st.diagMessage = raw.ok
+        ? tr("diagnostics.done", "诊断包已生成") + "：" + String(raw.path || "") +
+          "（" + fmtBytes(raw.bytes) + "）"
+        : (raw.msg || tr("diagnostics.failed", "诊断包生成失败"));
+    } catch (e) {
+      if (current !== st) return;
+      st.diagBusy = false;
+      st.diagMessage = tr("diagnostics.failed", "诊断包生成失败") + "：" + String((e && e.message) || e);
+    }
+    render();
+  }
+
+  async function loadSlow(st) {
+    st.diagBusy = true;
+    render();
+    try {
+      const raw = asJson(await api.call("diagnostics_slow_operations"));
+      if (current !== st) return;
+      st.diagBusy = false;
+      st.slow = raw.ok ? raw : { items: [], threshold_ms: 0 };
+      if (!raw.ok) st.diagMessage = raw.msg || tr("diagnostics.failed", "诊断包生成失败");
+    } catch (e) {
+      if (current !== st) return;
+      st.diagBusy = false;
+      st.slow = { items: [], threshold_ms: 0 };
+      st.diagMessage = String((e && e.message) || e);
+    }
+    render();
+  }
+
   async function confirmRestore(st) {
     if (!st.zip || !st.preview) return;
     st.busy = true;
     st.message = "正在恢复，请稍候…";
     render();
     try {
-      const raw = asJson(await api.call("app_state_restore", st.zip, true, st.keepSecrets));
+      const names = Array.from(st.restoreSel || []);
+      const raw = asJson(await api.call("app_state_restore", st.zip, true, st.keepSecrets, names));
       if (current !== st) return;
       st.busy = false;
       if (!raw.ok) {
@@ -693,8 +784,12 @@
       }
       st.preview = null;
       st.zip = "";
+      const check = raw.post_check && raw.post_check.summary;
       st.result = "恢复完成：" + list(raw.restored).join("、") +
         (raw.pre_backup ? "；恢复前备份：" + raw.pre_backup : "") +
+        (check ? "；自检：有效 " + Number(check.ok || 0) + "，缺失 " + Number(check.missing || 0) +
+          "，无效 " + Number(check.invalid || 0) : "") +
+        (list(raw.warnings).length ? "；" + list(raw.warnings).join("；") : "") +
         (raw.msg ? "；" + raw.msg : "");
       await loadAudit(st);
     } catch (e) {
@@ -1285,6 +1380,10 @@
     if (act === "export-yes") { await submitExport(st, true); return; }
     if (act === "export-cancel") { st.pendingExport = ""; st.message = ""; render(); return; }
     if (act === "pick-restore") { await chooseRestore(st); return; }
+    if (act === "diag-support") { await makeSupport(st); return; }
+    if (act === "diag-slow") { await loadSlow(st); return; }
+    if (act === "restore-all") { selectAllRestore(st, true); return; }
+    if (act === "restore-none") { selectAllRestore(st, false); return; }
     if (act === "restore-yes") { await confirmRestore(st); return; }
     if (act === "restore-cancel") { st.preview = null; st.zip = ""; st.message = "已取消恢复"; render(); return; }
   }
@@ -1302,6 +1401,7 @@
       mask, dlg, audit: null, auditError: "", busy: false, message: "", result: "",
       preview: null, zip: "", pendingExport: "", includeHash: false, includePosters: false,
       keepSecrets: true, aiOff: null, rec: null, recovery: null, recoveryError: "",
+      slow: null, diagBusy: false, diagMessage: "",
       storage: null, storageBusy: false, storageError: "",
       locations: null, locationsBusy: false, locationsError: "",
       cachePlan: null, cacheSel: new Set(), cacheBusy: false, cacheError: "",

@@ -18,7 +18,7 @@ class LargeLibraryBudgetTests(unittest.TestCase):
                  "civitai_name": "Model %04d" % i,
                  "type": "LORA", "base": "SDXL", "author": "a%d" % (i % 50),
                  "size": 1024, "mtime": 1 + i,
-                 "info": {"tags": ["t%d" % (i % 20)]}} for i in range(2500)]
+                 "info": {"tags": ["t%d" % (i % 20)]}} for i in range(10000)]
         with tempfile.TemporaryDirectory() as folder:
             path = model_index.db_path(folder)
             started = time.perf_counter()
@@ -26,13 +26,16 @@ class LargeLibraryBudgetTests(unittest.TestCase):
             sync_s = time.perf_counter() - started
             self.assertTrue(synced.get("ok"), synced)
             self.assertEqual(model_index.stats(path)["count"], len(rows))
-            self.assertLess(sync_s, 30, "2500 行索引同步超过 30s：%.1fs" % sync_s)
-            started = time.perf_counter()
-            found = model_index.search(path, "m00", limit=50)
-            search_s = time.perf_counter() - started
-            self.assertTrue(found.get("ok"), found)
-            self.assertLess(search_s, 2, "索引搜索超过 2s：%.2fs" % search_s)
+            self.assertLess(sync_s, 15, "10000 行索引同步超过 15s：%.1fs" % sync_s)
+            timings = []
+            found = {}
+            for index in range(5):
+                started = time.perf_counter()
+                found = model_index.search(path, "m%04d" % (index * 17), limit=50)
+                timings.append(time.perf_counter() - started)
+                self.assertTrue(found.get("ok"), found)
             self.assertGreaterEqual(found.get("total") or 0, 1)
+            self.assertLess(max(timings), 0.5, "索引搜索超过 0.5s：%.2fs" % max(timings))
 
 
 if __name__ == "__main__":

@@ -1643,10 +1643,17 @@ class _Handler(BaseHTTPRequestHandler):
         fn = getattr(_api, method, None)
         if not callable(fn):
             return self._json(400, {"error": "方法不存在: %s" % method[:40]}, origin)
+        started = time.monotonic()
         try:
             result = fn(*args)
         except Exception as e:
             return self._json(500, {"error": "%s: %s" % (type(e).__name__, str(e)[:200])}, origin)
+        finally:
+            try:
+                import diagnostics
+                diagnostics.record_slow(method, (time.monotonic() - started) * 1000.0)
+            except Exception:
+                pass
         return self._json(200, {"result": result}, origin)
 
     def _handle_archive_file(self, origin):

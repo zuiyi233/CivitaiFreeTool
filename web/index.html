@@ -20,6 +20,7 @@
 <link rel="stylesheet" href="smart-albums.css"/>
 <link rel="stylesheet" href="comfy-history.css"/>
 <link rel="stylesheet" href="comfy-status.css"/>
+<link rel="stylesheet" href="media-health.css"/>
 <link rel="stylesheet" href="media-similar.css"/>
 <link rel="stylesheet" href="download-failure.css"/>
 <link rel="stylesheet" href="collections.css"/>
@@ -392,6 +393,7 @@
           <button class="btn" id="libUsageBtn" data-tip="反向统计每个模型被资源库图片/视频与 ComfyUI 工作流引用的情况；只读报告，未引用项也要二次确认才会移入回收站"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-list"/></svg>模型使用</button>
           <button class="btn" id="libHistoryBtn" data-tip="只读读取本机 ComfyUI 的 /history：最近运行状态、耗时、模型与输出文件，并标出哪些输出已经入库；不会重跑、取消队列或执行节点"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-clock"/></svg>生成历史</button>
           <button class="btn" id="libRunStatusBtn" data-tip="只读读取本机 ComfyUI 的 /queue 与 /system_stats：运行中/排队中的任务、模型、节点数与设备显存/内存；不提供取消或清队列"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-play"/></svg>运行状态</button>
+          <button class="btn" id="libHealthBtn" data-i18n="mediaHealth.button" data-tip="汇总缺失媒体、断链候选、孤儿海报与可回收体积；重链不删旧行，清理只走回收站"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-shield"/></svg>空间健康</button>
           <button class="btn" id="libRecipeBtn" data-tip="导入别人分享或此前导出的依赖配方（JSON / Markdown）：只解析模型与节点，交给依赖面板核对；不会自动下载"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-upload"/></svg>导入配方</button>
           <button class="btn" id="libBundleBtn" data-tip="导入一个工作流迁移包（.cftbundle）：先预览本机缺哪些模型/节点；下载与写入文件都要再次确认，不会自动运行工作流"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-upload"/></svg>导入迁移包</button>
         </div>
@@ -816,6 +818,7 @@
 <script src="media-duplicates.js"></script>
 <script src="comfy-history.js"></script>
 <script src="comfy-status.js"></script>
+<script src="media-health.js"></script>
 <script src="media-similar.js"></script>
 <script src="download-failure.js"></script>
 <script src="collections.js"></script>

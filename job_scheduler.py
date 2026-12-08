@@ -17,6 +17,7 @@ class TaskScheduler:
         self._queues = defaultdict(deque)
         self._events = {}
         self._kinds = {}
+        self._paused = {}
 
     def acquire(self, resource, job_id, kind=""):
         job_id = str(job_id or "")
@@ -49,13 +50,15 @@ class TaskScheduler:
         nxt = ""
         with self._lock:
             holder = self._holders.get(resource)
+            if job_id:
+                self._paused.pop(str(job_id), None)
             if job_id and holder and holder != str(job_id):
                 return ""
             self._holders.pop(resource, None)
             queue = self._queues.get(resource)
             while queue:
                 candidate = queue.popleft()
-                if candidate in self._events:
+                if candidate in self._events and candidate not in self._paused:
                     nxt = candidate
                     break
             if nxt:
@@ -64,9 +67,89 @@ class TaskScheduler:
                 self._mark_running(nxt)
             return nxt
 
+    def pause(self, job_id):
+        """暂停排队或运行中的任务；运行中的任务在下一个检查点停住。"""
+        job_id = str(job_id or "")
+        with self._lock:
+            event = self._events.setdefault(job_id, threading.Event())
+            for resource, queue in list(self._queues.items()):
+                if job_id in queue:
+                    queue.remove(job_id)
+                    self._paused[job_id] = (resource, False)
+                    self._mark_paused(job_id)
+                    return resource
+            for resource, holder in list(self._holders.items()):
+                if holder == job_id:
+                    self._paused[job_id] = (resource, True)
+                    self._mark_paused(job_id)
+                    return resource
+            return ""
+
+    def resume(self, job_id):
+        job_id = str(job_id or "")
+        with self._lock:
+            if job_id not in self._paused:
+                return False
+            resource, was_holder = self._paused.pop(job_id)
+            event = self._events.setdefault(job_id, threading.Event())
+            if was_holder:
+                self._mark_running(job_id)
+                event.set()
+                return True
+            queue = self._queues[resource]
+            if not self._holders.get(resource):
+                self._holders[resource] = job_id
+                self._mark_running(job_id)
+                event.set()
+            else:
+                queue.appendleft(job_id)
+                self._mark_queued(job_id, resource)
+            return True
+
+    def checkpoint(self, job_id):
+        """任务循环里调用：暂停时阻塞，取消/恢复后返回；恢复返回 True。"""
+        job_id = str(job_id or "")
+        while True:
+            with self._lock:
+                if job_id not in self._paused:
+                    return True
+                event = self._events.setdefault(job_id, threading.Event())
+            event.wait(0.2)
+            event.clear()
+
+    def is_paused(self, job_id):
+        with self._lock:
+            return str(job_id or "") in self._paused
+
+    def _mark_paused(self, job_id):
+        if self.store is None:
+            return
+        try:
+            self.store.update(job_id, status="paused", message="已暂停")
+        except OSError:
+            pass
+
+    def _mark_queued(self, job_id, resource):
+        if self.store is None:
+            return
+        try:
+            queue = self._queues.get(resource) or ()
+            position = list(queue).index(job_id) + 1 if job_id in queue else None
+            self.store.update(job_id, status="queued", queue_position=position)
+        except (OSError, ValueError):
+            pass
+
     def cancel(self, job_id):
         job_id = str(job_id or "")
         with self._lock:
+            paused = self._paused.pop(job_id, None)
+            if paused:
+                resource, was_holder = paused
+                self._events.setdefault(job_id, threading.Event()).set()
+                self._unmark(job_id)
+                if was_holder:
+                    self.release(resource, job_id)
+                return resource
             for resource, queue in self._queues.items():
                 if job_id in queue:
                     queue.remove(job_id)

@@ -194,6 +194,7 @@ import model_dossier
 import model_index
 import model_integrity
 import model_consistency
+import media_library
 import model_manager
 import model_toolbox
 import storage_center
@@ -2117,6 +2118,24 @@ class Api:
             return json.dumps({"ok": False, "msg": "备份失败：%s" % str(e)[:200]},
                               ensure_ascii=False)
 
+    def diagnostics_support_package(self, dest_path=""):
+        """生成脱敏诊断包；只读状态与日志，不包含密钥、Cookie 或模型/媒体内容。"""
+        try:
+            import diagnostics
+            return json.dumps(diagnostics.build_support_package(dest_path or None),
+                              ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "诊断包生成失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def diagnostics_slow_operations(self):
+        try:
+            import diagnostics
+            return json.dumps(diagnostics.slow_report(), ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": str(e)[:200], "items": []},
+                              ensure_ascii=False)
+
     def app_state_restore_preview(self, zip_path):
         try:
             import app_state
@@ -2125,8 +2144,8 @@ class Api:
             return json.dumps({"ok": False, "msg": "备份预览失败：%s" % str(e)[:200]},
                               ensure_ascii=False)
 
-    def app_state_restore(self, zip_path, confirm=False, keep_current_secrets=True):
-        """恢复状态：有扫描/下载活动时拒绝；成功后才重载配置与资源库连接。"""
+    def app_state_restore(self, zip_path, confirm=False, keep_current_secrets=True, names=None):
+        """恢复状态：可选按文件恢复；有扫描/下载活动时拒绝；成功后重载配置与资源库连接。"""
         try:
             import app_state
             if getattr(self, "mm_scan_state", {}).get("running") or \
@@ -2139,7 +2158,8 @@ class Api:
                    for task in list(getattr(self.dl, "tasks", []) or [])):
                 return json.dumps({"ok": False, "msg": "有下载任务正在进行，结束后再恢复"},
                                   ensure_ascii=False)
-            out = app_state.restore(zip_path, bool(confirm), bool(keep_current_secrets))
+            out = app_state.restore(zip_path, bool(confirm), bool(keep_current_secrets),
+                                    names=names)
             if out.get("ok"):
                 self.cfg = config.load()
                 self.media_lib = None
@@ -2148,8 +2168,12 @@ class Api:
                 self._workflow_usage_cache = None
                 self._workflow_library_cache = None
                 self._updates = self._load_updates()
-                out["restart_required"] = ["download_tasks.json", "download_history.json"]
-                out["msg"] = "已恢复；下载队列与历史将在下次启动时生效"
+                restored = set(out.get("restored") or [])
+                pending = [name for name in ("download_tasks.json", "download_history.json")
+                           if name in restored]
+                if pending:
+                    out["restart_required"] = pending
+                    out["msg"] = "已恢复；下载队列与历史将在下次启动时生效"
             return json.dumps(out, ensure_ascii=False)
         except Exception as e:
             return json.dumps({"ok": False, "msg": "恢复失败：%s" % str(e)[:200]},
@@ -2985,7 +3009,9 @@ class Api:
                 speed = max(0.0, float(t.speed or 0))
                 eta_s = int(math.ceil(remaining / speed)) if t.status == "downloading" and speed > 0 and remaining > 0 else None
                 out.append({
-                    "id": t.id, "filename": t.filename, "status": t.status,
+                    "id": t.id, "task_id": t.id,
+                    "job_id": str((t.info or {}).get("job_id") or ""),
+                    "filename": t.filename, "status": t.status,
                     "progress": t.progress, "speed": t.speed, "eta_s": eta_s,
                     "downloaded": t.downloaded, "total": t.total,
                     "error": t.error, "dest_dir": t.dest_dir,
@@ -3013,6 +3039,42 @@ class Api:
                     "batch_id": getattr(t,"batch_id",""), "batch_started_at": getattr(t,"batch_started_at",None),
                 })
             return out
+
+    def download_task_action(self, task_id, action="cancel", confirm=False):
+        """扩展/桌面的统一任务动作：cancel、retry、pause、resume。
+
+        只按稳定 task_id 操作；终态任务不取消，取消会移除队列行但保留历史。
+        """
+        action = str(action or "").strip().lower()
+        if action not in ("cancel", "retry", "pause", "resume"):
+            return {"ok": False, "msg": "不支持的任务动作：%s" % action[:20]}
+        task = next((t for t in list(self.dl.tasks) if t.id == str(task_id or "")), None)
+        if task is None:
+            return {"ok": False, "msg": "任务不存在或已从队列移除"}
+        terminal = task.status in (downloader.ST_DONE, downloader.ST_ERROR,
+                                   downloader.ST_CANCELED)
+        if action == "cancel":
+            if terminal:
+                return {"ok": False, "msg": "任务已结束，不能取消"}
+            result = self.dl.remove_task(task)
+            return {"ok": bool(result.get("ok")), "action": action,
+                    "msg": result.get("msg") or "已取消", "task_id": task.id}
+        if action == "retry":
+            if task.status not in (downloader.ST_ERROR, downloader.ST_CANCELED):
+                return {"ok": False, "msg": "只有失败或已取消的任务可以重试"}
+            self.dl.retry_task(task)
+            return {"ok": True, "action": action, "task_id": task.id,
+                    "msg": "已重新入队"}
+        if action == "pause":
+            if task.status not in (downloader.ST_PENDING, downloader.ST_DOWNLOADING,
+                                   downloader.ST_RETRYING):
+                return {"ok": False, "msg": "当前状态不能暂停"}
+            self.dl.pause_task(task)
+            return {"ok": True, "action": action, "task_id": task.id, "msg": "已暂停"}
+        if task.status != downloader.ST_PAUSED:
+            return {"ok": False, "msg": "只有已暂停的任务可以继续"}
+        self.dl.resume_task(task)
+        return {"ok": True, "action": action, "task_id": task.id, "msg": "已继续"}
 
     def inspect_download_binding(self, task_id):
         import download_binding
@@ -3814,6 +3876,9 @@ class Api:
                 self.mm_scan_state["roots"] = list(with_status)
                 files = []
                 for item in with_status:
+                    if not self._job_pause_wait(scan_job):
+                        cancelled = True
+                        break
                     if self._scan_cancel.is_set():
                         cancelled = True
                         break
@@ -3840,6 +3905,9 @@ class Api:
                 old_cache = getattr(self, '_model_scan_cache', {})
                 new_cache = {}
                 for index, f in enumerate(files):
+                    if not self._job_pause_wait(scan_job):
+                        cancelled = True
+                        break
                     if self._scan_cancel.is_set():
                         cancelled = True
                         break
@@ -10431,6 +10499,17 @@ class Api:
     def _job_event(self, job_id):
         return getattr(self, "_job_cancel_events", {}).get(str(job_id))
 
+    def _job_pause_wait(self, job_id):
+        """任务循环检查点：暂停时阻塞；取消后返回 False。"""
+        if not job_id:
+            return True
+        scheduler = getattr(self, "job_scheduler", None)
+        if scheduler is None:
+            return True
+        scheduler.checkpoint(job_id)
+        event = self._job_event(job_id)
+        return not (event is not None and event.is_set())
+
     def _job_finish(self, job_id, status="done", message=None, error=""):
         store = getattr(self, "job_store", None)
         if store is None or not job_id:
@@ -10521,7 +10600,7 @@ class Api:
         job = store.get(job_id)
         if not job:
             return {"ok": False, "msg": "作业不存在"}
-        if job.get("status") != "running":
+        if job.get("status") in ("done", "failed", "cancelled", "interrupted"):
             return {"ok": False, "msg": "作业已结束"}
         scheduler = getattr(self, "job_scheduler", None)
         if scheduler is not None:
@@ -10543,6 +10622,36 @@ class Api:
             if ev is not None:
                 ev.set()
         return {"ok": True, "msg": "已请求取消；当前步骤返回后停止"}
+
+    def job_pause(self, job_id):
+        store = getattr(self, "job_store", None)
+        scheduler = getattr(self, "job_scheduler", None)
+        if store is None or scheduler is None:
+            return {"ok": False, "msg": "作业中心未就绪"}
+        job = store.get(job_id)
+        if not job:
+            return {"ok": False, "msg": "作业不存在"}
+        if job.get("status") not in ("queued", "running"):
+            return {"ok": False, "msg": "只有排队或运行中的作业可以暂停"}
+        resource = scheduler.pause(job_id)
+        if not resource:
+            return {"ok": False, "msg": "作业已结束或无法暂停"}
+        return {"ok": True, "msg": "已暂停；当前步骤返回后停在检查点",
+                "resource": resource}
+
+    def job_resume(self, job_id):
+        store = getattr(self, "job_store", None)
+        scheduler = getattr(self, "job_scheduler", None)
+        if store is None or scheduler is None:
+            return {"ok": False, "msg": "作业中心未就绪"}
+        job = store.get(job_id)
+        if not job:
+            return {"ok": False, "msg": "作业不存在"}
+        if job.get("status") != "paused":
+            return {"ok": False, "msg": "作业没有暂停"}
+        if not scheduler.resume(job_id):
+            return {"ok": False, "msg": "暂停记录已失效，请重新开始任务"}
+        return {"ok": True, "msg": "已恢复"}
 
     def job_retry(self, job_id):
         store = getattr(self, "job_store", None)
@@ -10923,7 +11032,7 @@ class Api:
                 lock = threading.Lock()
 
                 def one(path):
-                    if cancel_ev.is_set():
+                    if not self._job_pause_wait(job_id) or cancel_ev.is_set():
                         return
                     try:
                         res = reverse_parse.reverse_by_hash(
@@ -11486,6 +11595,79 @@ class Api:
             return json.dumps({"ok": False, "msg": "修复计划生成失败：%s" % str(exc)[:200]},
                               ensure_ascii=False)
 
+    def comfy_service_status(self):
+        """本机 ComfyUI 运行时的安装探测、端口、归属与健康状态。"""
+        try:
+            import comfy_service
+            return json.dumps(comfy_service.status(self.cfg or {}), ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "读取 ComfyUI 运行时失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
+    def comfy_service_start(self, confirm=False):
+        try:
+            import comfy_service
+            return json.dumps(comfy_service.start(self.cfg or {}, bool(confirm)),
+                              ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "启动 ComfyUI 失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
+    def comfy_service_stop(self, confirm=False):
+        try:
+            import comfy_service
+            return json.dumps(comfy_service.stop(self.cfg or {}, bool(confirm)),
+                              ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "停止 ComfyUI 失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
+    def _comfy_install_prepare(self, path):
+        raw = self.workflow_prepare(path)
+        return json.loads(raw) if isinstance(raw, str) else (raw or {})
+
+    def comfy_install_preview(self, path):
+        """受控安装预览：Manager 可执行的节点包与只能手工处理的步骤分开。"""
+        try:
+            import comfy_install
+            if not str(path or "").strip():
+                return json.dumps({"ok": False, "msg": "工作流路径为空"}, ensure_ascii=False)
+            result = comfy_install.preview(self._comfy_install_prepare(path))
+            result["path"] = str(path)
+            return json.dumps(result, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "安装预览失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
+    def comfy_install_execute(self, path, step_ids=None, confirm=False):
+        try:
+            import comfy_install
+            if not str(path or "").strip():
+                return json.dumps({"ok": False, "msg": "工作流路径为空"}, ensure_ascii=False)
+            result = comfy_install.execute(self.cfg or {}, self._comfy_install_prepare(path),
+                                           step_ids, bool(confirm))
+            return json.dumps(result, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "受控安装失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
+    def comfy_install_journal(self):
+        try:
+            import comfy_install
+            return json.dumps(comfy_install.load_journal(), ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "entries": [], "msg": str(exc)[:200]},
+                              ensure_ascii=False)
+
+    def comfy_install_rollback(self, entry_id, confirm=False):
+        try:
+            import comfy_install
+            return json.dumps(comfy_install.rollback(entry_id, bool(confirm)),
+                              ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "回滚失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
     def _repair_session_file(self):
         return os.path.join(config.APP_DIR, comfy_repair.SESSION_FILE)
 
@@ -12020,6 +12202,11 @@ class Api:
                 if not self._job_gate_wait("storage", job_id, st):
                     return
                 for item in items:
+                    if not self._job_pause_wait(job_id):
+                        cancelled = True
+                        st["cancelled"] = True
+                        st["msg"] = "迁移已暂停后取消，已完成项保留"
+                        break
                     if cancel is not None and cancel.is_set():
                         cancelled = True
                         st["cancelled"] = True
@@ -12247,6 +12434,8 @@ class Api:
                 if not self._job_gate_wait("storage", job_id, st):
                     return
                 for entry in done:
+                    if not self._job_pause_wait(job_id):
+                        break
                     st["msg"] = "回滚 %s" % os.path.basename(entry["target"])
                     if not os.path.isfile(entry.get("target") or ""):
                         storage_center.journal_mark(batch, entry["src"], "failed",
@@ -16070,6 +16259,67 @@ class Api:
             result["msg"] = "预览：将删除 %d 条缺失索引行（不删除文件）；确认后才写入" % int(
                 result.get("purged") or 0)
         return result
+
+    def media_health_report(self):
+        """媒体健康汇总：缺失、断链候选、孤儿缓存与可回收体积；只读。"""
+        try:
+            lib = self._media_lib()
+            stats = lib.stats()
+            missing = self.lib_missing_plan()
+            cache = json.loads(self.media_cache_plan())
+            roots = []
+            for root in self._media_roots():
+                roots.append({"id": media_library.root_id(root), "path": root})
+            return {
+                "ok": True,
+                "stats": {"total": int(stats.get("total") or 0),
+                          "missing": int(stats.get("missing") or 0),
+                          "no_meta": int(stats.get("no_meta") or 0)},
+                "missing": {"total": int(missing.get("total") or 0),
+                            "stats": missing.get("stats") or {},
+                            "truncated": bool(missing.get("truncated")),
+                            "warnings": list(missing.get("warnings") or [])},
+                "cache": cache,
+                "roots": roots,
+                "reclaim_bytes": int((cache.get("totals") or {}).get("bytes") or 0),
+                "warnings": list(dict.fromkeys(list(missing.get("warnings") or []) +
+                                               list(cache.get("warnings") or []))),
+            }
+        except Exception as e:
+            return {"ok": False, "msg": "媒体健康检查失败: %s" % str(e)[:200]}
+
+    def media_health_relink(self, root_ids=None):
+        """把旧根行的收藏/标签复制到当前根里的 1:1 全等新行；不删旧行。"""
+        ids = list(root_ids or [])
+        if not ids:
+            ids = [media_library.root_id(root) for root in self._media_roots()]
+        if not ids:
+            return {"ok": False, "msg": "没有可用的资源库根目录"}
+        try:
+            moved = self._media_lib().relink_moved_roots(ids)
+        except Exception as e:
+            return {"ok": False, "msg": "批量重链失败: %s" % str(e)[:200]}
+        return {"ok": True, "moved": int(moved or 0)}
+
+    def media_health_cleanup(self, paths=None, confirm=False):
+        """只回收当前媒体缓存计划里的孤儿海报；必须二次确认，统一走回收站。"""
+        try:
+            plan = json.loads(self.media_cache_plan())
+            allowed = {str(item.get("path") or "") for item in
+                       (plan.get("orphans") or {}).get("posters") or []}
+            chosen = [str(path) for path in (paths or [])]
+            bad = [path for path in chosen if path not in allowed]
+            if bad:
+                return {"ok": False, "msg": "只允许回收当前计划里的孤儿海报",
+                        "rejected": bad[:20]}
+            if not chosen:
+                chosen = sorted(allowed)[:500]
+            if not chosen:
+                return {"ok": True, "need_confirm": False, "paths": [],
+                        "msg": "没有可回收的孤儿海报"}
+            return self.media_cache_recycle(chosen, bool(confirm))
+        except Exception as e:
+            return {"ok": False, "msg": "回收孤儿海报失败: %s" % str(e)[:200]}
 
     def lib_tags(self):
         return json.dumps(self._media_lib().list_tags() or [], ensure_ascii=False)

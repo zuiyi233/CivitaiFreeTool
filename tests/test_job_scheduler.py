@@ -43,6 +43,45 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(row["status"], "cancelled")
         self.assertFalse(self.scheduler.wait("scan", second["id"], timeout=0.2))
 
+    def test_pause_running_blocks_checkpoint_until_resume(self):
+        job = self.job("scan")
+        self.scheduler.acquire("scan", job["id"])
+        self.assertEqual(self.scheduler.pause(job["id"]), "scan")
+        self.assertEqual(self.store.get(job["id"])["status"], "paused")
+        done = threading.Event()
+
+        def worker():
+            self.scheduler.checkpoint(job["id"])
+            done.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        time.sleep(0.3)
+        self.assertFalse(done.is_set())
+        self.assertTrue(self.scheduler.resume(job["id"]))
+        self.assertTrue(done.wait(1))
+        self.assertEqual(self.store.get(job["id"])["status"], "running")
+
+    def test_pause_queued_then_resume_waits_for_resource(self):
+        first, second = self.job("first"), self.job("second")
+        self.scheduler.acquire("scan", first["id"])
+        self.scheduler.acquire("scan", second["id"])
+        self.assertEqual(self.scheduler.pause(second["id"]), "scan")
+        self.assertEqual(self.scheduler.queued_count("scan"), 0)
+        self.assertEqual(self.store.get(second["id"])["status"], "paused")
+        self.assertTrue(self.scheduler.resume(second["id"]))
+        self.assertEqual(self.store.get(second["id"])["status"], "queued")
+        self.assertEqual(self.scheduler.release("scan", first["id"]), second["id"])
+        self.assertEqual(self.store.get(second["id"])["status"], "running")
+
+    def test_cancel_paused_job(self):
+        job = self.job("scan")
+        self.scheduler.acquire("scan", job["id"])
+        self.scheduler.pause(job["id"])
+        self.scheduler.cancel(job["id"])
+        self.assertEqual(self.store.get(job["id"])["status"], "cancelled")
+        self.assertFalse(self.scheduler.is_paused(job["id"]))
+
     def test_other_resource_not_blocked(self):
         scan = self.job("scan")
         move = self.job("move")

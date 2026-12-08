@@ -38,6 +38,13 @@ def _connect(path):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
+    # 索引是派生数据：WAL + NORMAL 让批量重建少等 fsync；损坏时可直接重建。
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+    except sqlite3.Error:
+        pass
     return conn
 
 
@@ -122,7 +129,7 @@ def _text_of(record):
                      record["folder"], record["tags"]))
 
 
-def _upsert(conn, record, has_fts):
+def _upsert(conn, record, has_fts, replace=False):
     conn.execute(
         "INSERT OR REPLACE INTO models(path,name,civitai_name,base,type,author,folder,"
         "tags,model_id,version_id,size,mtime,risk) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -131,7 +138,8 @@ def _upsert(conn, record, has_fts):
          record["model_id"], record["version_id"], record["size"], record["mtime"],
          record["risk"]))
     if has_fts:
-        conn.execute("DELETE FROM model_fts WHERE path=?", (record["path"],))
+        if replace:
+            conn.execute("DELETE FROM model_fts WHERE path=?", (record["path"],))
         conn.execute("INSERT INTO model_fts(path,text) VALUES(?,?)",
                      (record["path"], _text_of(record)))
 
@@ -149,7 +157,7 @@ def rebuild(path, rows):
             if has_fts:
                 conn.execute("DELETE FROM model_fts")
             for record in records:
-                _upsert(conn, record, has_fts)
+                _upsert(conn, record, has_fts, replace=False)
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('built_at',?)",
                          (str(int(time.time())),))
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('tokenizer',?)",
@@ -180,7 +188,7 @@ def sync(path, rows):
                         and old["name"] == record["name"]
                         and (old["risk"] or "") == record["risk"]):
                     continue
-                _upsert(conn, record, has_fts)
+                _upsert(conn, record, has_fts, replace=old is not None)
                 if old is None:
                     added += 1
                 else:
