@@ -1330,7 +1330,9 @@ async function dlRefresh() {
       // 收尾失败（元数据/封面/视频/旧版清理）：下载本体没问题，但库里可能缺信息，必须显式提示
       const pp = Array.isArray(t.postprocess_errors) ? t.postprocess_errors : [];
       const ppBadge = pp.length
-        ? '<span class="pp-warn" title="' + esc(pp.map(e => (e.stage || "") + ": " + (e.error || "")).join("\n")) + '">收尾未完成</span>'
+        ? '<span class="pp-warn" title="' + esc(pp.map(e => (e.stage || "") + ": " + (e.error || "")).join("\n")) + '">收尾未完成</span>' +
+          '<button type="button" class="btn btn-tiny" data-repair-postprocess="' + esc(t.id) + '">' +
+          esc(_tr("dl.repairPostprocess")) + "</button>"
         : "";
       // 落点在模型管理/ComfyUI 之外：下载成功但新模型可能看不到（只提示，不自动搬）
       const visBadge = t.visibility_warning
@@ -1536,6 +1538,21 @@ async function bindDownloadInfo(taskId) {
 }
 
 $("#dlTable tbody").addEventListener("click", async (e) => {
+  const repairPost = e.target.closest("[data-repair-postprocess]");
+  if (repairPost) {
+    e.stopPropagation();
+    repairPost.disabled = true;
+    try {
+      const result = await api.call("repair_download_postprocess", repairPost.dataset.repairPostprocess);
+      setStatus(result?.msg || "");
+      await dlRefresh();
+    } catch (_) {
+      setStatus(window.CFTI18n ? window.CFTI18n.t("dl.repairPostprocess") : "");
+    } finally {
+      repairPost.disabled = false;
+    }
+    return;
+  }
   const binding = e.target.closest("[data-bind-download]");
   if(binding){e.stopPropagation();try{await bindDownloadInfo(binding.dataset.bindDownload);}catch(_){setStatus('关联失败，请重新打开窗口检查；未更改校验结果');}return;}
   const archive = e.target.closest("[data-archive-task]");

@@ -66,14 +66,16 @@ function ok(s) { console.log('OK ' + s); passed++; }
         if (method === 'app_state_restore_preview') {
           return JSON.stringify({ ok: true, need_confirm: true, preview: {
             zip: args[0], redacted_keys: ["api_key"],
-            files: [{ name: "user_config.json", label: "设置", size: 2048, current_exists: true }],
+            files: [{ name: "user_config.json", label: "设置", size: 2048, current_exists: true },
+                    { name: "download_tasks.json", label: "下载队列", size: 12, current_exists: true }],
           } });
         }
         if (method === 'app_state_restore') {
           window.__restoreCalls.push(args);
-          return JSON.stringify({ ok: true, restored: ["user_config.json", "media_library.db"],
+          return JSON.stringify({ ok: true, restored: ["download_tasks.json", "jobs.json"],
+            restart_required: ["download_tasks.json", "jobs.json"],
             pre_backup: "D:/data/CFT-state-backup-1.zip",
-            msg: "已恢复；下载队列与历史将在下次启动时生效" });
+            msg: "已恢复；下载队列、历史与作业记录将在下次启动时生效" });
         }
         return original(method, ...args);
       };
@@ -127,12 +129,13 @@ function ok(s) { console.log('OK ' + s); passed++; }
     await page.locator('[data-app-act="restore-yes"]').click();
     await page.waitForFunction(() => window.__restoreCalls.length === 1);
     assert.deepEqual(await page.evaluate(() => window.__restoreCalls[0]),
-      ['D:/backup/state.zip', true, true]);
+      ['D:/backup/state.zip', true, true, ['download_tasks.json']]);
     await page.waitForFunction(() => window.__auditCalls === 2);
     const resultText = await page.locator('.appst-dialog').innerText();
     assert(resultText.includes('恢复完成'));
     assert(resultText.includes('CFT-state-backup-1.zip'));
     assert(resultText.includes('下次启动'));
+    assert(resultText.includes('作业记录'));
     ok('确认恢复使用当前密钥选项，恢复前备份路径与重启提示可见');
 
     await page.evaluate(() => CftOverlays.dismiss(['dialogs']));

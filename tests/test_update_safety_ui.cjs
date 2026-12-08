@@ -124,7 +124,7 @@ const journalFixture = {
 
     await page.evaluate(() => CftUpdateSafety.close());
     await page.locator('.upd-safety-dialog').waitFor({ state: 'detached' });
-    await page.locator('#updTbody .upd-cb').check();
+    assert.equal(await page.locator('#updDlSel').isEnabled(), true, '已有选中项时批量更新可用');
     await page.locator('#updDlSel').click();
     await page.waitForFunction(() => {
       const d = [...document.querySelectorAll('.rename-dialog')].find((x) => x.innerText.includes('确认批量更新'));

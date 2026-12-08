@@ -101,9 +101,10 @@
         : '<div class="jc-empty">' + esc(t("history.trashEmpty")) + "</div>") +
       '<div class="jc-footer"><button class="btn" type="button" data-history-back>' +
       esc(t("common.close")) + "</button>" +
-      (out.available ? '<button class="btn" type="button" data-trash-prune>' +
-        esc(t("history.prune")) + "</button>" : '<span class="jc-dim">' +
-        esc(t("history.notRestorable")) + "</span>") + "</div>";
+      (out.available ? "" : '<span class="jc-dim">' +
+        esc(t("history.notRestorable")) + "</span>") +
+      '<button class="btn" type="button" data-trash-prune>' +
+      esc(t("history.prune")) + "</button></div>";
     body.querySelector("[data-history-back]").onclick = () => render();
     body.querySelectorAll("[data-trash-restore]").forEach((btn) => {
       btn.onclick = async () => {

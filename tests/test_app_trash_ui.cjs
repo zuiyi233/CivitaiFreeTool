@@ -52,6 +52,7 @@ const ok = (s) => { console.log('OK ' + s); passed++; };
     const text = await page.locator('.history-center').innerText();
     assert(text.includes('系统回收站'));
     assert(!(await page.locator('[data-trash-restore]').count()));
+    assert.equal(await page.locator('[data-trash-prune]').count(), 1, '记录清理入口始终可用');
     assert.equal(errors.length, 0, errors.join('; '));
     ok('应用回收站展示删除记录，非 Windows 不显示自动还原');
     console.log('PASS app trash UI');

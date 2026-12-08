@@ -2189,11 +2189,12 @@ class Api:
                 self._workflow_library_cache = None
                 self._updates = self._load_updates()
                 restored = set(out.get("restored") or [])
-                pending = [name for name in ("download_tasks.json", "download_history.json")
+                pending = [name for name in ("download_tasks.json", "download_history.json",
+                                             "jobs.json")
                            if name in restored]
                 if pending:
                     out["restart_required"] = pending
-                    out["msg"] = "已恢复；下载队列与历史将在下次启动时生效"
+                    out["msg"] = "已恢复；下载队列、历史与作业记录将在下次启动时生效"
             return json.dumps(out, ensure_ascii=False)
         except Exception as e:
             return json.dumps({"ok": False, "msg": "恢复失败：%s" % str(e)[:200]},

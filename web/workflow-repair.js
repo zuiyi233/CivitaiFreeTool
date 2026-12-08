@@ -17,12 +17,13 @@
   };
   let dlg = null, mask = null, body = null, noteEl = null, current = null, currentPath = "", opener = null;
   let session = {};
+  let journal = [];
   let installArmed = false;
 
   function close() {
     if (mask) { mask.remove(); mask = null; }
     if (dlg) { dlg.remove(); dlg = null; }
-    body = null; noteEl = null; current = null; currentPath = ""; session = {};
+    body = null; noteEl = null; current = null; currentPath = ""; session = {}; journal = []; installArmed = false;
     if (opener && typeof opener.focus === "function") { try { opener.focus(); } catch (_) {} }
     opener = null;
   }
@@ -53,6 +54,7 @@
       '<div class="wr-body" style="max-height:60vh;overflow:auto;padding:2px 2px 8px"></div>' +
       '<div class="rd-actions" style="align-items:center;gap:10px;flex-wrap:wrap">' +
       '<span class="wr-note" role="status" style="flex:1;min-width:0;font-size:calc(12px * var(--type-scale,1));color:var(--text-dim)"></span>' +
+      '<button class="btn" type="button" data-wr="reset">' + escText(t("repair.sessionReset")) + "</button>" +
       '<button class="btn" type="button" data-wr="copy">' + escText(t("repair.copyAll")) + "</button>" +
       '<button class="btn btn-primary" type="button" data-wr="close">' + escText(t("common.close")) + "</button></div>";
     if (!document.getElementById("wrStyle")) {
@@ -77,6 +79,13 @@
       if (event.key === "Escape") { event.stopPropagation(); close(); }
     });
     dlg.querySelector('[data-wr="close"]').onclick = close;
+    dlg.querySelector('[data-wr="reset"]').onclick = async () => {
+      const res = asJson(await api.call("repair_session_clear", currentPath).catch(() => ({ ok: false })));
+      if (!res.ok) { note(res.msg || t("repair.sessionFailed"), true); return; }
+      session = {};
+      say(t("repair.sessionReset"));
+      await load(currentPath);
+    };
     dlg.querySelector('[data-wr="copy"]').onclick = async () => {
       const commands = ((current && current.steps) || [])
         .filter((step) => session[step.id] !== "skipped")
@@ -111,19 +120,40 @@
       })) + "</div>" : "") + "</div></div>";
   }
 
+  function journalHtml() {
+    const rows = journal.filter((row) => row && (row.new_dirs || []).length &&
+      row.status !== "rolled_back").slice(-3).reverse();
+    if (!rows.length) return "";
+    const when = (ts) => {
+      const n = Number(ts || 0);
+      if (!n) return "—";
+      try { return new Date(n * 1000).toLocaleString(); } catch (_) { return String(n); }
+    };
+    return '<div style="margin-top:10px"><b>' + escText(t("repair.installJournal")) + "</b>" +
+      rows.map((row) => '<div class="wr-step"><div class="grow"><div class="wr-dim">' +
+        escText(String(row.id || "")) + " · " + escText(when(row.at)) + "</div>" +
+        '<div class="wr-dim">' + escText(t("repair.installNewDirs", {
+          count: (row.new_dirs || []).length})) + "</div></div>" +
+        '<button class="btn" type="button" data-wr-rollback="' + escText(String(row.id || "")) +
+        '">' + escText(t("repair.installRollback")) + "</button></div>").join("") + "</div>";
+  }
+
   async function load(path) {
     body.innerHTML = '<div class="wr-dim" style="padding:10px">' + escText(t("common.loading")) + "</div>";
-    let data = {}, saved = {};
+    let data = {}, saved = {}, journalRaw = {};
     try {
-      const [planRaw, sessionRaw] = await Promise.all([
+      const [planRaw, sessionRaw, installRaw] = await Promise.all([
         api.call("comfy_repair_plan", path),
         api.call("repair_session_get", path).catch(() => ({ ok: false, steps: {} })),
+        api.call("comfy_install_journal").catch(() => ({ ok: false, entries: [] })),
       ]);
       data = asJson(planRaw);
       saved = asJson(sessionRaw);
+      journalRaw = asJson(installRaw);
     } catch (e) { data = { ok: false, msg: t("common.backendDown", { msg: (e && e.message) || e }) }; }
     if (!dlg) return;
     session = (saved && saved.steps) || {};
+    journal = Array.isArray(journalRaw.entries) ? journalRaw.entries : [];
     if (!data.ok) {
       body.innerHTML = '<div class="wr-low">' + escText(data.msg || t("repair.failed")) + "</div>";
       return;
@@ -148,7 +178,8 @@
             escText(installArmed ? t("repair.installConfirm") : t("repair.install")) +
             "</button></div>" : "") + "</div>" : "") +
       ((data.warnings || []).length ? '<div class="wr-dim" style="margin-top:8px">' +
-        data.warnings.map((item) => "· " + escText(item)).join("<br>") + "</div>" : "");
+        data.warnings.map((item) => "· " + escText(item)).join("<br>") + "</div>" : "") +
+      journalHtml();
     const install = body.querySelector("[data-wr-install]");
     if (install) install.addEventListener("click", async () => {
       install.disabled = true;
@@ -190,6 +221,25 @@
       } finally {
         install.disabled = false;
       }
+    });
+    body.querySelectorAll("[data-wr-rollback]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (btn.dataset.armed !== "1") {
+          btn.dataset.armed = "1";
+          btn.textContent = t("repair.installRollbackConfirm");
+          return;
+        }
+        btn.disabled = true;
+        try {
+          const res = asJson(await api.call("comfy_install_rollback", btn.dataset.wrRollback, true));
+          note(res.msg || (res.ok ? t("repair.installRollbackDone") : t("repair.installFailed")), !res.ok);
+          if (res.ok) await load(currentPath);
+        } catch (e) {
+          note(t("common.backendDown", { msg: (e && e.message) || e }), true);
+        } finally {
+          btn.disabled = false;
+        }
+      };
     });
     body.querySelectorAll("[data-wr-step]").forEach((box) => {
       box.addEventListener("change", async () => {

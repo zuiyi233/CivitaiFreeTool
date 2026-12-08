@@ -117,7 +117,7 @@ def _find_index(target):
         if os.path.normcase(os.path.abspath(_parse_index(index_path))) != wanted:
             continue
         data_path = os.path.join(sid_dir, "$R" + name[2:])
-        if os.path.isfile(data_path):
+        if os.path.isfile(data_path) or os.path.isdir(data_path):
             return index_path, data_path
     return "", ""
 

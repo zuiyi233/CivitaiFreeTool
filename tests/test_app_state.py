@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app_state
+import webui
 
 
 class AppStateTests(unittest.TestCase):
@@ -214,6 +215,20 @@ class AppStateTests(unittest.TestCase):
             self.assertEqual(json.load(fh), ["D:/wf/a.json"])
         self.assertIn("post_check", out)
         self.assertIn("summary", out["post_check"])
+
+    def test_webui_restore_mentions_jobs_restart(self):
+        api = webui.Api.__new__(webui.Api)
+        api.cfg = {}
+        api.dl = type("Dl", (), {"tasks": []})()
+        api.mm_scan_state = {}
+        api._lib_scan_st = {}
+        with patch.object(app_state, "restore", return_value={
+                "ok": True, "restored": ["jobs.json"]}),                 patch.object(webui.config, "load", return_value={}),                 patch.object(webui.Api, "_load_updates", return_value={}):
+            out = json.loads(api.app_state_restore("state.zip", True))
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["restart_required"], ["jobs.json"])
+        self.assertIn("作业记录", out["msg"])
+        self.assertIn("下次启动", out["msg"])
 
     def test_failed_restore_rolls_back_to_pre_snapshot(self):
         made = self.make_backup("bad-types.zip")

@@ -50,6 +50,26 @@ class TrashRestoreTests(unittest.TestCase):
                 fh.write(body)
             self.assertEqual(trash_restore._parse_index(path), target)
 
+    @unittest.skipUnless(os.name == "nt", "Windows $Recycle.Bin layout")
+    def test_windows_find_index_accepts_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sid = os.path.join(folder, "$Recycle.Bin", "S-1-5-21")
+            os.makedirs(sid)
+            target = os.path.join(folder, "models", "cache.images")
+            data = os.path.join(sid, "$Rabc")
+            os.makedirs(data)
+            raw = target.encode("utf-16le")
+            body = b"\x02" + b"\x00" * 7 + struct.pack("<Q", len(target))
+            body += b"\x00" * 8 + struct.pack("<I", len(target)) + raw + b"\x00\x00"
+            index = os.path.join(sid, "$Iabc")
+            with open(index, "wb") as fh:
+                fh.write(body)
+            with patch.object(trash_restore.os.path, "splitdrive",
+                              return_value=(folder, os.path.relpath(target, folder))):
+                found_index, found_data = trash_restore._find_index(target)
+            self.assertEqual(found_index, index)
+            self.assertEqual(found_data, data)
+
     def test_linux_trashinfo_is_parsed_and_found(self):
         with tempfile.TemporaryDirectory() as folder:
             data_root = os.path.join(folder, "data")
