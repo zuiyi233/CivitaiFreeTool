@@ -1337,10 +1337,12 @@ function renderTasks() {
       });
       grow.append(open);
     }
-    if (!it.sent && it.url) {
+    if (it.url && (!it.sent || (cft.phase === 'failed' && !cft.task_id))) {
       const retry = document.createElement('button');
       retry.className = 'quiet'; retry.type = 'button'; retry.textContent = '重新提交';
-      retry.title = '离线时只保存了链接，没有自动提交；回到 CFT 后由你确认再发一次';
+      retry.title = cft.phase === 'failed'
+        ? '这次解析没有入队；确认原因修正后可重新提交，不会自动发送'
+        : '离线时只保存了链接，没有自动提交；回到 CFT 后由你确认再发一次';
       retry.addEventListener('click', async () => {
         retry.disabled = true;
         $('feedback').textContent = '正在重新提交…';
@@ -1354,6 +1356,7 @@ function renderTasks() {
         const btn = document.createElement('button');
         btn.className = 'quiet'; btn.type = 'button'; btn.textContent = label; btn.title = title;
         btn.addEventListener('click', async () => {
+          if (action === 'cancel' && !confirm('取消后 CFT 队列会移除该任务，历史记录保留。仍要取消吗？')) return;
           btn.disabled = true;
           const r = await taskAction(cft.task_id, action);
           const msg = r.ok ? (r.result && r.result.msg || action + ' 已提交') : (r.error || '任务操作失败');

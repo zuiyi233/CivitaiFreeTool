@@ -419,6 +419,8 @@ const fetcherPlan = (statuses, docs) => async (url) => {
     const after = await page.$$eval('#taskList .task-item', els => els.map(e => e.textContent));
     const b2 = after.find(t => t.includes('Beta Checkpoint'));
     assert(b2.includes('CFT 解析后没有入队') && b2.includes('仍要下载'), b2);
+    assert.equal(await page.locator('#taskList button').filter({ hasText: '重新提交' }).count(), 1,
+      '解析后没入队的行要能重新提交；不能只显示失败原因');
     assert((await page.textContent('#taskSummary')).includes('失败 1'), await page.textContent('#taskSummary'));
     ok('CFT 解析后没入队（付费/无版本）如实标成失败并给出下一步，不会被"已提交"掩盖');
 
