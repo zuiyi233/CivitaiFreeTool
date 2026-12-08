@@ -5,7 +5,7 @@
   `<主干>.civitai.info`  完整 C 站元数据 JSON；
   `<主干>.json`          桌面端归档 JSON（description/activation_text 等，详情面用）；
   `<主干>_评论.txt`      桌面端下载归档的评论全文（/cft/detail 按需读）；
-  `<主干>.preview.*` / `<主干>.cover.*`  本地封面；
+  `<主干>.<ext>` / `<主干>.preview.*` / `<主干>.cover.*`  本地封面；
   `<主干>_image_NN.*`    摊平到窝里的示例帧；
   `<主干>.images/`       桌面端详情画廊目录。
 
@@ -96,6 +96,11 @@ def _local_previews(trunk):
             break
     for ext in _COVER_EXTS:
         p = "%s.cover.%s" % (trunk, ext)
+        if os.path.isfile(p):
+            found.append(p)
+            break
+    for ext in _COVER_EXTS:
+        p = "%s.%s" % (trunk, ext)
         if os.path.isfile(p):
             found.append(p)
             break

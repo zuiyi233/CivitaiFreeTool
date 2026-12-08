@@ -901,8 +901,35 @@ class SetModelCoverGuardTests(unittest.TestCase):
             local=Path(d)/'pick.png';Image.new('RGB',(50,50),'red').save(local)
             r=api.set_model_cover(model,str(local))
             self.assertTrue(r['ok'],r)
-            self.assertTrue(os.path.isfile(base+'.cover.png'))
+            self.assertTrue(os.path.isfile(base+'.png'),'封面落 <模型>.png')
             self.assertFalse(os.path.isfile(base+'.preview.png'),'自定义封面不得新建 WebUI preview')
+            self.assertFalse(os.path.isfile(base+'.cover.png'),'不再写历史 .cover.png')
+
+    def test_legacy_cover_is_dropped_after_rewrite(self):
+        """旧 .cover.* 在封面探测里优先级最高，重写后必须清掉，否则换封面不生效。"""
+        api=make_api();api.cfg={}
+        with TemporaryDirectory() as d:
+            model=write_model(d)
+            base=os.path.splitext(model)[0]
+            Image.new('RGB',(60,40),'blue').save(base+'.cover.png')
+            local=Path(d)/'pick.png';Image.new('RGB',(50,50),'red').save(local)
+            r=api.set_model_cover(model,str(local))
+            self.assertTrue(r['ok'],r)
+            self.assertTrue(os.path.isfile(base+'.png'))
+            self.assertFalse(os.path.exists(base+'.cover.png'),'旧 .cover.* 必须清掉')
+            self.assertEqual(r['cover'],base+'.png')
+
+    def test_existing_webui_preview_is_overwritten_in_place(self):
+        api=make_api();api.cfg={}
+        with TemporaryDirectory() as d:
+            model=write_model(d)
+            base=os.path.splitext(model)[0]
+            Image.new('RGB',(60,40),'blue').save(base+'.preview.png')
+            local=Path(d)/'pick.png';Image.new('RGB',(50,50),'red').save(local)
+            r=api.set_model_cover(model,str(local))
+            self.assertTrue(r['ok'],r)
+            self.assertTrue(os.path.isfile(base+'.preview.png'))
+            self.assertFalse(os.path.isfile(base+'.png'),'已有 WebUI 预览时不再新建 <模型>.png')
 
 class ExclusiveTmpTests(unittest.TestCase):
     """finding #3 的落地口径：独占创建要挡的是「目录 / 链接」这类预置陷阱；上次中断留下的普通 .tmp

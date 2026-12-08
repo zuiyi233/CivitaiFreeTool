@@ -37,16 +37,18 @@ class WindowAppearanceTests(unittest.TestCase):
         with patch.dict(sys.modules,{'System':system}):
             self.assertFalse(c.resize('unsafe')['ok']);self.assertTrue(c.resize('bottom-right')['queued']);c.chrome.frame.BeginResize.assert_called_once_with(8)
 
-    def test_native_frame_has_no_permanent_thickframe(self):
+    def test_native_frame_keeps_permanent_thickframe(self):
         source=(Path(__file__).resolve().parents[1]/'native/CftChrome.cs').read_text(encoding='utf-8')
         constructor=source[source.index('public Frame('):source.index('public void Refresh')]
-        self.assertIn('~0x00c40000',constructor);self.assertNotIn('|0x00040000',constructor)
+        # 标题栏必须去掉，THICKFRAME 必须常驻（拖边缩放、贴边吸附都靠它）。
+        self.assertIn('~0x00C00000',constructor);self.assertIn('|0x00040000',constructor)
         self.assertIn('WM_GETMINMAXINFO',source);self.assertNotIn('StructureToPtr(v.Work,m.LParam',source)
 
-    def test_native_resize_restores_frameless_style(self):
+    def test_native_resize_hands_loop_to_windows_without_style_toggle(self):
         source=(Path(__file__).resolve().parents[1]/'native/CftChrome.cs').read_text(encoding='utf-8')
-        self.assertIn('finally{if(Handle!=IntPtr.Zero)',source)
-        self.assertIn('GetWindowLong(Handle,-16)&~0x00040000',source)
+        body=source[source.index('public void BeginResize'):source.index('public bool InSizeMove')]
+        self.assertIn('ReleaseCapture()',body);self.assertIn('0xf000|edge',body)
+        self.assertNotIn('SetWindowLong',body)
 
     def test_light_theme(self):
         self.assertEqual(dict(appearance_plan({'background': '#ffffff'}))[20], 0)

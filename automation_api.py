@@ -35,11 +35,11 @@ DEFAULT_WAIT_S = 300
 POST_WAIT_S = 30.0
 TASK_TERMINAL = ("done", "error", "canceled")
 SIDECAR_SUFFIXES = (".civitai.info", ".json", "_评论.txt")
-# 封面：图片封面由桌面端写 <stem>.preview.png；封面是视频时桌面端写不出 png，
-# 由扩展按 coverSaveMode=video 落 <stem>.mp4。少一个都不能算缺失。
+# 封面：图片封面由桌面端写 <stem>.png（没有 WebUI 预览时）或覆盖已有 <stem>.preview.png；
+# 封面是视频时桌面端写不出 png，由扩展按 coverSaveMode=video 落 <stem>.mp4。少一个都不能算缺失。
 PREVIEW_SUFFIXES = (".preview.png", ".preview.jpg", ".preview.webp",
                     ".cover.png", ".cover.jpg", ".preview.mp4", ".preview.webm",
-                    ".mp4", ".webm")
+                    ".mp4", ".webm", ".png")
 ARCHIVE_ARTIFACTS = ("评论.txt", "example.json")
 
 # 资源库（ComfyUI output 媒体库）写操作白名单 + 单次批量上限（与前端分片一致）

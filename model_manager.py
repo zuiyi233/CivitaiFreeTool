@@ -553,6 +553,8 @@ def cleanup_model(model_path, remove_info=True, remove_cover=True, remove_html=T
     if remove_html:
         targets.append(base + ".html")
     if remove_cover:
+        # <主干>.png 是现在的封面落点；.cover.* 只留作旧数据兼容。
+        targets.append(base + ".png")
         targets.append(base + ".cover.jpg")
         targets.append(base + ".cover.png")
     if remove_examples:

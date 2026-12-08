@@ -556,9 +556,10 @@ verification_status`），`verification_status=verified` 时 `sha256_ok` 直接�
 期望值随配置变：`gen_metadata=false` 不要求 `.civitai.info`/`.json`；`metadata_format=civitai`
 不要求 `.json`；`archive_comments=false` 或没配 API Key 不要求 `_评论.txt`。
 
-封面判定：`<stem>.preview.png|.preview.jpg|.preview.webp|.cover.png|.cover.jpg` 与
+封面判定：`<stem>.png|.preview.png|.preview.jpg|.preview.webp|.cover.png|.cover.jpg` 与
 `<stem>.preview.mp4|.preview.webm|<stem>.mp4|.webm` **任一存在即算通过**，命中的文件名放在
-`preview` 字段。封面本身是视频的模型（如 REZERO H3）桌面端写不出 `.preview.png`，
+`preview` 字段。桌面端现在把图片封面写成 `<stem>.png`（已有 WebUI 预览时覆盖原文件），
+`.cover.*` 只作旧数据兼容。封面本身是视频的模型（如 REZERO H3）桌面端写不出 png，
 旧规则会误报缺失——以视频封面为准是正确语义。
 
 ## 5. 配置写入（白名单）

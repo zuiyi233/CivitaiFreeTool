@@ -67,7 +67,7 @@ def _cover_index_save():
         pass
 
 
-# ===== 封面写盘：同时满足 SD WebUI 的预览命名与 CFT 自己的 .cover.png =====
+# ===== 封面写盘：统一写 SD WebUI 认的 <模型>.<ext>，不再落 .cover.* =====
 _WEBUI_PREVIEW_EXTS = ("png", "jpg", "jpeg", "webp", "gif")
 
 
@@ -82,11 +82,12 @@ def _save_cover_image(image, dest):
 
 
 def _write_cover_everywhere(model_path, image):
-    """同步自定义封面：只覆盖已存在的 WebUI 预览，并始终写 CFT 的 .cover.png。
+    """同步封面：覆盖已存在的 WebUI 预览；没有预览时新建 <模型>.png。
 
-    SD WebUI 只认 <模型>.<ext> / <模型>.preview.<ext>。这里不会新建 .preview.png：
-    没有 WebUI 预览的模型只新增 .cover.png。所有落点都必须留在可写、非重解析点的
-    模型目录内；已有目标是符号链接/junction 时跳过，绝不跟随到目录外。
+    SD WebUI 只认 <模型>.<ext> / <模型>.preview.<ext>，不认历史版本写的 .cover.png。
+    这里不再写 .cover.png，并在写入成功后清掉遗留的 .cover.*：封面探测优先认它，
+    留着就会压住新写入的图，出现「换了封面没变」。所有落点都必须留在可写、非重解析点
+    的模型目录内；已有目标是符号链接/junction 时跳过，绝不跟随到目录外。
     """
     model_path = os.path.abspath(str(model_path or ""))
     base, _ = os.path.splitext(model_path)
@@ -105,14 +106,32 @@ def _write_cover_everywhere(model_path, image):
                 written.append(cand)
             except Exception:
                 pass
-    cft_target = base + ".cover.png"
-    if not _is_reparse_path(cft_target) and not os.path.islink(cft_target):
-        try:
-            _save_cover_image(image, cft_target)
-            written.append(cft_target)
-        except Exception:
-            pass
+    if not written:
+        for ext in ("png", "preview.png"):
+            cand = "%s.%s" % (base, ext)
+            if _is_reparse_path(cand) or os.path.islink(cand):
+                continue
+            try:
+                _save_cover_image(image, cand)
+                written.append(cand)
+                break
+            except Exception:
+                pass
+    if written:
+        _drop_stale_covers(base)
     return written
+
+
+def _drop_stale_covers(base):
+    """删掉历史遗留的 <模型>.cover.*；写入失败时调用方不会走到这里，旧封面不会被提前删掉。"""
+    for ext in _WEBUI_PREVIEW_EXTS:
+        stale = "%s.cover.%s" % (base, ext)
+        if not os.path.isfile(stale) or os.path.islink(stale) or _is_reparse_path(stale):
+            continue
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
 
 
 def _cover_index_forget(model_path):
@@ -4382,17 +4401,15 @@ class Api:
                 written = _write_cover_everywhere(path, image)
             finally:
                 image.close()
-            cft_target = _os.path.abspath(base + ".cover.png")
-            cft_written = any(_os.path.normcase(w) == _os.path.normcase(cft_target) for w in written)
             _cover_index_forget(path)
             _cover_memory_forget(self, path)
-            if not cft_written:
+            if not written:
                 return {"ok": False, "msg": "封面目标位置是符号链接/junction 或目录不可写，已拒绝"}
             for row in (getattr(self, '_model_inventory', None) or []) + (getattr(self, 'model_rows', None) or []):
                 if row.get('path') == path:
                     row['has_cover'] = True
             names = "、".join(_os.path.basename(w) for w in written) or "无"
-            return {"ok": True, "msg": "已更新缩略图：" + names, "cover": cft_target}
+            return {"ok": True, "msg": "已更新缩略图：" + names, "cover": _cover_for(path) or written[0]}
         except Exception as e:
             return {"ok": False, "msg": "设置失败: %s" % str(e)[:120]}
 
@@ -4435,7 +4452,7 @@ class Api:
 
     def cleanup_img_cache(self, preview=True):
         """清理示例图产物：把下载的示例帧（摊平后的 `<主干>_image_NN.*` 与历史 `<主干>.images/`）
-        **移入回收站**。preview=True 只统计；False 执行。封面缩略图（preview.png / cover.*）不受影响。
+        **移入回收站**。preview=True 只统计；False 执行。封面缩略图（<主干>.png / preview.* / 旧 cover.*）不受影响。
 
         删得掉的判据是「这个文件名归属于同目录里真实存在的某个权重」：只有 `<主干>_image_*` 前缀
         对得上同目录的 `<主干>.safetensors/.ckpt...` 才算帧。少了这条，摊平后的清理会连手工放的
@@ -12574,7 +12591,7 @@ class Api:
 
     # ---------------- 自定义封面 ----------------
     def set_custom_cover(self, path, b64):
-        """上传本地图片覆盖为模型封面；只改已有 WebUI 预览并同步 .cover.png。"""
+        """上传本地图片覆盖为模型封面；覆盖已有 WebUI 预览，没有预览时写 <模型>.png。"""
         import base64
         if not path or not b64:
             return {"ok": False, "msg": "缺少参数"}
@@ -12598,13 +12615,12 @@ class Api:
                 im.close()
         except Exception as e:
             return {"ok": False, "msg": "图片处理失败: %s" % e}
-        cft_target = os.path.abspath(os.path.splitext(path)[0] + ".cover.png")
-        if not any(os.path.normcase(w) == os.path.normcase(cft_target) for w in written):
-            return {"ok": False, "msg": "封面目标位置是符号链接/junction 或目录不可写，已拒绝"}
         _cover_index_forget(path)
         _cover_memory_forget(self, path)
+        if not written:
+            return {"ok": False, "msg": "封面目标位置是符号链接/junction 或目录不可写，已拒绝"}
         names = "、".join(os.path.basename(w) for w in written) or "无"
-        return {"ok": True, "msg": "封面已更新（含已有 WebUI 预览）：" + names, "cover": cft_target}
+        return {"ok": True, "msg": "封面已更新（含已有 WebUI 预览）：" + names, "cover": _cover_for(path) or written[0]}
 
     def mm_restore_organize(self, preview=True):
         """恢复误整理：日志反向 + 非标准目录扫描。preview=True 只列不执行。
