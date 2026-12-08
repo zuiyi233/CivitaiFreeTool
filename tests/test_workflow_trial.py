@@ -39,6 +39,8 @@ class FakeHTTP:
         if "/history/p1" in url:
             return FakeResponse({"p1": {"outputs": {"9": {"images": [
                 {"filename": "out.png", "subfolder": "", "type": "output"}]}}}})
+        if url.endswith("/queue"):
+            return FakeResponse({"queue_running": [[0, "p1"]], "queue_pending": []})
         if "/view?" in url:
             return FakeResponse(b"png-bytes")
         return FakeResponse({})
@@ -132,6 +134,7 @@ class TrialTests(unittest.TestCase):
         prompt_call = [call for call in http.calls if call[0].endswith("/prompt")][0]
         self.assertEqual(json.loads(prompt_call[1].decode())["prompt"], graph)
         self.assertTrue(client.history("p1")["outputs"])
+        self.assertEqual(client.queue_ids(), {"p1"})
         self.assertEqual(client.view({"filename": "out.png"}), b"png-bytes")
         self.assertIn("/view?", http.calls[-1][0])
 
@@ -175,6 +178,81 @@ class TrialTests(unittest.TestCase):
                 self.assertEqual(fh.read(), b"img-out.png")
             saved = json.loads(Path(tmp, "trial.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["params"]["b"]["steps"], 28)
+
+    def test_resume_skips_saved_image_and_reuses_prompt(self):
+        class ResumeClient:
+            def __init__(self):
+                self.submitted = []
+                self.viewed = []
+
+            def submit(self, graph):
+                self.submitted.append(graph)
+                return "new"
+
+            def queue_ids(self):
+                return {"p9"}
+
+            def history(self, prompt_id):
+                assert prompt_id == "p9"
+                return {"outputs": {"9": {"images": [{"filename": "out.png"}]}}}
+
+            def view(self, image):
+                self.viewed.append(image["filename"])
+                return b"resumed"
+
+        with TemporaryDirectory() as tmp:
+            params = workflow_trial.normalize(self.params())
+            record = workflow_trial.new_record("t9", "", params)
+            Path(tmp, "a_01.png").write_bytes(b"already")
+            record["images"]["a"] = ["a_01.png"]
+            record["prompts"]["b"] = "p9"
+            record["stage"] = "wait_b"
+            record["status"] = workflow_trial.STATUS_RUNNING
+            client = ResumeClient()
+            workflow_trial.run_pair(record, client, tmp, poll_interval=0, resume=True)
+            self.assertEqual(client.submitted, [])
+            self.assertEqual(client.viewed, ["out.png"])
+            self.assertEqual(record["images"]["a"], ["a_01.png"])
+            self.assertEqual(record["images"]["b"], ["b_01.png"])
+            self.assertEqual(record["resume_count"], 1)
+            self.assertEqual(record["status"], workflow_trial.STATUS_DONE)
+            with open(os.path.join(tmp, "a_01.png"), "rb") as fh:
+                self.assertEqual(fh.read(), b"already")
+            with open(os.path.join(tmp, "b_01.png"), "rb") as fh:
+                self.assertEqual(fh.read(), b"resumed")
+
+    def test_resume_resubmits_prompt_lost_by_comfy(self):
+        class LostClient:
+            def __init__(self):
+                self.submitted = []
+                self.histories = []
+
+            def submit(self, graph):
+                self.submitted.append(graph)
+                return "new-p%d" % len(self.submitted)
+
+            def queue_ids(self):
+                return set()
+
+            def history(self, prompt_id):
+                self.histories.append(prompt_id)
+                if prompt_id == "lost":
+                    return None
+                return {"outputs": {"9": {"images": [{"filename": "out.png"}]}}}
+
+            def view(self, image):
+                return b"fresh"
+
+        with TemporaryDirectory() as tmp:
+            params = workflow_trial.normalize(self.params())
+            record = workflow_trial.new_record("t10", "", params)
+            record["prompts"]["a"] = "lost"
+            client = LostClient()
+            workflow_trial.run_pair(record, client, tmp, poll_interval=0, resume=True)
+            self.assertEqual(len(client.submitted), 2)
+            self.assertEqual(record["prompts"]["a"], "new-p1")
+            self.assertEqual(record["prompts"]["b"], "new-p2")
+            self.assertEqual(record["status"], workflow_trial.STATUS_DONE)
 
     def test_run_pair_cancel_and_timeout(self):
         class NullClient:

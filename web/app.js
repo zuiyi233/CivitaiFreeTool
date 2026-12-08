@@ -5970,7 +5970,12 @@ function applyUiAppearance() {
   const root = document.documentElement;
   root.dataset.theme = state.cfg.theme;
   delete root.dataset.scheme;
-  root.style.removeProperty("--metro-accent");
+  const metroAccent = String(state.cfg.metro_accent || "");
+  if (state.cfg.theme === "metro" && /^#[0-9a-fA-F]{6}$/.test(metroAccent)) {
+    root.style.setProperty("--metro-accent", metroAccent);
+  } else {
+    root.style.removeProperty("--metro-accent");
+  }
   applyCustomUi();
   // 复用模型工具栏的现有 SVG 代理及分类设置联动。
   try { (window._mmLabelSync || []).forEach((f) => f()); } catch (e) { }

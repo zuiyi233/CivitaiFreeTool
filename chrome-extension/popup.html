@@ -43,6 +43,11 @@
 <div id="taskList"></div>
 <button id="clearTasks" class="quiet">清除下载状态跟踪（不影响 CFT 里的任务）</button>
 </section>
+<section id="offlineQueue" hidden aria-label="离线待确认">
+<div class="tools"><h3>离线待确认</h3><span id="offlineCount" class="muted"></span></div>
+<p class="muted">CFT 未连接时只保存链接，不会自动提交；恢复连接后逐条确认。</p>
+<div id="offlineList"></div>
+</section>
 <p id="feedback" role="status" aria-live="polite"></p><details id="results" hidden><summary id="resultSummary"></summary><div id="resultList"></div></details>
 <button id="clearResults" hidden>清除提交记录（允许重新发送）</button>
 <footer>列表只列 C 站模型页，非 C 站／CDN／列表页被筛掉的数量写在列表下方那几行里；只读取标签页标题和链接，不读取网页内容。<br/>下载状态来自本机 CFT 的模型库、下载历史与任务队列；离线时显示上次缓存并标「离线」，不会把“没查到”说成“未下载”。<br/>提交后可关闭小窗；下载状态会记在扩展里，重开小窗还能看到。<br/>「一键归档」把当前模型页的封面/配图/评论等存档到本地归档目录。<br/>「批量归档」先批量把选中页的模型文件加入 CFT 下载，再逐页归档图片/提示词，最后统一抓取评论；可关闭小窗后台继续。<br/>「当前页依赖」只读页面 URL、模型/版本 ID 与标题；检查本地状态通过本机 CFT，交给桌面端后仍由你在依赖面板确认，不会直接下载。「收集全部 C 站标签页依赖」最多读取 50 个 C 站模型/图片页的 URL、标题与模型/版本 ID，跨页去重后一次交接；不读正文、Cookie 或 API Key。</footer>

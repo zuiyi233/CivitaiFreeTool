@@ -134,7 +134,7 @@ DEFAULTS = {
     "theme": "dark",                    # 见 THEMES：本地 14 套 + dark_endfield / light_endfield
     "dark_mode": True,                  # 旧配置兼容键，保留存储值
     "ui_scheme": "light",               # 旧配置兼容键，保留存储值
-    "metro_accent": "#0078D4",          # Metro 主题强调色，保留存储值
+    "metro_accent": "#0078D4",          # 旧 Metro 强调色：仅主题=metro 时应用，无独立设置入口
     "frameless": False,                 # 无边框窗口（自绘标题栏）
     "site_domain": "civitai.red",       # 站点域名（展示/打开链接用；API 仍走 civitai.com）
     "translation_provider": "",  # 空值兼容旧百度配置；新用户默认 MyMemory

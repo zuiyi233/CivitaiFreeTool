@@ -64,6 +64,9 @@ class ManagerContractTests(unittest.TestCase):
         if payload["selected_version"] == "unknown":
             self.assertEqual(payload["files"], ["https://github.com/u/pack.git"])
         self.assertNotIn("repository", payload)
+        self.assertEqual(ManagerHandler.seen[1][0], "/manager/queue/start",
+                         "安装入队后必须启动队列，否则 Manager 不会执行")
+        self.assertEqual(ManagerHandler.seen[1][1], {})
 
     def test_status_reads_real_queue_fields(self):
         out = comfy_install.manager_status(self.base)

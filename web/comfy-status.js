@@ -146,6 +146,21 @@
       "</div>";
   }
 
+  function logsHtml(st) {
+    if (!st.showLogs) return "";
+    if (!st.logs) return '<div class="cs-logs-wrap appst-dim">…</div>';
+    if (!st.logs.ok) {
+      return '<div class="cs-logs-wrap appst-error">' +
+        escText(st.logs.msg || tr("comfyService.logsFailed", "Could not read logs")) + "</div>";
+    }
+    const lines = list(st.logs.lines);
+    return '<div class="cs-logs-wrap"><div class="appst-dim">' +
+      escText(st.logs.path || "") + "</div>" +
+      (lines.length ? '<pre class="cs-logs">' + escText(lines.join("\n")) + "</pre>" :
+        '<div class="appst-note">' + escText(tr("comfyService.logsEmpty", "No log output")) +
+        "</div>") + "</div>";
+  }
+
   function serviceHtml(st) {
     const svc = st.service;
     if (!svc) return "";
@@ -177,7 +192,7 @@
         "模型、节点数与设备显存/内存。不会取消任务、不会清队列，也不执行任何节点。</p>" +
       '<div class="appst-body">' + (st.error
         ? '<div class="appst-error">' + escText(st.error) + "</div>"
-        : summaryHtml(st) + serviceHtml(st) + queueHtml(st)) +
+        : summaryHtml(st) + serviceHtml(st) + queueHtml(st) + logsHtml(st)) +
       "</div>" +
       (st.message ? '<div class="appst-message">' + escText(st.message) + "</div>" : "") +
       '<div class="rd-actions">' +
@@ -189,6 +204,9 @@
         (st.busy || !st.service || !st.service.managed ? " disabled" : "") + ">" +
         escText(st.confirmStop ? tr("comfyService.confirmStop", "再次点击确认停止")
           : tr("comfyService.stop", "停止 ComfyUI")) + "</button>" +
+        '<button class="btn" type="button" data-cs-act="logs">' +
+        escText(st.showLogs ? tr("comfyService.hideLogs", "Hide logs")
+          : tr("comfyService.logs", "View logs")) + "</button>" +
         '<button class="btn" type="button" data-cs-act="refresh"' +
         (st.busy ? " disabled" : "") + ">" + escText(tr("comfyService.refresh", "刷新")) + "</button>" +
         '<button class="btn appst-close" type="button">' + escText(tr("comfyService.close", "关闭")) + "</button></div>";
@@ -204,6 +222,16 @@
     if (start) start.addEventListener("click", () => serviceAction(st, "start"));
     const stop = st.dlg.querySelector('[data-cs-act="stop"]');
     if (stop) stop.addEventListener("click", () => serviceAction(st, "stop"));
+    const logs = st.dlg.querySelector('[data-cs-act="logs"]');
+    if (logs) logs.addEventListener("click", () => {
+      if (st.showLogs) {
+        st.showLogs = false;
+        st.logs = null;
+        render();
+      } else {
+        loadLogs(st);
+      }
+    });
     st.dlg.querySelectorAll(".appst-close").forEach((el) => el.addEventListener("click", close));
   }
 
@@ -229,6 +257,20 @@
       st.error = "读取 ComfyUI 状态失败：" + String((e && e.message) || e);
     }
     st.busy = false;
+    render();
+    if (st.showLogs) loadLogs(st);
+  }
+
+  async function loadLogs(st) {
+    if (!st || current !== st) return;
+    st.showLogs = true;
+    st.logs = null;
+    render();
+    let data = {};
+    try { data = asJson(await api.call("comfy_service_logs", 200)); }
+    catch (e) { data = { ok: false, msg: String((e && e.message) || e) }; }
+    if (current !== st) return;
+    st.logs = data;
     render();
   }
 
@@ -281,6 +323,7 @@
     dlg.setAttribute("aria-label", "ComfyUI 运行状态");
     const st = { mask, dlg, data: null, service: null, serviceMessage: "",
       confirmStart: false, confirmStop: false,
+      showLogs: false, logs: null,
       error: "", busy: false, message: "", aiOff: null };
     current = st;
     document.body.appendChild(mask);

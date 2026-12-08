@@ -189,6 +189,53 @@ class WiringTests(unittest.TestCase):
             cancel = json.loads(a.trial_cancel())
             self.assertFalse(cancel["ok"])
 
+    def test_trial_resume_reuses_record_and_skips_done(self):
+        a = self.api()
+        captured = {}
+
+        class FakeClient:
+            def __init__(self, base_url, opener=None, timeout=15):
+                self.base_url = base_url
+
+            def available(self):
+                return {"ok": True, "devices": ["GPU"]}
+
+        def fake_run(record, client, out_dir, cancel=None, on_progress=None, **kwargs):
+            captured["resume"] = kwargs.get("resume")
+            captured["prompt"] = (record.get("prompts") or {}).get("a")
+            record["status"] = "done"
+            record["stage"] = "done"
+            if on_progress:
+                on_progress(record)
+            return record
+
+        with patch.object(config, "APP_DIR", str(self.app)):
+            folder = self.app / "trial_runs" / "t1"
+            folder.mkdir(parents=True)
+            params = webui.workflow_trial.normalize({
+                "checkpoint": "sdxl.safetensors", "positive": "cat",
+                "a": {"seed": 1}, "b": {"seed": 2}})
+            record = webui.workflow_trial.new_record("t1", "", params)
+            record["status"] = "failed"
+            record["stage"] = "failed"
+            record["prompts"] = {"a": "p1"}
+            webui.workflow_trial.save_record(folder, record)
+        with patch.object(config, "APP_DIR", str(self.app)),                 patch.object(webui.workflow_trial, "ComfyClient", FakeClient),                 patch.object(webui.workflow_trial, "run_pair", fake_run):
+            out = json.loads(a.trial_resume("t1"))
+            self.assertTrue(out["ok"], out)
+            for _ in range(100):
+                if not getattr(a, "_trial_state", {}).get("running"):
+                    break
+                import time as _time
+                _time.sleep(0.01)
+            self.assertTrue(captured.get("resume"))
+            self.assertEqual(captured.get("prompt"), "p1")
+            saved = json.loads((folder / "trial.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "done")
+            again = json.loads(a.trial_resume("t1"))
+            self.assertFalse(again["ok"])
+            self.assertIn("完成", again["msg"])
+
     def test_trial_start_reports_unavailable_comfy(self):
         a = self.api()
 

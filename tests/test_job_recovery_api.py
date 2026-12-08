@@ -30,6 +30,10 @@ class FakeApi(webui.Api):
         self.started.append("trial")
         return '{"ok": true, "job_id": "new-4"}'
 
+    def trial_resume(self, trial_id=""):
+        self.started.append("trial-resume:" + str(trial_id))
+        return '{"ok": true, "id": "%s"}' % trial_id
+
     def _storage_move_resume(self, payload):
         self.started.append("move-resume")
         return {"ok": True, "msg": "续跑"}
@@ -70,16 +74,19 @@ class JobRecoveryApiTests(unittest.TestCase):
                                    meta={"paths": ["D:/a.safetensors"], "only_missing": True})
         trial = self.store.create("trial", "trial", 1, status="running",
                                   meta={"payload": {"path": "D:/b.safetensors"}})
+        resumed = self.store.create("trial", "trial", 1, status="running",
+                                    meta={"trial_id": "t-old", "payload": {"path": "D:/c.safetensors"}})
         move = self.store.create("storage_move", "move", 1, status="running",
                                  meta={"journal_id": "j1"})
         rollback = self.store.create("storage_move", "rollback", 1, status="running",
                                      meta={"journal_id": "j2", "operation": "rollback"})
         self.store.mark_interrupted()
         api = FakeApi(self.store)
-        for job in (enrich, trial, move, rollback):
+        for job in (enrich, trial, resumed, move, rollback):
             out = api.job_restart(job["id"])
             self.assertTrue(out["ok"], (job["kind"], out))
-        self.assertEqual(api.started, ["enrich_start", "trial", "move-resume", "move-rollback"])
+        self.assertEqual(api.started, ["enrich_start", "trial", "trial-resume:t-old",
+                                       "move-resume", "move-rollback"])
 
     def test_restart_rejects_non_resumable_kind(self):
         job = self.store.create("trial", "trial", 1, status="paused")

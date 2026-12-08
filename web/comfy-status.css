@@ -30,3 +30,11 @@
   margin-top: 10px; padding: 7px 9px; border-left: 3px solid var(--border);
   color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1));
 }
+.cs-logs-wrap { margin-top: 10px; }
+.cs-logs {
+  max-height: 220px; overflow: auto; margin: 4px 0 0; padding: 8px 9px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text);
+  font: 11px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}

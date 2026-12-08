@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import app_state
 import state_schema
 
 
@@ -28,6 +29,16 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(out["dry_run"])
         self.assertEqual(open(self.jobs, encoding="utf-8").read(), before)
         self.assertFalse(os.path.exists(state_schema._path(self.tmp.name)))
+
+    def test_manifest_covers_all_non_secret_state_files(self):
+        tracked = set(state_schema.FILES)
+        expected = {name for name, _label, _kind in app_state.STATE_FILES
+                    if name not in state_schema.SECRET_FILES}
+        self.assertEqual(tracked, expected)
+        self.assertNotIn("user_config.json", tracked)
+        out = state_schema.preview(self.tmp.name)
+        self.assertEqual(set(out["tracked"]), expected)
+        self.assertEqual(out["uncovered"], [])
 
     def test_migrate_backs_up_and_normalizes_jobs(self):
         out = state_schema.migrate(self.tmp.name, dry_run=False, now=1700000000)

@@ -33,7 +33,7 @@ const GB = 1024 ** 3;
     await page.waitForFunction(() => window.__ready);
     await page.evaluate((GB) => {
       const original = api.call.bind(api);
-      window.__calls = { status: 0, writes: [] };
+      window.__calls = { status: 0, logs: 0, writes: [] };
       window.__mode = 'ok';
       window.__status = {
         ok: true, reachable: true, url: 'http://127.0.0.1:8188', msg: '',
@@ -57,6 +57,11 @@ const GB = 1024 ** 3;
         errors: {}, warnings: ['测试夹具：只读'],
       };
       api.call = async (method, ...args) => {
+        if (method === 'comfy_service_logs') {
+          window.__calls.logs++;
+          return JSON.stringify({ ok: true, path: 'D:/ComfyUI/comfyui.log',
+            lines: ['Starting server', 'ERROR: node failed'] });
+        }
         if (method === 'comfy_status') {
           window.__calls.status++;
           if (window.__mode === 'down') {
@@ -85,6 +90,14 @@ const GB = 1024 ** 3;
     assert(text.includes('不提供取消、清队列'));
     assert(text.includes('测试夹具：只读'));
     ok('运行状态浮层展示队列、显存、版本与只读说明');
+
+    await page.locator('[data-cs-act="logs"]').click();
+    await page.waitForFunction(() => window.__calls.logs === 1);
+    await page.waitForFunction(() => document.querySelector('.cs-logs'));
+    const logText = await page.locator('.cs-logs').innerText();
+    assert(logText.includes('Starting server') && logText.includes('ERROR: node failed'));
+    assert((await page.locator('.cs-logs-wrap').innerText()).includes('comfyui.log'));
+    ok('按需读取 ComfyUI 日志并展示尾部');
 
     await page.evaluate(() => { window.__mode = 'down'; });
     await page.locator('[data-cs-act="refresh"]').click();

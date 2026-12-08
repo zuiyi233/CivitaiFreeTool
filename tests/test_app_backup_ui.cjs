@@ -316,6 +316,10 @@ const ok = (s) => { console.log('OK ' + s); passed++; };
                        redacted_keys: ['api_key'], warnings: [] },
           });
         }
+        if (method === 'diagnostics_support_files') return JSON.stringify({
+          ok: true, items: [{ name: 'CFT-support-20261027-120000.zip',
+            path: 'D:/app/CFT-support-20261027-120000.zip', bytes: 2048,
+            at: 1793006400 }] });
         if (method === 'pick_dir') return 'D:/rec';
         return original(method, ...args);
       };
@@ -562,6 +566,11 @@ const ok = (s) => { console.log('OK ' + s); passed++; };
     await page.locator('[data-app-act="restore-cancel"]').click();
     await page.waitForFunction(() => !document.querySelector('.appst-preview'));
     ok('取消恢复预览不写入');
+
+    await page.locator('[data-app-act="diag-files"]').click();
+    await page.waitForFunction(() => document.querySelector('.appst-dialog').innerText.includes('CFT-support-20261027-120000.zip'));
+    assert((await page.locator('.appst-dialog').innerText()).includes('2.0 KB'));
+    ok('诊断区列出已生成的支持包');
 
     await page.evaluate(() => CftOverlays.dismiss(['dialogs']));
     await page.locator('.appst-dialog').waitFor({ state: 'detached' });

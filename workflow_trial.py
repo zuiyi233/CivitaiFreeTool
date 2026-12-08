@@ -319,6 +319,21 @@ class ComfyClient:
         entry = data.get(str(prompt_id))
         return entry if isinstance(entry, dict) else None
 
+    def queue_ids(self):
+        """返回 /queue 里正在运行与排队中的 prompt_id；读不到就返回空集合。"""
+        data = self._json(self._open("/queue"))
+        if not isinstance(data, dict):
+            return set()
+        ids = set()
+        for key in ("queue_running", "queue_pending"):
+            rows = data.get(key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, (list, tuple)) and len(row) > 1:
+                    ids.add(str(row[1]))
+        return ids
+
     def view(self, image):
         image = image if isinstance(image, dict) else {}
         name = _text(image.get("filename"), 400)
@@ -393,49 +408,133 @@ def variant_graphs(record):
     return graphs
 
 
+def _entry_error(entry):
+    status = entry.get("status") if isinstance(entry, dict) else None
+    if isinstance(status, dict) and status.get("status_str") == "error":
+        raise TrialError(_error_text(entry))
+
+
+def _poll_entry(client, prompt_id, cancel=None, poll_interval=POLL_INTERVAL,
+                timeout=POLL_TIMEOUT):
+    """轮询一个已提交 prompt 直到有输出；超时返回 None，错误直接抛出。"""
+    deadline = time.time() + max(1, timeout)
+    while time.time() < deadline:
+        if cancel is not None and cancel.is_set():
+            raise TrialCancelled("已取消")
+        entry = client.history(prompt_id)
+        if entry and entry.get("outputs"):
+            return entry
+        _entry_error(entry or {})
+        if poll_interval:
+            time.sleep(poll_interval)
+    return None
+
+
+def _resume_entry(client, prompt_id, cancel=None, poll_interval=POLL_INTERVAL,
+                  timeout=POLL_TIMEOUT):
+    """接续已提交 prompt：还在队列就等；ComfyUI 已丢失就返回 None 让调用方重提。"""
+    queued = None
+    queue_fn = getattr(client, "queue_ids", None)
+    if callable(queue_fn):
+        try:
+            queued = queue_fn()
+        except TrialError:
+            queued = None
+    if queued is not None and prompt_id not in queued:
+        entry = client.history(prompt_id)
+        if entry and entry.get("outputs"):
+            return entry
+        if entry:
+            _entry_error(entry)
+            raise TrialError("ComfyUI 已结束该任务但没有输出图")
+        return None
+    return _poll_entry(client, prompt_id, cancel=cancel,
+                       poll_interval=poll_interval, timeout=timeout)
+
+
+def _store_images(record, label, out_dir, images, client):
+    """把输出图写入 trial 目录；已有同名文件不重复写，也不重复记入记录。"""
+    saved = record["images"].setdefault(label, [])
+    present = set()
+    for name in saved:
+        base = os.path.basename(str(name))
+        if base and os.path.isfile(os.path.join(out_dir, base)):
+            present.add(base)
+    kept = [name for name in saved if name in present]
+    for index, image in enumerate(images):
+        ext = os.path.splitext(_text(image.get("filename"), 200))[1].lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+            ext = ".png"
+        name = "%s_%02d%s" % (label, index + 1, ext)
+        if name in present:
+            continue
+        data = client.view(image)
+        with open(os.path.join(out_dir, name), "wb") as fh:
+            fh.write(data)
+        present.add(name)
+        kept.append(name)
+    record["images"][label] = kept
+
+
 def run_pair(record, client, out_dir, cancel=None, on_progress=None,
-             poll_interval=POLL_INTERVAL, timeout=POLL_TIMEOUT):
-    """顺序跑各变体：提交 → 轮询 → 取图；record 原地更新并落盘。"""
+             poll_interval=POLL_INTERVAL, timeout=POLL_TIMEOUT, resume=False):
+    """顺序跑各变体：提交 → 轮询 → 取图；record 原地更新并落盘。
+
+    resume=True 时接续同一份记录：已有输出图跳过，已提交 prompt 先查
+    /queue 与 /history；ComfyUI 已丢失该 prompt 才重新提交。
+    """
+    record.setdefault("prompts", {})
+    record.setdefault("images", {})
+    if resume:
+        record["status"] = STATUS_RUNNING
+        record["stage"] = "resuming"
+        record["error"] = ""
+        record["finished_at"] = 0
+        record["resume_count"] = int(record.get("resume_count") or 0) + 1
+        record["last_resumed_at"] = int(time.time())
+        save_record(out_dir, record)
     graphs = variant_graphs(record)
     labels = [label for label in graphs]
     for label in labels:
         if cancel is not None and cancel.is_set():
             raise TrialCancelled("已取消")
-        record["stage"] = "submit_" + label
-        save_record(out_dir, record)
-        prompt_id = client.submit(graphs[label])
-        record["prompts"][label] = prompt_id
+        saved = [name for name in (record["images"].get(label) or [])
+                 if os.path.isfile(os.path.join(out_dir, os.path.basename(str(name))))]
+        record["images"][label] = saved
+        if saved:
+            record["stage"] = "done_" + label
+            save_record(out_dir, record)
+            if on_progress:
+                on_progress(record)
+            continue
+        prompt_id = str(record["prompts"].get(label) or "")
+        entry = None
+        if resume and prompt_id:
+            record["stage"] = "resume_wait_" + label
+            save_record(out_dir, record)
+            entry = _resume_entry(client, prompt_id, cancel=cancel,
+                                  poll_interval=poll_interval, timeout=timeout)
+            if entry is None:
+                record["prompts"].pop(label, None)
+                prompt_id = ""
+        if not prompt_id:
+            record["stage"] = "submit_" + label
+            save_record(out_dir, record)
+            prompt_id = client.submit(graphs[label])
+            record["prompts"][label] = prompt_id
         record["stage"] = "wait_" + label
         save_record(out_dir, record)
         if on_progress:
             on_progress(record)
-        deadline = time.time() + max(1, timeout)
-        entry = None
-        while time.time() < deadline:
-            if cancel is not None and cancel.is_set():
-                raise TrialCancelled("已取消")
-            entry = client.history(prompt_id)
-            if entry and entry.get("outputs"):
-                break
-            if entry and isinstance(entry.get("status"), dict) \
-                    and entry["status"].get("status_str") == "error":
-                raise TrialError(_error_text(entry))
-            if poll_interval:
-                time.sleep(poll_interval)
-        else:
+        if entry is None:
+            entry = _poll_entry(client, prompt_id, cancel=cancel,
+                                poll_interval=poll_interval, timeout=timeout)
+        if entry is None:
             raise TrialError("等待 ComfyUI 输出超时（%d 秒）" % int(timeout))
-        images = output_images(entry or {})
+        images = output_images(entry)
         if not images:
             raise TrialError("ComfyUI 没有返回输出图")
-        for index, image in enumerate(images):
-            data = client.view(image)
-            ext = os.path.splitext(_text(image.get("filename"), 200))[1].lower()
-            if ext not in (".png", ".jpg", ".jpeg", ".webp"):
-                ext = ".png"
-            name = "%s_%02d%s" % (label, index + 1, ext)
-            with open(os.path.join(out_dir, name), "wb") as fh:
-                fh.write(data)
-            record["images"][label].append(name)
+        _store_images(record, label, out_dir, images, client)
         record["stage"] = "done_" + label
         save_record(out_dir, record)
         if on_progress:

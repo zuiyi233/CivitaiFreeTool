@@ -17,7 +17,7 @@ MAX_INDEX_SCAN = 5000
 def available():
     if os.name == "nt":
         return True
-    return sys.platform.startswith("linux")
+    return sys.platform.startswith("linux") or sys.platform == "darwin"
 
 
 def _parse_index(path):
@@ -83,7 +83,18 @@ def _find_linux_index(target):
     return "", ""
 
 
+def _find_macos_index(target):
+    """macOS 的 ~/.Trash 不保留原路径，只能按文件名找回；同名多项需用户手动处理。"""
+    trash = os.path.join(os.path.expanduser("~"), ".Trash")
+    candidate = os.path.join(trash, os.path.basename(os.path.abspath(target)))
+    if os.path.isfile(candidate) or os.path.isdir(candidate):
+        return "", candidate
+    return "", ""
+
+
 def _find_index(target):
+    if sys.platform == "darwin":
+        return _find_macos_index(target)
     if os.name != "nt":
         return _find_linux_index(target)
     drive = os.path.splitdrive(target)[0]

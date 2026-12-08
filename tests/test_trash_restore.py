@@ -88,6 +88,23 @@ class TrashRestoreTests(unittest.TestCase):
             self.assertTrue(index.endswith(".trashinfo"))
             self.assertTrue(data.endswith("a.safetensors"))
 
+    def test_macos_trash_falls_back_to_basename(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = os.path.join(folder, "home")
+            trash = os.path.join(home, ".Trash")
+            os.makedirs(trash)
+            target = os.path.join(folder, "models", "a.safetensors")
+            with open(os.path.join(trash, "a.safetensors"), "wb") as fh:
+                fh.write(b"payload")
+            with patch.object(trash_restore.sys, "platform", "darwin"),                     patch.object(trash_restore.os.path, "expanduser",
+                                 lambda p: home if p == "~" else p):
+                index, data = trash_restore._find_index(target)
+                result = trash_restore.restore([target])
+            self.assertEqual(index, "")
+            self.assertTrue(data.endswith("a.safetensors"))
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(os.path.isfile(target))
+
     def test_empty_restore_reports_failure_without_scan(self):
         with patch.object(trash_restore, "available", return_value=True), \
                 patch.object(trash_restore, "_find_index") as find:

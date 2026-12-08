@@ -126,11 +126,28 @@ class InstallTests(unittest.TestCase):
         self.assertIn(journal["entries"][0]["status"], ("installing", "submitted"))
         self.assertTrue(out["restart_required"])
 
+    def test_execute_uses_configured_manager_url_when_discovery_lacks_it(self):
+        seen = {}
+
+        def poster(url, repo):
+            seen.update({"url": url, "repo": repo})
+            return {"ok": True, "status": 200}
+
+        plan = {"ok": True, "steps": [self.plan["steps"][0]], "blockers": []}
+        with patch.object(comfy_install.comfy_repair, "plan", return_value=plan),                 patch.object(comfy_install.comfy_runtime, "discover_root",
+                             return_value={"root": self.root, "url": ""}):
+            out = comfy_install.execute({"comfyui_url": "http://127.0.0.1:8199"},
+                                        {}, confirm=True, urlopen=poster)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(seen["url"], "http://127.0.0.1:8199")
+        journal = comfy_install.load_journal()["entries"][-1]
+        self.assertEqual(journal["url"], "http://127.0.0.1:8199")
+
     def test_manager_payloads_use_real_fields_not_repository(self):
         payloads = comfy_install._payloads("https://github.com/u/pack.git")
         self.assertEqual(payloads[0]["id"], "pack")
         self.assertEqual(payloads[0]["selected_version"], "latest")
-        self.assertEqual(payloads[1]["files"], ["https://github.com/u/pack.git"])
+        self.assertEqual(payloads[1]["files"], ["https://github.com/u/pack"])
         self.assertNotIn("repository", payloads[0])
 
     def test_manager_status_reads_queue_counts(self):

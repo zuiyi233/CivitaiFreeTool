@@ -16,7 +16,7 @@
     if (typeof window.showToast === "function") window.showToast(msg);
     else if (typeof window.setStatus === "function") window.setStatus(msg);
   };
-  let dlg = null, mask = null, form = null, out = null, noteEl = null;
+  let dlg = null, mask = null, form = null, out = null, noteEl = null, runsEl = null;
   let timer = 0, token = 0, trialId = "", busy = false, opener = null;
 
   function stopPoll() { if (timer) { clearInterval(timer); timer = 0; } }
@@ -25,7 +25,7 @@
     token += 1;
     if (mask) { mask.remove(); mask = null; }
     if (dlg) { dlg.remove(); dlg = null; }
-    form = null; out = null; noteEl = null; trialId = ""; busy = false;
+    form = null; out = null; noteEl = null; runsEl = null; trialId = ""; busy = false;
     if (opener && typeof opener.focus === "function") { try { opener.focus(); } catch (_) {} }
     opener = null;
   }
@@ -63,6 +63,9 @@
     dlg.innerHTML =
       '<div class="rd-title">' + escText(t("trial.title")) + "</div>" +
       '<div class="wt-scroll" style="max-height:64vh;overflow:auto;padding:2px 2px 8px">' +
+      '<details class="wt-runs" data-wt="runs" open><summary>' + escText(t("trial.recent")) +
+      '</summary><div class="wt-dim wt-runs-hint">' + escText(t("trial.resumeHint")) +
+      '</div><div data-wt="runs-list"></div></details>' +
       '<div class="wt-grid">' +
       field("path", t("trial.modelPath"), modelPath) +
       field("checkpoint", t("trial.checkpoint"), isCheckpoint ? base : "", 'placeholder="' + escText(t("trial.checkpointPlaceholder")) + '"') +
@@ -110,6 +113,12 @@
         ".wt-imgs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px}" +
         ".wt-img{width:100%;border-radius:8px;border:1px solid var(--border);background:var(--bg-soft,rgba(127,127,127,.08));min-height:80px}" +
         ".wt-dim{color:var(--text-dim)}.wt-low{color:var(--danger,#d9534f)}" +
+        ".wt-runs{border:1px solid var(--border);border-radius:8px;padding:7px 9px;margin-bottom:9px}" +
+        ".wt-runs summary{cursor:pointer;font-weight:600;font-size:calc(12px * var(--type-scale,1))}" +
+        ".wt-runs-hint{font-size:calc(11px * var(--type-scale,1));margin:5px 0 6px}" +
+        ".wt-run{display:flex;align-items:center;gap:8px;padding:5px 0;border-top:1px solid var(--border);font-size:calc(12px * var(--type-scale,1))}" +
+        ".wt-run:first-child{border-top:0}.wt-run-main{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+        ".wt-run .btn{padding:2px 9px;font-size:calc(11px * var(--type-scale,1))}" +
         "@media (max-width:640px){.wt-grid,.wt-ab{grid-template-columns:1fr}}";
       document.head.appendChild(css);
     }
@@ -120,6 +129,7 @@
     form = dlg.querySelector(".wt-scroll");
     out = dlg.querySelector('[data-wt="out"]');
     noteEl = dlg.querySelector(".wt-note");
+    runsEl = dlg.querySelector('[data-wt="runs"]');
     mask.addEventListener("click", close);
     dlg.addEventListener("keydown", (event) => {
       if (event.key === "Escape") { event.stopPropagation(); close(); }
@@ -134,6 +144,80 @@
       note(res.msg || t("trial.finished"), !res.ok);
     };
     note(t("trial.note"));
+    loadRuns();
+  }
+
+  function statusLabel(status, active) {
+    if (status === "running" && !active) return t("trial.interrupted");
+    return t({ running: "trial.stateRunning", done: "trial.stateDone",
+      failed: "trial.stateFailed", cancelled: "trial.stateCancelled" }[status] ||
+      "trial.stateRunning");
+  }
+
+  async function loadRuns() {
+    if (!runsEl) return;
+    const listEl = runsEl.querySelector('[data-wt="runs-list"]');
+    if (!listEl) return;
+    let data = {};
+    try { data = asJson(await api.call("trial_runs")); }
+    catch (e) { data = { ok: false, msg: String((e && e.message) || e) }; }
+    if (!runsEl) return;
+    if (!data.ok) {
+      listEl.innerHTML = '<div class="wt-low">' +
+        escText(data.msg || t("trial.loadRunsFailed")) + "</div>";
+      return;
+    }
+    const rows = Array.isArray(data.rows) ? data.rows.slice(0, 6) : [];
+    if (!rows.length) {
+      listEl.innerHTML = '<div class="wt-dim">' + escText(t("trial.noRuns")) + "</div>";
+      return;
+    }
+    listEl.innerHTML = rows.map((row) => {
+      const id = String(row.id || "");
+      const status = String(row.status || "running");
+      const active = !!data.running;
+      const canResume = status !== "done" && !active;
+      const shared = row.shared || {};
+      const checkpoint = String(shared.checkpoint || row.model || "");
+      const when = row.created_at ? new Date(Number(row.created_at) * 1000).toLocaleString() : "";
+      const badge = status === "done" ? "ok" : (status === "failed" ? "warn" : "dim");
+      return '<div class="wt-run"><span class="appst-badge ' + badge + '">' +
+        escText(statusLabel(status, active)) + '</span><span class="wt-run-main" title="' +
+        escText(checkpoint) + '">' + escText(checkpoint || id) +
+        (when ? ' · <span class="wt-dim">' + escText(when) + "</span>" : "") +
+        "</span>" + (canResume ? '<button class="btn" type="button" data-wt-resume="' +
+          escText(id) + '">' + escText(t("trial.resume")) + "</button>" : "") + "</div>";
+    }).join("");
+    listEl.querySelectorAll("[data-wt-resume]").forEach((btn) => {
+      btn.onclick = () => resume(btn.dataset.wtResume, btn);
+    });
+  }
+
+  async function resume(id, btn) {
+    if (busy || !dlg) return;
+    const startBtn = dlg.querySelector('[data-wt="start"]');
+    const cancelBtn = dlg.querySelector('[data-wt="cancel"]');
+    busy = true;
+    if (btn) btn.disabled = true;
+    if (startBtn) startBtn.disabled = true;
+    out.innerHTML = '<div class="wt-dim">' + escText(t("trial.starting")) + "</div>";
+    let started = {};
+    try { started = asJson(await api.call("trial_resume", id)); }
+    catch (e) { started = { ok: false, msg: String((e && e.message) || e) }; }
+    if (!started.ok) {
+      busy = false;
+      if (startBtn) startBtn.disabled = false;
+      note(started.msg || t("trial.resumeFailed"), true);
+      out.innerHTML = '<div class="wt-low">' +
+        escText(started.msg || t("trial.resumeFailed")) + "</div>";
+      loadRuns();
+      return;
+    }
+    trialId = started.id || id;
+    if (cancelBtn) cancelBtn.disabled = false;
+    note(t("trial.resumed", { id: trialId }));
+    poll(started);
+    loadRuns();
   }
 
   function value(key) {
@@ -222,6 +306,7 @@
         note(record.status === "done" ? t("trial.completed") : (record.error || t("trial.finished")),
           record.status !== "done");
         if (record.status === "done") say(t("trial.doneToast"));
+        loadRuns();
       }
     };
     timer = setInterval(tick, 900);

@@ -12,8 +12,16 @@ import time
 CURRENT = 1
 MANIFEST = "state_schema.json"
 BACKUP_DIR = "state_migrations"
-FILES = ("jobs.json", "saved_searches.json", "operation_journal.json",
-         "app_trash.json", "recent_searches.json", "comfy_install_journal.json")
+SECRET_FILES = ("user_config.json",)
+# 迁移前备份覆盖 app_state.STATE_FILES 的全部非密钥状态文件；密钥文件单独由
+# app_state 的显式导出/恢复流程处理，不进入迁移备份。
+try:
+    import app_state as _app_state
+    FILES = tuple(name for name, _label, _kind in _app_state.STATE_FILES
+                  if name not in SECRET_FILES)
+except Exception:  # 独立运行时保留最小清单，避免状态迁移因导入失败整体不可用
+    FILES = ("jobs.json", "saved_searches.json", "operation_journal.json",
+             "app_trash.json", "recent_searches.json", "comfy_install_journal.json")
 
 
 def _path(app_dir):
@@ -107,6 +115,8 @@ def preview(app_dir):
     files = [name for name in FILES if os.path.isfile(os.path.join(app_dir, name))]
     return {"ok": True, "current": current, "target": CURRENT,
             "future": current > CURRENT, "pending": pending, "files": files,
+            "tracked": list(FILES), "uncovered": [name for name in SECRET_FILES
+                                                  if os.path.isfile(os.path.join(app_dir, name))],
             "backup": os.path.join(app_dir, BACKUP_DIR)}
 
 

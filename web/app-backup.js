@@ -508,17 +508,26 @@
       '<div class="appst-row"><span class="appst-name">' + escText(row.name) +
         '<small>' + escText(clock(row.at)) + "</small></span>" +
         '<span class="appst-dim">' + Number(row.ms || 0) + " ms</span></div>").join("");
+    const supportRows = list(st.support).slice(0, 8).map((row) =>
+      '<div class="appst-row"><span class="appst-name">' + escText(row.name) +
+        '<small>' + escText(clock(row.at)) + "</small></span>" +
+        '<span class="appst-dim">' + fmtBytes(row.bytes) + "</span></div>").join("");
     return '<p class="appst-note">' + escText(tr("diagnostics.note",
       "生成脱敏支持包：应用版本、系统、配置摘要、最近错误、作业与慢操作；不含 API Key、Token、Cookie 或模型/媒体内容。")) + "</p>" +
       '<div class="appst-actions"><button class="btn btn-primary" type="button" data-app-act="diag-support"' +
         (st.diagBusy ? " disabled" : "") + ">" + escText(tr("diagnostics.support", "生成诊断包")) + "</button>" +
         '<button class="btn" type="button" data-app-act="diag-slow"' + (st.diagBusy ? " disabled" : "") + ">" +
-        escText(tr("diagnostics.slow", "查看慢操作")) + "</button></div>" +
+        escText(tr("diagnostics.slow", "查看慢操作")) + "</button>" +
+        '<button class="btn" type="button" data-app-act="diag-files"' + (st.diagBusy ? " disabled" : "") + ">" +
+        escText(tr("diagnostics.files", "Generated support bundles")) + "</button></div>" +
       (st.diagMessage ? '<div class="appst-message">' + escText(st.diagMessage) + "</div>" : "") +
       (st.slow ? ('<div class="appst-dim">' + escText(tr("diagnostics.threshold", "超过阈值（毫秒）")) +
         "：" + Number(st.slow.threshold_ms || 0) + "</div>" +
         '<div class="appst-list">' + (rows || '<div class="appst-dim">' +
-          escText(tr("diagnostics.empty", "还没有达到阈值的慢操作。")) + "</div>") + "</div>") : "");
+          escText(tr("diagnostics.empty", "还没有达到阈值的慢操作。")) + "</div>") + "</div>") : "") +
+      (st.support ? ('<div class="appst-list">' + (supportRows ||
+        '<div class="appst-dim">' + escText(tr("diagnostics.filesEmpty",
+          "No support bundles yet.")) + "</div>") + "</div>") : "");
   }
 
   function render() {
@@ -745,6 +754,25 @@
       if (current !== st) return;
       st.diagBusy = false;
       st.diagMessage = tr("diagnostics.failed", "诊断包生成失败") + "：" + String((e && e.message) || e);
+    }
+    render();
+  }
+
+  async function loadSupport(st) {
+    st.diagBusy = true;
+    render();
+    try {
+      const raw = asJson(await api.call("diagnostics_support_files", 10));
+      if (current !== st) return;
+      st.diagBusy = false;
+      st.support = raw.ok ? list(raw.items) : [];
+      if (!raw.ok) st.diagMessage = raw.msg || tr("diagnostics.filesFailed",
+        "Could not load support bundles");
+    } catch (e) {
+      if (current !== st) return;
+      st.diagBusy = false;
+      st.support = [];
+      st.diagMessage = String((e && e.message) || e);
     }
     render();
   }
@@ -1382,6 +1410,7 @@
     if (act === "pick-restore") { await chooseRestore(st); return; }
     if (act === "diag-support") { await makeSupport(st); return; }
     if (act === "diag-slow") { await loadSlow(st); return; }
+    if (act === "diag-files") { await loadSupport(st); return; }
     if (act === "restore-all") { selectAllRestore(st, true); return; }
     if (act === "restore-none") { selectAllRestore(st, false); return; }
     if (act === "restore-yes") { await confirmRestore(st); return; }
@@ -1401,7 +1430,7 @@
       mask, dlg, audit: null, auditError: "", busy: false, message: "", result: "",
       preview: null, zip: "", pendingExport: "", includeHash: false, includePosters: false,
       keepSecrets: true, aiOff: null, rec: null, recovery: null, recoveryError: "",
-      slow: null, diagBusy: false, diagMessage: "",
+      slow: null, support: null, diagBusy: false, diagMessage: "",
       storage: null, storageBusy: false, storageError: "",
       locations: null, locationsBusy: false, locationsError: "",
       cachePlan: null, cacheSel: new Set(), cacheBusy: false, cacheError: "",

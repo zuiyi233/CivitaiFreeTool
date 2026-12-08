@@ -1122,6 +1122,7 @@ function recordSubmission(items, sourceRows) {
       key, url: raw.url || row.url || '', modelId: String(raw.id || row.id || modelIdOf(raw.url || '') || ''),
       versionId, name: (row.meta && row.meta.name) || raw.title || row.title || ('ID ' + (raw.id || '')),
       sent: raw.status === 'sent', pending: raw.status !== 'sent', msg: raw.msg || '',
+      status: raw.status || '', offline: raw.status === 'offline' || raw.offline === true,
       // 已经跑完的结论只在“这次没提交成功”时保留；重新提交成功必须清空，否则新任务落地不会通知
       cft: prev && prev.cft && TERMINAL.has(prev.cft.phase) && raw.status !== 'sent' ? prev.cft : null,
       checkedAt: 0,
@@ -1241,10 +1242,46 @@ async function taskAction(taskId, action) {
   if (r.ok && r.result && r.result.ok === false) return { ok: false, error: r.result.msg || '任务操作失败' };
   return r;
 }
+function renderOfflineQueue() {
+  const panel = $('offlineQueue'), box = $('offlineList'), count = $('offlineCount');
+  if (!panel || !box) return;
+  const pending = (taskState.items || []).filter(it => it && it.offline && !it.sent && it.url);
+  panel.hidden = !pending.length;
+  if (!pending.length) {
+    box.replaceChildren();
+    if (count) count.textContent = '';
+    return;
+  }
+  if (count) count.textContent = pending.length + ' 项';
+  box.replaceChildren();
+  for (const it of pending) {
+    const row = document.createElement('div');
+    row.className = 'task-item offline';
+    const grow = document.createElement('div'); grow.className = 'grow';
+    const b = document.createElement('b'); b.textContent = it.name || ('ID ' + (it.modelId || ''));
+    const small = document.createElement('small'); small.textContent = it.url || '';
+    small.title = it.url || '';
+    grow.append(b, small);
+    const submit = document.createElement('button');
+    submit.className = 'quiet'; submit.type = 'button'; submit.textContent = '确认提交';
+    submit.title = online ? '把这一条链接交给 CFT；逐条确认，不会自动提交' : OFFLINE_HINT;
+    submit.disabled = !online || busy || !!job?.running;
+    submit.addEventListener('click', async () => {
+      submit.disabled = true;
+      $('feedback').textContent = '正在提交这一条…';
+      await send([it.url], [], { skipConfirm: true });
+      renderOfflineQueue();
+    });
+    row.append(grow, submit);
+    box.append(row);
+  }
+}
+
 function renderTasks() {
   const panel = $('taskPanel'), list = taskState.items || [];
   if (!panel) return;
   panel.hidden = !list.length;
+  renderOfflineQueue();
   if (!list.length) { $('taskList') && $('taskList').replaceChildren(); summarizeTasks(list, 0, ''); return; }
   const box = $('taskList'); if (!box) return;
   box.replaceChildren();

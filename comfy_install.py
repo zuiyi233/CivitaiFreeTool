@@ -52,20 +52,44 @@ def snapshot(root):
 
 
 def _payloads(repo):
-    """Manager 的两种真实入参：CNR/注册表 id 优先，Git URL 作为显式降级。"""
-    name = os.path.basename(str(repo or "").rstrip("/")).removesuffix(".git")
+    """Manager 的两种真实入参：CNR/注册表 id 优先，Git URL 作为显式降级。
+
+    Manager 的 unknown 路径用 files[0] 的 basename 作为 node id；带 .git 的 URL
+    会和注册表条目/已安装目录名不一致，所以降级 URL 去掉末尾 .git。
+    """
+    raw = str(repo or "").rstrip("/")
+    name = os.path.basename(raw).removesuffix(".git")
+    fallback = raw[:-4] if raw.lower().endswith(".git") else raw
     common = {"id": name, "channel": "default", "mode": "cache",
               "skip_post_install": False}
     return [
         {**common, "version": "latest", "selected_version": "latest"},
         {**common, "version": "unknown", "selected_version": "unknown",
-         "files": [str(repo or "")]},
+         "files": [fallback]},
     ]
 
 
+def _manager_start(url, timeout=20):
+    """启动 Manager 队列；只入队不启动时任务不会真正执行。"""
+    last = ""
+    for endpoint in ("/manager/queue/start", "/api/manager/queue/start"):
+        target = str(url or "").rstrip("/") + endpoint
+        request = urllib.request.Request(
+            target, data=b"{}", method="POST",
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as resp:
+                if int(resp.status) in (200, 201):
+                    return {"ok": True, "status": int(resp.status), "endpoint": endpoint}
+                last = "HTTP %s" % resp.status
+        except Exception as exc:
+            last = str(exc)[:200]
+    return {"ok": False, "error": last}
+
+
 def _manager_post(url, repo, timeout=20):
-    """提交 Manager 安装；返回提交结果，不把 HTTP 200 当成安装完成。"""
-    endpoints = ("/api/manager/queue/install", "/manager/queue/install")
+    """提交 Manager 安装并启动队列；不把 HTTP 200 当成安装完成。"""
+    endpoints = ("/manager/queue/install", "/api/manager/queue/install")
     last = ""
     for payload in _payloads(repo):
         for endpoint in endpoints:
@@ -77,9 +101,12 @@ def _manager_post(url, repo, timeout=20):
             try:
                 with urllib.request.urlopen(request, timeout=timeout) as resp:
                     if 200 <= int(resp.status) < 300:
-                        return {"ok": True, "status": int(resp.status),
-                                "endpoint": endpoint,
-                                "mode": "cnr" if payload.get("version") == "latest" else "git"}
+                        started = _manager_start(url, timeout=timeout)
+                        return {"ok": bool(started.get("ok")),
+                                "status": int(resp.status), "endpoint": endpoint,
+                                "mode": "cnr" if payload.get("version") == "latest" else "git",
+                                "started": started,
+                                "error": started.get("error") if not started.get("ok") else ""}
             except Exception as exc:
                 last = str(exc)[:200]
                 if "403" in last:
@@ -131,6 +158,8 @@ def execute(cfg, prepare, step_ids=None, confirm=False, urlopen=None, trash_fn=N
     root = found.get("root") or ""
     if not root or not os.path.isfile(os.path.join(root, "main.py")):
         return {"ok": False, "msg": "未找到 ComfyUI 根目录，不能执行安装"}
+    manager_url = str(found.get("url") or cfg.get("comfyui_url")
+                      or "http://127.0.0.1:8188").rstrip("/")
     plan = comfy_repair.plan(prepare)
     steps = [step for step in plan.get("steps") or []
              if (step.get("kind") == "node_pack" and step.get("repo"))
@@ -145,8 +174,8 @@ def execute(cfg, prepare, step_ids=None, confirm=False, urlopen=None, trash_fn=N
     has_node_steps = any(step.get("kind") == "node_pack" for step in steps)
     probe = (status_fn or (manager_status if urlopen is None else None)) if has_node_steps else None
     entry = {"id": uuid.uuid4().hex[:12], "at": int(time.time()), "root": root,
-             "before": before, "results": [], "status": "running",
-             "manager_before": probe(found.get("url") or "") if probe else {}}
+             "url": manager_url, "before": before, "results": [], "status": "running",
+             "manager_before": probe(manager_url) if probe else {}}
     journal = load_journal()
     journal.setdefault("entries", []).append(entry)
     journal["entries"] = journal["entries"][-MAX_ENTRIES:]
@@ -167,7 +196,7 @@ def execute(cfg, prepare, step_ids=None, confirm=False, urlopen=None, trash_fn=N
                                      "error": result.get("error") or result.get("msg")})
             continue
         try:
-            result = poster(found.get("url") or "", step.get("repo"))
+            result = poster(manager_url, step.get("repo"))
         except Exception as exc:
             result = {"ok": False, "error": str(exc)[:200]}
         entry["results"].append({"id": step.get("id"), "title": step.get("title"),
@@ -183,7 +212,7 @@ def execute(cfg, prepare, step_ids=None, confirm=False, urlopen=None, trash_fn=N
     failed = [row for row in entry["results"] if not row.get("ok")]
     node_submitted = [row for row in entry["results"]
                       if row.get("kind") == "node_pack" and row.get("ok")]
-    manager_after = probe(found.get("url") or "") if probe else {}
+    manager_after = probe(manager_url) if probe else {}
     entry["manager_after"] = manager_after
     if failed:
         entry["status"] = "failed"
@@ -216,7 +245,7 @@ def refresh(entry_id, url="", status_fn=None):
     journal, entry = _entry(entry_id)
     if not entry:
         return {"ok": False, "msg": "安装记录不存在"}
-    target = str(url or "").strip()
+    target = str(url or entry.get("url") or "").strip()
     if not target:
         found = comfy_runtime.discover_root({})
         target = found.get("url") or "http://127.0.0.1:8188"
@@ -249,7 +278,7 @@ def verify(entry_id, url="", urlopen=None):
     _journal, entry = _entry(entry_id)
     if not entry:
         return {"ok": False, "msg": "安装记录不存在"}
-    target = str(url or "").strip()
+    target = str(url or entry.get("url") or "").strip()
     if not target:
         found = comfy_runtime.discover_root({})
         target = found.get("url") or "http://127.0.0.1:8188"

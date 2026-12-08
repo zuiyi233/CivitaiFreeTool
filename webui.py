@@ -10781,6 +10781,10 @@ class Api:
             })))
             return bool(out.get("ok")), out.get("msg") or "", out
         if kind == "trial":
+            trial_id = str(meta.get("trial_id") or "")
+            if trial_id:
+                out = json.loads(self.trial_resume(trial_id))
+                return bool(out.get("ok")), out.get("msg") or "", out
             payload = meta.get("payload") if isinstance(meta.get("payload"), dict) else {}
             if not payload:
                 return False, "缺少上次试跑参数，只能放弃后重新发起", {}
@@ -11964,6 +11968,65 @@ class Api:
             return ""
         return os.path.join(root, str(trial_id))
 
+    def _trial_begin(self, record, out_dir, client, payload, resume=False):
+        """登记作业、排队并启动试跑线程；新跑与续跑共用同一套收尾逻辑。"""
+        cancel = threading.Event()
+        state = {"running": True, "record": record, "cancel": cancel,
+                 "dir": out_dir, "client": client}
+        self._trial_state = state
+        meta = {"trial_id": record["id"], "payload": copy.deepcopy(payload)}
+        if resume:
+            meta["resume"] = True
+        job_id, queued, _acquired = self._job_gate_start(
+            "trial", "trial", "工作流试跑", 2, record, meta)
+        record["queued"] = queued
+        state["queued"] = queued
+
+        def publish(current):
+            state["record"] = json.loads(json.dumps(current, ensure_ascii=False))
+
+        def work():
+            try:
+                if not self._job_gate_wait("trial", job_id, record):
+                    raise workflow_trial.TrialCancelled("已取消排队")
+                workflow_trial.run_pair(record, client, out_dir, cancel=cancel,
+                                        on_progress=publish, resume=resume)
+            except workflow_trial.TrialCancelled:
+                record["status"] = workflow_trial.STATUS_CANCELLED
+                record["stage"] = "cancelled"
+                record["error"] = "已取消"
+            except Exception as exc:
+                record["status"] = workflow_trial.STATUS_FAILED
+                record["stage"] = "failed"
+                record["error"] = str(exc)[:400]
+            finally:
+                record["finished_at"] = int(time.time())
+                try:
+                    workflow_trial.save_record(out_dir, record)
+                except OSError:
+                    pass
+                publish(record)
+                state["running"] = False
+                status = record.get("status")
+                self._job_gate_finish(
+                    "trial", job_id,
+                    "cancelled" if status == workflow_trial.STATUS_CANCELLED else
+                    ("done" if status == workflow_trial.STATUS_DONE else "failed"),
+                    record.get("stage") or record.get("error") or "")
+                if status == workflow_trial.STATUS_DONE:
+                    try:
+                        self._automation_fire("trial.done", {
+                            "path": record.get("model") or "",
+                            "name": os.path.basename(str(record.get("model") or "")),
+                            "mtime": int(record.get("finished_at") or time.time()),
+                            "info": {"type": "trial"},
+                        })
+                    except Exception:
+                        pass
+
+        threading.Thread(target=work, daemon=True).start()
+        return state, job_id, queued
+
     def trial_start(self, payload=None):
         """A/B 试跑：先确认 Comfy 可用再排队；只提交标准 txt2img 图。"""
         data = self._toolbox_payload(payload)
@@ -11991,59 +12054,8 @@ class Api:
             os.makedirs(out_dir, exist_ok=True)
             record = workflow_trial.new_record(trial_id, model, params)
             workflow_trial.save_record(out_dir, record)
-            cancel = threading.Event()
-            state = {"running": True, "record": record, "cancel": cancel,
-                     "dir": out_dir, "client": client}
-            self._trial_state = state
-            job_id, queued, _acquired = self._job_gate_start(
-                "trial", "trial", "工作流试跑", 2, record,
-                {"trial_id": trial_id, "payload": copy.deepcopy(data)})
-            record["queued"] = queued
-            state["queued"] = queued
-
-            def publish(current):
-                state["record"] = json.loads(json.dumps(current, ensure_ascii=False))
-
-            def work():
-                try:
-                    if not self._job_gate_wait("trial", job_id, record):
-                        raise workflow_trial.TrialCancelled("已取消排队")
-                    workflow_trial.run_pair(record, client, out_dir, cancel=cancel,
-                                            on_progress=publish)
-                except workflow_trial.TrialCancelled:
-                    record["status"] = workflow_trial.STATUS_CANCELLED
-                    record["stage"] = "cancelled"
-                    record["error"] = "已取消"
-                except Exception as exc:
-                    record["status"] = workflow_trial.STATUS_FAILED
-                    record["stage"] = "failed"
-                    record["error"] = str(exc)[:400]
-                finally:
-                    record["finished_at"] = int(time.time())
-                    try:
-                        workflow_trial.save_record(out_dir, record)
-                    except OSError:
-                        pass
-                    publish(record)
-                    state["running"] = False
-                    status = record.get("status")
-                    self._job_gate_finish(
-                        "trial", job_id,
-                        "cancelled" if status == workflow_trial.STATUS_CANCELLED else
-                        ("done" if status == workflow_trial.STATUS_DONE else "failed"),
-                        record.get("stage") or record.get("error") or "")
-                    if status == workflow_trial.STATUS_DONE:
-                        try:
-                            self._automation_fire("trial.done", {
-                                "path": record.get("model") or "",
-                                "name": os.path.basename(str(record.get("model") or "")),
-                                "mtime": int(record.get("finished_at") or time.time()),
-                                "info": {"type": "trial"},
-                            })
-                        except Exception:
-                            pass
-
-            threading.Thread(target=work, daemon=True).start()
+            state, job_id, queued = self._trial_begin(
+                record, out_dir, client, data, resume=False)
             return json.dumps({"ok": True, "id": trial_id, "dir": out_dir,
                                "devices": info.get("devices") or [],
                                "queued": queued, "job_id": job_id,
@@ -12051,6 +12063,49 @@ class Api:
                               ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "msg": "试跑启动失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
+    def trial_resume(self, trial_id=""):
+        """接续中断的试跑：已有图跳过，已提交 prompt 先查回，丢失才重提。"""
+        try:
+            state = getattr(self, "_trial_state", None) or {}
+            if state.get("running"):
+                return json.dumps({"ok": False, "msg": "已有一组试跑在进行中"},
+                                  ensure_ascii=False)
+            folder = self._trial_dir(trial_id)
+            path = os.path.join(folder, "trial.json") if folder else ""
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    record = json.load(fh)
+            except (OSError, ValueError):
+                return json.dumps({"ok": False, "msg": "试跑记录不存在"},
+                                  ensure_ascii=False)
+            if not isinstance(record, dict):
+                return json.dumps({"ok": False, "msg": "试跑记录格式无效"},
+                                  ensure_ascii=False)
+            if record.get("status") == workflow_trial.STATUS_DONE:
+                return json.dumps({"ok": False, "msg": "这组试跑已经完成"},
+                                  ensure_ascii=False)
+            base_url = str(record.get("base_url") or "http://127.0.0.1:8188")
+            client = workflow_trial.ComfyClient(base_url)
+            try:
+                info = client.available()
+            except workflow_trial.TrialError as exc:
+                return json.dumps({"ok": False, "msg": str(exc)}, ensure_ascii=False)
+            record["status"] = workflow_trial.STATUS_RUNNING
+            record["stage"] = "resuming"
+            record["error"] = ""
+            record["finished_at"] = 0
+            workflow_trial.save_record(folder, record)
+            _state, job_id, queued = self._trial_begin(
+                record, folder, client, {"resume": True, "trial_id": trial_id},
+                resume=True)
+            return json.dumps({"ok": True, "id": trial_id, "dir": folder,
+                               "devices": info.get("devices") or [],
+                               "queued": queued, "job_id": job_id},
+                              ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "继续试跑失败：%s" % str(exc)[:200]},
                               ensure_ascii=False)
 
     def trial_status(self, trial_id=""):

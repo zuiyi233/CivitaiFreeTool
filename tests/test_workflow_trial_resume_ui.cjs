@@ -1,0 +1,18 @@
+const {chromium}=require(process.env.PLAYWRIGHT_PATH),server=require('../scripts/preview_endfield_settings.cjs'),assert=require('node:assert/strict');
+(async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const browser=await chromium.launch();try{const page=await browser.newPage({viewport:{width:1440,height:900}});const errors=[];page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:'+server.address().port+'/?models=grid');await page.waitForFunction(()=>window.__ready);await page.waitForTimeout(300);
+await page.evaluate(()=>{window.resumeCalls=[];const old=api.call.bind(api);api.call=async(n,...a)=>{window.resumeCalls.push([n,a[0]||'']);if(n==='trial_runs')return{ok:true,running:false,rows:[{id:'t1',status:'running',stage:'wait_b',created_at:1700000000,shared:{checkpoint:'sdxl.safetensors'},images:{a:['a_01.png']},prompts:{a:'p1',b:'p2'},params:{a:{seed:1},b:{seed:2}}}]};if(n==='trial_resume')return{ok:true,id:'t1',dir:'D:/app/trial_runs/t1',devices:['GPU 0']};if(n==='trial_status')return{ok:true,running:false,record:{id:'t1',status:'done',stage:'done',error:'',resume_count:1,params:{a:{seed:1,steps:20,cfg:7,lora_strength:1},b:{seed:2,steps:20,cfg:7,lora_strength:0.6}},shared:{checkpoint:'sdxl.safetensors'},prompts:{a:'p1',b:'p2'},images:{a:['a_01.png'],b:['b_01.png']}},dir:'D:/app/trial_runs/t1'};if(n==='trial_image')return{ok:true,dataUri:'data:image/png;base64,cG5n'};return old(n,...a);};});
+await page.evaluate(()=>window.CFTWorkflowTrial.open('D:/m/checkpoints/sdxl.safetensors'));
+await page.waitForSelector('.workflow-trial');
+await page.waitForSelector('[data-wt-resume="t1"]');
+const runsText=await page.locator('[data-wt="runs"]').innerText();
+assert(runsText.includes('已中断'),'中断记录显示已中断');
+assert(runsText.includes('继续'),'中断记录提供继续按钮');
+await page.click('[data-wt-resume="t1"]');
+await page.waitForFunction(()=>document.querySelector('[data-wt="out"]').innerText.includes('已完成'));
+const call=await page.evaluate(()=>resumeCalls.find(c=>c[0]==='trial_resume'));
+assert(call,'调用 trial_resume');
+assert.equal(call[1],'t1','续跑使用原 trial_id');
+await page.waitForFunction(()=>[...document.querySelectorAll('.wt-img')].length===2);
+assert.equal(errors.length,0,'续跑弹窗不应抛异常');
+await page.locator('[data-wt="close"]').click();
+console.log('PASS 工作流试跑续跑：中断记录、继续入口与结果回填');}finally{await browser.close();server.close();}})().catch(e=>{console.error(e);process.exitCode=1;server.close();});
