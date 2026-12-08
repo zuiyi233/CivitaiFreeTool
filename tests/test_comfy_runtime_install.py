@@ -123,7 +123,57 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(out["new_dirs"], ["pack"])
         journal = comfy_install.load_journal()
         self.assertEqual(journal["entries"][0]["id"], out["id"])
-        self.assertEqual(journal["entries"][0]["status"], "done")
+        self.assertIn(journal["entries"][0]["status"], ("installing", "submitted"))
+        self.assertTrue(out["restart_required"])
+
+    def test_manager_payloads_use_real_fields_not_repository(self):
+        payloads = comfy_install._payloads("https://github.com/u/pack.git")
+        self.assertEqual(payloads[0]["id"], "pack")
+        self.assertEqual(payloads[0]["selected_version"], "latest")
+        self.assertEqual(payloads[1]["files"], ["https://github.com/u/pack.git"])
+        self.assertNotIn("repository", payloads[0])
+
+    def test_manager_status_reads_queue_counts(self):
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self):
+                return json.dumps({"total_count": 2, "done_count": 1,
+                                   "in_progress_count": 1,
+                                   "is_processing": True}).encode("utf-8")
+
+        out = comfy_install.manager_status("http://127.0.0.1:8188",
+                                           urlopen=lambda url, timeout=0: Response())
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["total"], 2)
+        self.assertTrue(out["processing"])
+
+    def test_refresh_marks_done_when_manager_queue_is_idle(self):
+        comfy_install._save_journal({"entries": [{
+            "id": "e1", "root": self.root, "results": [{
+                "kind": "node_pack", "ok": True, "classes": ["DemoNode"]}],
+            "status": "installing", "new_dirs": []}]})
+        out = comfy_install.refresh("e1", status_fn=lambda url: {
+            "ok": True, "total": 0, "done": 0, "processing": False})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["status"], "done")
+        self.assertTrue(out["restart_required"])
+
+    def test_verify_reports_missing_classes(self):
+        comfy_install._save_journal({"entries": [{
+            "id": "e2", "root": self.root, "results": [{
+                "kind": "node_pack", "ok": True, "classes": ["DemoNode", "OtherNode"]}],
+            "status": "done", "new_dirs": []}]})
+
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, size=-1): return b'{"DemoNode": {}}'
+
+        out = comfy_install.verify("e2", urlopen=lambda url, timeout=0: Response())
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["missing"], ["OtherNode"])
 
     def test_rollback_only_moves_new_dirs_to_trash(self):
         os.makedirs(os.path.join(self.root, "custom_nodes", "keep"))

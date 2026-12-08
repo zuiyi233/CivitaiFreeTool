@@ -167,6 +167,24 @@
         installArmed = false;
         note(raw.ok ? t("repair.installDone", { count }) : (raw.msg || t("repair.installFailed")), !raw.ok);
         await load(currentPath);
+        if (raw.ok && raw.id) {
+          body.querySelectorAll("[data-wr-install-tools]").forEach((node) => node.remove());
+          const tools = document.createElement("div");
+          tools.dataset.wrInstallTools = "1";
+          tools.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;margin-top:8px";
+          tools.innerHTML = '<button class="btn" type="button" data-wr-install-check>' +
+            escText(t("repair.installCheck")) + '</button><button class="btn" type="button" data-wr-install-verify>' +
+            escText(t("repair.installVerify")) + "</button>";
+          body.appendChild(tools);
+          tools.querySelector("[data-wr-install-check]").onclick = async () => {
+            const res = asJson(await api.call("comfy_install_status", raw.id));
+            note(res.msg || res.status || t("repair.installFailed"), !res.ok);
+          };
+          tools.querySelector("[data-wr-install-verify]").onclick = async () => {
+            const res = asJson(await api.call("comfy_install_verify", raw.id));
+            note(res.msg || (res.ok ? t("repair.installDone", { count: 0 }) : t("repair.installFailed")), !res.ok);
+          };
+        }
       } catch (e) {
         note(t("common.backendDown", { msg: (e && e.message) || e }), true);
       } finally {

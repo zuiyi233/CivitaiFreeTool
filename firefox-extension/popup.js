@@ -1265,6 +1265,18 @@ function renderTasks() {
     small.textContent = line.filter(Boolean).join(' · ');
     small.title = it.url || '';
     grow.append(b, small);
+    if (it.modelId && /^\d+$/.test(String(it.modelId))) {
+      const openCft = document.createElement('button');
+      openCft.className = 'quiet'; openCft.type = 'button'; openCft.textContent = '在 CFT 中打开';
+      openCft.title = '打开本机 CFT 的模型页；只传模型/版本 ID，不把本机路径写进 URL';
+      openCft.addEventListener('click', async () => {
+        const q = new URLSearchParams({ modelId: String(it.modelId) });
+        if (it.versionId && /^\d+$/.test(String(it.versionId))) q.set('versionId', String(it.versionId));
+        try { await ext.tabs.create({ url: BRIDGE + '/#' + q.toString() }); }
+        catch (e) { $('feedback').textContent = '打开 CFT 失败：' + String((e && e.message) || e); }
+      });
+      grow.append(openCft);
+    }
     if (cft.dest_dir) {
       const open = document.createElement('button');
       open.className = 'quiet'; open.type = 'button'; open.textContent = '打开目录';

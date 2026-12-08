@@ -61,7 +61,8 @@
     body.innerHTML = (rows.length ? rows.map(row).join("")
       : '<div class="jc-empty">' + esc(t("history.empty")) + "</div>") +
       '<div class="jc-footer"><span class="jc-dim">' + esc(t("history.count", { count: rows.length })) +
-      '</span><button class="btn" type="button" data-history-clear>' + esc(t("history.clear")) +
+      '</span><button class="btn" type="button" data-history-trash>' + esc(t("history.appTrash")) +
+      '</button><button class="btn" type="button" data-history-clear>' + esc(t("history.clear")) +
       "</button></div>";
     body.querySelectorAll("[data-history-undo]").forEach((btn) => {
       btn.onclick = async () => {
@@ -72,6 +73,8 @@
         render();
       };
     });
+    const trash = body.querySelector("[data-history-trash]");
+    if (trash) trash.onclick = () => renderTrash();
     const clear = body.querySelector("[data-history-clear]");
     if (clear) clear.onclick = async () => {
       if (clear.dataset.armed !== "1") {
@@ -82,6 +85,40 @@
       const res = await call("operations_clear");
       note(res.msg || t("history.cleared"), !res.ok);
       render();
+    };
+  }
+  async function renderTrash() {
+    const out = await call("trash_entries", 200);
+    if (!out.ok) { body.innerHTML = '<div class="jc-error">' + esc(out.msg || t("history.loadFailed")) + "</div>"; return; }
+    const rows = out.entries || [];
+    body.innerHTML = '<div class="jc-dim" style="margin-bottom:6px">' + esc(t("history.trashHint")) + "</div>" +
+      (rows.length ? rows.map((entry) => '<div class="jc-row"><div class="jc-head"><b>' +
+        esc(entry.path) + '</b><span class="jc-badge">' + esc(entry.batch || "—") + "</span></div>" +
+        '<div class="jc-meta">' + esc(fmtTime(entry.deleted_at)) + " · " + esc(entry.status || "") + "</div>" +
+        (entry.status === "trashed" && entry.restorable
+          ? '<div class="jc-actions"><button class="btn" data-trash-restore="' + esc(entry.path) + '">' +
+            esc(t("history.restore")) + "</button></div>" : "") + "</div>").join("")
+        : '<div class="jc-empty">' + esc(t("history.trashEmpty")) + "</div>") +
+      '<div class="jc-footer"><button class="btn" type="button" data-history-back>' +
+      esc(t("common.close")) + "</button>" +
+      (out.available ? '<button class="btn" type="button" data-trash-prune>' +
+        esc(t("history.prune")) + "</button>" : '<span class="jc-dim">' +
+        esc(t("history.notRestorable")) + "</span>") + "</div>";
+    body.querySelector("[data-history-back]").onclick = () => render();
+    body.querySelectorAll("[data-trash-restore]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        const res = await call("trash_restore_paths", [btn.dataset.trashRestore]);
+        note(res.msg || (res.ok ? t("history.restore") : t("history.loadFailed")), !res.ok);
+        renderTrash();
+      };
+    });
+    const prune = body.querySelector("[data-trash-prune]");
+    if (prune) prune.onclick = async () => {
+      if (prune.dataset.armed !== "1") { prune.dataset.armed = "1"; note(t("history.prune")); return; }
+      const res = await call("trash_prune", 90);
+      note(res.msg || t("history.pruned", { count: res.removed || 0 }), !res.ok);
+      renderTrash();
     };
   }
   function open(from) {

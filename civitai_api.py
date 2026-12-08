@@ -9,6 +9,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import http_retry
+
 API_BASE = "https://civitai.com/api/v1"
 SITE_BASE = "https://civitai.com"
 # tRPC = C 站的内部接口，评论/评价**只有**这里拿得到（/api/v1/* 公开接口没有这两个能力，
@@ -201,12 +203,17 @@ class CivitaiAPI:
         req = urllib.request.Request(url, headers=headers)
         for attempt in range(retries):
             err = None  # 每次尝试独立，避免上次失败残留导致重试成功仍报错
+            wait_after = None
             with self._lock:
                 try:
                     with self.opener.open(req, timeout=self.timeout) as resp:
                         body = resp.read()
                 except urllib.error.HTTPError as e:
-                    raise CivitaiError("HTTP %d: %s" % (e.code, e.reason), status=e.code) from e
+                    kind, can_retry, reason = http_retry.classify(e.code)
+                    if not can_retry or attempt >= retries - 1:
+                        raise CivitaiError("HTTP %d: %s" % (e.code, reason), status=e.code) from e
+                    wait_after = http_retry.retry_after(getattr(e, "headers", None))
+                    err = CivitaiError("HTTP %d: %s" % (e.code, reason), status=e.code)
                 except Exception as e:
                     err = e
             if err is None:
@@ -216,11 +223,11 @@ class CivitaiAPI:
                     return json.loads(body.decode("utf-8"))
                 except Exception as e:
                     raise CivitaiError("响应解析失败: %s" % e) from e
-            # 网络错误：锁外退避后重试
-            if attempt < retries - 1:
-                time.sleep(1.0 * (attempt + 1))
-            else:
-                raise CivitaiError(str(err))
+            kind, can_retry, _reason = http_retry.classify(
+                getattr(err, "status", 0), str(err))
+            if not can_retry or attempt >= retries - 1:
+                raise CivitaiError(str(err), status=getattr(err, "status", None)) from err
+            time.sleep(http_retry.delay(attempt, wait_after))
 
     def _get(self, path, params=None, raw=False, retries=3):
         url = self.api_base + path

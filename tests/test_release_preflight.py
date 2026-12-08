@@ -26,9 +26,13 @@ def make_root(version="2.13.6", app=None, changelog=True, note=True, chrome="2.8
         Path(d, "docs", "releases", "v%s.md" % version).write_text("# %s\n" % version, encoding="utf-8")
     if changelog:
         Path(d, "CHANGELOG.md").write_text("## v%s — demo\n" % version, encoding="utf-8")
-    for folder, value in (("chrome-extension", chrome), ("firefox-extension", firefox)):
-        Path(d, folder).mkdir()
-        Path(d, folder, "manifest.json").write_text('{"version": "%s"}' % value, encoding="utf-8")
+    Path(d, "chrome-extension").mkdir()
+    Path(d, "chrome-extension", "manifest.json").write_text(
+        '{"version": "%s", "key": "test-key"}' % chrome, encoding="utf-8")
+    Path(d, "firefox-extension").mkdir()
+    Path(d, "firefox-extension", "manifest.json").write_text(
+        '{"version": "%s", "browser_specific_settings": {"gecko": {"id": "%s"}}}'
+        % (firefox, preflight.FIREFOX_ID), encoding="utf-8")
     return d
 
 

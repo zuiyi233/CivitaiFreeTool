@@ -540,9 +540,10 @@ function popupWorld(opt = {}) {
   assert(/检查完成/.test(ph.el('feedback').textContent), ph.el('feedback').textContent);
   ok('Firefox 一键检查更新：直连桥 mm_check_updates + 轮询进度，完成后刷新状态');
 
-  await ph.wait(() => ph.el('taskList').find((c) => c.tagName === 'BUTTON').length === 1,
-    '任务行出现「打开目录」按钮');
-  ph.el('taskList').find((c) => c.tagName === 'BUTTON')[0].dispatch('click');
+  const openDirButtons = () => ph.el('taskList').find((c) => c.tagName === 'BUTTON'
+    && c.textContent === '打开目录');
+  await ph.wait(() => openDirButtons().length === 1, '任务行出现「打开目录」按钮');
+  openDirButtons()[0].dispatch('click');
   await ph.wait(() => ph.revealLog.length === 1, '打开目录请求应发到 /api/reveal');
   same(ph.revealLog[0], { path: 'D:\\models' }, '只发桌面登记的 dest_dir');
   await ph.wait(() => ph.el('feedback').textContent.includes('已在文件管理器中打开'), '打开目录的成功文案');

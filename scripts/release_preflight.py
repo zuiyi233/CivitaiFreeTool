@@ -54,6 +54,34 @@ def read_manifest_version(root, folder):
         return ""
 
 
+def read_manifest(root, folder):
+    path = os.path.join(root, folder, "manifest.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        data = json.load(open(path, encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+CHROME_ID = "cljlgpakghbofcdjbimchcmefdfnfdii"
+FIREFOX_ID = "civitai-free-tool@advicesama.github.io"
+CHROME_TRACK = "2.8.4"
+FIREFOX_TRACK = "1.9.1"
+
+
+def extension_identity(root):
+    chrome = read_manifest(root, "chrome-extension")
+    firefox = read_manifest(root, "firefox-extension")
+    gecko = ((firefox.get("browser_specific_settings") or {}).get("gecko") or {})
+    return {
+        "chrome_key": bool(str(chrome.get("key") or "").strip()),
+        "chrome_id": CHROME_ID,
+        "firefox_id": str(gecko.get("id") or ""),
+    }
+
+
 def release_note(root, version):
     return os.path.isfile(os.path.join(root, "docs", "releases", "v%s.md" % version))
 
@@ -116,6 +144,16 @@ def check(version, root=ROOT, allow_dirty=False, skip_tests=False, run=run_tests
     firefox = read_manifest_version(root, "firefox-extension")
     results.append(("扩展版本（独立版本轨）", bool(chrome and firefox),
                     "Chrome %s / Firefox %s" % (chrome or "?", firefox or "?"), False))
+    ids = extension_identity(root)
+    results.append(("Chrome 固定扩展 key/ID", ids["chrome_key"],
+                    "key 在位，ID 固定为 %s" % ids["chrome_id"] if ids["chrome_key"] else "manifest 缺少 key",
+                    True))
+    results.append(("Firefox 固定扩展 ID", ids["firefox_id"] == FIREFOX_ID,
+                    ids["firefox_id"] or "缺少 gecko.id", True))
+    results.append(("Chrome 版本轨", chrome == CHROME_TRACK,
+                    "Chrome %s（期望 %s）" % (chrome or "?", CHROME_TRACK), True))
+    results.append(("Firefox 版本轨", firefox == FIREFOX_TRACK,
+                    "Firefox %s（期望 %s）" % (firefox or "?", FIREFOX_TRACK), True))
     results.append(("工作树干净", git_clean(root), "" if git_clean(root) else "有未提交改动", not allow_dirty))
     versions = exe_versions(root)
     if versions is None:

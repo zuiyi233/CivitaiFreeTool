@@ -1960,3 +1960,7 @@ html[data-theme="dark_endfield"]{ color-scheme: dark; }
 .ref-imp-row.is-err .ref-imp-mark { color: var(--danger); }
 [data-theme^="dark"] .ref-imp-row.is-ok .ref-imp-mark { color: #5ee0a0; }
 [data-theme^="dark"] .ref-imp-row.is-dup .ref-imp-mark { color: #f2c94c; }
+
+/* 资源库大列表：只让接近滚动窗口的卡片参与布局/绘制，配合分帧插入限制首屏 DOM 建设成本。 */
+#libGrid .lib-card { content-visibility: auto; contain-intrinsic-size: 280px 260px; }
+#libGrid[data-rendering="true"] { cursor: progress; }

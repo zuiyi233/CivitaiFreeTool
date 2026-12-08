@@ -14,6 +14,25 @@ FINISHED = ("done", "failed", "cancelled", "interrupted")
 MAX_JOBS = 200
 
 
+def resume_info(kind, meta=None):
+    """返回 (可恢复, 模式, 说明)；模式用于 UI 选择恢复适配器，不执行任务。"""
+    meta = meta if isinstance(meta, dict) else {}
+    kind = str(kind or "")
+    if kind in ("scan_models", "storage_scan"):
+        return True, "replay", "重新执行同类扫描；不会复用旧结果"
+    if kind == "enrich":
+        return True, "replay", "按上次目标重新补全；已完成的模型会跳过"
+    if kind == "trial":
+        if isinstance(meta.get("payload"), dict):
+            return True, "replay", "按上次参数重新提交试跑"
+        return False, "discard", "缺少试跑参数，只能放弃后重新发起"
+    if kind in ("storage_move", "storage_rollback"):
+        if str(meta.get("journal_id") or "").strip():
+            return True, "journal", "从迁移日志续跑；已完成的文件不会重复移动"
+        return False, "discard", "缺少迁移批次，只能放弃后重新发起"
+    return False, "discard", "这类作业没有可重放的检查点，只能放弃后重新发起"
+
+
 class JobStore:
     def __init__(self, path, limit=MAX_JOBS):
         self.path = str(path)
@@ -116,7 +135,10 @@ class JobStore:
                                   {"running": "运行", "queued": "排队", "paused": "暂停"}[status])
                 meta = dict(job.get("meta") or {})
                 meta["was_status"] = status
-                meta["resumable"] = job.get("kind") in ("scan_models", "storage_scan")
+                resumable, mode, hint = resume_info(job.get("kind"), meta)
+                meta["resumable"] = resumable
+                meta["resume_mode"] = mode
+                meta["resume_hint"] = hint
                 job["meta"] = meta
                 changed += 1
             if changed:

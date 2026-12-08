@@ -907,7 +907,10 @@
       '<span class="mt-badge">' + escText(t("consistency.stale", { count: c.stale || 0 })) + "</span>" +
       '<span class="mt-badge">' + escText(t("consistency.duplicates", { count: (data.duplicates || []).length })) + "</span>" +
       '<span class="mt-badge">' + escText(t("consistency.orphans", { count: orphans.length })) + "</span>" +
-      '<button class="btn" data-cons="refresh">' + escText(t("consistency.refreshIndex")) + "</button></div>" +
+      '<span class="mt-badge">' + escText(t("consistency.sidecar", { count: (data.sidecar_candidates || []).length })) + "</span>" +
+      '<button class="btn" data-cons="refresh">' + escText(t("consistency.refreshIndex")) + "</button>" +
+      ((data.sidecar_candidates || []).length ? '<button class="btn" data-cons="sidecars">' +
+        escText(t("consistency.rebuild")) + "</button>" : "") + "</div>" +
       '<div style="color:var(--text-dim);margin-top:6px">' +
       escText(t("consistency.hint", { total: data.total || 0, scanned: data.scanned || 0 })) + "</div>" +
       '<div style="margin-top:10px"><b>' + escText(t("consistency.items")) + "</b>" +
@@ -917,6 +920,11 @@
         escText(item.hash_state || "") + (item.duplicate ? " · " + escText(t("consistency.duplicate")) : "") +
         (item.sidecar ? "" : " · " + escText(t("consistency.noSidecar"))) + "</div></span></div>").join("")
         : '<div style="color:var(--text-dim)">' + escText(t("consistency.empty")) + "</div>") + "</div>" +
+      ((data.path_issues || []).length
+        ? '<div style="margin-top:10px"><b>' + escText(t("consistency.pathIssues", { count: (data.path_issues || []).length })) + "</b>" +
+          data.path_issues.slice(0, 50).map((issue) => '<div class="mt-line"><span class="mt-grow">' +
+            escText(issue.path) + '<div style="color:var(--text-dim)">' + escText(issue.suggestion || "") +
+            "</div></span></div>").join("") + "</div>" : "") +
       ((data.duplicates || []).length
         ? '<div style="margin-top:10px"><b>' + escText(t("consistency.duplicateGroups")) + "</b>" +
           data.duplicates.map((group) => '<div class="mt-line"><span>' +
@@ -933,6 +941,20 @@
       const out = await consistencyCall("model_consistency_repair", "refresh_index", [], true);
       note(out.msg || (out.ok ? t("consistency.refreshed") : t("consistency.failed")), !out.ok);
       if (out.ok) renderConsistency();
+    };
+    const sidecars = body.querySelector('[data-cons="sidecars"]');
+    if (sidecars) sidecars.onclick = async () => {
+      if (sidecars.dataset.armed !== "1") {
+        sidecars.dataset.armed = "1";
+        sidecars.textContent = t("consistency.confirmRebuild");
+        note(t("consistency.sidecarHint"));
+        return;
+      }
+      sidecars.disabled = true;
+      const out = await consistencyCall("model_consistency_repair", "rebuild_sidecars", [], true);
+      note(out.msg || (out.ok ? t("consistency.rebuilt", { count: (out.written || []).length }) : t("consistency.failed")), !out.ok);
+      if (out.ok || (out.written || []).length) renderConsistency();
+      else sidecars.disabled = false;
     };
     const archiveDup = body.querySelector('[data-cons="archive-dup"]');
     if (archiveDup) {

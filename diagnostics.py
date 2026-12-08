@@ -11,6 +11,7 @@ import zipfile
 
 import app_state
 import config
+import state_schema
 
 FORMAT = "cft-support"
 VERSION = 1
@@ -131,7 +132,9 @@ def build_support_package(dest_path=None):
                 "frozen": bool(getattr(sys, "frozen", False))},
         "config": _config_digest(cfg),
         "state": {"summary": audit.get("summary"), "sqlite": audit.get("sqlite"),
-                  "warnings": list(audit.get("warnings") or [])[:20]},
+                  "warnings": list(audit.get("warnings") or [])[:20],
+                  "schema": state_schema.manifest(config.APP_DIR),
+                  "schema_target": state_schema.CURRENT},
         "media": _sqlite_health(os.path.join(config.APP_DIR, "media_library.db")),
         "jobs": jobs if isinstance(jobs, dict) else {"raw": jobs},
         "operations": {"entries": list((journal or {}).get("entries") or [])[-50:]},

@@ -185,6 +185,12 @@
           size: '<b>' + fmtSize(totals.bytes) + "</b>", files: totals.files || 0,
           dup: "<b>" + fmtSize(totals.duplicate_bytes) + "</b>",
         }) + "</div>" +
+          ((result.forecast && result.forecast.available) ? '<div class="stc-dim">' +
+            (result.forecast.roots || []).map((row) => escText(row.path) + " · " +
+              (row.days_left != null ? t("storage.forecastDays", { days: row.days_left }) :
+                t("storage.forecastStable")) + " · " +
+              t("storage.forecastGrowth", { size: fmtSize(row.growth_bytes_per_day) })).join("<br>") +
+            "</div>" : "") +
           (result.roots || []).map((root) => {
             const path = rootPath(root);
             return '<div class="stc-row"><div class="grow"><b>' + escText(path) + "</b>" +
@@ -205,8 +211,29 @@
               "</div></div></div>").join("") + "</div>" : "") +
           ((result.warnings || []).length ? '<div style="margin-top:10px" class="stc-dim">' +
             result.warnings.map((w) => "· " + escText(w)).join("<br>") + "</div>" : "") +
+          '<div style="margin-top:10px"><button class="btn" data-stc="tier">' +
+            escText(t("storage.tierPlan")) + "</button></div>" +
+          '<div data-stc="tier-out" style="margin-top:6px"></div>' +
           renderMovePanel(result.roots || []);
         bindMove(out);
+        const tierBtn = out.querySelector('[data-stc="tier"]');
+        const tierOut = out.querySelector('[data-stc="tier-out"]');
+        if (tierBtn) tierBtn.onclick = async () => {
+          tierBtn.disabled = true;
+          tierOut.innerHTML = '<div class="stc-dim">' + escText(t("common.loading")) + "</div>";
+          const tier = await call("tier_plan");
+          tierBtn.disabled = false;
+          if (!tier.ok) {
+            tierOut.innerHTML = '<div class="stc-error">' + escText(tier.msg || t("storage.tierFailed")) + "</div>";
+            return;
+          }
+          tierOut.innerHTML = '<div class="stc-dim">' + escText(t("storage.tierHint", {
+            count: tier.total || 0, size: fmtSize(tier.bytes) })) + "</div>" +
+            (tier.items || []).map((item) => '<div class="stc-row"><div class="grow">' +
+              escText(item.name || item.path) + '<div class="stc-dim">' + escText(item.path) +
+              " · " + escText(item.reason) + "</div></div><span>" + fmtSize(item.size) +
+              "</span></div>").join("");
+        };
       };
       const scanBtn = body.querySelector('[data-stc="scan"]');
       scanBtn.onclick = async () => {

@@ -6360,6 +6360,43 @@ async function init() {
   if (!state.cfg.api_key && !state.cfg.onboarding_done && state.cfg.auto_guides !== false) {
     showOnboarding();
   }
+  setTimeout(() => { handleDeepLink().catch(() => {}); }, 0);
+}
+
+// 扩展深链只接受数字 ID：模型/版本通过本地扫描结果解析，不把本机路径写进 URL。
+async function handleDeepLink() {
+  const params = new URLSearchParams(String(location.hash || "").replace(/^#/, ""));
+  const taskId = params.get("task") || "";
+  const modelId = params.get("modelId") || "";
+  const versionId = params.get("versionId") || "";
+  if (!/^\d+$/.test(taskId) && !/^\d+$/.test(modelId)) return;
+  try {
+    if (/^\d+$/.test(taskId)) {
+      switchPage("dlmanager");
+      await dlRefresh();
+      const row = document.querySelector('[data-task-id="' + CSS.escape(taskId) + '"]');
+      if (row) { row.scrollIntoView({ block: "center" }); row.focus({ preventScroll: true }); }
+      else setStatus("深链任务不在当前列表：可能已归档或被移除");
+    } else {
+      if (!state.models.length) {
+        try {
+          const rows = JSON.parse((await api.call("get_scan_rows")) || "[]");
+          if (Array.isArray(rows)) state.models = rows;
+        } catch (_) {}
+      }
+      const wantV = /^\d+$/.test(versionId) ? versionId : "";
+      const row = state.models.find((item) => {
+        const mid = String(item.modelId || (item.info && (item.info.modelId || item.info.id)) || "");
+        const vid = String(item.verId || (item.info && item.info.versionId) || "");
+        if (String(item.modelId || "") !== modelId && mid !== modelId) return false;
+        return !wantV || vid === wantV;
+      }) || (wantV ? state.models.find((item) => String(item.verId || "") === wantV) : null);
+      if (row) await revealManagedModel(row.path);
+      else setStatus("深链模型不在当前扫描结果：先在模型页扫描一次");
+    }
+  } finally {
+    if (history && history.replaceState) history.replaceState(null, "", location.pathname + location.search);
+  }
 }
 
 // ===== 首次使用引导（主题 / 下载目录 / API key / 模型目录 / 反向解析） =====
@@ -6880,7 +6917,7 @@ const lib = {
   // durations 用 null 表达「不限」（libBuildFlt 只在有值时才带上，别把 null 当 0 发出去）。
   filters: { kind: "", checkpoints: [], loras: [], dirs: [], tag_ids: [], collection_ids: [], starred: false, no_meta: false, q: "", sort: "time_desc", group_by: "", samplers: [], schedulers: [], sizes: [], duration_min: null, duration_max: null },
   albums: [], albumsLoaded: false, albumWarnings: [], collectionLabel: "",
-  loading: false, thumbCache: new Map(), sel: new Set(), detail: null,
+  loading: false, thumbCache: new Map(), sel: new Set(), detail: null, renderToken: 0,
   // ---- 多选与批量操作（sel 里的键一律存 String(id)，跟 data-id 同一口径）----
   // selectMode：#libSelectMode 开关；current：非多选态下「详情对应的那张卡」；
   // selAnchor：shift 范围选的锚点（lib.rows 下标，换筛选/重置即作废）；
@@ -7196,7 +7233,7 @@ function libCardHtml(it) {
   const media = (isVid && !it.thumb)
     ? '<video class="ms-img lib-vid" muted loop playsinline preload="metadata" data-path="' + esc(it.path) +
       '" data-src="' + esc(libMediaUrl(it) + "#t=0.1") + '" data-lib-live="0"></video>'
-    : '<img class="ms-img" decoding="async" alt="" data-path="' + esc(it.path) + '"/>';
+    : '<img class="ms-img" decoding="async" loading="lazy" alt="" data-path="' + esc(it.path) + '"/>';
   const chips = (Array.isArray(it.tags) ? it.tags : []).slice(0, 3)
     .map((t) => '<span class="lib-chip"' + (t.color ? ' style="border-color:' + esc(t.color) + '"' : "") + ">" + esc(t.name) + "</span>").join("");
   return '<div class="ms-card lib-card' + (selected ? " checked" : "") + (String(it.id) === String(lib.current) ? " is-current" : "") + '" tabindex="0" data-id="' + esc(String(it.id)) + '" data-path="' + esc(it.path) + '" data-kind="' + esc(it.kind) + '"' +
@@ -7215,6 +7252,30 @@ function libCardHtml(it) {
     (chips ? '<div class="lib-chips">' + chips + "</div>" : "") +
     '</div><div class="ms-footer"><span class="ms-size">' + esc(fmtSize(it.size)) + '</span><span class="lib-time">' + esc(libDay(it.mtime)) + "</span></div></div></div>";
 }
+const LIB_RENDER_CHUNK = 120;          // 每帧最多建多少张卡；避免一次 innerHTML 把 10 万行全塞进 DOM
+function libRenderChunked(grid, rows, reset, token) {
+  if (reset) { grid.innerHTML = ""; grid.dataset.rendering = "true"; }
+  let index = 0, last = "";
+  const step = () => {
+    if (!grid.isConnected || token !== lib.renderToken) { grid.dataset.rendering = "false"; return; }
+    const end = Math.min(rows.length, index + LIB_RENDER_CHUNK);
+    let html = "";
+    for (; index < end; index++) {
+      const it = rows[index];
+      const g = libGroupHtml(it.group, last);
+      if (g) { last = it.group; html += g; }
+      html += libCardHtml(it);
+    }
+    if (html) grid.insertAdjacentHTML("beforeend", html);
+    libApplyCachedThumbs(grid);
+    libHookCardVideos(grid);
+    if (index < rows.length) { requestAnimationFrame(step); return; }
+    grid.dataset.rendering = "false";
+    libHookCardVideos(grid);
+    libUpdateMore();
+  };
+  step();
+}
 function libRenderGrid() {
   const grid = libEl("libGrid"); if (!grid) return;
   const vp = libEl("libViewport"), keepTop = vp ? vp.scrollTop : 0;   // 重绘不回顶部（收藏/删标签都会重绘）
@@ -7223,18 +7284,13 @@ function libRenderGrid() {
   // 多选态是网格上的一个类，重绘（含切页回来）都要照着 lib.selectMode 补回来，
   // 不靠「切开关时重绘一次」——卡片 HTML 里的勾选框一直渲着，只由它决定可见与否。
   grid.classList.toggle("lib-selecting", !!lib.selectMode);
-  let last = "", html = "";
-  for (const it of lib.rows) { const g = libGroupHtml(it.group, last); if (g) { last = it.group; html += g; } html += libCardHtml(it); }
-  grid.innerHTML = html;
+  lib.renderToken = (lib.renderToken || 0) + 1;
+  libRenderChunked(grid, lib.rows, true, lib.renderToken);
   if (vp) vp.scrollTop = keepTop;
-  libApplyCachedThumbs(); libHookCardVideos(grid); libUpdateMore();
 }
 function libAppendCards(items) {
   const grid = libEl("libGrid"); if (!grid) return;
-  let last = "", html = "";
-  for (const it of items) { const g = libGroupHtml(it.group, last); if (g) { last = it.group; html += g; } html += libCardHtml(it); }
-  if (html) grid.insertAdjacentHTML("beforeend", html);
-  libApplyCachedThumbs(); libHookCardVideos(grid);
+  libRenderChunked(grid, items || [], false, lib.renderToken || 0);
 }
 function libSetLoading(on) {
   const el = libEl("libLoading"); if (!el) return;
@@ -7985,8 +8041,8 @@ async function libOnImportFileChosen(ev) {
 }
 
 // ---------- 缩略图与视频海报 ----------
-function libApplyCachedThumbs() {
-  const grid = libEl("libGrid"); if (!grid) return;
+function libApplyCachedThumbs(root) {
+  const grid = root || libEl("libGrid"); if (!grid) return;
   grid.querySelectorAll('img.ms-img[data-path]').forEach((img) => {
     const du = lib.thumbCache.get(img.dataset.path);
     if (!du || img.src === du) return;
@@ -8025,7 +8081,12 @@ async function libThumbPass() {
   lib.thumbBusy = false;
   if (token !== lib.request) return;                 // 已换筛选/已重置：这一批的结果不要了
   if (ok && map) {
-    if (lib.thumbCache.size > 4000) lib.thumbCache.clear();
+    const cacheLimit = Number((state.cfg || {}).performance_mode || 2) >= 3 ? 3000 : 1600;
+    if (lib.thumbCache.size > cacheLimit) {
+      const keep = new Set(Array.from(grid.querySelectorAll('img.ms-img[data-path]')).map((img) => img.dataset.path));
+      for (const key of Array.from(lib.thumbCache.keys())) if (!keep.has(key)) lib.thumbCache.delete(key);
+      if (lib.thumbCache.size > cacheLimit) lib.thumbCache.clear();
+    }
     // A3 的 lib_get_thumbs 已带 data: 前缀（图片走 _cover_thumb、视频读海报缓存）；仍兼容裸 base64
     for (const [p, b64] of Object.entries(map)) { const du = libThumbUri(b64); if (du) lib.thumbCache.set(p, du); }
     libApplyCachedThumbs();

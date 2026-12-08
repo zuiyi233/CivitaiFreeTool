@@ -366,3 +366,110 @@ def journal_summary(batch):
                            if item.get("status") not in ("verified", "rolled_back")),
             "verified": sum(1 for item in items if item.get("status") == "verified"),
             "failed": sum(1 for item in items if item.get("status") == "failed")}
+
+
+HISTORY_FILE = "storage_history.json"
+HISTORY_LIMIT = 60
+TIER_MIN_BYTES = 512 * 1024 ** 2
+TIER_AGE_DAYS = 180
+
+
+def _history_path(app_dir):
+    return os.path.join(str(app_dir or ""), HISTORY_FILE)
+
+
+def load_history(app_dir):
+    try:
+        with open(_history_path(app_dir), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def record_history(app_dir, roots, now=None):
+    """保存每次扫描的根目录总量；只保留有限样本，供容量预测使用。"""
+    samples = list(load_history(app_dir).get("samples") or [])
+    stamp = int(now or time.time())
+    rows = [{"path": str(item.get("path") or ""),
+             "bytes": max(0, int(item.get("bytes") or 0)),
+             "free_bytes": max(0, int(item.get("free_bytes") or 0)),
+             "files": max(0, int(item.get("files") or 0))}
+            for item in (roots or []) if isinstance(item, dict)]
+    if not rows:
+        return {"ok": True, "samples": len(samples)}
+    samples = [row for row in samples if isinstance(row, dict)
+               and not any(row.get("path") == item["path"] for item in rows)]
+    samples.append({"at": stamp, "roots": rows})
+    samples = samples[-HISTORY_LIMIT:]
+    path = _history_path(app_dir)
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            json.dump({"samples": samples}, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        return {"ok": False, "msg": "容量历史写入失败", "samples": len(samples)}
+    return {"ok": True, "samples": len(samples)}
+
+
+def capacity_forecast(app_dir, roots=None, now=None):
+    """按最近样本的净增长估算剩余天数；样本不足时明确返回 unknown。"""
+    samples = [row for row in (load_history(app_dir).get("samples") or [])
+               if isinstance(row, dict) and row.get("roots")]
+    if len(samples) < 2:
+        return {"ok": True, "available": False, "reason": "样本不足",
+                "samples": len(samples), "roots": []}
+    first, last = samples[0], samples[-1]
+    try:
+        elapsed = max(1.0, (float(last.get("at") or 0) - float(first.get("at") or 0)) / 86400.0)
+    except (TypeError, ValueError, OverflowError):
+        elapsed = 1.0
+    before = {str(item.get("path") or ""): item for item in first.get("roots") or []}
+    out = []
+    for item in last.get("roots") or []:
+        path = str(item.get("path") or "")
+        prev = before.get(path) or {}
+        grown = max(0, int(item.get("bytes") or 0) - int(prev.get("bytes") or 0))
+        rate = grown / elapsed
+        free = max(0, int(item.get("free_bytes") or 0))
+        days = (free / rate) if rate > 0 else None
+        out.append({"path": path, "bytes": int(item.get("bytes") or 0),
+                    "free_bytes": free, "growth_bytes_per_day": int(rate),
+                    "days_left": round(days, 1) if days is not None else None})
+    return {"ok": True, "available": True, "samples": len(samples),
+            "basis_days": round(elapsed, 2), "roots": out}
+
+
+def tier_plan(rows, usage=None, min_bytes=TIER_MIN_BYTES, age_days=TIER_AGE_DAYS,
+              now=None, limit=200):
+    """冷模型建议：大、长期未改、没有媒体/工作流引用的模型；只读建议。"""
+    usage = usage if isinstance(usage, dict) else {}
+    used = {str(item.get("path") or ""): item for item in usage.get("items") or []
+            if isinstance(item, dict)}
+    cutoff = float(now or time.time()) - max(1, int(age_days or TIER_AGE_DAYS)) * 86400
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        path = str(row.get("path") or "")
+        if not path:
+            continue
+        try:
+            size = int(row.get("size") or 0)
+            mtime = float(row.get("mtime") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        profile = used.get(path) or {}
+        if size < max(0, int(min_bytes or 0)) or not mtime or mtime >= cutoff:
+            continue
+        if int(profile.get("media_count") or 0) or int(profile.get("workflow_count") or 0):
+            continue
+        out.append({"path": path, "name": row.get("name") or os.path.basename(path),
+                    "size": size, "mtime": int(mtime),
+                    "reason": "超过 %d 天未修改，且没有资源库/工作流引用" % age_days})
+    out.sort(key=lambda item: (-item["size"], item["path"].casefold()))
+    return {"ok": True, "items": out[:max(1, min(1000, int(limit or 200)))],
+            "total": len(out), "bytes": sum(item["size"] for item in out),
+            "hint": "只给建议，不移动、不删除；执行仍走存储中心的迁移计划"}

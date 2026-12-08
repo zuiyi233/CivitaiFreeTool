@@ -33,6 +33,20 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(row["meta"]["resumable"])
         self.assertEqual(self.store.get(paused["id"])["meta"]["was_status"], "paused")
 
+    def test_restart_capabilities_are_kind_specific(self):
+        trial = self.store.create("trial", "trial", 1, status="running",
+                                  meta={"payload": {"path": "a.safetensors"}})
+        move = self.store.create("storage_move", "move", 1, status="running",
+                                 meta={"journal_id": "b1"})
+        none = self.store.create("trial", "trial", 1, status="running", meta={})
+        self.store.mark_interrupted()
+        self.assertTrue(self.store.get(trial["id"])["meta"]["resumable"])
+        self.assertEqual(self.store.get(trial["id"])["meta"]["resume_mode"], "replay")
+        self.assertTrue(self.store.get(move["id"])["meta"]["resumable"])
+        self.assertEqual(self.store.get(move["id"])["meta"]["resume_mode"], "journal")
+        self.assertFalse(self.store.get(none["id"])["meta"]["resumable"])
+        self.assertIn("放弃", self.store.get(none["id"])["meta"]["resume_hint"])
+
     def test_queue_and_release_wakes_next(self):
         first, second = self.job("first"), self.job("second")
         self.assertTrue(self.scheduler.acquire("scan", first["id"]))

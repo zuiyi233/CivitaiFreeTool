@@ -194,6 +194,8 @@ import model_dossier
 import model_index
 import model_integrity
 import model_consistency
+import app_trash
+import sidecar_repair
 import media_library
 import model_manager
 import model_toolbox
@@ -1278,6 +1280,13 @@ class Api:
         self._cover_cache_lock = threading.RLock()
         self.mm_checked_paths = []
         self.mm_progress = {"running": False, "total": 0, "done": 0, "msg": "", "result": None}
+        # 状态 schema：旧版本先备份再迁移；失败只记录，不阻止应用启动。
+        self.state_schema_result = {}
+        try:
+            import state_schema
+            self.state_schema_result = state_schema.ensure(config.APP_DIR)
+        except Exception as exc:
+            self.state_schema_result = {"ok": False, "msg": str(exc)[:180]}
         # 统一作业中心：持久化最近 200 条；上次运行中的任务在启动时标为 interrupted。
         self.job_store = job_store.JobStore(os.path.join(config.APP_DIR, "jobs.json"))
         self.job_scheduler = job_scheduler.TaskScheduler(self.job_store)
@@ -2207,7 +2216,14 @@ class Api:
         th = threading.Thread(target=_do, daemon=True)
         th.start()
         th.join(timeout)
-        return bool(res["v"]) if not th.is_alive() else False
+        ok = bool(res["v"]) if not th.is_alive() else False
+        if ok:
+            try:
+                app_trash.record(config.APP_DIR, paths,
+                                 batch=time.strftime("trash-%Y%m%d-%H%M%S"))
+            except OSError:
+                pass
+        return ok
 
     def _recovery_trash(self, paths):
         """恢复点轮换只走回收站；25 秒未返回按失败处理（宁可保留），绝不直接删除。"""
@@ -10447,6 +10463,34 @@ class Api:
         rows = data["entries"][::-1][:max(1, min(200, int(limit or 50)))]
         return {"ok": True, "entries": rows}
 
+    def trash_entries(self, limit=200):
+        try:
+            return {"ok": True, "entries": app_trash.list_entries(config.APP_DIR, limit),
+                    "available": trash_restore.available(),
+                    "platform_note": "" if trash_restore.available()
+                    else "当前平台只能到系统回收站还原；应用不会伪装成可自动还原"}
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:200], "entries": []}
+
+    def trash_restore_paths(self, paths=None):
+        try:
+            out = app_trash.restore(config.APP_DIR, paths)
+            if out.get("app_restored"):
+                self._ops_record("restore", "从应用回收站还原 %d 项" % out["app_restored"],
+                                 [{"old": path} for path in out.get("restored") or []], False,
+                                 {"kind": "app_trash"})
+            return out
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+
+    def trash_prune(self, keep_days=90):
+        try:
+            removed = app_trash.prune(config.APP_DIR, keep_days)
+            return {"ok": True, "removed": removed,
+                    "msg": "只清理应用侧回收站记录，系统回收站文件未改动"}
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+
     def operations_clear(self):
         path = self._ops_path()
         if not path:
@@ -10498,7 +10542,7 @@ class Api:
             if action == "delete":
                 originals = [str(item.get("old") or "") for item in items
                              if str(item.get("old") or "")]
-                restored = trash_restore.restore(originals)
+                restored = app_trash.restore(config.APP_DIR, originals)
                 if not restored.get("ok"):
                     operation_journal.mark(path, entry_id, False,
                                            restored.get("msg") or "回收站还原失败")
@@ -10719,8 +10763,41 @@ class Api:
             return {"ok": False, "msg": "暂停记录已失效，请重新开始任务"}
         return {"ok": True, "msg": "已恢复"}
 
+    def _job_replay(self, job):
+        """按作业类型重放；返回 (ok, msg, extra)。只被显式点击调用。"""
+        kind = str(job.get("kind") or "")
+        meta = job.get("meta") if isinstance(job.get("meta"), dict) else {}
+        if kind == "scan_models":
+            out = self.scan_models()
+            return bool(out.get("started")), out.get("msg") or "", out
+        if kind == "storage_scan":
+            out = json.loads(self.mm_storage("scan"))
+            return bool(out.get("ok")), out.get("msg") or "", out
+        if kind == "enrich":
+            out = json.loads(self.mm_toolbox("enrich_start", json.dumps({
+                "paths": list(meta.get("paths") or []),
+                "only_missing": bool(meta.get("only_missing", True)),
+            })))
+            return bool(out.get("ok")), out.get("msg") or "", out
+        if kind == "trial":
+            payload = meta.get("payload") if isinstance(meta.get("payload"), dict) else {}
+            if not payload:
+                return False, "缺少上次试跑参数，只能放弃后重新发起", {}
+            out = json.loads(self.trial_start(json.dumps(payload)))
+            return bool(out.get("ok")), out.get("msg") or "", out
+        if kind == "storage_move":
+            batch_id = str(meta.get("batch_id") or meta.get("journal_id") or "")
+            if not batch_id:
+                return False, "缺少迁移批次，只能放弃后重新发起", {}
+            if meta.get("operation") == "rollback":
+                out = self._storage_move_rollback({"batch_id": batch_id, "confirm": True})
+            else:
+                out = self._storage_move_resume({"batch_id": batch_id})
+            return bool(out.get("ok")), out.get("msg") or "", out
+        return False, "这类作业没有可重放的检查点，请放弃后重新发起", {}
+
     def job_restart(self, job_id):
-        """重启后继续：只重启能安全重放的任务，其余明确要求放弃。"""
+        """重启后继续：按作业记录选择重放或续跑；无法恢复时明确说明。"""
         store = getattr(self, "job_store", None)
         if store is None:
             return {"ok": False, "msg": "作业中心未就绪"}
@@ -10729,18 +10806,16 @@ class Api:
             return {"ok": False, "msg": "作业不存在"}
         if job.get("status") != "interrupted":
             return {"ok": False, "msg": "只有上次未完成的作业可以重新开始"}
-        kind = job.get("kind")
-        if kind == "scan_models":
-            out = self.scan_models()
-        elif kind == "storage_scan":
-            out = json.loads(self.mm_storage("scan"))
-        else:
-            return {"ok": False, "msg": "这类作业不能从上次进度重放，请放弃后重新发起"}
-        if not out.get("started") and not out.get("ok"):
-            return {"ok": False, "msg": out.get("msg") or "重新开始失败"}
+        meta = job.get("meta") if isinstance(job.get("meta"), dict) else {}
+        resumable, _mode, hint = job_store.resume_info(job.get("kind"), meta)
+        if not resumable:
+            return {"ok": False, "msg": hint or "这类作业不能从上次进度重放，请放弃后重新发起"}
+        ok, msg, out = self._job_replay(job)
+        if not ok:
+            return {"ok": False, "msg": msg or "重新开始失败"}
         store.update(job_id, status="cancelled", message="已由新的同类任务接管")
         return {"ok": True, "msg": "已重新开始；旧记录保留为已接管",
-                "job_id": out.get("job_id") or ""}
+                "job_id": out.get("job_id") or "", "result": out}
 
     def job_discard(self, job_id):
         store = getattr(self, "job_store", None)
@@ -10759,15 +10834,8 @@ class Api:
         job = store.get(job_id) if store is not None else None
         if not job:
             return {"ok": False, "msg": "作业不存在"}
-        if job.get("kind") == "scan_models":
-            out = self.scan_models()
-            return {"ok": bool(out.get("started")), "msg": out.get("msg") or
-                    ("已开始扫描" if out.get("started") else "扫描未开始"), **out}
-        if job.get("kind") == "storage_scan":
-            out = json.loads(self.mm_storage("scan"))
-            return {"ok": bool(out.get("ok")), "msg": out.get("msg") or
-                    ("已开始统计" if out.get("ok") else "统计未开始"), **out}
-        return {"ok": False, "msg": "该作业不支持重试"}
+        ok, msg, out = self._job_replay(job)
+        return {"ok": ok, "msg": msg or ("已重新开始" if ok else "该作业不支持重试"), **out}
 
     def jobs_clear(self):
         store = getattr(self, "job_store", None)
@@ -11128,7 +11196,9 @@ class Api:
                                  "errors": [], "cancelled": False, "skipped": skipped}}
                 self.mm_progress = st
                 job_id, queued, _acquired = self._job_gate_start(
-                    "enrich", "enrich", "补全模型信息", len(targets), st)
+                    "enrich", "enrich", "补全模型信息", len(targets), st,
+                    {"paths": [str(path) for path in (data.get("paths") or [])][:2000],
+                     "only_missing": bool(data.get("only_missing", True))})
                 st["queued"] = queued
                 lock = threading.Lock()
 
@@ -11512,6 +11582,8 @@ class Api:
                         st["result"] = storage_center.scan(
                             roots, rows=rows, hash_entries=entries,
                             archive_dir=archive_dir, should_stop=cancel.is_set)
+                        storage_center.record_history(config.APP_DIR, st["result"].get("roots"))
+                        st["result"]["forecast"] = storage_center.capacity_forecast(config.APP_DIR)
                         st["done"] = len(roots)
                         st["msg"] = "存储统计完成"
                     except storage_center.ScanCancelled:
@@ -11537,6 +11609,10 @@ class Api:
             if act == "move_plan":
                 plan = storage_center.move_plan(
                     self._toolbox_rows(), data.get("src"), data.get("dst"))
+                return json.dumps(plan, ensure_ascii=False)
+            if act == "tier_plan":
+                usage = self._model_usage_data(False, 50)
+                plan = storage_center.tier_plan(self._toolbox_rows(), usage=usage)
                 return json.dumps(plan, ensure_ascii=False)
             if act == "move_apply":
                 return json.dumps(self._storage_move_apply(data), ensure_ascii=False)
@@ -11604,6 +11680,10 @@ class Api:
             result = model_consistency.report(
                 self._toolbox_rows(), self._storage_hash_entries(),
                 self._models_roots(), limit=limit)
+            sidecars = sidecar_repair.plan(self._toolbox_rows(), limit=200)
+            result["sidecar_candidates"] = sidecars.get("items") or []
+            result["sidecar_totals"] = sidecars.get("totals") or {}
+            result["path_issues"] = sidecars.get("issues") or []
             return json.dumps(result, ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "msg": "一致性报告失败：%s" % str(exc)[:200]},
@@ -11641,6 +11721,17 @@ class Api:
                     self._ops_record("archive", "归档 %d 个重复副本" % len(chosen),
                                      [{"old": path} for path in chosen], True,
                                      {"kind": "duplicate"})
+                return json.dumps(out, ensure_ascii=False)
+            if act in ("sidecar_plan", "rebuild_sidecars"):
+                rows = self._toolbox_rows()
+                if act == "sidecar_plan":
+                    return json.dumps(sidecar_repair.plan(rows), ensure_ascii=False)
+                out = sidecar_repair.apply(rows, paths, bool(confirm))
+                if out.get("written"):
+                    self._ops_record("repair_sidecar",
+                                     "重建 %d 个缺失侧车" % len(out["written"]),
+                                     [{"old": path} for path in out["written"]], False,
+                                     {"kind": "sidecar"})
                 return json.dumps(out, ensure_ascii=False)
             if act == "trash_orphans":
                 report = model_consistency.report(
@@ -11796,6 +11887,22 @@ class Api:
             return json.dumps({"ok": False, "msg": "受控安装失败：%s" % str(exc)[:200]},
                               ensure_ascii=False)
 
+    def comfy_install_status(self, entry_id):
+        try:
+            import comfy_install
+            return json.dumps(comfy_install.refresh(entry_id), ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "刷新安装状态失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
+    def comfy_install_verify(self, entry_id):
+        try:
+            import comfy_install
+            return json.dumps(comfy_install.verify(entry_id), ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "验证安装失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
     def comfy_install_journal(self):
         try:
             import comfy_install
@@ -11888,7 +11995,8 @@ class Api:
                      "dir": out_dir, "client": client}
             self._trial_state = state
             job_id, queued, _acquired = self._job_gate_start(
-                "trial", "trial", "工作流试跑", 2, record, {"trial_id": trial_id})
+                "trial", "trial", "工作流试跑", 2, record,
+                {"trial_id": trial_id, "payload": copy.deepcopy(data)})
             record["queued"] = queued
             state["queued"] = queued
 
@@ -12570,7 +12678,8 @@ class Api:
         st = self.mm_progress
         job_id, queued, _acquired = self._job_gate_start(
             "storage", "storage_move", "回滚迁移批次", len(done), st,
-            {"journal_id": batch.get("id")})
+            {"journal_id": batch.get("id"), "batch_id": batch.get("id"),
+             "operation": "rollback"})
         st["queued"] = queued
 
         def run():

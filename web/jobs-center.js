@@ -72,10 +72,14 @@
       }
       actions.push('<button class="btn" data-job-discard="' + esc(job.id) + '">' +
         esc(t("jobs.discard")) + "</button>");
-    } else if (status === "failed" && ["scan_models", "storage_scan"].includes(job.kind)) {
-      actions.push('<button class="btn" data-job-retry="' + esc(job.id) + '">' +
+    } else if (status === "failed") {
+      const canRetry = (job.meta && job.meta.resumable) ||
+        (["scan_models", "storage_scan", "enrich", "trial", "storage_move"].includes(job.kind) &&
+         (!job.meta || job.meta.resumable !== false));
+      if (canRetry) actions.push('<button class="btn" data-job-retry="' + esc(job.id) + '">' +
         esc(t("jobs.retry")) + "</button>");
     }
+    const hint = job.meta && job.meta.resume_hint ? String(job.meta.resume_hint) : "";
     return '<div class="jc-row" data-job-status="' + esc(status) + '">' +
       '<div class="jc-head"><b>' + esc(label) + "</b>" +
       '<span class="jc-badge jc-' + esc(status) + '">' + esc(statusLabel(status)) + "</span></div>" +
@@ -83,6 +87,7 @@
       (job.queue_position ? " · " + esc(t("jobs.queuePosition", { position: job.queue_position })) : "") +
       (job.message ? " · " + esc(job.message) : "") +
       (job.error ? " · " + esc(job.error) : "") + "</div>" +
+      (hint && status === "interrupted" ? '<div class="jc-dim">' + esc(hint) + "</div>" : "") +
       (total ? '<div class="jc-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' +
         Math.round(percent) + '"><i style="width:' + percent.toFixed(1) + '%"></i></div>' : "") +
       (actions.length ? '<div class="jc-actions">' + actions.join("") + "</div>" : "") +
