@@ -1,5 +1,7 @@
 # ===== 敏感文件（含你的 API Key，绝不能上传！）=====
 user_config.json
+cover_index.json
+cover_index.json.tmp
 download_tasks.json
 download_history.json
 user_config.json.bak
