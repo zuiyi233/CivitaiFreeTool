@@ -1,0 +1,80 @@
+# -*- coding: utf-8 -*-
+"""v13 N3：系统回收站 $I/$R 还原与操作历史撤销。"""
+import os
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import operation_journal
+import trash_restore
+import webui
+
+
+class TrashRestoreTests(unittest.TestCase):
+    def test_refuses_existing_target(self):
+        with patch.object(trash_restore, "available", return_value=True), \
+                patch.object(trash_restore.os.path, "lexists", return_value=True):
+            out = trash_restore.restore(["D:/models/a.safetensors"])
+        self.assertFalse(out["ok"])
+        self.assertIn("同名", out["msg"])
+
+    def test_restores_index_and_data_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = os.path.join(folder, "models", "a.safetensors")
+            data = os.path.join(folder, "R.bin")
+            index = os.path.join(folder, "I.bin")
+            with open(data, "wb") as fh:
+                fh.write(b"payload")
+            with open(index, "wb") as fh:
+                fh.write(b"x")
+            with patch.object(trash_restore, "available", return_value=True), \
+                    patch.object(trash_restore, "_find_index", return_value=(index, data)):
+                result = trash_restore.restore([target])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["restored"], [target])
+            self.assertTrue(os.path.isfile(target))
+            self.assertFalse(os.path.exists(data))
+
+    def test_parse_index_reads_utf16_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = os.path.join(folder, "a.safetensors")
+            raw = target.encode("utf-16le")
+            body = b"\x02" + b"\x00" * 7 + struct.pack("<Q", len(target))
+            body += b"\x00" * 8 + struct.pack("<I", len(target)) + raw + b"\x00\x00"
+            path = os.path.join(folder, "I")
+            with open(path, "wb") as fh:
+                fh.write(body)
+            self.assertEqual(trash_restore._parse_index(path), target)
+
+    def test_empty_restore_reports_failure_without_scan(self):
+        with patch.object(trash_restore, "available", return_value=True), \
+                patch.object(trash_restore, "_find_index") as find:
+            out = trash_restore.restore([])
+        self.assertFalse(out["ok"])
+        find.assert_not_called()
+
+
+class OperationDeleteUndoTests(unittest.TestCase):
+    def test_delete_entry_undo_uses_trash_restore(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "ops.json")
+            entry = operation_journal.record(
+                path, "delete", "删除 a.bin", [{"old": "D:/models/a.bin"}],
+                True, {"trash": "system"})
+            api = webui.Api.__new__(webui.Api)
+            api.operation_journal_path = path
+            with patch.object(trash_restore, "restore", return_value={
+                    "ok": True, "msg": "已还原", "restored": ["D:/models/a.bin"],
+                    "failed": []}) as restore:
+                out = api.operation_undo(entry["id"])
+            self.assertTrue(out["ok"], out)
+            restore.assert_called_once_with(["D:/models/a.bin"])
+            self.assertTrue(operation_journal.get(path, entry["id"])["undone"])
+
+
+if __name__ == "__main__":
+    unittest.main()

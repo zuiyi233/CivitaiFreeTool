@@ -215,6 +215,21 @@ class AppStateTests(unittest.TestCase):
         self.assertIn("post_check", out)
         self.assertIn("summary", out["post_check"])
 
+    def test_failed_restore_rolls_back_to_pre_snapshot(self):
+        made = self.make_backup("bad-types.zip")
+        bad = os.path.join(self.out, "bad-types-2.zip")
+        with zipfile.ZipFile(made["path"]) as src, zipfile.ZipFile(bad, "w") as dst:
+            for info in src.infolist():
+                data = src.read(info.filename)
+                if info.filename == "data/download_tasks.json":
+                    data = b"{}"
+                dst.writestr(info, data)
+        out = app_state.restore(bad, confirm=True)
+        self.assertFalse(out.get("ok"), out)
+        self.assertTrue(out.get("rollback", {}).get("ok"), out)
+        with open(os.path.join(self.data, "download_tasks.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), [{"id": "old-task"}])
+
     def test_selective_restore_rejects_unknown_file(self):
         made = self.make_backup("selective-bad.zip")
         out = app_state.restore(made["path"], confirm=True, names=["nope.json"])

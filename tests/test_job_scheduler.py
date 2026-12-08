@@ -23,6 +23,16 @@ class SchedulerTests(unittest.TestCase):
     def job(self, label):
         return self.store.create("scan_models", label, 1, status="queued")
 
+    def test_restart_marks_queued_and_paused_interrupted(self):
+        queued = self.store.create("scan_models", "queued", 1, status="queued")
+        paused = self.store.create("storage_scan", "paused", 1, status="paused")
+        changed = self.store.mark_interrupted()
+        self.assertEqual(changed, 2)
+        row = self.store.get(queued["id"])
+        self.assertEqual(row["status"], "interrupted")
+        self.assertTrue(row["meta"]["resumable"])
+        self.assertEqual(self.store.get(paused["id"])["meta"]["was_status"], "paused")
+
     def test_queue_and_release_wakes_next(self):
         first, second = self.job("first"), self.job("second")
         self.assertTrue(self.scheduler.acquire("scan", first["id"]))

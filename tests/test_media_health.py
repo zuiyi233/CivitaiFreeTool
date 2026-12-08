@@ -19,6 +19,13 @@ class FakeLib:
     def stats(self):
         return {"total": 10, "missing": 2, "no_meta": 1}
 
+    def image_rows_for_duplicates(self):
+        return [
+            {"path": "D:/media/a.png", "size": 100, "width": 512, "height": 512},
+            {"path": "D:/media/b.png", "size": 100, "width": 512, "height": 512},
+            {"path": "D:/media/c.png", "size": 200, "width": 512, "height": 512},
+        ]
+
     def relink_moved_roots(self, ids):
         self.relinked = list(ids)
         return 3
@@ -53,6 +60,8 @@ class MediaHealthTests(unittest.TestCase):
         self.assertEqual(report["missing"]["total"], 2)
         self.assertEqual(report["roots"], [{"id": "root-1", "path": "D:/media"}])
         self.assertEqual(report["reclaim_bytes"], 10)
+        self.assertEqual(report["duplicates"]["groups"], 1)
+        self.assertEqual(report["duplicates"]["files"], 2)
         self.assertEqual(calls, [])
         self.assertIsNone(fake.relinked)
 

@@ -46,6 +46,7 @@ STATE_FILES = (
     ("storage_move_journal.json", "迁移日志", "dict"),
     ("operation_journal.json", "操作历史", "dict"),
     ("saved_searches.json", "保存的搜索", "dict"),
+    ("recent_searches.json", "最近搜索", "dict"),
     ("comfy_install_journal.json", "ComfyUI 安装记录", "dict"),
 )
 # model_hash_index.json 与 media_posters 不在这里：它们按 include_hash_index / include_posters
@@ -784,8 +785,15 @@ def restore(zip_path, confirm=False, keep_current_secrets=True, names=None):
                 if matches:
                     restored.append("media_posters")
     except Exception as e:
+        rollback = restore(pre.get("path", ""), confirm=True,
+                           keep_current_secrets=True) if pre.get("path") else {}
+        if rollback.get("ok"):
+            warnings.append("恢复失败，已自动回退到恢复前快照")
+        else:
+            warnings.append("恢复失败，且自动回退未完成；请用恢复前快照手工恢复")
         return {"ok": False, "msg": "恢复失败：%s" % _text(e, 200),
                 "pre_backup": pre.get("path", ""), "restored": restored,
+                "rollback": {k: rollback.get(k) for k in ("ok", "msg", "restored")},
                 "preview": preview, "warnings": warnings}
     if not keep_current_secrets:
         warnings.append("已按选择清空备份中的密钥字段")

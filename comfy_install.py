@@ -74,13 +74,15 @@ def preview(prepare):
     if not plan.get("ok"):
         return plan
     executable = [step for step in plan.get("steps") or []
-                  if step.get("kind") == "node_pack" and step.get("repo")]
+                  if (step.get("kind") == "node_pack" and step.get("repo"))
+                  or (step.get("kind") == "model" and step.get("version_id"))]
     manual = [step for step in plan.get("steps") or [] if step not in executable]
     return {"ok": True, "plan": plan, "executable": executable, "manual": manual,
             "ready": not plan.get("blockers")}
 
 
-def execute(cfg, prepare, step_ids=None, confirm=False, urlopen=None, trash_fn=None):
+def execute(cfg, prepare, step_ids=None, confirm=False, urlopen=None, trash_fn=None,
+            download_fn=None):
     if not confirm:
         return {"ok": False, "need_confirm": True, "preview": preview(prepare),
                 "msg": "受控安装会调用 ComfyUI-Manager；确认后才执行"}
@@ -91,7 +93,8 @@ def execute(cfg, prepare, step_ids=None, confirm=False, urlopen=None, trash_fn=N
         return {"ok": False, "msg": "未找到 ComfyUI 根目录，不能执行安装"}
     plan = comfy_repair.plan(prepare)
     steps = [step for step in plan.get("steps") or []
-             if step.get("kind") == "node_pack" and step.get("repo")]
+             if (step.get("kind") == "node_pack" and step.get("repo"))
+             or (step.get("kind") == "model" and step.get("version_id"))]
     if step_ids:
         wanted = {str(item) for item in step_ids}
         steps = [step for step in steps if step.get("id") in wanted]
@@ -107,13 +110,28 @@ def execute(cfg, prepare, step_ids=None, confirm=False, urlopen=None, trash_fn=N
     _save_journal(journal)
     poster = urlopen or _manager_post
     for step in steps:
+        if step.get("kind") == "model":
+            if download_fn is None:
+                result = {"ok": False, "error": "没有可用的模型下载入口"}
+            else:
+                try:
+                    result = download_fn(step) or {}
+                except Exception as exc:
+                    result = {"ok": False, "error": str(exc)[:200]}
+            entry["results"].append({"id": step.get("id"), "title": step.get("title"),
+                                     "kind": "model", "ok": bool(result.get("ok")),
+                                     "task_ids": list(result.get("task_ids") or []),
+                                     "error": result.get("error") or result.get("msg")})
+            continue
         try:
             result = poster(found.get("url") or "", step.get("repo"))
         except Exception as exc:
             result = {"ok": False, "error": str(exc)[:200]}
         entry["results"].append({"id": step.get("id"), "title": step.get("title"),
-                                 "repo": step.get("repo"), "ok": bool(result.get("ok")),
-                                 "status": result.get("status"), "error": result.get("error")})
+                                 "kind": "node_pack", "repo": step.get("repo"),
+                                 "ok": bool(result.get("ok")),
+                                 "status": result.get("status"),
+                                 "error": result.get("error")})
     after = snapshot(root)
     entry["after"] = after
     entry["new_dirs"] = sorted(set(after) - set(before))
@@ -123,6 +141,8 @@ def execute(cfg, prepare, step_ids=None, confirm=False, urlopen=None, trash_fn=N
     _save_journal(journal)
     return {"ok": not failed, "id": entry["id"], "results": entry["results"],
             "new_dirs": entry["new_dirs"],
+            "restart_required": any(row.get("kind") == "node_pack" and row.get("ok")
+                                    for row in entry["results"]),
             "msg": ("受控安装已提交" if not failed else
                     "%d 个步骤提交失败；可回滚本次新增目录" % len(failed))}
 

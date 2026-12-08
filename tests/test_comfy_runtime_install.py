@@ -107,7 +107,7 @@ class InstallTests(unittest.TestCase):
         with patch.object(comfy_install.comfy_repair, "plan", return_value=self.plan):
             out = comfy_install.execute({}, {}, confirm=False)
         self.assertTrue(out["need_confirm"])
-        self.assertEqual(len(out["preview"]["executable"]), 1)
+        self.assertEqual(len(out["preview"]["executable"]), 2)
 
     def test_execute_writes_journal_and_new_dirs(self):
         def installer(url, repo):
@@ -115,8 +115,11 @@ class InstallTests(unittest.TestCase):
             return {"ok": True, "status": 200}
 
         with patch.object(comfy_install.comfy_repair, "plan", return_value=self.plan):
-            out = comfy_install.execute({}, {}, confirm=True, urlopen=installer)
+            out = comfy_install.execute(
+                {}, {}, confirm=True, urlopen=installer,
+                download_fn=lambda step: {"ok": True, "task_ids": ["t1"]})
         self.assertTrue(out["ok"], out)
+        self.assertEqual([row["kind"] for row in out["results"]], ["node_pack", "model"])
         self.assertEqual(out["new_dirs"], ["pack"])
         journal = comfy_install.load_journal()
         self.assertEqual(journal["entries"][0]["id"], out["id"])

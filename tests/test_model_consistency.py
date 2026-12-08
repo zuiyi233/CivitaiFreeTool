@@ -56,6 +56,24 @@ class ConsistencyTests(unittest.TestCase):
         self.assertIn(str(orphan), data["orphans"])
         self.assertEqual(data["roots_scanned"], 1)
 
+    def test_archive_duplicates_requires_confirm_and_keeps_first(self):
+        api = webui.Api.__new__(webui.Api)
+        api.operation_journal_path = os.path.join(self.tmp.name, "ops.json")
+        api._toolbox_rows = lambda: self.rows
+        api._storage_hash_entries = lambda: self.hashes
+        api._models_roots = lambda: [str(self.root)]
+        api.model_archive_apply = lambda paths, confirm: json.dumps(
+            {"ok": bool(confirm), "archived": paths, "msg": "已归档"})
+        preview = json.loads(api.model_consistency_repair("archive_duplicates", [], False))
+        self.assertTrue(preview["need_confirm"], preview)
+        self.assertEqual(preview["paths"], [str(self.b)])
+        done = json.loads(api.model_consistency_repair(
+            "archive_duplicates", [str(self.b)], True))
+        self.assertTrue(done["ok"], done)
+        entries = operation_journal.load(api.operation_journal_path)["entries"]
+        self.assertEqual(entries[-1]["action"], "archive")
+        self.assertTrue(entries[-1]["undoable"])
+
     def test_repair_trashes_only_orphans(self):
         api = webui.Api.__new__(webui.Api)
         api.operation_journal_path = os.path.join(self.tmp.name, "ops.json")

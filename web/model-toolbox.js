@@ -917,6 +917,12 @@
         escText(item.hash_state || "") + (item.duplicate ? " · " + escText(t("consistency.duplicate")) : "") +
         (item.sidecar ? "" : " · " + escText(t("consistency.noSidecar"))) + "</div></span></div>").join("")
         : '<div style="color:var(--text-dim)">' + escText(t("consistency.empty")) + "</div>") + "</div>" +
+      ((data.duplicates || []).length
+        ? '<div style="margin-top:10px"><b>' + escText(t("consistency.duplicateGroups")) + "</b>" +
+          data.duplicates.map((group) => '<div class="mt-line"><span>' +
+            (group.paths || []).map(escText).join("<br>") + "</span></div>").join("") +
+          '<button class="btn" data-cons="archive-dup">' +
+          escText(t("consistency.archiveDuplicates")) + "</button></div>" : "") +
       '<div style="margin-top:10px"><b>' + escText(t("consistency.orphanList")) + "</b>" +
       (orphans.length ? orphans.map((path, index) =>
         '<label class="mt-line"><input type="checkbox" data-cons-orphan="' + index + '">' +
@@ -928,6 +934,25 @@
       note(out.msg || (out.ok ? t("consistency.refreshed") : t("consistency.failed")), !out.ok);
       if (out.ok) renderConsistency();
     };
+    const archiveDup = body.querySelector('[data-cons="archive-dup"]');
+    if (archiveDup) {
+      let armed = false;
+      archiveDup.addEventListener("click", async () => {
+        archiveDup.disabled = true;
+        if (!armed) {
+          armed = true;
+          archiveDup.textContent = t("consistency.confirmArchive");
+          archiveDup.disabled = false;
+          note(t("consistency.archiveHint"));
+          return;
+        }
+        const out = await consistencyCall("model_consistency_repair",
+          "archive_duplicates", [], true);
+        note(out.msg || (out.ok ? t("consistency.archived") : t("consistency.failed")), !out.ok);
+        if (out.ok) renderConsistency();
+        else archiveDup.disabled = false;
+      });
+    }
     const trash = body.querySelector('[data-cons="trash"]');
     if (trash) trash.onclick = async () => {
       const paths = [...body.querySelectorAll("[data-cons-orphan]")]

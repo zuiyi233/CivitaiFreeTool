@@ -160,6 +160,23 @@ def build_support_package(dest_path=None):
                 (slow or {}).get("items") or [])}
 
 
+def support_files(limit=10):
+    try:
+        names = [name for name in os.listdir(config.APP_DIR)
+                 if name.startswith("CFT-support-") and name.endswith(".zip")]
+    except OSError:
+        names = []
+    rows = []
+    for name in sorted(names, reverse=True)[:max(1, min(50, int(limit or 10)))]:
+        path = os.path.join(config.APP_DIR, name)
+        try:
+            rows.append({"name": name, "path": path, "bytes": os.path.getsize(path),
+                         "at": int(os.path.getmtime(path))})
+        except OSError:
+            continue
+    return {"ok": True, "items": rows}
+
+
 def record_slow(name, ms, threshold=SLOW_MS):
     """只聚合慢操作；不记录参数，避免把用户查询/路径写进诊断面。"""
     if float(ms) < float(threshold):

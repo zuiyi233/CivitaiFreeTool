@@ -48,6 +48,13 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(payload["config"]["values"]["theme"], "dark")
         self.assertIn("errors", payload)
 
+    def test_support_files_lists_generated_packages(self):
+        out = diagnostics.build_support_package(
+            os.path.join(self.tmp.name, "CFT-support-one.zip"))
+        self.assertTrue(out["ok"], out)
+        files = diagnostics.support_files()
+        self.assertEqual([row["name"] for row in files["items"]], ["CFT-support-one.zip"])
+
     def test_slow_operations_aggregate_without_parameters(self):
         self.assertIsNone(diagnostics.record_slow("global_search", 12))
         row = diagnostics.record_slow("global_search", 1500)

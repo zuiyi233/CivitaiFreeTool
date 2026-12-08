@@ -143,6 +143,14 @@ html body .nav-search-btn {
 .gs-saved-run:hover, .gs-saved-run:focus-visible {
   background: var(--surface2); border-color: var(--border);
 }
+.gs-saved-rename {
+  flex: 0 0 auto; width: 24px; height: 24px; border-radius: 5px;
+  border: 1px solid transparent; background: transparent; color: var(--text-dim);
+  cursor: pointer; font: inherit; line-height: 1;
+}
+.gs-saved-rename:hover, .gs-saved-rename:focus-visible {
+  color: var(--text); border-color: var(--border); background: var(--surface2);
+}
 .gs-saved-del {
   flex: 0 0 auto; width: 24px; height: 24px; border-radius: 5px;
   border: 1px solid transparent; background: transparent; color: var(--text-dim);
@@ -187,4 +195,21 @@ html body .nav-search-btn {
 @media (max-width: 720px) {
   .nav-search-btn span { display: none; }
   .gs-mask { padding-top: 8vh; }
+}
+.gs-recent { margin-top: 8px; }
+.gs-recent .gs-saved-h { display: flex; align-items: center; justify-content: space-between; }
+.gs-recent-clear {
+  border: 0; background: transparent; color: var(--text-dim); cursor: pointer;
+  font: inherit; font-size: calc(9px * var(--type-scale, 1)); padding: 0 4px;
+}
+.gs-recent-clear:hover, .gs-recent-clear:focus-visible { color: var(--text); }
+.gs-recent-row {
+  display: block; width: 100%; text-align: left; border: 1px solid transparent;
+  border-radius: 5px; padding: 4px 7px; background: transparent;
+  color: var(--text-dim); cursor: pointer; font: inherit;
+  font-size: calc(10px * var(--type-scale, 1));
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.gs-recent-row:hover, .gs-recent-row:focus-visible {
+  color: var(--text); border-color: var(--border); background: var(--surface2);
 }

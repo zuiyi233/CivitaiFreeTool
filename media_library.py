@@ -862,9 +862,18 @@ class MediaLibrary(object):
         where, params = self._build_where(flt)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         sql = "SELECT %s FROM items%s ORDER BY %s LIMIT ? OFFSET ?" % (_ITEM_COLUMNS, clause, order)
+        fts_only = self._fts_count_sql(where, params) is not None
+        if fts_only:
+            sql = ("SELECT %s FROM items m JOIN items_fts f ON m.id = f.rowid "
+                   "WHERE f.items_fts MATCH ? AND m.missing_since IS NULL "
+                   "ORDER BY %s LIMIT ? OFFSET ?" % (_ITEM_COLUMNS, order))
         with self._db() as conn:
             try:
-                total = conn.execute("SELECT COUNT(*) FROM items" + clause, params).fetchone()[0]
+                fts_count = self._fts_count_sql(where, params)
+                if fts_count is not None:
+                    total = conn.execute(fts_count[0], fts_count[1]).fetchone()[0]
+                else:
+                    total = conn.execute("SELECT COUNT(*) FROM items" + clause, params).fetchone()[0]
                 rows = conn.execute(sql, list(params) + [limit, offset]).fetchall()
             except sqlite3.OperationalError:
                 # FTS MATCH 语法/表异常 → 整条查询按 LIKE 重建（降级路径必须走得通）
@@ -876,6 +885,17 @@ class MediaLibrary(object):
                 rows = conn.execute(sql, list(params) + [limit, offset]).fetchall()
             items = self._attach_tags(conn, rows, group_by)
         return {"items": items, "total": int(total)}
+
+    def _fts_count_sql(self, where, params):
+        """纯关键词查询的总数直接从 FTS 表数，避免外部内容表的 COUNT 全扫。"""
+        if len(where) != 2 or where[0] != "missing_since IS NULL":
+            return None
+        if not where[1].startswith("rowid IN (SELECT rowid FROM items_fts"):
+            return None
+        if len(params) != 1:
+            return None
+        return ("SELECT COUNT(*) FROM items_fts f JOIN items i ON i.id = f.rowid "
+                "WHERE f.items_fts MATCH ? AND i.missing_since IS NULL", list(params))
 
     def _build_where(self, flt):
         """所有用户输入只进 bind 参数；集合条件用 ? 占位符拼 IN，跨维度 AND、同维度 OR。"""

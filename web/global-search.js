@@ -63,6 +63,17 @@
       '<span class="gs-syntax-hint">' + escText(tr("search.syntaxHint", "按字段收窄结果；引号内可含空格")) + "</span></div>";
   }
 
+  function recentHtml(st) {
+    const items = st.recent || [];
+    if (!items.length) return "";
+    return '<div class="gs-saved gs-recent"><div class="gs-saved-h">' +
+      escText(tr("search.recent", "最近搜索")) +
+      '<button type="button" class="gs-recent-clear" data-gs-recent-clear="1">' +
+      escText(tr("search.clearRecent", "清除")) + "</button></div>" +
+      items.map((query) => '<button type="button" class="gs-recent-row" data-gs-recent="' +
+        escText(query) + '">' + escText(query) + "</button>").join("") + "</div>";
+  }
+
   function savedHtml(st) {
     const items = st.saved || [];
     if (!items.length) {
@@ -75,6 +86,8 @@
         '<button type="button" class="gs-saved-run" data-gs-saved-run="' + escText(item.id) + '" ' +
         'title="' + escText(item.query) + '"><b>' + escText(item.name || item.query) + "</b>" +
         '<span>' + escText(item.query) + "</span></button>" +
+        '<button type="button" class="gs-saved-rename" data-gs-saved-rename="' + escText(item.id) + '" ' +
+        'aria-label="' + escText(tr("search.rename", "重命名")) + '">✎</button>' +
         '<button type="button" class="gs-saved-del" data-gs-saved-del="' + escText(item.id) + '" ' +
         'aria-label="' + escText(tr("search.remove", "删除保存的搜索")) + '" title="' +
         escText(tr("search.remove", "删除保存的搜索")) + '">×</button></div>').join("") + "</div>";
@@ -88,8 +101,19 @@
     st.body.innerHTML = '<div class="gs-state"><b>跨库搜索</b>' +
       '<span>输入模型名、文件名、路径、提示词片段、标签或下载记录；结果只读，不会打开或修改文件。</span>' +
       '<span class="gs-state-tip">试试：模型名 · 工作流文件名 · <kbd>Ctrl K</kbd> 随时呼出</span></div>' +
-      syntaxHtml() + savedHtml(st);
+      syntaxHtml() + savedHtml(st) + recentHtml(st);
     st.summary.textContent = "";
+  }
+
+  async function loadRecent(st) {
+    st.recent = [];
+    try {
+      const data = asJson(await api.call("recent_searches_list"));
+      if (data && data.ok) st.recent = Array.isArray(data.items) ? data.items : [];
+    } catch (_) { }
+    if (current !== st) return;
+    const host = st.body.querySelector(".gs-recent");
+    if (host) host.outerHTML = recentHtml(st);
   }
 
   async function loadSaved(st) {
@@ -402,7 +426,7 @@
       input: panel.querySelector(".gs-input"),
       body: panel.querySelector(".gs-body"),
       summary: panel.querySelector(".gs-summary"),
-      items: [], groups: [], saved: [], offset: 0, query: "",
+      items: [], groups: [], saved: [], recent: [], offset: 0, query: "",
       selected: 0, req: 0, timer: 0, aiOff: null,
       openedAt: Date.now(),
     };
@@ -447,6 +471,32 @@
         }
         return;
       }
+      const recent = e.target.closest("[data-gs-recent]");
+      if (recent) {
+        st.input.value = String(recent.dataset.gsRecent || "");
+        st.input.focus();
+        scheduleSearch(st);
+        return;
+      }
+      const recentClear = e.target.closest("[data-gs-recent-clear]");
+      if (recentClear) {
+        api.call("recent_searches_clear").then(() => { st.recent = []; renderIdle(st); loadSaved(st); });
+        return;
+      }
+      const savedRename = e.target.closest("[data-gs-saved-rename]");
+      if (savedRename) {
+        const row = (st.saved || []).find((item) => String(item.id) === savedRename.dataset.gsSavedRename);
+        const name = window.prompt(tr("search.rename", "重命名"), (row && row.name) || "");
+        if (name != null && String(name).trim()) {
+          api.call("saved_search_rename", savedRename.dataset.gsSavedRename, String(name).trim())
+            .then((raw) => {
+              const data = asJson(raw);
+              if (data && data.ok) loadSaved(st);
+              else setStatus((data && data.msg) || tr("search.saveFailed", "保存搜索失败"));
+            });
+        }
+        return;
+      }
       const savedDel = e.target.closest("[data-gs-saved-del]");
       if (savedDel) { deleteSaved(st, savedDel.dataset.gsSavedDel); return; }
       const more = e.target.closest("[data-gs-more]");
@@ -469,6 +519,7 @@
     } else {
       renderIdle(st);
       loadSaved(st);
+      loadRecent(st);
     }
     try { st.input.focus(); } catch (_) { }
   }

@@ -117,6 +117,36 @@ def _owns_process(pid, root):
         return False
 
 
+def log_path(root):
+    candidates = [
+        os.path.join(root or "", "comfyui.log"),
+        os.path.join(root or "", "user", "comfyui.log"),
+        os.path.join(root or "", "user", "comfyui.log.1"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def log_tail(cfg=None, lines=120):
+    cfg = cfg or {}
+    root = comfy_runtime.discover_root(cfg).get("root") or ""
+    path = log_path(root)
+    if not path:
+        return {"ok": False, "msg": "没有找到 comfyui.log", "path": "", "lines": []}
+    try:
+        with open(path, "rb") as fh:
+            size = os.path.getsize(path)
+            if size > 256 * 1024:
+                fh.seek(size - 256 * 1024)
+            text = fh.read().decode("utf-8", "replace")
+    except OSError as exc:
+        return {"ok": False, "msg": str(exc)[:200], "path": path, "lines": []}
+    tail = text.splitlines()[-max(1, min(500, int(lines or 120))):]
+    return {"ok": True, "path": path, "lines": tail}
+
+
 def status(cfg=None):
     cfg = cfg or {}
     discovered = comfy_runtime.discover_root(cfg)

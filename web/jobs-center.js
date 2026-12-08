@@ -65,6 +65,13 @@
     if (status === "running" || status === "queued" || status === "paused") {
       actions.push('<button class="btn" data-job-cancel="' + esc(job.id) + '">' +
         esc(t("jobs.cancel")) + "</button>");
+    } else if (status === "interrupted") {
+      if (job.meta && job.meta.resumable) {
+        actions.push('<button class="btn" data-job-restart="' + esc(job.id) + '">' +
+          esc(t("jobs.restart")) + "</button>");
+      }
+      actions.push('<button class="btn" data-job-discard="' + esc(job.id) + '">' +
+        esc(t("jobs.discard")) + "</button>");
     } else if (status === "failed" && ["scan_models", "storage_scan"].includes(job.kind)) {
       actions.push('<button class="btn" data-job-retry="' + esc(job.id) + '">' +
         esc(t("jobs.retry")) + "</button>");
@@ -119,6 +126,22 @@
         btn.disabled = true;
         const res = await call("job_resume", btn.dataset.jobResume);
         note(res.msg || (res.ok ? t("jobs.resumed") : t("jobs.failed")), !res.ok);
+        render();
+      };
+    });
+    body.querySelectorAll("[data-job-restart]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        const res = await call("job_restart", btn.dataset.jobRestart);
+        note(res.msg || (res.ok ? t("jobs.restarted") : t("jobs.failed")), !res.ok);
+        render();
+      };
+    });
+    body.querySelectorAll("[data-job-discard]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        const res = await call("job_discard", btn.dataset.jobDiscard);
+        note(res.msg || (res.ok ? t("jobs.discarded") : t("jobs.failed")), !res.ok);
         render();
       };
     });

@@ -107,11 +107,18 @@ class JobStore:
         changed = 0
         with self._lock:
             for job in self._jobs:
-                if job.get("status") == "running":
-                    job["status"] = "interrupted"
-                    job["finished_at"] = int(time.time())
-                    job["message"] = job.get("message") or "上次运行未完成"
-                    changed += 1
+                status = job.get("status")
+                if status not in ("running", "queued", "paused"):
+                    continue
+                job["status"] = "interrupted"
+                job["finished_at"] = int(time.time())
+                job["message"] = ("上次%s时程序退出" %
+                                  {"running": "运行", "queued": "排队", "paused": "暂停"}[status])
+                meta = dict(job.get("meta") or {})
+                meta["was_status"] = status
+                meta["resumable"] = job.get("kind") in ("scan_models", "storage_scan")
+                job["meta"] = meta
+                changed += 1
             if changed:
                 self._write()
         return changed

@@ -207,6 +207,8 @@ import browser_bridge
 from download_selection import FileChoiceBroker
 import model_naming
 import operation_journal
+import recent_searches
+import trash_restore
 import saved_searches
 import search_tools
 import model_filters
@@ -1281,6 +1283,7 @@ class Api:
         self.job_scheduler = job_scheduler.TaskScheduler(self.job_store)
         self.operation_journal_path = os.path.join(config.APP_DIR, "operation_journal.json")
         self.saved_search_path = os.path.join(config.APP_DIR, "saved_searches.json")
+        self.recent_search_path = os.path.join(config.APP_DIR, "recent_searches.json")
         try:
             self.job_store.mark_interrupted()
         except OSError:
@@ -2126,6 +2129,14 @@ class Api:
                               ensure_ascii=False)
         except Exception as e:
             return json.dumps({"ok": False, "msg": "诊断包生成失败：%s" % str(e)[:200]},
+                              ensure_ascii=False)
+
+    def diagnostics_support_files(self, limit=10):
+        try:
+            import diagnostics
+            return json.dumps(diagnostics.support_files(limit), ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "items": [], "msg": str(exc)[:200]},
                               ensure_ascii=False)
 
     def diagnostics_slow_operations(self):
@@ -7210,9 +7221,10 @@ class Api:
                     posix_compat.trash(sidecars)
         except Exception:
             pass
+        undoable = trash_restore.available()
         self._ops_record("delete", "删除 %s" % os.path.basename(path),
                          [{"old": path}] + [{"old": item} for item in sidecars],
-                         False, {"trash": "system"})
+                         undoable, {"trash": "system" if undoable else "system-no-restore"})
         return {"ok": True, "msg": "已移入回收站"}
 
     def _detail_cache_path(self, url, size=512):
@@ -8123,6 +8135,11 @@ class Api:
         parsed = search_tools.parse(raw_text)
         text = (parsed["text"] or raw_text).strip()[:100]
         filters = parsed["filters"]
+        if text and getattr(self, "recent_search_path", ""):
+            try:
+                recent_searches.record(self.recent_search_path, text)
+            except OSError:
+                pass
         tokens = self._search_tokens(text)
         if kinds in (None, ""):
             wanted = list(default_kinds)
@@ -8392,6 +8409,39 @@ class Api:
         except OSError as exc:
             return {"ok": False, "msg": str(exc)[:200]}
         return {"ok": True, "item": item}
+
+    def recent_searches_list(self):
+        path = getattr(self, "recent_search_path", "")
+        if not path:
+            return {"ok": False, "msg": "最近搜索未就绪", "items": []}
+        try:
+            return {"ok": True, "items": recent_searches.load(path)}
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:200], "items": []}
+
+    def recent_searches_clear(self):
+        path = getattr(self, "recent_search_path", "")
+        if not path:
+            return {"ok": False, "msg": "最近搜索未就绪"}
+        try:
+            recent_searches.clear(path)
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+        return {"ok": True, "items": []}
+
+    def saved_search_rename(self, entry_id="", name=""):
+        path = self._saved_search_path()
+        if not path:
+            return {"ok": False, "msg": "保存的搜索未就绪"}
+        try:
+            row = saved_searches.rename(path, entry_id, name)
+        except ValueError as exc:
+            return {"ok": False, "msg": str(exc)[:120]}
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+        if row is None:
+            return {"ok": False, "msg": "保存的搜索不存在"}
+        return {"ok": True, "item": row}
 
     def saved_search_delete(self, entry_id=""):
         path = self._saved_search_path()
@@ -10445,6 +10495,22 @@ class Api:
                             "done": len(done), "failed": failed[:50]}
                 operation_journal.mark(path, entry_id, True)
                 return {"ok": True, "msg": "已撤销 %d 项" % len(done), "done": len(done)}
+            if action == "delete":
+                originals = [str(item.get("old") or "") for item in items
+                             if str(item.get("old") or "")]
+                restored = trash_restore.restore(originals)
+                if not restored.get("ok"):
+                    operation_journal.mark(path, entry_id, False,
+                                           restored.get("msg") or "回收站还原失败")
+                    return {"ok": False, "msg": restored.get("msg") or "回收站还原失败",
+                            "restored": restored.get("restored") or [],
+                            "failed": restored.get("failed") or originals}
+                failed = restored.get("failed") or []
+                operation_journal.mark(path, entry_id, not failed,
+                                       "部分还原失败：%d 项" % len(failed) if failed else "")
+                return {"ok": True, "msg": restored.get("msg"),
+                        "restored": restored.get("restored") or [],
+                        "failed": failed}
             if action == "archive":
                 originals = [str(item.get("old") or "") for item in items
                              if str(item.get("old") or "")]
@@ -10652,6 +10718,41 @@ class Api:
         if not scheduler.resume(job_id):
             return {"ok": False, "msg": "暂停记录已失效，请重新开始任务"}
         return {"ok": True, "msg": "已恢复"}
+
+    def job_restart(self, job_id):
+        """重启后继续：只重启能安全重放的任务，其余明确要求放弃。"""
+        store = getattr(self, "job_store", None)
+        if store is None:
+            return {"ok": False, "msg": "作业中心未就绪"}
+        job = store.get(job_id)
+        if not job:
+            return {"ok": False, "msg": "作业不存在"}
+        if job.get("status") != "interrupted":
+            return {"ok": False, "msg": "只有上次未完成的作业可以重新开始"}
+        kind = job.get("kind")
+        if kind == "scan_models":
+            out = self.scan_models()
+        elif kind == "storage_scan":
+            out = json.loads(self.mm_storage("scan"))
+        else:
+            return {"ok": False, "msg": "这类作业不能从上次进度重放，请放弃后重新发起"}
+        if not out.get("started") and not out.get("ok"):
+            return {"ok": False, "msg": out.get("msg") or "重新开始失败"}
+        store.update(job_id, status="cancelled", message="已由新的同类任务接管")
+        return {"ok": True, "msg": "已重新开始；旧记录保留为已接管",
+                "job_id": out.get("job_id") or ""}
+
+    def job_discard(self, job_id):
+        store = getattr(self, "job_store", None)
+        if store is None:
+            return {"ok": False, "msg": "作业中心未就绪"}
+        job = store.get(job_id)
+        if not job:
+            return {"ok": False, "msg": "作业不存在"}
+        if job.get("status") != "interrupted":
+            return {"ok": False, "msg": "只有上次未完成的作业可以放弃"}
+        store.finish(job_id, "cancelled", "已放弃上次未完成任务")
+        return {"ok": True, "msg": "已放弃旧记录"}
 
     def job_retry(self, job_id):
         store = getattr(self, "job_store", None)
@@ -11516,6 +11617,31 @@ class Api:
                 out = self._model_index_sync(prune=True)
                 return json.dumps({"ok": bool(out.get("ok")), "msg": out.get("msg") or "索引已同步",
                                    "index": out}, ensure_ascii=False)
+            if act == "archive_duplicates":
+                report = model_consistency.report(
+                    self._toolbox_rows(), self._storage_hash_entries(), self._models_roots())
+                allowed = []
+                for group in report.get("duplicates") or []:
+                    group_paths = [str(path) for path in group.get("paths") or []
+                                   if str(path or "")]
+                    allowed.extend(group_paths[1:])
+                allowed_set = {model_consistency.norm(path) for path in allowed}
+                chosen = list(dict.fromkeys(str(path).strip() for path in (paths or [])
+                                            if str(path or "").strip())) or                     list(dict.fromkeys(allowed))
+                bad = [path for path in chosen if model_consistency.norm(path) not in allowed_set]
+                if not chosen or bad:
+                    return json.dumps({"ok": False, "msg": "有路径不在重复副本清单内；未执行",
+                                       "rejected": bad[:50]}, ensure_ascii=False)
+                if not confirm:
+                    return json.dumps({"ok": False, "need_confirm": True, "paths": chosen,
+                                       "msg": "会归档重复副本（保留每组第一个）；确认后才执行"},
+                                      ensure_ascii=False)
+                out = json.loads(self.model_archive_apply(chosen, True))
+                if out.get("ok"):
+                    self._ops_record("archive", "归档 %d 个重复副本" % len(chosen),
+                                     [{"old": path} for path in chosen], True,
+                                     {"kind": "duplicate"})
+                return json.dumps(out, ensure_ascii=False)
             if act == "trash_orphans":
                 report = model_consistency.report(
                     self._toolbox_rows(), self._storage_hash_entries(), self._models_roots())
@@ -11613,6 +11739,15 @@ class Api:
             return json.dumps({"ok": False, "msg": "启动 ComfyUI 失败：%s" % str(exc)[:200]},
                               ensure_ascii=False)
 
+    def comfy_service_logs(self, lines=120):
+        try:
+            import comfy_service
+            return json.dumps(comfy_service.log_tail(self.cfg or {}, lines),
+                              ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "读取日志失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
     def comfy_service_stop(self, confirm=False):
         try:
             import comfy_service
@@ -11644,8 +11779,18 @@ class Api:
             import comfy_install
             if not str(path or "").strip():
                 return json.dumps({"ok": False, "msg": "工作流路径为空"}, ensure_ascii=False)
+            def download_step(step):
+                items = [{"model_id": step.get("model_id") or "",
+                          "version_id": step.get("version_id") or "",
+                          "file_ids": list(step.get("file_ids") or [])}]
+                raw = self.download_model_dependencies(items, "")
+                data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                return {"ok": bool(data.get("ok")),
+                        "task_ids": list(data.get("task_ids") or []),
+                        "msg": data.get("msg") or ""}
             result = comfy_install.execute(self.cfg or {}, self._comfy_install_prepare(path),
-                                           step_ids, bool(confirm))
+                                           step_ids, bool(confirm),
+                                           download_fn=download_step)
             return json.dumps(result, ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "msg": "受控安装失败：%s" % str(exc)[:200]},
@@ -16268,6 +16413,14 @@ class Api:
             missing = self.lib_missing_plan()
             cache = json.loads(self.media_cache_plan())
             roots = []
+            groups = {}
+            for row in lib.image_rows_for_duplicates():
+                size = int(row.get("size") or 0)
+                if size <= 0:
+                    continue
+                key = (size, int(row.get("width") or 0), int(row.get("height") or 0))
+                groups.setdefault(key, []).append(row.get("path"))
+            duplicates = [paths for paths in groups.values() if len(paths) > 1]
             for root in self._media_roots():
                 roots.append({"id": media_library.root_id(root), "path": root})
             return {
@@ -16280,6 +16433,9 @@ class Api:
                             "truncated": bool(missing.get("truncated")),
                             "warnings": list(missing.get("warnings") or [])},
                 "cache": cache,
+                "duplicates": {"groups": len(duplicates),
+                               "files": sum(len(paths) for paths in duplicates),
+                               "paths": duplicates[:20]},
                 "roots": roots,
                 "reclaim_bytes": int((cache.get("totals") or {}).get("bytes") or 0),
                 "warnings": list(dict.fromkeys(list(missing.get("warnings") or []) +

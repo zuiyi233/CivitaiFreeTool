@@ -43,6 +43,19 @@ def add(path, name, query, kinds=""):
     return item
 
 
+def rename(path, entry_id, name):
+    text = str(name or "").strip()[:80]
+    if not text:
+        raise ValueError("名称不能为空")
+    data = load(path)
+    for row in data["items"]:
+        if str(row.get("id")) == str(entry_id):
+            row["name"] = text
+            save(path, data)
+            return row
+    return None
+
+
 def remove(path, entry_id):
     data = load(path)
     before = len(data["items"])

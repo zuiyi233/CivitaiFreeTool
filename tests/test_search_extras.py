@@ -77,6 +77,8 @@ class SavedSearchTests(unittest.TestCase):
         rows = saved_searches.load(self.path)["items"]
         self.assertEqual([row["name"] for row in rows], ["Alpha", "Lora new"])
         self.assertEqual(replaced["id"], first["id"])
+        renamed = saved_searches.rename(self.path, second["id"], "Alpha renamed")
+        self.assertEqual(renamed["name"], "Alpha renamed")
         self.assertEqual(saved_searches.remove(self.path, second["id"]), 1)
         self.assertEqual([row["query"] for row in saved_searches.load(self.path)["items"]],
                          ["type:lora alpha"])

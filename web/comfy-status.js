@@ -21,6 +21,20 @@
 
   let current = null;
 
+  function trapFocus(dlg, event) {
+    if (event.key !== "Tab") return;
+    const nodes = Array.from(dlg.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+      .filter((node) => node.offsetParent !== null);
+    if (!nodes.length) return;
+    const first = nodes[0], last = nodes[nodes.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault(); last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault(); first.focus();
+    }
+  }
+
   function close() {
     const st = current;
     if (!st) return;
@@ -282,6 +296,7 @@
     });
     dlg.addEventListener("keydown", (e) => {
       if (e.key === "Escape") { e.stopPropagation(); close(); }
+      else trapFocus(dlg, e);
     });
     render();
     load(st);

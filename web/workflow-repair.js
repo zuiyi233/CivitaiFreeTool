@@ -142,7 +142,8 @@
           escText(item.hint || "") + "</div></div></div>").join("") + "</div>" : "") +
       (steps.length ? '<div style="margin-top:10px"><b>' + escText(t("repair.steps")) + "</b>" +
         steps.map(stepHtml).join("") +
-        (steps.some((step) => step.kind === "node_pack" && step.repo)
+        (steps.some((step) => (step.kind === "node_pack" && step.repo) ||
+          (step.kind === "model" && step.version_id))
           ? '<div style="margin-top:8px"><button class="btn" type="button" data-wr-install>' +
             escText(installArmed ? t("repair.installConfirm") : t("repair.install")) +
             "</button></div>" : "") + "</div>" : "") +
