@@ -1,0 +1,72 @@
+# -*- coding: utf-8 -*-
+"""发布门禁的判据：版本三处对齐、说明与日志在位、工作树干净、测试结果。"""
+import importlib.util
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+spec = importlib.util.spec_from_file_location("release_preflight", ROOT / "scripts" / "release_preflight.py")
+preflight = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(preflight)
+
+
+def make_root(version="2.13.6", app=None, changelog=True, note=True, chrome="2.8.4", firefox="1.9.1"):
+    d = tempfile.mkdtemp(prefix="cft_preflight_")
+    Path(d, "webui.py").write_text('APP_VERSION = "%s"\n' % (app or version), encoding="utf-8")
+    major, minor, patch = version.split(".")
+    Path(d, "version_info.txt").write_text(
+        "VSVersionInfo(ffi=FixedFileInfo(filevers=(%s, %s, %s, 0)))\n" % (major, minor, patch),
+        encoding="utf-8")
+    (Path(d, "docs") / "releases").mkdir(parents=True)
+    if note:
+        Path(d, "docs", "releases", "v%s.md" % version).write_text("# %s\n" % version, encoding="utf-8")
+    if changelog:
+        Path(d, "CHANGELOG.md").write_text("## v%s — demo\n" % version, encoding="utf-8")
+    for folder, value in (("chrome-extension", chrome), ("firefox-extension", firefox)):
+        Path(d, folder).mkdir()
+        Path(d, folder, "manifest.json").write_text('{"version": "%s"}' % value, encoding="utf-8")
+    return d
+
+
+def fake_tests(_root):
+    return True, "1 passed"
+
+
+class PreflightTests(unittest.TestCase):
+    def test_clean_release_passes(self):
+        root = make_root()
+        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=False, run=fake_tests)
+        hard = [row for row in results if row[3]]
+        self.assertTrue(all(ok for _, ok, _, _ in hard), results)
+
+    def test_app_version_mismatch_fails(self):
+        root = make_root(app="2.13.5")
+        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=True)
+        failed = [name for name, ok, _, hard in results if hard and not ok]
+        self.assertIn("webui.APP_VERSION", failed)
+
+    def test_missing_note_and_changelog_fail(self):
+        root = make_root(note=False, changelog=False)
+        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=True)
+        failed = [name for name, ok, _, hard in results if hard and not ok]
+        self.assertTrue(any("发布说明" in name for name in failed), failed)
+        self.assertTrue(any("CHANGELOG" in name for name in failed), failed)
+
+    def test_bad_version_is_rejected(self):
+        with self.assertRaises(ValueError):
+            preflight.check("2.13", ROOT, allow_dirty=True, skip_tests=True)
+
+    def test_test_failure_blocks(self):
+        root = make_root()
+        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=False,
+                                  run=lambda _r: (False, "1 failed, 2 passed"))
+        failed = [name for name, ok, _, hard in results if hard and not ok]
+        self.assertIn("全量测试", failed)
+
+
+if __name__ == "__main__":
+    unittest.main()

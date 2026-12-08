@@ -167,6 +167,12 @@ function removeAppDialog(element) {
   else element.remove();
 }
 
+// 关闭动画会把节点留在 DOM 里约 110ms：再开一个确认框前先把正在退场的收干净，
+// 否则同一时刻存在两个 #cfOk，按 id 取节点命中谁全看时机。
+function purgeClosingConfirms() {
+  document.querySelectorAll('[data-cft-confirm][data-cft-modal-motion="closing"]').forEach((el) => el.remove());
+}
+
 function confirmBox(msg) {
   // 自定义确认弹窗（原生 confirm 显示地址栏太丑）
   return new Promise((resolve) => {
@@ -183,6 +189,9 @@ function confirmBox(msg) {
         ? '<button class="btn" id="cfCancel">取消</button><button class="btn btn-danger" id="cfOk">确定</button>'
         : '<button class="btn btn-danger" id="cfOk">确定</button><button class="btn" id="cfCancel">取消</button>') +
       "</div>";
+    purgeClosingConfirms();
+    mask.dataset.cftConfirm = "1";
+    dlg.dataset.cftConfirm = "1";
     document.body.appendChild(mask);
     document.body.appendChild(dlg);
     mask.dataset.aiOverlay = "1";
@@ -222,6 +231,9 @@ function confirmBoxRaw(html, title) {
         ? '<button class="btn" id="cfCancel">取消</button><button class="btn btn-danger" id="cfOk">确定</button>'
         : '<button class="btn btn-danger" id="cfOk">确定</button><button class="btn" id="cfCancel">取消</button>') +
       "</div>";
+    purgeClosingConfirms();
+    mask.dataset.cftConfirm = "1";
+    dlg.dataset.cftConfirm = "1";
     document.body.appendChild(mask);
     document.body.appendChild(dlg);
     mask.dataset.aiOverlay = "1";
@@ -1090,7 +1102,57 @@ async function showDedupeDialog(groups, modelGroups, options={}) {
   });
 }
 
+// 模型库体检：只读扫描缺封面 / 孤儿附属与封面 / 断链目录 / 失效封面索引；
+// 唯一会写盘的动作是「清理失效索引」（只删索引项，不动用户文件）。
+async function mmHealthFlow() {
+  const mask = document.createElement("div"); mask.className = "rd-mask";
+  const dlg = document.createElement("div"); dlg.className = "rename-dialog"; dlg.style.width = "660px";
+  dlg.innerHTML = '<div class="rd-title">模型库体检</div>' +
+    '<div class="mh-body" style="font-size:calc(13px * var(--type-scale,1));line-height:1.75;max-height:58vh;overflow:auto"></div>' +
+    '<div class="rd-actions"><button class="btn" data-mh="clean" hidden>清理失效索引</button>' +
+    '<button class="btn" data-mh="rescan">重新体检</button>' +
+    '<button class="btn btn-primary" data-mh="close">关闭</button></div>';
+  mask.dataset.aiOverlay = "1";
+  document.body.appendChild(mask); document.body.appendChild(dlg);
+  const body = dlg.querySelector(".mh-body");
+  const cleanBtn = dlg.querySelector('[data-mh="clean"]');
+  const close = () => { removeAppDialog(mask); removeAppDialog(dlg); };
+  mask.addEventListener("click", close);
+  dlg.querySelector('[data-mh="close"]').onclick = close;
+  const row = (label, items, kind) => {
+    const list = (items || []).slice(0, 6).map((item) => '<div style="color:var(--text-dim);word-break:break-all">· ' +
+      esc(kind === "stale_cover_index" ? item.model : item) + "</div>").join("");
+    const more = (items || []).length > 6 ? '<div style="color:var(--text-dim)">……共 ' + items.length + " 条</div>" : "";
+    return '<div style="margin-top:10px"><b>' + label + "</b> " + (items || []).length + list + more + "</div>";
+  };
+  const render = (r) => {
+    const c = r.counts || {};
+    body.innerHTML = '<div>模型 <b>' + (r.models || 0) + "</b> 个：缺封面 <b>" + (c.missing_cover || 0) +
+      "</b> · 孤儿附属 <b>" + (c.orphan_sidecar || 0) + "</b> · 孤儿封面 <b>" + (c.orphan_cover || 0) +
+      "</b> · 目录不存在 <b>" + (c.broken_root || 0) + "</b> · 失效索引 <b>" + (c.stale_cover_index || 0) + "</b></div>" +
+      row("缺封面", r.missing_cover) + row("孤儿附属文件", r.orphan_sidecar) +
+      row("孤儿封面", r.orphan_cover) + row("目录不存在", r.broken_root) +
+      row("失效封面索引", r.stale_cover_index, "stale_cover_index") +
+      '<div style="margin-top:10px;color:var(--text-dim)">孤儿文件与缺封面只报告、不自动删除；清理失效索引不会动任何文件。</div>';
+    cleanBtn.hidden = !(c.stale_cover_index > 0);
+  };
+  const load = async (preview) => {
+    body.textContent = "正在体检…";
+    cleanBtn.hidden = true;
+    let r = {};
+    try { r = JSON.parse((await api.call("mm_health_scan", preview)) || "{}"); }
+    catch (e) { r = { ok: false, msg: "返回不是 JSON" }; }
+    if (!r.ok) { body.textContent = r.msg || "体检失败"; return; }
+    render(r);
+    if (preview === false) showToast("已清理 " + (r.cleaned || 0) + " 条失效封面索引");
+  };
+  dlg.querySelector('[data-mh="rescan"]').onclick = () => load(true);
+  cleanBtn.onclick = () => load(false);
+  await load(true);
+}
+
 if ($("#mmDedupe")) $("#mmDedupe").addEventListener("click", mmDedupeFlow);
+if ($("#mmHealth")) $("#mmHealth").addEventListener("click", mmHealthFlow);
 
 // ================= 下载管理 =================
 // 配置版本号轮询：后端（包括 AI / 自动化接口）改了配置后，前端不必等刷新页面才生效。

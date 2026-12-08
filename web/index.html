@@ -247,6 +247,7 @@
             <div class="mm-menu" id="mmCheckMenu">
               <div class="mm-item" data-proxy="mmVerify" data-icon="shield">校验完整性</div>
               <div class="mm-item" data-proxy="mmDedupe" data-icon="layers">查重</div>
+              <div class="mm-item" data-proxy="mmHealth" data-icon="shield">库体检</div>
               <div class="mm-sep-h"></div>
               <div class="mm-item danger" data-proxy="mmCleanup" data-icon="trash">清理冗余文件</div>
             </div>
@@ -307,6 +308,7 @@
         <button class="btn" id="mmVerify" data-tip="计算文件哈希并与 C 站比对，校验文件是否完整"><span class="emj">✅</span> 校验完整性</button>
         <button class="btn" id="mmHashIndex" data-tip="后台为模型目录建立内容 SHA256 索引（增量、可暂停）；打开内容索引与只读完整性体检面板"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-shield"/></svg>内容索引</button>
         <button class="btn" id="mmDedupe" data-tip="按 SHA256 查找重复模型（同一文件放了多份）+ 同一模型的新旧版本，可勾选把多余的移入回收站"><span class="emj">🧬</span> 查重</button>
+        <button class="btn" id="mmHealth" data-tip="只读体检：缺封面、孤儿附属文件与封面、失效的封面索引、不存在的模型目录；失效索引可一键清理"><span class="emj">🩺</span> 库体检</button>
         <button class="btn" id="mmCheckUpd" data-tip="检查更新：对比 C 站，找出同底模有新版的模型（不会自动下载）。有更新的卡片右上角出现 ❗，点击可去 C 站看新版"><span class="emj">⏫</span> 检查更新</button>
         <button class="btn" id="mmUpdDl" data-tip="更新选中：把勾选的、带 ❗ 的模型加入下载队列（新版默认下到旧版所在文件夹；不会动旧版文件）"><span class="emj">⬇️</span> 更新选中</button>
         <span class="btn-group" id="mmRenameGroup">

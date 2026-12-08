@@ -12622,6 +12622,33 @@ class Api:
         names = "、".join(os.path.basename(w) for w in written) or "无"
         return {"ok": True, "msg": "封面已更新（含已有 WebUI 预览）：" + names, "cover": _cover_for(path) or written[0]}
 
+    def mm_health_scan(self, preview=True):
+        """模型库体检：缺封面 / 孤儿附属与封面 / 断链目录 / 失效封面索引。
+
+        preview=False 时顺手清理失效的封面索引项——只删索引，不动用户文件；
+        孤儿文件与缺封面只报告，删除交给用户。
+        """
+        global _cover_index, _cover_index_dirty
+        try:
+            import library_health
+            rows = getattr(self, '_model_inventory', None) or getattr(self, 'model_rows', None) or []
+            paths = [row.get('path') for row in rows if isinstance(row, dict) and row.get('path')]
+            report = library_health.scan(paths, roots=self._models_roots() or [],
+                                         cover_index=_cover_index_load())
+            if not preview:
+                kept, removed = library_health.prune_cover_index(_cover_index_load(), report)
+                if removed:
+                    _cover_index = kept
+                    _cover_index_dirty = True
+                    _cover_index_save()
+                report['stale_cover_index'] = []
+                report['counts']['stale_cover_index'] = 0
+                report['cleaned'] = removed
+            report['ok'] = True
+            return json.dumps(report, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": "体检失败: %s" % str(e)[:200]}, ensure_ascii=False)
+
     def mm_restore_organize(self, preview=True):
         """恢复误整理：日志反向 + 非标准目录扫描。preview=True 只列不执行。
         返回 {ok, count, items:[{src, dest, why}], msg}"""

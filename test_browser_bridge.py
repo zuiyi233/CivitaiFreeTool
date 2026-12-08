@@ -329,6 +329,9 @@ class SyncEnqueueTest(unittest.TestCase):
             item.start();self.addCleanup(item.stop)
         self.app = webui.Api()
         self.app.api = FakeAPI()
+        # 合并落盘线程会在临时目录里写 history_assets；先关下载器再让 TemporaryDirectory 收目录，
+        # 否则 Windows 上文件还被占着，teardown 直接 PermissionError。
+        self.addCleanup(self.app.dl.close)
 
     def test_sync_enqueue_ok(self):
         r = self.app.dl_enqueue_url_sync("https://civitai.red/models/123/abc")
@@ -1344,6 +1347,10 @@ class BundleCapsTest(unittest.TestCase):
     def setUp(self):
         # 本类共用 setUpClass 的临时目录：每条用例开始前把「模型级共享名」那三份测试残留清掉，
         # 否则先跑的用例往窝里写过 评论.txt，后面每条的落点都被推成「撞名后单独一层」。
+        # dl.add_task 与令牌表同样是类级共享：不按用例复位，_wait_task 会读到上一条用例的任务，
+        # bundle_count 也会累加，表现为两条「已知失败」其实测的是别人。
+        self.app.dl.add_task.reset_mock()
+        browser_bridge.clear_bundles()
         self._fresh_nest()
 
     def _fresh_nest(self):
