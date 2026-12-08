@@ -446,7 +446,7 @@ def tier_plan(rows, usage=None, min_bytes=TIER_MIN_BYTES, age_days=TIER_AGE_DAYS
               now=None, limit=200):
     """冷模型建议：大、长期未改、没有媒体/工作流引用的模型；只读建议。"""
     usage = usage if isinstance(usage, dict) else {}
-    used = {str(item.get("path") or ""): item for item in usage.get("items") or []
+    used = {_norm(item.get("path")): item for item in usage.get("items") or []
             if isinstance(item, dict)}
     cutoff = float(now or time.time()) - max(1, int(age_days or TIER_AGE_DAYS)) * 86400
     out = []
@@ -461,7 +461,7 @@ def tier_plan(rows, usage=None, min_bytes=TIER_MIN_BYTES, age_days=TIER_AGE_DAYS
             mtime = float(row.get("mtime") or 0)
         except (TypeError, ValueError, OverflowError):
             continue
-        profile = used.get(path) or {}
+        profile = used.get(_norm(path)) or {}
         if size < max(0, int(min_bytes or 0)) or not mtime or mtime >= cutoff:
             continue
         if int(profile.get("media_count") or 0) or int(profile.get("workflow_count") or 0):

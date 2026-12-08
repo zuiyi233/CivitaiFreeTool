@@ -1274,6 +1274,16 @@ function renderTasks() {
       });
       grow.append(openCft);
     }
+    if (cft.task_id && /^[A-Za-z0-9_-]+$/.test(String(cft.task_id))) {
+      const openTask = document.createElement('button');
+      openTask.className = 'quiet'; openTask.type = 'button'; openTask.textContent = '查看 CFT 任务';
+      openTask.title = '打开本机 CFT 并定位到这个下载任务；只传任务 ID';
+      openTask.addEventListener('click', async () => {
+        try { await ext.tabs.create({ url: BRIDGE + '/#task=' + encodeURIComponent(String(cft.task_id)) }); }
+        catch (e) { $('feedback').textContent = '打开 CFT 失败：' + String((e && e.message) || e); }
+      });
+      grow.append(openTask);
+    }
     if (cft.dest_dir) {
       const open = document.createElement('button');
       open.className = 'quiet'; open.type = 'button'; open.textContent = '打开目录';

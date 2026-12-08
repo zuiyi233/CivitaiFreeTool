@@ -224,6 +224,11 @@ def refresh(entry_id, url="", status_fn=None):
     manager = probe(target)
     entry["manager_last"] = manager
     entry["checked_at"] = int(time.time())
+    root = str(entry.get("root") or "")
+    if root:
+        after = snapshot(root)
+        entry["after"] = after
+        entry["new_dirs"] = sorted(set(after) - set(entry.get("before") or []))
     node_rows = [row for row in entry.get("results") or []
                  if row.get("kind") == "node_pack" and row.get("ok")]
     if node_rows and manager.get("ok") and not manager.get("processing") \
@@ -257,7 +262,7 @@ def verify(entry_id, url="", urlopen=None):
     opener = urlopen or urllib.request.urlopen
     try:
         with opener(target.rstrip("/") + "/object_info", timeout=8) as resp:
-            body = resp.read(8 * 1024 * 1024)
+            body = resp.read(32 * 1024 * 1024)
         data = json.loads(body.decode("utf-8"))
     except Exception as exc:
         return {"ok": False, "msg": "读取 ComfyUI 节点列表失败：%s" % str(exc)[:180],

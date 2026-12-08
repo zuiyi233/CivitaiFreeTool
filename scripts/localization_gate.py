@@ -14,7 +14,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
 BASELINE = os.path.join(ROOT, "docs", "localization-hardcoded.json")
 CJK = re.compile(r"[\u3400-\u9fff]")
+COMMENT_BLOCK = re.compile(r"/\*.*?\*/", re.S)
+COMMENT_LINE = re.compile(r"(?m)//[^\n]*")
 IGNORE = {"i18n-catalog.js"}
+
+
+def strip_comments(text):
+    return COMMENT_LINE.sub("", COMMENT_BLOCK.sub("", text))
 
 
 def scan():
@@ -27,7 +33,7 @@ def scan():
                 text = fh.read()
         except OSError:
             continue
-        value = len(CJK.findall(text))
+        value = len(CJK.findall(strip_comments(text)))
         if value:
             counts[name] = value
     return counts

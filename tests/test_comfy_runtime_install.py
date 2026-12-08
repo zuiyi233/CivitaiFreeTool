@@ -154,11 +154,13 @@ class InstallTests(unittest.TestCase):
             "id": "e1", "root": self.root, "results": [{
                 "kind": "node_pack", "ok": True, "classes": ["DemoNode"]}],
             "status": "installing", "new_dirs": []}]})
+        os.makedirs(os.path.join(self.root, "custom_nodes", "pack"))
         out = comfy_install.refresh("e1", status_fn=lambda url: {
             "ok": True, "total": 0, "done": 0, "processing": False})
         self.assertTrue(out["ok"])
         self.assertEqual(out["status"], "done")
         self.assertTrue(out["restart_required"])
+        self.assertEqual(out["new_dirs"], ["pack"])
 
     def test_verify_reports_missing_classes(self):
         comfy_install._save_journal({"entries": [{

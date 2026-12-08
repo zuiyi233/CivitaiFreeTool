@@ -6365,6 +6365,7 @@ async function init() {
 
 // 扩展深链只接受数字 ID：模型/版本通过本地扫描结果解析，不把本机路径写进 URL。
 async function handleDeepLink() {
+  const tr = (key) => (window.CFTI18n ? window.CFTI18n.t(key) : key);
   const params = new URLSearchParams(String(location.hash || "").replace(/^#/, ""));
   const taskId = params.get("task") || "";
   const modelId = params.get("modelId") || "";
@@ -6376,7 +6377,7 @@ async function handleDeepLink() {
       await dlRefresh();
       const row = document.querySelector('[data-task-id="' + CSS.escape(taskId) + '"]');
       if (row) { row.scrollIntoView({ block: "center" }); row.focus({ preventScroll: true }); }
-      else setStatus("深链任务不在当前列表：可能已归档或被移除");
+      else setStatus(tr("deepLink.taskMissing"));
     } else {
       if (!state.models.length) {
         try {
@@ -6392,10 +6393,12 @@ async function handleDeepLink() {
         return !wantV || vid === wantV;
       }) || (wantV ? state.models.find((item) => String(item.verId || "") === wantV) : null);
       if (row) await revealManagedModel(row.path);
-      else setStatus("深链模型不在当前扫描结果：先在模型页扫描一次");
+      else setStatus(tr("deepLink.modelMissing"));
     }
   } finally {
-    if (history && history.replaceState) history.replaceState(null, "", location.pathname + location.search);
+    try {
+      if (history && history.replaceState) history.replaceState(null, "", location.pathname + location.search);
+    } catch (_) { /* file:// 页面可能不允许改历史，深链已处理完 */ }
   }
 }
 
@@ -7253,11 +7256,11 @@ function libCardHtml(it) {
     '</div><div class="ms-footer"><span class="ms-size">' + esc(fmtSize(it.size)) + '</span><span class="lib-time">' + esc(libDay(it.mtime)) + "</span></div></div></div>";
 }
 const LIB_RENDER_CHUNK = 120;          // 每帧最多建多少张卡；避免一次 innerHTML 把 10 万行全塞进 DOM
-function libRenderChunked(grid, rows, reset, token) {
+function libRenderChunked(grid, rows, reset, token, done) {
   if (reset) { grid.innerHTML = ""; grid.dataset.rendering = "true"; }
   let index = 0, last = "";
   const step = () => {
-    if (!grid.isConnected || token !== lib.renderToken) { grid.dataset.rendering = "false"; return; }
+    if (!grid.isConnected || token !== lib.renderToken) return;
     const end = Math.min(rows.length, index + LIB_RENDER_CHUNK);
     let html = "";
     for (; index < end; index++) {
@@ -7273,6 +7276,7 @@ function libRenderChunked(grid, rows, reset, token) {
     grid.dataset.rendering = "false";
     libHookCardVideos(grid);
     libUpdateMore();
+    if (done) done();
   };
   step();
 }
@@ -7285,8 +7289,9 @@ function libRenderGrid() {
   // 不靠「切开关时重绘一次」——卡片 HTML 里的勾选框一直渲着，只由它决定可见与否。
   grid.classList.toggle("lib-selecting", !!lib.selectMode);
   lib.renderToken = (lib.renderToken || 0) + 1;
-  libRenderChunked(grid, lib.rows, true, lib.renderToken);
-  if (vp) vp.scrollTop = keepTop;
+  libRenderChunked(grid, lib.rows, true, lib.renderToken, () => {
+    if (vp) vp.scrollTop = keepTop;   // 等卡片建完再恢复，避免首帧内容不足时把深滚动位置截断
+  });
 }
 function libAppendCards(items) {
   const grid = libEl("libGrid"); if (!grid) return;

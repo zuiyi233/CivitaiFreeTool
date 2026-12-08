@@ -12,6 +12,8 @@
 退出码 0 = 可以进入打包；1 = 有硬性项没过。
 """
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
@@ -71,13 +73,24 @@ CHROME_TRACK = "2.8.4"
 FIREFOX_TRACK = "1.9.1"
 
 
+def chrome_extension_id(key):
+    """Chrome 扩展 ID = SHA256(DER 公钥) 前 16 字节，每个半字节映射 a-p。"""
+    try:
+        raw = base64.b64decode(str(key or ""), validate=True)
+        digest = hashlib.sha256(raw).hexdigest()[:32]
+        return "".join(chr(ord("a") + int(ch, 16)) for ch in digest)
+    except (ValueError, TypeError):
+        return ""
+
+
 def extension_identity(root):
     chrome = read_manifest(root, "chrome-extension")
     firefox = read_manifest(root, "firefox-extension")
     gecko = ((firefox.get("browser_specific_settings") or {}).get("gecko") or {})
+    key = str(chrome.get("key") or "")
     return {
-        "chrome_key": bool(str(chrome.get("key") or "").strip()),
-        "chrome_id": CHROME_ID,
+        "chrome_key": bool(key.strip()),
+        "chrome_id": chrome_extension_id(key),
         "firefox_id": str(gecko.get("id") or ""),
     }
 
@@ -145,9 +158,10 @@ def check(version, root=ROOT, allow_dirty=False, skip_tests=False, run=run_tests
     results.append(("扩展版本（独立版本轨）", bool(chrome and firefox),
                     "Chrome %s / Firefox %s" % (chrome or "?", firefox or "?"), False))
     ids = extension_identity(root)
-    results.append(("Chrome 固定扩展 key/ID", ids["chrome_key"],
-                    "key 在位，ID 固定为 %s" % ids["chrome_id"] if ids["chrome_key"] else "manifest 缺少 key",
-                    True))
+    results.append(("Chrome 固定扩展 key/ID",
+                    ids["chrome_key"] and ids["chrome_id"] == CHROME_ID,
+                    ("key 在位，ID=%s" % ids["chrome_id"]) if ids["chrome_key"]
+                    else "manifest 缺少 key", True))
     results.append(("Firefox 固定扩展 ID", ids["firefox_id"] == FIREFOX_ID,
                     ids["firefox_id"] or "缺少 gecko.id", True))
     results.append(("Chrome 版本轨", chrome == CHROME_TRACK,

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """发布门禁的判据：版本三处对齐、说明与日志在位、工作树干净、测试结果。"""
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -26,9 +27,10 @@ def make_root(version="2.13.6", app=None, changelog=True, note=True, chrome="2.8
         Path(d, "docs", "releases", "v%s.md" % version).write_text("# %s\n" % version, encoding="utf-8")
     if changelog:
         Path(d, "CHANGELOG.md").write_text("## v%s — demo\n" % version, encoding="utf-8")
+    real_key = preflight.read_manifest(str(ROOT), "chrome-extension").get("key") or ""
     Path(d, "chrome-extension").mkdir()
     Path(d, "chrome-extension", "manifest.json").write_text(
-        '{"version": "%s", "key": "test-key"}' % chrome, encoding="utf-8")
+        json.dumps({"version": chrome, "key": real_key}), encoding="utf-8")
     Path(d, "firefox-extension").mkdir()
     Path(d, "firefox-extension", "manifest.json").write_text(
         '{"version": "%s", "browser_specific_settings": {"gecko": {"id": "%s"}}}'
@@ -59,6 +61,17 @@ class PreflightTests(unittest.TestCase):
         failed = [name for name, ok, _, hard in results if hard and not ok]
         self.assertTrue(any("发布说明" in name for name in failed), failed)
         self.assertTrue(any("CHANGELOG" in name for name in failed), failed)
+
+    def test_wrong_chrome_key_changes_id_and_fails(self):
+        import base64
+        root = make_root()
+        path = Path(root, "chrome-extension", "manifest.json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["key"] = base64.b64encode(b"not-the-fixed-key").decode("ascii")
+        path.write_text(json.dumps(data), encoding="utf-8")
+        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=True)
+        failed = [name for name, ok, _, hard in results if hard and not ok]
+        self.assertTrue(any("Chrome 固定扩展" in name for name in failed), failed)
 
     def test_bad_version_is_rejected(self):
         with self.assertRaises(ValueError):
