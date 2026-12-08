@@ -2173,22 +2173,22 @@ function modelCardHtml(r,i,options={}){
     const _sub = (_cn && _cn !== r.name) ? String(r.name || "") : "";
     const _meta = [r.base, r.type].filter(Boolean).map((x) => short(String(x), 16)).join(" · ");
     const _meta2 = options.selectionOnly&&!r.path?'未在本地模型库中':[r.ver ? short(String(r.ver), 16) : "", fmtSize(r.size)].filter(Boolean).join(" · ");
+    const _risk = (r.risk === "bad" || r.risk === "warn")
+      ? '<span class="ms-risk" data-risk="' + r.risk + '" role="img" aria-label="' +
+        (r.risk === "bad" ? "文件风险" : "文件提示") + '" title="' +
+        esc(r.risk === "bad" ? "内容头/前缀异常：建议重新下载，或用内容索引复核" : "旧格式或容器无法证明安全：加载前请确认来源") +
+        '">' + (r.risk === "bad" ? "风险" : "注意") + '</span>'
+      : "";
     return '<div class="ms-card' + (checked ? " checked" : "") + (!options.selectionOnly&&normalizedModelPath(state.historyFocusPath)===normalizedModelPath(r.path)?' history-focus':'') + '" '+(window.CFTModelCards?.cardAttributes(r)||'')+' role="'+(options.role||'option')+'" aria-'+(options.role==='checkbox'?'checked':'selected')+'="'+!!checked+'" tabindex="0" data-idx="' + i + '" data-path="' + esc(r.path) + '" aria-label="' + esc(String(r.name || "") + " · " + String(r.path || "")) + '">' +
       (options.decoration??(window.CFTModelCards?.cardDecoration(r)||'')) +
       _msTag(r) +
-      (r.risk === "bad" || r.risk === "warn"
-        ? '<span class="ms-risk" data-risk="' + r.risk + '" role="img" aria-label="' +
-          (r.risk === "bad" ? "文件风险" : "文件提示") + '" title="' +
-          esc(r.risk === "bad" ? "内容头/前缀异常：建议重新下载，或用内容索引复核" : "旧格式或容器无法证明安全：加载前请确认来源") +
-          '">' + (r.risk === "bad" ? "风险" : "注意") + '</span>'
-        : "") +
       (!options.selectionOnly && r.upd && r.upd.has_update ? modelUpdateBadge(r.upd,'ms-upd') : "") +
       '<div class="ms-img-wrap" data-ph="loading"><img class="ms-img" data-idx="' + i + '" data-path="' + esc(r.path) + '" alt=""/><span class="model-underlight" aria-hidden="true"></span></div>' +
       '<div class="ms-info"><div class="ms-titles"><div class="ms-name" data-civitai-name="' + (_cn ? 'true' : 'false') + '">' + (isModelFavorite(r.path)?window.CFTModelCards.favoriteIcon():'') + esc(_disp) + "</div>" +
       (_sub ? '<div class="ms-sub">' + esc(_sub) + "</div>" : "") +
       '</div><div class="ms-footer">' +
       (r.author ? '<div class="ms-author" title="' + esc(r.author) + '">作者：' + esc(r.author) + '</div>' : '') +
-      '<div class="ms-meta">' + esc(_meta || (r.type || "-")) + "</div>" +
+      '<div class="ms-meta">' + _risk + esc(_meta || (r.type || "-")) + "</div>" +
       '<div class="ms-size">' + esc(_meta2 || fmtSize(r.size)) + "</div></div></div></div>";
 }
 
