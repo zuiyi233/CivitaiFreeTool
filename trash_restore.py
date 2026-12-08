@@ -7,13 +7,17 @@
 import os
 import shutil
 import struct
+import sys
+import urllib.parse
 
 MAX_PATHS = 50
 MAX_INDEX_SCAN = 5000
 
 
 def available():
-    return os.name == "nt"
+    if os.name == "nt":
+        return True
+    return sys.platform.startswith("linux")
 
 
 def _parse_index(path):
@@ -38,7 +42,50 @@ def _parse_index(path):
     return value
 
 
+def _linux_trash_root():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "Trash")
+
+
+def _parse_trashinfo(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(64 * 1024)
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        if line.startswith("Path="):
+            return os.path.abspath(urllib.parse.unquote(line[5:].strip()))
+    return ""
+
+
+def _find_linux_index(target):
+    root = _linux_trash_root()
+    info = os.path.join(root, "info")
+    files = os.path.join(root, "files")
+    if not os.path.isdir(info) or not os.path.isdir(files):
+        return "", ""
+    wanted = os.path.normcase(os.path.abspath(target))
+    try:
+        names = os.listdir(info)
+    except OSError:
+        return "", ""
+    for name in names:
+        if not name.endswith(".trashinfo"):
+            continue
+        index_path = os.path.join(info, name)
+        if os.path.normcase(_parse_trashinfo(index_path)) != wanted:
+            continue
+        data_path = os.path.join(files, name[:-len(".trashinfo")])
+        if os.path.isfile(data_path) or os.path.isdir(data_path):
+            return index_path, data_path
+    return "", ""
+
+
 def _find_index(target):
+    if os.name != "nt":
+        return _find_linux_index(target)
     drive = os.path.splitdrive(target)[0]
     if not drive:
         return "", ""

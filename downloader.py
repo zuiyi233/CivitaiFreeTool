@@ -17,6 +17,7 @@ from collections import OrderedDict
 import civitai_api
 import config
 import download_schedule
+import http_retry
 
 CHUNK = 256 * 1024
 SEGMENT_MIN_BYTES = 8 * 1024 * 1024
@@ -1336,17 +1337,22 @@ class Downloader:
                               + err.split(":", 1)[1][:160])
                 self._notify(task)
                 return
-            # 重试无意义的错误：HTTP 状态错误（403/404/416…）、C 站限制、证书错误、哈希不符
-            if (err.startswith("HTTP ") or "暂不可下载" in err
-                    or "SHA256 校验失败" in err or "CERTIFICATE" in err.upper()
-                    or "certificate" in err):
+            # 4xx/认证/证书/哈希错误不重试；5xx 与 429 走统一退避。
+            code = 0
+            match = re.match(r"HTTP (\d{3})", err or "")
+            if match:
+                code = int(match.group(1))
+            if code and not http_retry.retryable(code):
+                return
+            if ("暂不可下载" in err or "SHA256 校验失败" in err
+                    or "CERTIFICATE" in err.upper() or "certificate" in err):
                 return
             if attempt >= attempts:
                 break
-            delay = min(30, 2 ** (attempt + 1))  # 2,4,8,16,30 秒
+            delay = http_retry.delay(attempt, getattr(task, "_retry_after", None))
             task.status = ST_RETRYING
             task.speed = 0.0
-            task.error = "网络中断，%d 秒后自动重试(%d/%d)。原始错误：%s" % (
+            task.error = "网络或服务暂时不可用，%d 秒后自动重试(%d/%d)。原始错误：%s" % (
                 delay, attempt + 1, attempts, err[:100])
             self._notify(task)
             waited = 0.0
@@ -1651,6 +1657,7 @@ class Downloader:
     def _download_once(self, task):
         """单次下载尝试（从 .part 断点续传；失败交给 _download_impl 的重试包装）。"""
         task.error = ""
+        task._retry_after = None
         self._notify(task)
         dest = os.path.join(task.dest_dir, task.filename)
         tmp = dest + ".part"
@@ -1915,6 +1922,7 @@ class Downloader:
                     return
             self._finish_promote(task, tmp, dest)
         except urllib.error.HTTPError as e:
+            task._retry_after = http_retry.retry_after(getattr(e, "headers", None))
             if e.code == 416 and os.path.exists(tmp) and not getattr(task, "_resume_restarted", False):
                 self._resume_restart(task, tmp, "服务端拒绝断点范围（HTTP 416）")
             else:

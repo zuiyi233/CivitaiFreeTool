@@ -50,6 +50,24 @@ class TrashRestoreTests(unittest.TestCase):
                 fh.write(body)
             self.assertEqual(trash_restore._parse_index(path), target)
 
+    def test_linux_trashinfo_is_parsed_and_found(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data_root = os.path.join(folder, "data")
+            info = os.path.join(data_root, "Trash", "info")
+            files = os.path.join(data_root, "Trash", "files")
+            os.makedirs(info)
+            os.makedirs(files)
+            target = os.path.join(folder, "models", "a.safetensors")
+            with open(os.path.join(files, "a.safetensors"), "wb") as fh:
+                fh.write(b"payload")
+            with open(os.path.join(info, "a.safetensors.trashinfo"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("[Trash Info]\nPath=%s\n" % target.replace("\\", "/"))
+            with patch.dict(os.environ, {"XDG_DATA_HOME": data_root}):
+                index, data = trash_restore._find_linux_index(target)
+            self.assertTrue(index.endswith(".trashinfo"))
+            self.assertTrue(data.endswith("a.safetensors"))
+
     def test_empty_restore_reports_failure_without_scan(self):
         with patch.object(trash_restore, "available", return_value=True), \
                 patch.object(trash_restore, "_find_index") as find:
