@@ -5,6 +5,7 @@
 import base64
 import json
 import copy
+import job_store
 import math
 import os
 import queue
@@ -1269,6 +1270,13 @@ class Api:
         self._cover_cache_lock = threading.RLock()
         self.mm_checked_paths = []
         self.mm_progress = {"running": False, "total": 0, "done": 0, "msg": "", "result": None}
+        # 统一作业中心：持久化最近 200 条；上次运行中的任务在启动时标为 interrupted。
+        self.job_store = job_store.JobStore(os.path.join(config.APP_DIR, "jobs.json"))
+        try:
+            self.job_store.mark_interrupted()
+        except OSError:
+            pass
+        self._job_cancel_events = {}
         self._mm_cancel = False          # 长任务的中断标志（检查更新/查重/扫描共用）
         # 更新检测状态 + 缓存（model_updates.json：{path: {...}}）
         self._mm_upd_state = {"running": False, "total": 0, "done": 0, "newer": 0, "other_base": 0,
@@ -1322,6 +1330,12 @@ class Api:
     def _on_dl_update(self, task):
         """Downloader 状态回调：任务完成时后台生成 metadata + 下载封面"""
         if task.status in (downloader.ST_ERROR, downloader.ST_CANCELED):
+            if task.status == downloader.ST_ERROR and not getattr(task, "_automation_failed_fired", False):
+                task._automation_failed_fired = True
+                try:
+                    self._automation_fire("download.failed", self._automation_row_for_task(task))
+                except Exception:
+                    pass
             if getattr(task, "_history_status_cached", None) != task.status:
                 task._history_status_cached = task.status
                 self._journal_update_status(
@@ -2959,9 +2973,12 @@ class Api:
         with self.dl._lock:
             out = []
             for t in self.dl.tasks:
+                remaining = max(0, int(t.total or 0) - int(t.downloaded or 0))
+                speed = max(0.0, float(t.speed or 0))
+                eta_s = int(math.ceil(remaining / speed)) if t.status == "downloading" and speed > 0 and remaining > 0 else None
                 out.append({
                     "id": t.id, "filename": t.filename, "status": t.status,
-                    "progress": t.progress, "speed": t.speed,
+                    "progress": t.progress, "speed": t.speed, "eta_s": eta_s,
                     "downloaded": t.downloaded, "total": t.total,
                     "error": t.error, "dest_dir": t.dest_dir,
                     # 分流任务的 dest_dir 在「下载开始那一刻」才写入，列表要先看到落点与原因
@@ -3768,8 +3785,11 @@ class Api:
         if getattr(self, "_lib_scan_st", {}).get("running"):
             return {"started": False, "msg": "资源库扫描进行中"}
         self.mm_scan_state = {"running": True, "rows": [], "msg": "", "roots": []}
+        self._scan_cancel = threading.Event()
+        scan_job = self._job_attach("scan_models", "扫描模型目录", 0, self.mm_scan_state)
 
         def work():
+            cancelled = False
             self._mm_dirty = False   # 扫描开始即清脏位；失败在 except 里恢复，下次进入模型页重试
             try:
                 with_status = self._model_roots_with_status()
@@ -3782,6 +3802,9 @@ class Api:
                 self.mm_scan_state["roots"] = list(with_status)
                 files = []
                 for item in with_status:
+                    if self._scan_cancel.is_set():
+                        cancelled = True
+                        break
                     if item.get("status") != "ok":
                         continue
                     try:
@@ -3805,6 +3828,9 @@ class Api:
                 old_cache = getattr(self, '_model_scan_cache', {})
                 new_cache = {}
                 for index, f in enumerate(files):
+                    if self._scan_cancel.is_set():
+                        cancelled = True
+                        break
                     if index % 32 == 0:
                         self.mm_scan_state['msg'] = '读取模型信息：%d / %d' % (index, len(files))
                     info_path = model_manager.find_info_file(f["path"])
@@ -3865,6 +3891,10 @@ class Api:
                 self._model_index_cache = None
                 self._model_index_key = None
                 self._model_index_rows = None
+                if cancelled:
+                    self.mm_scan_state["msg"] = "扫描已取消"
+                    return
+                self._model_index_sync()
                 _cover_index_save()
                 self.mm_scan_state["msg"] = "扫描完成：%d 个模型（共 %d 个）" % (len(self.mm_scan_state['rows']), len(rows))
                 try:
@@ -3878,6 +3908,9 @@ class Api:
                 self._mm_dirty = True   # 失败保留脏位：下次进入模型页自动重试
             finally:
                 self.mm_scan_state["running"] = False
+                self._job_finish(scan_job, "cancelled" if cancelled else
+                                 ("failed" if "失败" in str(self.mm_scan_state.get("msg") or "") else "done"),
+                                 self.mm_scan_state.get("msg"))
 
         threading.Thread(target=work, daemon=True).start()
         return {"started": True}
@@ -8002,9 +8035,12 @@ class Api:
                 index_stats = model_index.stats(index_path)
                 indexed = bool(index_stats.get("exists")
                                and index_stats.get("count") == len(model_rows))
+                indexed_total = None
                 if indexed:
                     indexed_result = model_index.search(index_path, text, limit=group_limit)
-                    if indexed_result.get("ok"):
+                    if indexed_result.get("ok") and (indexed_result.get("rows")
+                                                     or indexed_result.get("total")):
+                        indexed_total = int(indexed_result.get("total") or 0)
                         found = [{
                             "id": row.get("path") or "",
                             "title": row.get("name") or row.get("civitai_name") or "",
@@ -8042,7 +8078,9 @@ class Api:
                         "match": self._search_match(tokens, name + " " + civitai_name, path, meta),
                         "action": "model",
                     })
-                self._add_search_group(payload, "models", found[:group_limit], len(found))
+                self._add_search_group(
+                    payload, "models", found[:group_limit],
+                    indexed_total if indexed and indexed_total is not None else len(found))
             except Exception as e:
                 payload["warnings"].append("模型库检索失败：%s" % str(e)[:120])
 
@@ -10159,6 +10197,157 @@ class Api:
         threading.Thread(target=work, daemon=True).start()
         return {"started": True}
 
+    # ---------------------------------------------------------------- 作业中心
+    def _job_attach(self, kind, label, total, state, meta=None):
+        store = getattr(self, "job_store", None)
+        if store is None:
+            return ""
+        try:
+            job = store.create(kind, label, total, meta)
+        except OSError:
+            return ""
+        state["job_id"] = job["id"]
+        getattr(self, "_job_cancel_events", {}).setdefault(job["id"], threading.Event())
+        return job["id"]
+
+    def _job_event(self, job_id):
+        return getattr(self, "_job_cancel_events", {}).get(str(job_id))
+
+    def _job_finish(self, job_id, status="done", message=None, error=""):
+        store = getattr(self, "job_store", None)
+        if store is None or not job_id:
+            return
+        try:
+            store.finish(job_id, status, message, error)
+        except OSError:
+            pass
+        self._job_cancel_events.pop(str(job_id), None)
+
+    def _job_state(self, job):
+        kind = str((job or {}).get("kind") or "")
+        if kind == "scan_models":
+            return getattr(self, "mm_scan_state", None)
+        if kind == "trial":
+            state = getattr(self, "_trial_state", None) or {}
+            return state.get("record")
+        st = getattr(self, "mm_progress", None)
+        if isinstance(st, dict) and str(st.get("job_id") or "") == str(job.get("id")):
+            return st
+        return None
+
+    def _job_snapshot(self, job):
+        out = dict(job)
+        if out.get("status") != "running":
+            return out
+        st = self._job_state(out)
+        if not isinstance(st, dict):
+            return out
+        if out.get("kind") == "trial":
+            state = getattr(self, "_trial_state", None) or {}
+            if state.get("running"):
+                out["message"] = str(st.get("stage") or "")[:300]
+                return out
+            raw = str(st.get("status") or "")
+            status = ("cancelled" if raw == workflow_trial.STATUS_CANCELLED else
+                      "done" if raw == workflow_trial.STATUS_DONE else "failed")
+            self._job_finish(out["id"], status, st.get("stage") or st.get("error") or "",
+                             st.get("error") or "")
+            out["status"] = status
+            out["finished_at"] = int(time.time())
+            return out
+        if "total" in st:
+            out["total"] = int(st.get("total") or 0)
+        if "done" in st:
+            out["done"] = int(st.get("done") or 0)
+        if st.get("msg"):
+            out["message"] = str(st.get("msg") or "")[:300]
+        running = st.get("running", False)
+        if running:
+            return out
+        error = str(st.get("error") or "")
+        if st.get("cancelled") or (st.get("result") or {}).get("cancelled"):
+            status = "cancelled"
+        elif error or "失败" in str(st.get("msg") or ""):
+            status = "failed"
+        else:
+            status = "done"
+        self._job_finish(out["id"], status, out.get("message"), error)
+        out["status"] = status
+        out["error"] = error
+        out["finished_at"] = int(time.time())
+        return out
+
+    def jobs_list(self, limit=50):
+        store = getattr(self, "job_store", None)
+        if store is None:
+            return {"ok": True, "jobs": []}
+        try:
+            jobs = [self._job_snapshot(job) for job in store.list(limit)]
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:200], "jobs": []}
+        return {"ok": True, "jobs": jobs}
+
+    def job_get(self, job_id):
+        store = getattr(self, "job_store", None)
+        if store is None:
+            return {"ok": False, "msg": "作业中心未就绪"}
+        job = store.get(job_id)
+        if not job:
+            return {"ok": False, "msg": "作业不存在"}
+        return {"ok": True, "job": self._job_snapshot(job)}
+
+    def job_cancel(self, job_id):
+        store = getattr(self, "job_store", None)
+        if store is None:
+            return {"ok": False, "msg": "作业中心未就绪"}
+        job = store.get(job_id)
+        if not job:
+            return {"ok": False, "msg": "作业不存在"}
+        if job.get("status") != "running":
+            return {"ok": False, "msg": "作业已结束"}
+        event = self._job_event(job_id)
+        if event is not None:
+            event.set()
+        kind = job.get("kind")
+        if kind == "scan_models":
+            scan_ev = getattr(self, "_scan_cancel", None)
+            if scan_ev is not None:
+                scan_ev.set()
+        elif kind == "trial":
+            state = getattr(self, "_trial_state", None) or {}
+            if state.get("cancel"):
+                state["cancel"].set()
+        elif kind == "enrich":
+            ev = getattr(self, "_toolbox_enrich_cancel", None)
+            if ev is not None:
+                ev.set()
+        return {"ok": True, "msg": "已请求取消；当前步骤返回后停止"}
+
+    def job_retry(self, job_id):
+        store = getattr(self, "job_store", None)
+        job = store.get(job_id) if store is not None else None
+        if not job:
+            return {"ok": False, "msg": "作业不存在"}
+        if job.get("kind") == "scan_models":
+            out = self.scan_models()
+            return {"ok": bool(out.get("started")), "msg": out.get("msg") or
+                    ("已开始扫描" if out.get("started") else "扫描未开始"), **out}
+        if job.get("kind") == "storage_scan":
+            out = json.loads(self.mm_storage("scan"))
+            return {"ok": bool(out.get("ok")), "msg": out.get("msg") or
+                    ("已开始统计" if out.get("ok") else "统计未开始"), **out}
+        return {"ok": False, "msg": "该作业不支持重试"}
+
+    def jobs_clear(self):
+        store = getattr(self, "job_store", None)
+        if store is None:
+            return {"ok": True, "remaining": 0}
+        try:
+            remaining = store.clear_finished()
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+        return {"ok": True, "remaining": remaining}
+
     def get_mm_progress(self):
         return self.mm_progress
 
@@ -10507,6 +10696,7 @@ class Api:
                       "result": {"found": 0, "missing": 0, "failed": 0,
                                  "errors": [], "cancelled": False, "skipped": skipped}}
                 self.mm_progress = st
+                job_id = self._job_attach("enrich", "补全模型信息", len(targets), st)
                 lock = threading.Lock()
 
                 def one(path):
@@ -10573,6 +10763,10 @@ class Api:
                     st["running"] = False
                     st["msg"] = "已补全 %d 个，未收录 %d 个，失败 %d 个" % (
                         st["result"]["found"], st["result"]["missing"], st["result"]["failed"])
+                    self._job_finish(
+                        job_id, "cancelled" if st["result"]["cancelled"] else
+                        ("failed" if st["result"]["failed"] and not st["result"]["found"] else "done"),
+                        st["msg"])
 
                 threading.Thread(target=run_all, daemon=True).start()
                 return json.dumps({"ok": True, "started": True, "total": len(targets)},
@@ -10790,6 +10984,19 @@ class Api:
         except Exception:
             return {}
 
+    def _model_index_sync(self, rows=None, prune=False):
+        """同步模型索引；失败只返回错误，不打断扫描/移动主流程。"""
+        try:
+            source = list(self._toolbox_rows() if rows is None else rows)
+            if prune:
+                source = [row for row in source
+                          if os.path.isfile(str(row.get("path") or ""))]
+            result = model_index.sync(model_index.db_path(config.APP_DIR), source)
+            result["rows"] = len(source)
+            return result
+        except Exception as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+
     def _storage_status(self):
         import download_schedule
         cfg = self.cfg or {}
@@ -10799,16 +11006,36 @@ class Api:
             rate = max(0, int(cfg.get("download_rate_limit_kb") or 0))
         except (TypeError, ValueError, OverflowError):
             rate = 0
+        state = download_schedule.schedule_state(window, enabled=enabled)
         return {
             "roots": self._models_roots(),
             "archive_dir": str(cfg.get("archive_dir") or ""),
             "schedule": {
                 "enabled": enabled, "window": download_schedule.describe_window(window, enabled),
-                "allowed": download_schedule.window_allows(window, enabled=enabled),
-                "rate_kb": rate,
+                "allowed": state["allowed"], "next_open_at": state["next_open_at"],
+                "seconds_until_open": state["seconds_until_open"], "rate_kb": rate,
             },
-            "index": model_index.stats(model_index.db_path(config.APP_DIR)),
+            "index": self._index_stats_with_drift(),
         }
+
+    def download_schedule_state(self):
+        """下载页 30 秒轮询：与存储中心共用同一个窗口判定。"""
+        import download_schedule
+        cfg = self.cfg or {}
+        window = str(cfg.get("download_schedule") or "")
+        enabled = cfg.get("download_schedule_enabled") is True
+        state = download_schedule.schedule_state(window, enabled=enabled)
+        state.update({"enabled": enabled,
+                      "window": download_schedule.describe_window(window, enabled)})
+        return state
+
+    def _index_stats_with_drift(self):
+        stats = model_index.stats(model_index.db_path(config.APP_DIR))
+        try:
+            stats["drift"] = len(self._toolbox_rows()) - int(stats.get("count") or 0)
+        except (TypeError, ValueError, OSError):
+            stats["drift"] = None
+        return stats
 
     def mm_storage(self, action="status", payload=None):
         """存储中心：扫描/迁移计划/迁移执行；索引重建与搜索。只读扫描，执行需显式确认。"""
@@ -10831,22 +11058,32 @@ class Api:
                                     "total": len(roots), "done": 0,
                                     "msg": "正在统计存储占用…", "result": None}
                 st = self.mm_progress
+                job_id = self._job_attach("storage_scan", "统计存储占用", len(roots), st)
+                cancel = self._job_event(job_id) or threading.Event()
                 rows = self._toolbox_rows()
                 entries = self._storage_hash_entries()
                 archive_dir = str((self.cfg or {}).get("archive_dir") or "")
 
                 def work():
+                    cancelled = False
                     try:
                         st["result"] = storage_center.scan(
                             roots, rows=rows, hash_entries=entries,
-                            archive_dir=archive_dir)
+                            archive_dir=archive_dir, should_stop=cancel.is_set)
                         st["done"] = len(roots)
                         st["msg"] = "存储统计完成"
+                    except storage_center.ScanCancelled:
+                        cancelled = True
+                        st["cancelled"] = True
+                        st["result"] = {"ok": False, "cancelled": True, "msg": "已取消"}
+                        st["msg"] = "存储统计已取消"
                     except Exception as exc:
                         st["result"] = {"ok": False, "msg": str(exc)[:200]}
                         st["msg"] = "存储统计失败"
                     finally:
                         st["running"] = False
+                        self._job_finish(job_id, "cancelled" if cancelled else
+                                         ("failed" if "失败" in st["msg"] else "done"), st["msg"])
 
                 threading.Thread(target=work, daemon=True).start()
                 return json.dumps({"ok": True, "started": True, "total": len(roots)},
@@ -10856,81 +11093,23 @@ class Api:
                     self._toolbox_rows(), data.get("src"), data.get("dst"))
                 return json.dumps(plan, ensure_ascii=False)
             if act == "move_apply":
-                if getattr(self, "mm_progress", {}).get("running"):
-                    return json.dumps({"ok": False, "msg": "有其它任务在执行中，稍后再试"},
-                                      ensure_ascii=False)
-                wanted = {os.path.normcase(os.path.abspath(str(p)))
-                          for p in (data.get("paths") or []) if str(p or "").strip()}
-                plan = storage_center.move_plan(
-                    self._toolbox_rows(), data.get("src"), data.get("dst"))
-                if not plan.get("ok"):
-                    return json.dumps(plan, ensure_ascii=False)
-                items = [item for item in plan.get("items") or []
-                         if item.get("ok") and os.path.normcase(os.path.abspath(item["path"])) in wanted]
-                if not items:
-                    return json.dumps({"ok": False, "msg": "没有可移动的模型"},
-                                      ensure_ascii=False)
-                self.mm_progress = {"operation": "storage_move", "running": True,
-                                    "total": len(items), "done": 0,
-                                    "msg": "准备移动…", "result": None}
-                st = self.mm_progress
-                log_path = os.path.join(config.APP_DIR, "storage_move_log.json")
-
-                def log_move(entry):
-                    try:
-                        rows = []
-                        if os.path.isfile(log_path):
-                            with open(log_path, encoding="utf-8") as fh:
-                                rows = json.load(fh)
-                        rows.append(entry)
-                        with open(log_path, "w", encoding="utf-8", newline="") as fh:
-                            json.dump(rows[-2000:], fh, ensure_ascii=False, indent=1)
-                    except Exception:
-                        pass
-
-                def run():
-                    moved, failed = [], []
-                    for item in items:
-                        st["msg"] = "移动 %s" % os.path.basename(item["path"])
-                        try:
-                            os.makedirs(os.path.dirname(item["target"]), exist_ok=True)
-                            ok, msgs = model_manager.rename_model_bundle(
-                                item["path"], item["target"])
-                        except OSError as exc:
-                            ok, msgs = False, [str(exc)[:160]]
-                        size = 0
-                        try:
-                            size = os.path.getsize(item["target"]) if ok else 0
-                        except OSError:
-                            size = 0
-                        entry = {"time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                 "src": item["path"], "dest": item["target"],
-                                 "bytes": size, "ok": bool(ok),
-                                 "msg": "" if ok else (msgs or ["移动失败"])[0]}
-                        log_move(entry)
-                        if ok:
-                            moved.append(item["target"])
-                        else:
-                            failed.append(entry)
-                        st["done"] += 1
-                        if not ok:
-                            break
-                    if moved:
-                        self._archive_invalidate(
-                            [item["path"] for item in items[:len(moved)]])
-                        self._mm_dirty = True
-                    st["result"] = {"moved": len(moved), "failed": failed}
-                    st["running"] = False
-                    st["msg"] = "已移动 %d 个%s" % (
-                        len(moved), ("，失败 %d 个" % len(failed)) if failed else "")
-
-                threading.Thread(target=run, daemon=True).start()
-                return json.dumps({"ok": True, "started": True, "total": len(items)},
-                                  ensure_ascii=False)
+                return json.dumps(self._storage_move_apply(data), ensure_ascii=False)
+            if act == "move_status":
+                return json.dumps(self._storage_move_status(data), ensure_ascii=False)
+            if act == "move_resume":
+                return json.dumps(self._storage_move_resume(data), ensure_ascii=False)
+            if act == "move_rollback":
+                return json.dumps(self._storage_move_rollback(data), ensure_ascii=False)
 
             if act == "index_stats":
-                return json.dumps({"ok": True, **model_index.stats(
-                    model_index.db_path(config.APP_DIR))}, ensure_ascii=False)
+                return json.dumps({"ok": True, **self._index_stats_with_drift()},
+                                  ensure_ascii=False)
+            if act == "index_sync":
+                result = self._model_index_sync(prune=bool(data.get("prune")))
+                if result.get("ok"):
+                    result.update(self._index_stats_with_drift())
+                    return json.dumps(result, ensure_ascii=False)
+                return json.dumps(result, ensure_ascii=False)
             if act == "index_rebuild":
                 rows = self._toolbox_rows()
                 if not rows:
@@ -10979,10 +11158,29 @@ class Api:
             row = self._automation_row(path) or {}
             usage = self._model_usage_data(False, model_dossier.MAX_SAMPLES)
             result = model_dossier.build(path, rows, usage=usage,
-                                         risk=str(row.get("risk") or ""))
+                                         risk=str(row.get("risk") or ""),
+                                         hashes=self._storage_hash_entries())
             return json.dumps(result, ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "msg": "模型档案生成失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
+
+    def model_dossier_export(self, path, format="json"):
+        """导出档案文本（JSON/Markdown）；只返回文本，不自动落盘。"""
+        try:
+            rows = self._toolbox_rows()
+            if not rows:
+                return json.dumps({"ok": False, "msg": "模型库尚未扫描，请先扫描模型目录"},
+                                  ensure_ascii=False)
+            row = self._automation_row(path) or {}
+            usage = self._model_usage_data(False, model_dossier.MAX_SAMPLES)
+            result = model_dossier.export(
+                path, rows, usage=usage, format=format,
+                risk=str(row.get("risk") or ""),
+                hashes=self._storage_hash_entries())
+            return json.dumps(result, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "档案导出失败：%s" % str(exc)[:200]},
                               ensure_ascii=False)
 
     def comfy_repair_plan(self, path):
@@ -10998,6 +11196,40 @@ class Api:
         except Exception as exc:
             return json.dumps({"ok": False, "msg": "修复计划生成失败：%s" % str(exc)[:200]},
                               ensure_ascii=False)
+
+    def _repair_session_file(self):
+        return os.path.join(config.APP_DIR, comfy_repair.SESSION_FILE)
+
+    def repair_session_get(self, path):
+        """修复勾选状态：按工作流绝对路径持久化，重开弹窗后仍保留。"""
+        try:
+            data = comfy_repair.load_sessions(self._repair_session_file())
+            return {"ok": True, "path": str(path or ""),
+                    "steps": comfy_repair.session_get(data, path)}
+        except Exception as exc:
+            return {"ok": False, "msg": str(exc)[:200], "steps": {}}
+
+    def repair_session_set(self, path, step_id, status):
+        try:
+            file_path = self._repair_session_file()
+            data = comfy_repair.load_sessions(file_path)
+            entry = comfy_repair.session_set(data, path, step_id, status)
+            comfy_repair.save_sessions(file_path, data)
+            return {"ok": True, "updated_at": entry.get("updated_at", 0)}
+        except ValueError as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+        except OSError as exc:
+            return {"ok": False, "msg": "修复会话保存失败：%s" % str(exc)[:160]}
+
+    def repair_session_clear(self, path):
+        try:
+            file_path = self._repair_session_file()
+            data = comfy_repair.load_sessions(file_path)
+            comfy_repair.session_clear(data, path)
+            comfy_repair.save_sessions(file_path, data)
+            return {"ok": True}
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:160]}
 
     # ---------------- 工作流试跑对照台 ----------------
     def _trial_dir(self, trial_id=""):
@@ -11039,6 +11271,8 @@ class Api:
             state = {"running": True, "record": record, "cancel": cancel,
                      "dir": out_dir, "client": client}
             self._trial_state = state
+            job_id = self._job_attach("trial", "工作流试跑", 2, record,
+                                      {"trial_id": trial_id})
 
             def publish(current):
                 state["record"] = json.loads(json.dumps(current, ensure_ascii=False))
@@ -11063,6 +11297,22 @@ class Api:
                         pass
                     publish(record)
                     state["running"] = False
+                    status = record.get("status")
+                    self._job_finish(
+                        job_id,
+                        "cancelled" if status == workflow_trial.STATUS_CANCELLED else
+                        ("done" if status == workflow_trial.STATUS_DONE else "failed"),
+                        record.get("stage") or record.get("error") or "")
+                    if status == workflow_trial.STATUS_DONE:
+                        try:
+                            self._automation_fire("trial.done", {
+                                "path": record.get("model") or "",
+                                "name": os.path.basename(str(record.get("model") or "")),
+                                "mtime": int(record.get("finished_at") or time.time()),
+                                "info": {"type": "trial"},
+                            })
+                        except Exception:
+                            pass
 
             threading.Thread(target=work, daemon=True).start()
             return json.dumps({"ok": True, "id": trial_id, "dir": out_dir,
@@ -11155,8 +11405,34 @@ class Api:
                     "events": list(automation_rules.EVENTS),
                     "actions": list(automation_rules.ACTIONS),
                     "when_keys": list(automation_rules.WHEN_KEYS),
+                    "then_keys": ["action", "message", "path"],
                     "audit": self._automation_audit_rows(30),
+                    "notifications": automation_rules.notifications(
+                        self._automation_audit_rows(200), 50),
                 }, ensure_ascii=False)
+            if act == "notifications":
+                return json.dumps({
+                    "ok": True,
+                    "rows": automation_rules.notifications(
+                        self._automation_audit_rows(200), data.get("limit", 50)),
+                }, ensure_ascii=False)
+            if act == "export":
+                source = data.get("rules")
+                if not isinstance(source, dict):
+                    source = automation_rules.load(rules_path)
+                out = automation_rules.export(source)
+                return json.dumps(out, ensure_ascii=False)
+            if act == "import":
+                out = automation_rules.import_text(data.get("text") or data.get("rules") or "")
+                if out.get("ok"):
+                    saved = automation_rules.save(rules_path, out.get("data"))
+                    out.update(saved)
+                    if saved.get("ok"):
+                        automation_rules.audit(audit_path, {
+                            "event": "rules.imported", "rule": "", "action": "import",
+                            "path": "", "ok": True,
+                            "msg": "%d 条规则" % int(saved.get("count") or 0)})
+                return json.dumps(out, ensure_ascii=False)
             if act == "save":
                 raw = data.get("rules")
                 if isinstance(raw, str):
@@ -11188,7 +11464,19 @@ class Api:
                                           ensure_ascii=False)
                 source = raw if isinstance(raw, dict) else automation_rules.load(rules_path)
                 path = str(data.get("path") or "").strip()
-                plan = self._automation_plan(source, event, path)
+                sample = data.get("sample")
+                samples = data.get("samples")
+                if isinstance(sample, dict):
+                    plan = automation_rules.plan(source, event, sample)
+                elif isinstance(samples, list):
+                    plan = automation_rules.plan(source, event, {})
+                    plan["actions"] = []
+                    for row in samples[:200]:
+                        if isinstance(row, dict):
+                            plan["actions"].extend(
+                                automation_rules.plan(source, event, row).get("actions") or [])
+                else:
+                    plan = self._automation_plan(source, event, path)
                 plan["event"] = event
                 if act == "plan" or not plan.get("ok"):
                     return json.dumps(plan, ensure_ascii=False)
@@ -11227,7 +11515,7 @@ class Api:
         return {"ok": True, "errors": [], "actions": actions[:200],
                 "truncated": len(actions) > 200}
 
-    def _automation_execute(self, actions):
+    def _automation_execute(self, actions, allow_move=False):
         results = []
         for item in actions or []:
             if not isinstance(item, dict):
@@ -11256,6 +11544,23 @@ class Api:
                         out = json.loads(self.model_archive_apply([path], True))
                         entry["ok"] = bool(out.get("ok"))
                         entry["msg"] = str(out.get("msg") or "")[:300]
+                elif action == "move_to":
+                    target = str(item.get("target") or "").strip()
+                    if not allow_move:
+                        entry["msg"] = "move_to 需要手动确认，事件触发时未执行"
+                    elif not path or not os.path.isfile(path):
+                        entry["msg"] = "模型文件不存在"
+                    elif not target:
+                        entry["msg"] = "move_to 缺少目标目录"
+                    elif not any(path_util.is_within(root, target)
+                                 for root in self._models_roots()):
+                        entry["msg"] = "目标目录不在模型根内，已拒绝"
+                    else:
+                        out = self._storage_move_apply({
+                            "src": os.path.dirname(path), "dst": target, "paths": [path]})
+                        entry["ok"] = bool(out.get("ok"))
+                        entry["msg"] = str(out.get("msg") or
+                                           ("已开始移动" if entry["ok"] else "移动未开始"))[:300]
                 elif action == "notify":
                     entry["ok"] = True
                     entry["msg"] = str(item.get("message") or "通知")[:300]
@@ -11323,6 +11628,354 @@ class Api:
             except Exception:
                 pass
             return []
+
+    # ---------------------------------------------------------------- 迁移 2.0
+    def _storage_move_journal_path(self):
+        return os.path.join(config.APP_DIR, storage_center.JOURNAL_NAME)
+
+    def _storage_move_load(self):
+        return storage_center.journal_load(self._storage_move_journal_path())
+
+    def _storage_move_save(self, doc):
+        try:
+            storage_center.journal_save(self._storage_move_journal_path(), doc)
+        except OSError as exc:
+            try:
+                self.log_error("storage_move", "迁移日志写入失败：%s" % str(exc)[:200])
+            except Exception:
+                pass
+
+    def _storage_move_status(self, data=None):
+        data = data if isinstance(data, dict) else {}
+        doc = self._storage_move_load()
+        batch = storage_center.journal_batch(
+            doc, str(data.get("batch_id") or ""))
+        return {"ok": True, "batch": batch,
+                "summary": storage_center.journal_summary(batch),
+                "batches": [storage_center.journal_summary(item)
+                            for item in (doc.get("batches") or [])[-5:]]}
+
+    def _storage_move_apply(self, data):
+        if getattr(self, "mm_progress", {}).get("running"):
+            return {"ok": False, "msg": "有其它任务在执行中，稍后再试"}
+        wanted = {os.path.normcase(os.path.abspath(str(p)))
+                  for p in (data.get("paths") or []) if str(p or "").strip()}
+        plan = storage_center.move_plan(
+            self._toolbox_rows(), data.get("src"), data.get("dst"))
+        if not plan.get("ok"):
+            return plan
+        items = [item for item in plan.get("items") or []
+                 if item.get("ok")
+                 and os.path.normcase(os.path.abspath(item["path"])) in wanted]
+        if not items:
+            return {"ok": False, "msg": "没有可移动的模型"}
+        preflight = storage_center.move_preflight(items, data.get("dst"))
+        if not preflight.get("ok"):
+            return {"ok": False, "msg": preflight.get("msg") or "迁移预检未通过",
+                    "blocked": preflight.get("blocked") or [],
+                    "required": preflight.get("required"), "free": preflight.get("free")}
+        batch_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+        doc = self._storage_move_load()
+        batch = storage_center.journal_new(
+            batch_id, plan.get("src"), plan.get("dst"), items)
+        doc.setdefault("batches", []).append(batch)
+        self._storage_move_save(doc)
+        return self._storage_move_start(items, batch, doc)
+
+    def _storage_move_start(self, items, batch, doc):
+        self.mm_progress = {
+            "operation": "storage_move", "running": True, "journal_id": batch["id"],
+            "total": len(items), "done": 0, "msg": "准备移动…", "result": None,
+        }
+        st = self.mm_progress
+        job_id = self._job_attach(
+            "storage_move", "迁移模型：%s → %s" % (batch.get("src"), batch.get("dst")),
+            len(items), st, {"journal_id": batch.get("id")})
+        cancel = self._job_event(job_id)
+        journal_path = self._storage_move_journal_path()
+
+        def save():
+            try:
+                storage_center.journal_save(journal_path, doc)
+            except OSError as exc:
+                st["journal_warning"] = "迁移日志写入失败：%s" % str(exc)[:120]
+
+        legacy_path = os.path.join(config.APP_DIR, "storage_move_log.json")
+
+        def log_move(entry, ok, message=""):
+            try:
+                rows = []
+                if os.path.isfile(legacy_path):
+                    with open(legacy_path, encoding="utf-8") as fh:
+                        rows = json.load(fh)
+                rows.append({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                             "src": entry.get("src", ""), "dest": entry.get("target", ""),
+                             "bytes": int(entry.get("size") or 0), "ok": bool(ok),
+                             "msg": "" if ok else str(message or "移动失败")[:200]})
+                with open(legacy_path, "w", encoding="utf-8", newline="") as fh:
+                    json.dump(rows[-2000:], fh, ensure_ascii=False, indent=1)
+            except Exception:
+                pass
+
+        def run():
+            verified, failed = [], []
+            cancelled = False
+            try:
+                for item in items:
+                    if cancel is not None and cancel.is_set():
+                        cancelled = True
+                        st["cancelled"] = True
+                        st["msg"] = "迁移已取消，已完成项保留"
+                        break
+                    entry = next((entry for entry in batch.get("items") or []
+                                  if os.path.normcase(os.path.abspath(entry.get("src") or ""))
+                                  == os.path.normcase(os.path.abspath(item["path"]))), None)
+                    if entry is None:
+                        continue
+                    st["msg"] = "移动 %s" % os.path.basename(entry["src"])
+                    if entry.get("status") == "verified" and os.path.isfile(entry.get("target") or ""):
+                        verified.append(entry)
+                        st["done"] += 1
+                        continue
+                    if os.path.isfile(entry.get("target") or ""):
+                        expected = int(entry.get("size") or 0)
+                        try:
+                            actual = os.path.getsize(entry["target"])
+                        except OSError:
+                            actual = -1
+                        if not os.path.exists(entry["src"]) and (not expected or actual == expected):
+                            storage_center.journal_mark(
+                                batch, entry["src"], "verified", "目标已存在且大小一致", actual)
+                            verified.append(entry)
+                            log_move(entry, True, "目标已存在且大小一致")
+                        else:
+                            storage_center.journal_mark(
+                                batch, entry["src"], "failed", "目标已存在，未覆盖")
+                            failed.append(entry)
+                            log_move(entry, False, "目标已存在，未覆盖")
+                        st["done"] += 1
+                        save()
+                        continue
+                    storage_center.journal_mark(batch, entry["src"], "moving", "正在移动")
+                    save()
+                    try:
+                        ok, messages = model_manager.rename_model_bundle(
+                            entry["src"], entry["target"])
+                    except Exception as exc:
+                        ok, messages = False, [str(exc)[:160]]
+                    if ok:
+                        problem = self._storage_move_verify(entry)
+                        if not problem:
+                            try:
+                                size = os.path.getsize(entry["target"])
+                            except OSError:
+                                size = entry.get("size") or 0
+                            storage_center.journal_mark(
+                                batch, entry["src"], "verified", "", size)
+                            verified.append(entry)
+                        else:
+                            rollback = self._storage_move_revert(entry)
+                            storage_center.journal_mark(
+                                batch, entry["src"], "failed", problem + rollback)
+                            failed.append(entry)
+                    else:
+                        storage_center.journal_mark(
+                            batch, entry["src"], "failed",
+                            (messages or ["移动失败"])[0])
+                        failed.append(entry)
+                    st["done"] += 1
+                    log_move(entry, entry.get("status") == "verified",
+                             entry.get("msg") or "移动失败")
+                    save()
+                batch["status"] = ("done" if len(verified) == len(batch.get("items") or [])
+                                   else "partial")
+            except Exception as exc:
+                batch["status"] = "partial"
+                batch["error"] = str(exc)[:300]
+                st["error"] = str(exc)[:300]
+            finally:
+                batch["updated_at"] = int(time.time())
+                save()
+                if verified:
+                    self._archive_invalidate(
+                        [entry["src"] for entry in verified], sync_index=False)
+                    self._storage_move_apply_rows(verified)
+                    self._model_index_sync()
+                    for entry in verified:
+                        try:
+                            row = self._automation_row(entry.get("target")) or {}
+                            row.setdefault("mtime", int(time.time()))
+                            self._automation_fire("move.done", row)
+                        except Exception:
+                            pass
+                pending = [entry for entry in batch.get("items") or []
+                           if entry.get("status") not in ("verified", "rolled_back")]
+                st["result"] = {
+                    "journal_id": batch.get("id"), "moved": len(verified),
+                    "failed": failed, "pending": len(pending),
+                    "blocked": [{"path": item.get("target"), "reason": item.get("msg")}
+                                for item in pending][:50],
+                }
+                st["running"] = False
+                if not cancelled:
+                    st["msg"] = "已移动 %d 个%s%s" % (
+                        len(verified),
+                        ("，失败 %d 个" % len(failed)) if failed else "",
+                        ("，待续跑 %d 个" % len(pending)) if pending else "")
+                self._job_finish(job_id, "cancelled" if cancelled else
+                                 ("done" if not pending and not failed else "failed"),
+                                 st.get("msg"))
+
+        threading.Thread(target=run, daemon=True).start()
+        return {"ok": True, "started": True, "total": len(items),
+                "journal_id": batch["id"]}
+
+    def _storage_move_verify(self, entry):
+        target = str(entry.get("target") or "")
+        src = str(entry.get("src") or "")
+        if not os.path.isfile(target):
+            return "目标文件不存在"
+        if src and os.path.exists(src):
+            return "源文件仍存在（复制可能未完成）"
+        expected = int(entry.get("size") or 0)
+        if expected:
+            try:
+                actual = os.path.getsize(target)
+            except OSError as exc:
+                return "读取目标大小失败：%s" % str(exc)[:120]
+            if actual != expected:
+                return "目标大小不一致（期望 %d，实际 %d）" % (expected, actual)
+        return ""
+
+    def _storage_move_revert(self, entry):
+        try:
+            if (os.path.isfile(entry.get("target") or "")
+                    and not os.path.lexists(entry.get("src") or "")):
+                ok, _messages = model_manager.rename_model_bundle(
+                    entry["target"], entry["src"])
+                return "；已回退到源目录" if ok else "；回退失败，请检查两侧文件"
+        except Exception as exc:
+            return "；回退失败：%s" % str(exc)[:120]
+        return ""
+
+    def _storage_move_apply_rows(self, entries):
+        mapping = {os.path.normcase(os.path.abspath(entry.get("src") or "")): entry
+                   for entry in entries if isinstance(entry, dict)}
+        seen = set()
+        for key in ("model_rows", "_model_inventory"):
+            rows = getattr(self, key, None)
+            if not isinstance(rows, list) or id(rows) in seen:
+                continue
+            seen.add(id(rows))
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                key = os.path.normcase(os.path.abspath(str(row.get("path") or "")))
+                entry = mapping.get(key)
+                if entry:
+                    row["path"] = entry["target"]
+                    row["name"] = os.path.basename(entry["target"])
+                    continue
+                entry = next((item for item in entries if isinstance(item, dict)
+                              and key == os.path.normcase(os.path.abspath(
+                                  str(item.get("target") or "")))), None)
+                if entry:
+                    row["path"] = entry["src"]
+                    row["name"] = os.path.basename(entry["src"])
+        self._model_index_cache = None
+
+    def _storage_move_resume(self, data):
+        if getattr(self, "mm_progress", {}).get("running"):
+            return {"ok": False, "msg": "有其它任务在执行中，稍后再试"}
+        doc = self._storage_move_load()
+        batch = storage_center.journal_batch(doc, str(data.get("batch_id") or ""))
+        if not batch:
+            return {"ok": False, "msg": "没有可续跑的迁移批次"}
+        pending = [entry for entry in batch.get("items") or []
+                   if entry.get("status") not in ("verified", "rolled_back")]
+        if not pending:
+            return {"ok": False, "msg": "这个批次没有未完成项"}
+        if not data.get("confirm"):
+            return {"ok": False, "need_confirm": True, "pending": len(pending),
+                    "msg": "续跑会继续移动未完成项；确认后才执行"}
+        missing = [entry for entry in pending
+                   if not os.path.isfile(entry.get("src") or "")
+                   and not os.path.isfile(entry.get("target") or "")]
+        for entry in missing:
+            storage_center.journal_mark(batch, entry["src"], "failed", "源与目标都不存在")
+        items = [{"path": entry["src"], "target": entry["target"],
+                  "size": entry.get("size") or 0}
+                 for entry in pending if entry not in missing]
+        if not items:
+            self._storage_move_save(doc)
+            return {"ok": False, "msg": "没有可续跑的文件（源与目标都不存在）"}
+        return self._storage_move_start(items, batch, doc)
+
+    def _storage_move_rollback(self, data):
+        if getattr(self, "mm_progress", {}).get("running"):
+            return {"ok": False, "msg": "有其它任务在执行中，稍后再试"}
+        doc = self._storage_move_load()
+        batch = storage_center.journal_batch(doc, str(data.get("batch_id") or ""))
+        if not batch:
+            return {"ok": False, "msg": "没有可回滚的迁移批次"}
+        done = [entry for entry in batch.get("items") or []
+                if entry.get("status") == "verified"]
+        if not done:
+            return {"ok": False, "msg": "这个批次没有可回滚的已完成项"}
+        if not data.get("confirm"):
+            return {"ok": False, "need_confirm": True, "count": len(done),
+                    "msg": "回滚会把已移动的文件移回源目录；确认后才执行"}
+        self.mm_progress = {"operation": "storage_rollback", "running": True,
+                            "journal_id": batch.get("id"), "total": len(done),
+                            "done": 0, "msg": "准备回滚…", "result": None}
+        st = self.mm_progress
+        job_id = self._job_attach("storage_move", "回滚迁移批次", len(done), st,
+                                  {"journal_id": batch.get("id")})
+
+        def run():
+            restored, failed = [], []
+            try:
+                for entry in done:
+                    st["msg"] = "回滚 %s" % os.path.basename(entry["target"])
+                    if not os.path.isfile(entry.get("target") or ""):
+                        storage_center.journal_mark(batch, entry["src"], "failed",
+                                                    "目标已不存在，无法回滚")
+                        failed.append(entry)
+                    elif os.path.lexists(entry.get("src") or ""):
+                        storage_center.journal_mark(batch, entry["src"], "failed",
+                                                    "源位置已有同名文件，未覆盖")
+                        failed.append(entry)
+                    else:
+                        try:
+                            ok, messages = model_manager.rename_model_bundle(
+                                entry["target"], entry["src"])
+                        except Exception as exc:
+                            ok, messages = False, [str(exc)[:120]]
+                        if ok:
+                            storage_center.journal_mark(batch, entry["src"], "rolled_back", "")
+                            restored.append(entry)
+                        else:
+                            storage_center.journal_mark(
+                                batch, entry["src"], "failed",
+                                (messages or ["回滚失败"])[0])
+                            failed.append(entry)
+                    st["done"] += 1
+                    self._storage_move_save(doc)
+                batch["status"] = "rolled_back" if not failed else "partial"
+            finally:
+                batch["updated_at"] = int(time.time())
+                self._storage_move_save(doc)
+                self._storage_move_apply_rows(restored)
+                self._archive_invalidate([], sync_index=False)
+                self._model_index_sync()
+                st["result"] = {"restored": len(restored), "failed": failed}
+                st["running"] = False
+                st["msg"] = "已回滚 %d 个%s" % (
+                    len(restored), ("，失败 %d 个" % len(failed)) if failed else "")
+                self._job_finish(job_id, "done" if not failed else "failed", st["msg"])
+
+        threading.Thread(target=run, daemon=True).start()
+        return {"ok": True, "started": True, "total": len(done)}
 
     def hash_index_start(self, paths=None, refresh=False):
         """启动内容索引（后台单线程只读）。paths 为空时扫配置的模型根。"""
@@ -14553,7 +15206,7 @@ class Api:
             return json.dumps({"ok": False, "msg": "归档计划生成失败：%s" % str(e)[:200]},
                               ensure_ascii=False)
 
-    def _archive_invalidate(self, paths):
+    def _archive_invalidate(self, paths, sync_index=False):
         keys = {os.path.normcase(os.path.abspath(str(p))) for p in paths or []}
         def drop(rows):
             return [row for row in (rows or [])
@@ -14578,6 +15231,8 @@ class Api:
         elif inventory is not None:
             self.model_rows = self._model_inventory
         self._model_index_cache = None
+        if sync_index:
+            self._model_index_sync(prune=True)
         self._model_index_key = None
         self._model_index_rows = None
         self._workflow_usage_cache = None
@@ -14616,7 +15271,7 @@ class Api:
                 }, ensure_ascii=False)
             out = model_archive.apply(items, self._archive_manifest_file())
             if out.get("ok"):
-                self._archive_invalidate(out.get("archived") or [])
+                self._archive_invalidate(out.get("archived") or [], sync_index=True)
                 out["state"] = self._archive_state()
                 out["msg"] = "已归档 %d 个模型（可随时恢复）" % int(out.get("count") or 0)
             return json.dumps(out, ensure_ascii=False)
@@ -14655,7 +15310,7 @@ class Api:
                 }, ensure_ascii=False)
             out = model_archive.apply_restore(items, self._archive_manifest_file())
             if out.get("ok"):
-                self._archive_invalidate([])
+                self._archive_invalidate([], sync_index=True)
                 out["state"] = self._archive_state()
                 out["msg"] = "已恢复 %d 个模型；重新扫描模型库后可见" % int(out.get("count") or 0)
             return json.dumps(out, ensure_ascii=False)

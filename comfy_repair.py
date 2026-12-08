@@ -4,9 +4,16 @@
 只读：不安装节点包、不下载模型、不执行命令。节点包命令只含公开 repo 地址；
 模型步骤复用依赖面板的下载参数，真正下载仍由用户确认。
 """
+import hashlib
+import json
+import os
 import re
+import time
 
 MAX_STEPS = 100
+SESSION_FILE = "repair_sessions.json"
+MAX_SESSIONS = 200
+SESSION_STATUSES = ("done", "skipped")
 
 
 def _repo(value):
@@ -80,6 +87,80 @@ def plan(prepare):
                          "msg": str(blocker.get("label") or "")[:300],
                          "hint": "修复后重新生成准备计划。"})
 
+    steps = steps[:MAX_STEPS]
+    unique, seen = [], set()
+    for step in steps:
+        step["id"] = _step_id(step)
+        if step["id"] in seen:
+            continue
+        seen.add(step["id"])
+        unique.append(step)
+    steps = unique
     return {"ok": True, "ready": not steps and not blockers,
-            "steps": steps[:MAX_STEPS], "blockers": blockers[:50],
+            "steps": steps, "blockers": blockers[:50],
             "warnings": list(prepare.get("warnings") or [])[:30]}
+
+
+def _step_id(step):
+    seed = "|".join([str(step.get("kind") or ""), str(step.get("title") or ""),
+                     str(step.get("repo") or ""), str(step.get("model_id") or ""),
+                     str(step.get("version_id") or ""),
+                     ",".join(str(item) for item in (step.get("classes") or [])[:20]),
+                     ",".join(str(item) for item in (step.get("file_ids") or [])[:20])])
+    return "step-" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+
+
+def _session_key(path):
+    return os.path.normcase(os.path.abspath(str(path or "")))
+
+
+def load_sessions(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        data = {}
+    sessions = data.get("sessions") if isinstance(data, dict) else {}
+    return {"sessions": sessions if isinstance(sessions, dict) else {}}
+
+
+def save_sessions(path, data):
+    sessions = (data or {}).get("sessions") or {}
+    if len(sessions) > MAX_SESSIONS:
+        keep = sorted(sessions.items(), key=lambda item: int(
+            (item[1] or {}).get("updated_at") or 0), reverse=True)[:MAX_SESSIONS]
+        sessions = dict(keep)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        json.dump({"sessions": sessions}, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def session_get(data, workflow):
+    entry = ((data or {}).get("sessions") or {}).get(_session_key(workflow)) or {}
+    steps = entry.get("steps") if isinstance(entry.get("steps"), dict) else {}
+    return {str(key): status for key, status in steps.items()
+            if status in SESSION_STATUSES}
+
+
+def session_set(data, workflow, step_id, status):
+    step_id = str(step_id or "").strip()[:80]
+    status = str(status or "").strip().lower()
+    if not step_id:
+        raise ValueError("步骤 id 不能为空")
+    if status not in SESSION_STATUSES:
+        raise ValueError("状态只能是 done 或 skipped")
+    data = data if isinstance(data, dict) else {}
+    sessions = data.setdefault("sessions", {})
+    key = _session_key(workflow)
+    entry = sessions.setdefault(key, {"workflow": str(workflow or ""),
+                                      "steps": {}, "updated_at": 0})
+    entry.setdefault("steps", {})[step_id] = status
+    entry["updated_at"] = int(time.time())
+    return entry
+
+
+def session_clear(data, workflow):
+    sessions = (data or {}).get("sessions") or {}
+    return sessions.pop(_session_key(workflow), None)

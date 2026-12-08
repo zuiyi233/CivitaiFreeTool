@@ -120,3 +120,16 @@ body.side-panel #sideLocal[data-state="unknown"]{color:var(--dim)}
   .filters select{max-width:none;flex:1 1 120px}
   #sort{max-width:none}
 }
+
+
+/* ---- 侧栏 3.0：≤320px 隐藏非必要列，禁止横向滚动 ---- */
+@media (max-width:320px){
+  body.side-panel{overflow-x:hidden}
+  body.side-panel .card{padding:8px}
+  body.side-panel .tab-row{gap:6px;padding:8px;flex-wrap:wrap}
+  body.side-panel .tab-row img.thumb{display:none}
+  body.side-panel .tab-row .row-state{display:none}
+  body.side-panel .tools{flex-wrap:wrap}
+  body.side-panel .filters select{flex:1 1 100%;max-width:100%}
+  body.side-panel #tabList{max-height:calc(100vh - 340px)}
+}

@@ -1,0 +1,12 @@
+const {chromium}=require(process.env.PLAYWRIGHT_PATH),server=require('../scripts/preview_endfield_settings.cjs'),assert=require('node:assert/strict');
+(async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const browser=await chromium.launch();try{const page=await browser.newPage({viewport:{width:1200,height:820}});const errors=[];page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:'+server.address().port+'/?models=grid');await page.waitForFunction(()=>window.__ready);await page.waitForTimeout(300);
+await page.evaluate(()=>{window.repairCalls=[];const old=api.call.bind(api);api.call=async(n,...a)=>{window.repairCalls.push([n,...a]);if(n==='comfy_repair_plan')return{ok:true,path:a[0],ready:false,steps:[{id:'s1',kind:'node_pack',title:'Impact Pack',repo:'https://github.com/x/y',classes:['FaceDetailer'],command:'git clone https://github.com/x/y',hint:''},{id:'s2',kind:'model',title:'cat.safetensors',model_id:'1',version_id:'2',file_ids:['3'],command:'',hint:'用依赖面板下载'}],blockers:[],warnings:[]};if(n==='repair_session_get')return{ok:true,steps:{s1:'skipped'}};if(n==='repair_session_set')return{ok:true};return old(n,...a);};});
+await page.evaluate(()=>window.CFTWorkflowRepair.open('D:/wf/a.json'));
+await page.waitForSelector('[data-wr-step="s1"]');
+assert.equal(await page.locator('[data-wr-step="s1"]').isChecked(),false,'已跳过步骤保持未勾选');
+assert.equal(await page.locator('[data-wr-step="s2"]').isChecked(),true,'默认勾选');
+await page.locator('[data-wr-step="s2"]').uncheck();
+await page.waitForFunction(()=>window.repairCalls.some(c=>c[0]==='repair_session_set'&&c[1]==='D:/wf/a.json'&&c[2]==='s2'&&c[3]==='skipped'));
+await page.locator('[data-wr="close"]').click();
+assert.equal(errors.length,0,'修复会话勾选不应抛异常');
+console.log('PASS 修复会话：勾选持久化、跳过状态恢复');}finally{await browser.close();server.close();}})().catch(e=>{console.error(e);process.exitCode=1;server.close();});

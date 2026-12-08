@@ -16,11 +16,12 @@
     else if (typeof window.setStatus === "function") window.setStatus(msg);
   };
   let dlg = null, mask = null, body = null, noteEl = null, current = null, currentPath = "", opener = null;
+  let session = {};
 
   function close() {
     if (mask) { mask.remove(); mask = null; }
     if (dlg) { dlg.remove(); dlg = null; }
-    body = null; noteEl = null; current = null; currentPath = "";
+    body = null; noteEl = null; current = null; currentPath = ""; session = {};
     if (opener && typeof opener.focus === "function") { try { opener.focus(); } catch (_) {} }
     opener = null;
   }
@@ -76,7 +77,9 @@
     });
     dlg.querySelector('[data-wr="close"]').onclick = close;
     dlg.querySelector('[data-wr="copy"]').onclick = async () => {
-      const commands = ((current && current.steps) || []).map((step) => step.command).filter(Boolean);
+      const commands = ((current && current.steps) || [])
+        .filter((step) => session[step.id] !== "skipped")
+        .map((step) => step.command).filter(Boolean);
       if (!commands.length) { note(t("repair.noCommands"), true); return; }
       try {
         await window.__copyText(commands.join("\n"));
@@ -89,7 +92,12 @@
   function stepHtml(step) {
     const kind = { node_pack: "repair.kindNodePack", node_classes: "repair.kindNodeClasses",
       model: "repair.kindModel" }[step.kind];
-    return '<div class="wr-step"><div class="grow"><b>' + escText(step.title || t("common.untitled")) + "</b>" +
+    const skipped = session[step.id] === "skipped";
+    return '<div class="wr-step" data-wr-row="' + escText(step.id) + '">' +
+      '<input type="checkbox" data-wr-step="' + escText(step.id) + '"' +
+      (skipped ? "" : " checked") + ' aria-label="' + escText(step.title || t("common.untitled")) + '">' +
+      '<div class="grow"><b' + (skipped ? ' class="wr-dim"' : "") + ">" +
+      escText(step.title || t("common.untitled")) + "</b>" +
       (kind ? ' <span class="wr-kind">' + escText(t(kind)) + "</span>" : "") +
       ((step.classes || []).length ? '<div class="wr-dim">' +
         escText(t("repair.nodes", { list: step.classes.join("、") })) + "</div>" : "") +
@@ -104,10 +112,17 @@
 
   async function load(path) {
     body.innerHTML = '<div class="wr-dim" style="padding:10px">' + escText(t("common.loading")) + "</div>";
-    let data = {};
-    try { data = asJson(await api.call("comfy_repair_plan", path)); }
-    catch (e) { data = { ok: false, msg: t("common.backendDown", { msg: (e && e.message) || e }) }; }
+    let data = {}, saved = {};
+    try {
+      const [planRaw, sessionRaw] = await Promise.all([
+        api.call("comfy_repair_plan", path),
+        api.call("repair_session_get", path).catch(() => ({ ok: false, steps: {} })),
+      ]);
+      data = asJson(planRaw);
+      saved = asJson(sessionRaw);
+    } catch (e) { data = { ok: false, msg: t("common.backendDown", { msg: (e && e.message) || e }) }; }
     if (!dlg) return;
+    session = (saved && saved.steps) || {};
     if (!data.ok) {
       body.innerHTML = '<div class="wr-low">' + escText(data.msg || t("repair.failed")) + "</div>";
       return;
@@ -128,6 +143,22 @@
         steps.map(stepHtml).join("") + "</div>" : "") +
       ((data.warnings || []).length ? '<div class="wr-dim" style="margin-top:8px">' +
         data.warnings.map((item) => "· " + escText(item)).join("<br>") + "</div>" : "");
+    body.querySelectorAll("[data-wr-step]").forEach((box) => {
+      box.addEventListener("change", async () => {
+        const stepId = box.dataset.wrStep;
+        const status = box.checked ? "done" : "skipped";
+        session[stepId] = status;
+        const row = box.closest("[data-wr-row]");
+        const title = row && row.querySelector("b");
+        if (title) title.classList.toggle("wr-dim", !box.checked);
+        try {
+          const res = asJson(await api.call("repair_session_set", currentPath, stepId, status));
+          if (!res.ok) note(res.msg || t("repair.sessionFailed"), true);
+        } catch (e) {
+          note(t("common.backendDown", { msg: (e && e.message) || e }), true);
+        }
+      });
+    });
     note(t("repair.note"));
   }
 

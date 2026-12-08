@@ -124,5 +124,151 @@ class NextIterationApiTests(unittest.TestCase):
         self.assertEqual(group["items"][0]["path"], second)
 
 
+    def test_scan_auto_syncs_index(self):
+        path = self.make("fresh.safetensors")
+        rows = [{"path": path, "name": "fresh.safetensors", "base": "SDXL 1.0",
+                 "type": "LORA", "size": 8}]
+        api = self.api(rows)
+        with patch.object(config, "APP_DIR", str(self.app)):
+            started = api.scan_models()
+            self.assertTrue(started.get("started"), started)
+            deadline = time.time() + 10
+            while api.mm_scan_state.get("running") and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertIn("扫描完成", api.mm_scan_state.get("msg") or "")
+            stats = json.loads(api.mm_storage("index_stats"))
+            self.assertEqual(stats["count"], 1, stats)
+            self.assertEqual(stats["drift"], 0, stats)
+            result = json.loads(api.global_search("fresh", kinds="models"))
+        group = [g for g in result["groups"] if g.get("kind") == "models"][0]
+        self.assertEqual(group["total"], 1)
+        self.assertEqual(group["items"][0]["path"], path)
+
+    def test_index_total_and_prune(self):
+        rows = []
+        for index in range(30):
+            path = self.make("lora_%02d.safetensors" % index)
+            rows.append({"path": path, "name": "lora_%02d.safetensors" % index,
+                         "type": "LORA", "base": "SDXL 1.0", "size": 8, "mtime": index})
+        api = self.api(rows)
+        with patch.object(config, "APP_DIR", str(self.app)):
+            synced = json.loads(api.mm_storage("index_sync"))
+            self.assertTrue(synced["ok"], synced)
+            self.assertEqual(synced["count"], 30)
+            found = json.loads(api.global_search("lora", kinds="models", limit=5))
+            group = [g for g in found["groups"] if g.get("kind") == "models"][0]
+            self.assertEqual(group["total"], 30, group)
+            self.assertEqual(len(group["items"]), 5)
+            os.remove(rows[0]["path"])
+            pruned = json.loads(api.mm_storage("index_sync", {"prune": True}))
+            self.assertTrue(pruned["ok"], pruned)
+            self.assertEqual(pruned["count"], 29)
+            # 内存行仍保留已删除文件，drift 如实反映“内存 30 / 索引 29”
+            self.assertEqual(pruned["drift"], 1)
+
+
+    def test_download_schedule_state_shared_by_storage_and_page(self):
+        import download_schedule
+        api = self.api([])
+        api.cfg.update({"download_schedule": "22:00-06:00",
+                        "download_schedule_enabled": True})
+        closed = time.struct_time((2026, 12, 8, 6, 0, 0, 1, 342, -1))
+        with patch.object(config, "APP_DIR", str(self.app)),                 patch.object(download_schedule.time, "localtime", return_value=closed):
+            page = api.download_schedule_state()
+            storage = json.loads(api.mm_storage("status"))
+        self.assertFalse(page["allowed"])
+        self.assertEqual(page["seconds_until_open"], 57600)
+        self.assertFalse(storage["schedule"]["allowed"])
+        self.assertEqual(storage["schedule"]["next_open_at"], page["next_open_at"])
+
+    def _move_batch(self, api, progress):
+        journal = json.loads((self.app / "storage_move_journal.json").read_text(encoding="utf-8"))
+        return journal["batches"][-1], progress
+
+    def test_move_resume_and_rollback(self):
+        path = self.make("a.safetensors")
+        rows = [{"path": path, "name": "a.safetensors", "size": 8}]
+        api = self.api(rows)
+        import model_manager
+        with patch.object(config, "APP_DIR", str(self.app)):
+            real = model_manager.rename_model_bundle
+
+            def fail_once(src, dst):
+                return False, ["模拟跨盘失败"]
+
+            with patch.object(model_manager, "rename_model_bundle", side_effect=fail_once):
+                started = json.loads(api.mm_storage("move_apply", {
+                    "src": str(self.root), "dst": str(self.dst), "paths": [path]}))
+                self.assertTrue(started["ok"], started)
+                progress = self.wait(api)
+            self.assertEqual(progress["result"]["pending"], 1, progress)
+            batch = json.loads((self.app / "storage_move_journal.json").read_text(encoding="utf-8"))["batches"][-1]
+            self.assertEqual(batch["status"], "partial")
+            self.assertEqual(batch["items"][0]["attempts"], 1)
+            self.assertTrue(os.path.isfile(path))
+            # 续跑未确认：只返回 need_confirm，不动文件
+            need = json.loads(api.mm_storage("move_resume", {"batch_id": batch["id"]}))
+            self.assertTrue(need["need_confirm"], need)
+            self.assertTrue(os.path.isfile(path))
+            resumed = json.loads(api.mm_storage("move_resume", {
+                "batch_id": batch["id"], "confirm": True}))
+            self.assertTrue(resumed["ok"], resumed)
+            progress = self.wait(api)
+            self.assertEqual(progress["result"]["moved"], 1, progress)
+            self.assertTrue((self.dst / "a.safetensors").is_file())
+            self.assertFalse(os.path.exists(path))
+            # 回滚
+            need_rb = json.loads(api.mm_storage("move_rollback", {"batch_id": batch["id"]}))
+            self.assertTrue(need_rb["need_confirm"], need_rb)
+            rolled = json.loads(api.mm_storage("move_rollback", {
+                "batch_id": batch["id"], "confirm": True}))
+            self.assertTrue(rolled["ok"], rolled)
+            progress = self.wait(api)
+            self.assertEqual(progress["result"]["restored"], 1, progress)
+            self.assertTrue(os.path.isfile(path))
+            self.assertFalse((self.dst / "a.safetensors").exists())
+            journal = json.loads((self.app / "storage_move_journal.json").read_text(encoding="utf-8"))
+        self.assertEqual(journal["batches"][-1]["status"], "rolled_back")
+
+    def test_move_preflight_rejects_low_space(self):
+        path = self.make("a.safetensors")
+        rows = [{"path": path, "name": "a.safetensors", "size": 8}]
+        api = self.api(rows)
+        with patch.object(config, "APP_DIR", str(self.app)),                 patch("storage_center._free_bytes", return_value=1):
+            out = json.loads(api.mm_storage("move_apply", {
+                "src": str(self.root), "dst": str(self.dst), "paths": [path]}))
+        self.assertFalse(out["ok"])
+        self.assertIn("空间不足", out["msg"] + json.dumps(out.get("blocked"), ensure_ascii=False))
+        self.assertTrue(os.path.isfile(path))
+        self.assertFalse((self.app / "storage_move_journal.json").exists())
+
+    def test_cross_volume_branch_rolls_back(self):
+        import model_manager
+        src = self.root / "cross.safetensors"
+        src.write_bytes(b"cross")
+        side = self.root / "cross.civitai.info"
+        side.write_text("{}", encoding="utf-8")
+        dst = self.dst / "cross.safetensors"
+        real_split = os.path.splitdrive
+        real_move = model_manager.shutil.move
+        calls = []
+
+        def fake_split(path):
+            drive, rest = real_split(path)
+            calls.append((drive, rest))
+            return ("D:", rest) if str(path).endswith("cross.safetensors") else ("E:", rest)
+
+        def fake_move(a, b):
+            return os.rename(a, b)
+
+        with patch.object(model_manager.os.path, "splitdrive", side_effect=fake_split),                 patch.object(model_manager.shutil, "move", side_effect=fake_move):
+            ok, messages = model_manager.rename_model_bundle(str(src), str(dst))
+        self.assertTrue(ok, messages)
+        self.assertTrue(dst.is_file())
+        self.assertTrue((self.dst / "cross.civitai.info").is_file())
+        self.assertFalse(src.exists())
+        self.assertTrue(calls)
+
+
 if __name__ == "__main__":
     unittest.main()

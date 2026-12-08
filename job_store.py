@@ -1,0 +1,115 @@
+# -*- coding: utf-8 -*-
+"""统一作业中心：jobs.json 原子写、最近 200 条、启动时把遗留 running 标 interrupted。
+
+只存进度与结果摘要，不存大对象；路径等元信息由调用方决定，失败任务不自动重试。
+"""
+import json
+import os
+import threading
+import time
+import uuid
+
+STATUSES = ("running", "done", "failed", "cancelled", "interrupted")
+FINISHED = ("done", "failed", "cancelled", "interrupted")
+MAX_JOBS = 200
+
+
+class JobStore:
+    def __init__(self, path, limit=MAX_JOBS):
+        self.path = str(path)
+        self.limit = max(1, int(limit or MAX_JOBS))
+        self._lock = threading.RLock()
+        self._jobs = []
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            jobs = data.get("jobs") if isinstance(data, dict) else data
+            self._jobs = [item for item in (jobs or []) if isinstance(item, dict) and item.get("id")]
+        except (OSError, ValueError, TypeError):
+            self._jobs = []
+
+    def _write(self):
+        parent = os.path.dirname(os.path.abspath(self.path))
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            pass
+        tmp = self.path + ".tmp"
+        payload = json.dumps({"jobs": self._jobs[-self.limit:]}, ensure_ascii=False, indent=1)
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(payload)
+        os.replace(tmp, self.path)
+
+    def _trim(self):
+        if len(self._jobs) > self.limit:
+            self._jobs = self._jobs[-self.limit:]
+
+    def create(self, kind, label, total=0, meta=None):
+        job = {"id": time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6],
+               "kind": str(kind or "task"), "label": str(label or ""),
+               "status": "running", "total": max(0, int(total or 0)), "done": 0,
+               "message": "", "error": "", "created_at": int(time.time()),
+               "finished_at": 0, "meta": dict(meta or {})}
+        with self._lock:
+            self._jobs.append(job)
+            self._trim()
+            self._write()
+        return dict(job)
+
+    def get(self, job_id):
+        with self._lock:
+            return next((dict(job) for job in self._jobs
+                         if str(job.get("id")) == str(job_id)), None)
+
+    def update(self, job_id, **fields):
+        with self._lock:
+            job = next((item for item in self._jobs
+                        if str(item.get("id")) == str(job_id)), None)
+            if job is None:
+                return None
+            for key in ("total", "done", "message", "error", "meta"):
+                if key in fields:
+                    job[key] = fields[key]
+            if fields.get("status") in STATUSES:
+                job["status"] = fields["status"]
+                if fields["status"] in FINISHED and not job.get("finished_at"):
+                    job["finished_at"] = int(time.time())
+            self._write()
+            return dict(job)
+
+    def finish(self, job_id, status="done", message=None, error=""):
+        if status not in FINISHED:
+            status = "done"
+        fields = {"status": status, "error": str(error or "")}
+        if message is not None:
+            fields["message"] = str(message or "")
+        return self.update(job_id, **fields)
+
+    def list(self, limit=50, status=""):
+        with self._lock:
+            rows = list(self._jobs)
+            if status:
+                rows = [job for job in rows if job.get("status") == status]
+            return [dict(job) for job in rows[::-1][:max(1, int(limit or 50))]]
+
+    def clear_finished(self):
+        with self._lock:
+            self._jobs = [job for job in self._jobs if job.get("status") not in FINISHED]
+            self._write()
+            return len(self._jobs)
+
+    def mark_interrupted(self):
+        changed = 0
+        with self._lock:
+            for job in self._jobs:
+                if job.get("status") == "running":
+                    job["status"] = "interrupted"
+                    job["finished_at"] = int(time.time())
+                    job["message"] = job.get("message") or "上次运行未完成"
+                    changed += 1
+            if changed:
+                self._write()
+        return changed

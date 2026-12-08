@@ -5,8 +5,10 @@
 真正移动由 webui 复用 model_manager.rename_model_bundle，并写 storage_move_log.json。
 """
 import heapq
+import json
 import os
 import shutil
+import time
 
 MAX_TOP = 20
 MAX_WALK_FILES = 200000
@@ -131,8 +133,12 @@ def _duplicates(entries, roots, limit=MAX_TOP):
     return {"groups": picked[:limit], "group_count": len(picked), "bytes": waste}
 
 
+class ScanCancelled(Exception):
+    pass
+
+
 def scan(roots, rows=None, hash_entries=None, archive_dir="",
-         low_free_gb=DEFAULT_LOW_FREE_GB):
+         low_free_gb=DEFAULT_LOW_FREE_GB, should_stop=None):
     """多根目录只读统计；返回给存储中心弹窗直接渲染的结构。"""
     roots = [str(root) for root in (roots or []) if str(root or "").strip()]
     seen, unique = set(), []
@@ -148,6 +154,8 @@ def scan(roots, rows=None, hash_entries=None, archive_dir="",
         low_bytes = DEFAULT_LOW_FREE_GB * 1024 ** 3
     items = []
     for root in unique:
+        if should_stop is not None and should_stop():
+            raise ScanCancelled()
         usage = walk_root(root)
         free = _free_bytes(usage["path"]) if usage.get("exists") else 0
         item = {**usage, "free_bytes": free, "low_free": bool(
@@ -160,6 +168,8 @@ def scan(roots, rows=None, hash_entries=None, archive_dir="",
                 usage["path"], low_bytes / 1024 ** 3))
     top = []
     for row in rows or []:
+        if should_stop is not None and should_stop():
+            raise ScanCancelled()
         if not isinstance(row, dict):
             continue
         path = str(row.get("path") or "")
@@ -244,3 +254,115 @@ def move_plan(rows, src_root, dst_root):
         "warnings": ["跨盘移动会复制后删除，速度取决于磁盘；中断后需按日志复核。"]
         if _norm(src)[:2].casefold() != _norm(dst)[:2].casefold() else [],
     }
+
+JOURNAL_NAME = "storage_move_journal.json"
+MAX_JOURNAL_BATCHES = 10
+MOVE_MARGIN = 0.05
+MOVE_MIN_MARGIN = 50 * 1024 * 1024
+
+
+def move_preflight(items, dst_root):
+    """迁移前预检：目标存在、源消失、目标盘余量（5% + 50MB 冗余）。"""
+    dst = os.path.abspath(os.path.expanduser(str(dst_root or "").strip()))
+    problems = []
+    required = 0
+    if not os.path.isdir(dst):
+        return {"ok": False, "msg": "目标目录不存在", "blocked": [], "required": 0,
+                "free": 0}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("path") or "")
+        target = str(item.get("target") or "")
+        try:
+            size = int(item.get("size") or os.path.getsize(src))
+        except (OSError, TypeError, ValueError):
+            size = 0
+        if not src or not os.path.isfile(src):
+            problems.append({"path": src, "reason": "源文件不存在"})
+            continue
+        if target and os.path.lexists(target):
+            problems.append({"path": src, "reason": "目标已存在"})
+            continue
+        required += max(0, size)
+    free = _free_bytes(dst)
+    margin = max(int(required * MOVE_MARGIN), MOVE_MIN_MARGIN if required else 0)
+    if free and required and free < required + margin:
+        problems.append({"path": dst, "reason": "目标盘可用空间不足（需要 %.1f GB，余量 %.1f GB）" % (
+            (required + margin) / 1024 ** 3, free / 1024 ** 3)})
+    return {"ok": not problems, "blocked": problems[:50], "required": required,
+            "free": free, "margin": margin, "msg": "" if not problems else "迁移预检未通过"}
+
+
+def journal_load(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {"batches": []}
+    if not isinstance(data, dict) or not isinstance(data.get("batches"), list):
+        return {"batches": []}
+    return data
+
+
+def journal_save(path, data):
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    batches = list((data or {}).get("batches") or [])[-MAX_JOURNAL_BATCHES:]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        json.dump({"batches": batches}, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def journal_new(batch_id, src, dst, items):
+    now = int(time.time())
+    return {
+        "id": str(batch_id), "src": str(src or ""), "dst": str(dst or ""),
+        "created_at": now, "updated_at": now, "status": "planned",
+        "items": [{
+            "src": str(item.get("path") or ""),
+            "target": str(item.get("target") or ""),
+            "size": max(0, int(item.get("size") or 0)),
+            "status": "planned", "attempts": 0, "msg": "",
+        } for item in (items or []) if isinstance(item, dict)],
+    }
+
+
+def journal_batch(data, batch_id=""):
+    batches = (data or {}).get("batches") or []
+    if batch_id:
+        return next((b for b in batches if str(b.get("id")) == str(batch_id)), None)
+    return batches[-1] if batches else None
+
+
+def journal_mark(batch, src, status, msg="", size=None):
+    if not isinstance(batch, dict):
+        return
+    for item in batch.get("items") or []:
+        if _norm(item.get("src")) != _norm(src):
+            continue
+        item["status"] = status
+        item["msg"] = str(msg or "")[:300]
+        if size is not None:
+            item["size"] = max(0, int(size))
+        if status == "moving":
+            item["attempts"] = int(item.get("attempts") or 0) + 1
+        batch["updated_at"] = int(time.time())
+        return item
+    return None
+
+
+def journal_summary(batch):
+    items = (batch or {}).get("items") or []
+    counts = {}
+    for item in items:
+        counts[item.get("status") or "planned"] = counts.get(item.get("status") or "planned", 0) + 1
+    return {"id": (batch or {}).get("id", ""), "status": (batch or {}).get("status", ""),
+            "src": (batch or {}).get("src", ""), "dst": (batch or {}).get("dst", ""),
+            "updated_at": (batch or {}).get("updated_at", 0),
+            "total": len(items), "counts": counts,
+            "pending": sum(1 for item in items
+                           if item.get("status") not in ("verified", "rolled_back")),
+            "verified": sum(1 for item in items if item.get("status") == "verified"),
+            "failed": sum(1 for item in items if item.get("status") == "failed")}

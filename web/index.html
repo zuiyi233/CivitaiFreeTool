@@ -51,6 +51,7 @@
 <link rel="stylesheet" href="followup-controls.css"/>
 <link rel="stylesheet" href="performance-preferences.css"/>
 <link rel="stylesheet" href="i18n.css"/>
+<link rel="stylesheet" href="jobs-center.css"/>
 <link rel="stylesheet" href="model-full-detail.css"/>
 </head>
 <body>
@@ -127,6 +128,7 @@
       <button class="nav-tab" data-page="settings" data-nav-icon="settings">设置</button>
     </div>
     <div class="nav-right">
+      <button class="btn nav-jobs-btn" id="jobsBtn" type="button" aria-label="作业中心" data-i18n-aria-label="jobs.title" data-tip="查看扫描、存储、迁移、补全与试跑的进度和历史"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-clock"/></svg><span data-i18n="jobs.title">作业</span></button>
       <button class="btn nav-search-btn" id="globalSearchBtn" type="button" aria-label="全局搜索（Ctrl+K）" data-tip="跨模型、资源库、工作流、下载记录与标签搜索（Ctrl+K）"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-search"/></svg><span>搜索</span><kbd>Ctrl K</kbd></button>
       <span id="statusText" class="status-pill">就绪</span>
     </div>
@@ -827,6 +829,7 @@
 <script src="model-share.js"></script>
 <script src="model-toolbox.js"></script>
 <script src="storage-center.js"></script>
+<script src="jobs-center.js"></script>
 <script src="model-dossier.js"></script>
 <script src="workflow-repair.js"></script>
 <script src="workflow-trial.js"></script>

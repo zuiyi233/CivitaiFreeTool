@@ -1695,6 +1695,24 @@ async function handleCheckReferenceImage(payload) {
 }
 
 // ---- onMessage 总线：归档信封 {__cft:true,to:'bg'} + 上游批量 cft-batch-*，互不覆盖 ----
+async function openExtensionSidePanel(sender) {
+  try {
+    if (ext.sidePanel && typeof ext.sidePanel.open === 'function') {
+      const windowId = sender && sender.tab ? sender.tab.windowId : null;
+      if (!Number.isFinite(windowId)) return { ok: false, msg: '找不到当前窗口' };
+      await ext.sidePanel.open({ windowId });
+      return { ok: true };
+    }
+    if (ext.sidebarAction && typeof ext.sidebarAction.open === 'function') {
+      await ext.sidebarAction.open();
+      return { ok: true };
+    }
+    return { ok: false, msg: '当前浏览器不支持侧栏 API' };
+  } catch (e) {
+    return { ok: false, msg: String((e && e.message) || e) };
+  }
+}
+
 ext.runtime.onMessage.addListener((msg, sender, respond) => {
   if (!msg) return false;
   // 归档助手信封
@@ -1780,6 +1798,9 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           break;
         case 'modelStatusQuery':
           respond(await handleModelStatusQuery(payload, sender));
+          break;
+        case 'openSidePanel':
+          respond(await openExtensionSidePanel(sender));
           break;
         case 'modelStatusCache':
           respond(await handleModelStatusCache(payload));

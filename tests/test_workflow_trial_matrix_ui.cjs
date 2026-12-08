@@ -1,0 +1,18 @@
+const {chromium}=require(process.env.PLAYWRIGHT_PATH),server=require('../scripts/preview_endfield_settings.cjs'),assert=require('node:assert/strict');
+(async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const browser=await chromium.launch();try{const page=await browser.newPage({viewport:{width:1440,height:900}});const errors=[];page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:'+server.address().port+'/?models=grid');await page.waitForFunction(()=>window.__ready);await page.waitForTimeout(300);
+await page.evaluate(()=>{window.matrixCalls=[];const old=api.call.bind(api);api.call=async(n,...a)=>{window.matrixCalls.push([n,a[0]||{}]);if(n==='trial_start')return{ok:true,id:'tm',dir:'D:/app/trial_runs/tm',devices:['GPU 0']};if(n==='trial_status')return{ok:true,running:false,record:{id:'tm',status:'done',stage:'done',error:'',variants:[{label:'a',seed:1,steps:20,cfg:7,lora_strength:1},{label:'b',seed:2,steps:20,cfg:7,lora_strength:0.867},{label:'c',seed:3,steps:20,cfg:7,lora_strength:0.733},{label:'d',seed:4,steps:20,cfg:7,lora_strength:0.6}],params:{a:{seed:1,steps:20,cfg:7,lora_strength:1},b:{seed:2,steps:20,cfg:7,lora_strength:0.867},c:{seed:3,steps:20,cfg:7,lora_strength:0.733},d:{seed:4,steps:20,cfg:7,lora_strength:0.6}},shared:{checkpoint:'sdxl.safetensors',lora_name:'cat.safetensors'},prompts:{a:'p1',b:'p2',c:'p3',d:'p4'},images:{a:['a_01.png'],b:['b_01.png'],c:['c_01.png'],d:['d_01.png']}},dir:'D:/app/trial_runs/tm'};if(n==='trial_image')return{ok:true,dataUri:'data:image/png;base64,cG5n'};return old(n,...a);};});
+await page.evaluate(()=>window.CFTWorkflowTrial.open('D:/m/checkpoints/sdxl.safetensors'));
+await page.waitForSelector('.workflow-trial');
+await page.selectOption('[data-wt="group_count"]','4');
+await page.click('[data-wt="start"]');
+await page.waitForFunction(()=>document.querySelector('[data-wt="out"]').innerText.includes('已完成'));
+await page.waitForFunction(()=>document.querySelectorAll('.wt-img').length===4);
+const args=await page.evaluate(()=>matrixCalls.find(c=>c[0]==='trial_start')[1]);
+assert.equal(args.variants.length,4,'提交四组参数');
+assert.equal(args.variants[0].label,'a');assert.equal(args.variants[3].label,'d');
+assert(Math.abs(args.variants[1].lora_strength-0.8667)<0.01,'中间组插值');
+const text=await page.locator('[data-wt="out"]').innerText();
+assert(text.includes('C')&&text.includes('D'),'渲染 C/D 列');
+await page.locator('[data-wt="close"]').click();
+assert.equal(errors.length,0,'矩阵试跑不应抛异常');
+console.log('PASS 工作流试跑矩阵：组数 4、参数插值、四列图片');}finally{await browser.close();server.close();}})().catch(e=>{console.error(e);process.exitCode=1;server.close();});

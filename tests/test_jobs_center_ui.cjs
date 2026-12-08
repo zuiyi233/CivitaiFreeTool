@@ -1,0 +1,12 @@
+const {chromium}=require(process.env.PLAYWRIGHT_PATH),server=require('../scripts/preview_endfield_settings.cjs'),assert=require('node:assert/strict');
+(async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const browser=await chromium.launch();try{const page=await browser.newPage({viewport:{width:1180,height:820}});const errors=[];page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:'+server.address().port+'/?models=grid');await page.waitForFunction(()=>window.__ready);await page.evaluate(()=>{window.jobCalls=[];const old=api.call.bind(api);api.call=async(n,...a)=>{window.jobCalls.push([n,...a]);if(n==='jobs_list')return{ok:true,jobs:[{id:'j1',kind:'storage_move',label:'迁移模型',status:'running',total:4,done:2,message:'移动 2/4',created_at:1700000000},{id:'j2',kind:'scan_models',label:'扫描',status:'failed',total:10,done:3,message:'扫描失败: boom',created_at:1700000000,finished_at:1700000100}]};if(n==='job_cancel')return{ok:true,msg:'已请求取消'};if(n==='jobs_clear')return{ok:true,remaining:0};return old(n,...a);};});
+await page.locator('#jobsBtn').click();await page.waitForSelector('.jobs-center');
+let text=await page.locator('.jobs-center').innerText();
+assert(text.includes('作业中心'),'标题');assert(text.includes('迁移模型'),'任务类型');assert(text.includes('2 / 4'),'进度');assert(text.includes('失败'),'失败状态');
+assert.equal(await page.locator('[data-job-cancel="j1"]').count(),1,'运行中可取消');
+assert.equal(await page.locator('[data-job-retry="j2"]').count(),1,'扫描失败可重试');
+await page.locator('[data-job-cancel="j1"]').click();
+await page.waitForFunction(()=>window.jobCalls.some(c=>c[0]==='job_cancel'&&c[1]==='j1'));
+await page.locator('[data-jobs-close]').click();await page.waitForSelector('.jobs-center',{state:'detached'});
+assert.deepEqual(errors,[],'作业中心不应抛异常');
+console.log('PASS 作业中心：历史列表、进度、取消、重试与关闭');}finally{await browser.close();server.close();}})().catch(e=>{console.error(e);process.exitCode=1;server.close();});

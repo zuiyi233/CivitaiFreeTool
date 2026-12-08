@@ -686,7 +686,7 @@
     ],
   }, null, 2);
   const ACTION_LABEL = { enrich: "automation.actionEnrich", archive: "automation.actionArchive",
-    notify: "automation.actionNotify" };
+    notify: "automation.actionNotify", move_to: "automation.actionMoveTo" };
 
   async function automationCall(action, payload) {
     try { return asJson(await api.call("mm_automation", action, payload || {})); }
@@ -735,6 +735,8 @@
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
       '<button class="btn" data-au="sample">' + escText(t("automation.sample")) + "</button>" +
       '<button class="btn" data-au="save">' + escText(t("common.save")) + "</button>" +
+      '<button class="btn" data-au="export">' + escText(t("automation.export")) + "</button>" +
+      '<button class="btn" data-au="import">' + escText(t("automation.import")) + "</button>" +
       '<button class="btn btn-primary" data-au="plan">' + escText(t("automation.dryRun")) + "</button>" +
       '<button class="btn" data-au="run">' + escText(t("automation.run")) + "</button></div>" +
       '<textarea class="input" data-au="text" spellcheck="false" ' +
@@ -750,6 +752,8 @@
       escText(t("automation.hint", { keys: (status.when_keys || []).join(" / ") })) + "</div>" +
       '<div data-au="out" style="margin-top:10px"></div>' +
       '<div style="margin-top:12px"><b>' + escText(t("automation.savedRules")) + '</b><div data-au="rules"></div></div>' +
+      '<div style="margin-top:12px"><b>' + escText(t("automation.notifications")) + '</b><div data-au="notifications">' +
+      automationAuditHtml(status.notifications) + "</div></div>" +
       '<div style="margin-top:12px"><b>' + escText(t("automation.audit")) + '</b><div data-au="audit">' +
       automationAuditHtml(status.audit) + "</div></div>");
     const area = body.querySelector('[data-au="text"]');
@@ -812,6 +816,32 @@
       }
       note(t("automation.saved", { count: saved.count }));
       say(t("automation.savedToast"));
+    };
+    body.querySelector('[data-au="export"]').onclick = async () => {
+      const doc = parsed();
+      if (!doc) return;
+      const outData = await automationCall("export", { rules: doc });
+      if (!outData.ok) {
+        out.innerHTML = '<div class="mt-error">' +
+          ((outData.errors || [outData.msg || t("automation.exportFailed")]).map(escText).join("<br>")) + "</div>";
+        return;
+      }
+      try {
+        await window.__copyText(outData.text || "");
+        note(t("automation.exported", { count: outData.count || 0 }));
+      } catch (_) { note(t("common.copyFailed"), true); }
+    };
+    body.querySelector('[data-au="import"]').onclick = async () => {
+      const doc = parsed();
+      if (!doc) return;
+      const imported = await automationCall("import", { text: JSON.stringify(doc) });
+      if (!imported.ok) {
+        out.innerHTML = '<div class="mt-error">' +
+          ((imported.errors || [imported.msg || t("automation.importFailed")]).map(escText).join("<br>")) + "</div>";
+        return;
+      }
+      note(t("automation.imported", { count: imported.count || 0 }));
+      show("automation");
     };
     body.querySelector('[data-au="plan"]').onclick = async () => {
       const doc = parsed();

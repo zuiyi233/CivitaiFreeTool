@@ -58,6 +58,8 @@
       '<span class="md-note" role="status" style="flex:1;min-width:0;font-size:calc(12px * var(--type-scale,1));color:var(--text-dim)"></span>' +
       '<button class="btn" type="button" data-md="folder">' + escText(t("common.openFolder")) + "</button>" +
       '<button class="btn" type="button" data-md="copy">' + escText(t("common.copyPath")) + "</button>" +
+      '<button class="btn" type="button" data-md="export-json">' + escText(t("dossier.exportJson")) + "</button>" +
+      '<button class="btn" type="button" data-md="export-md">' + escText(t("dossier.exportMarkdown")) + "</button>" +
       '<button class="btn btn-primary" type="button" data-md="close">' + escText(t("common.close")) + "</button></div>";
     if (!document.getElementById("mdStyle")) {
       const css = document.createElement("style");
@@ -130,6 +132,26 @@
         escText(t("dossier.triggers")) + "：" + model.trained_words.map(escText).join("、") + "</div>" : "") +
       ((model.tags || []).length ? '<div class="md-dim">' + escText(t("common.tags")) + "：" +
         model.tags.slice(0, 24).map(escText).join("、") + "</div>" : "") +
+      '<div class="md-section">' + escText(t("dossier.hashTitle")) + "</div>" +
+      (() => {
+        const hash = data.hash || {};
+        const totals = data.totals || {};
+        const dup = hash.duplicate_paths || [];
+        return (hash.sha256
+          ? '<div class="md-code" title="' + escText(hash.sha256) + '">sha256 · ' +
+            escText(String(hash.sha256).slice(0, 20)) + "…</div>" +
+            '<div class="md-dim">' + escText(t("dossier.hashVerifiedAt", {
+              time: fmtTime(hash.verified_at) })) + "</div>"
+          : '<div class="md-low">' + escText(t("dossier.hashUnverified")) + "</div>") +
+          (hash.original_sha256 ? '<div class="md-dim md-code">original_sha256 · ' +
+            escText(String(hash.original_sha256).slice(0, 20)) + "…</div>" : "") +
+          '<div class="md-dim">' + escText(t("dossier.totals", {
+            size: fmtSize(totals.lineage_bytes), versions: totals.versions || 0 })) + "</div>" +
+          (dup.length ? '<div class="md-dim">' + escText(t("dossier.duplicateGroup", {
+            count: dup.length, bytes: fmtSize(hash.duplicate_bytes) })) + "</div>" +
+            dup.map((item) => '<div class="md-dim md-code">· ' + escText(item) + "</div>").join("")
+            : "");
+      })() +
       '<div class="md-section">' +
       escText(t("dossier.lineage", { count: (data.lineage || []).length })) + "</div>" +
       ((data.lineage || []).length ? data.lineage.map((item) =>
@@ -156,6 +178,21 @@
         data.warnings.map((item) => "· " + escText(item)).join("<br>") + "</div>" : "");
     const site = body.querySelector('[data-md="site"]');
     if (site) site.onclick = () => api.call("open_url", model.url);
+    const exportAs = async (format) => {
+      let res = {};
+      try { res = asJson(await api.call("model_dossier_export", currentPath, format)); }
+      catch (e) { res = { ok: false, msg: t("common.backendDown", { msg: (e && e.message) || e }) }; }
+      if (!res.ok) { note(res.msg || t("dossier.exportFailed"), true); return; }
+      try {
+        await window.__copyText(res.text || "");
+        note(t("dossier.exportCopied", { name: res.filename || format }));
+        say(t("dossier.exportCopied", { name: res.filename || format }));
+      } catch (_) { note(t("common.copyFailed"), true); }
+    };
+    const jsonBtn = dlg.querySelector('[data-md="export-json"]');
+    const mdBtn = dlg.querySelector('[data-md="export-md"]');
+    if (jsonBtn) jsonBtn.onclick = () => exportAs("json");
+    if (mdBtn) mdBtn.onclick = () => exportAs("markdown");
     note(t("dossier.note"));
   }
 

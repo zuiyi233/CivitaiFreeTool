@@ -67,6 +67,39 @@ class TrialTests(unittest.TestCase):
         with self.assertRaises(workflow_trial.TrialError):
             workflow_trial.normalize(self.params(width=500))
 
+    def test_normalize_variants_matrix(self):
+        params = workflow_trial.normalize(self.params(variants=[
+            {"label": "a", "seed": 1, "steps": 20, "cfg": 7, "lora_strength": 1},
+            {"label": "b", "seed": 2, "steps": 24, "cfg": 6.5, "lora_strength": 0.75},
+            {"label": "c", "seed": 3, "steps": 28, "cfg": 6, "lora_strength": 0.5},
+        ]))
+        self.assertEqual(params["labels"], ["a", "b", "c"])
+        self.assertEqual([item["seed"] for item in params["variants"]], [1, 2, 3])
+        self.assertEqual(params["b"]["steps"], 24)
+        with self.assertRaises(workflow_trial.TrialError):
+            workflow_trial.normalize(self.params(variants=[{"seed": 1}]))
+        with self.assertRaises(workflow_trial.TrialError):
+            workflow_trial.normalize(self.params(variants=[{"label": "a"}] * 7))
+        with self.assertRaises(workflow_trial.TrialError):
+            workflow_trial.normalize(self.params(variants=[{"label": "a"}, {"label": "a"}]))
+
+    def test_run_variants_writes_each_column(self):
+        params = workflow_trial.normalize(self.params(variants=[
+            {"seed": 1}, {"seed": 2}, {"seed": 3}, {"seed": 4},
+        ]))
+        with TemporaryDirectory() as folder:
+            record = workflow_trial.new_record("t1", "m.safetensors", params)
+            self.assertEqual([item["label"] for item in record["variants"]], ["a", "b", "c", "d"])
+            workflow_trial.run_pair(record, workflow_trial.ComfyClient(
+                params["base_url"], opener=FakeHTTP()), folder, poll_interval=0)
+            for label in ("a", "b", "c", "d"):
+                self.assertEqual(len(record["images"][label]), 1, label)
+                self.assertTrue(os.path.isfile(os.path.join(folder, record["images"][label][0])))
+            saved = json.loads((Path(folder) / "trial.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["variants"]), 4)
+            self.assertEqual(len(saved["images"]), 4)
+            self.assertEqual(saved["status"], workflow_trial.STATUS_DONE)
+
     def test_build_graph_with_and_without_lora(self):
         graph = workflow_trial.build_graph(self.params(**{"seed": 3, "steps": 20,
                                                           "cfg": 7, "lora_strength": 0.8}))

@@ -236,7 +236,8 @@
       '<select class="input" data-stc="dst" aria-label="' + escText(t("common.target")) +
       '" style="flex:1;min-width:180px">' + options + "</select>" +
       '<button class="btn" data-stc="plan">' + escText(t("storage.plan")) + "</button></div>" +
-      '<div data-stc="plan-out" style="margin-top:8px"></div></div>';
+      '<div data-stc="plan-out" style="margin-top:8px"></div>' +
+      '<div data-stc="move-journal" style="margin-top:8px"></div></div>';
   }
   function bindMove(out) {
     const src = out.querySelector('[data-stc="src"]');
@@ -244,6 +245,52 @@
     const planBtn = out.querySelector('[data-stc="plan"]');
     if (!src || !dst || !planBtn) return;
     if (src.options.length > 1) dst.selectedIndex = 1;
+    const journalBox = out.querySelector('[data-stc="move-journal"]');
+    const loadJournal = async () => {
+      if (!journalBox) return;
+      const res = await call("move_status", {});
+      const rows = (res.batches || []).filter((b) =>
+        b.status === "partial" && (b.pending > 0 || b.verified > 0));
+      if (!rows.length) { journalBox.innerHTML = ""; return; }
+      journalBox.innerHTML = '<b>' + escText(t("storage.moveUnfinished")) + "</b>" +
+        rows.map((b) => '<div class="stc-row"><div class="grow">' +
+          escText(b.src || "") + " → " + escText(b.dst || "") +
+          '<div class="stc-dim">' +
+          escText(t("storage.moveUnfinishedHint", { count: b.pending || b.total })) +
+          " · " + (b.verified || 0) + "/" + (b.total || 0) + "</div></div>" +
+          '<button class="btn" data-stc-batch="' + escText(b.id) + '" data-stc-act="resume">' +
+          escText(t("storage.moveResume")) + "</button>" +
+          '<button class="btn" data-stc-batch="' + escText(b.id) + '" data-stc-act="rollback">' +
+          escText(t("storage.moveRollback")) + "</button></div>").join("");
+      journalBox.querySelectorAll("[data-stc-batch]").forEach((btn) => {
+        btn.onclick = async () => {
+          const act = btn.dataset.stcAct;
+          if (btn.dataset.armed !== "1") {
+            btn.dataset.armed = "1";
+            btn.textContent = t(act === "resume"
+              ? "storage.moveResumeConfirm" : "storage.moveRollbackConfirm");
+            return;
+          }
+          btn.disabled = true;
+          const res = await call(act === "resume" ? "move_resume" : "move_rollback",
+            { batch_id: btn.dataset.stcBatch, confirm: true });
+          if (!res.ok) {
+            btn.disabled = false;
+            note(res.msg || t("storage.moveNotStarted"), true);
+            return;
+          }
+          note(t("storage.moving"));
+          poll((p) => note(p.msg || t("storage.moving")),
+            (p) => {
+              const done = t(act === "resume" ? "storage.moveResumed" : "storage.moveRolledBack");
+              note(done);
+              say((p && p.msg) || done);
+              show("storage");
+            });
+        };
+      });
+    };
+    loadJournal();
     planBtn.onclick = async () => {
       const planOut = out.querySelector('[data-stc="plan-out"]');
       planOut.innerHTML = '<div class="stc-dim">' + escText(t("common.loading")) + "</div>";

@@ -72,6 +72,9 @@
       field("scheduler", t("trial.scheduler"), "normal") +
       field("width", t("trial.width"), "512", 'type="number" min="64" max="2048" step="8"') +
       field("height", t("trial.height"), "512", 'type="number" min="64" max="2048" step="8"') +
+      '<label class="wt-field"><span>' + escText(t("trial.groupCount")) + '</span>' +
+      '<select class="input" data-wt="group_count"><option value="2" selected>2</option>' +
+      '<option value="3">3</option><option value="4">4</option></select></label>' +
       "</div>" +
       '<label class="wt-field wt-wide"><span>' + escText(t("trial.positive")) +
       '</span><textarea class="input" data-wt="positive" rows="2" style="resize:vertical"></textarea></label>' +
@@ -141,20 +144,40 @@
     const n = Number(value(key));
     return Number.isFinite(n) ? n : fallback;
   }
+  function variantPayload(a, b, count) {
+    if (count <= 2) return undefined;
+    const labels = ["a", "b", "c", "d"];
+    const out = [];
+    for (let index = 0; index < count; index++) {
+      const frac = index / (count - 1);
+      out.push({
+        label: labels[index],
+        seed: index === 0 ? a.seed : (index === count - 1 ? b.seed : a.seed + index),
+        steps: Math.round(a.steps + (b.steps - a.steps) * frac),
+        cfg: Math.round((a.cfg + (b.cfg - a.cfg) * frac) * 100) / 100,
+        lora_strength: Math.round((a.lora_strength + (b.lora_strength - a.lora_strength) * frac) * 1000) / 1000,
+      });
+    }
+    return out;
+  }
 
   async function start(btn, cancelBtn) {
     if (busy) return;
+    const a = { seed: intValue("a.seed", 1), steps: intValue("a.steps", 20),
+                cfg: intValue("a.cfg", 7), lora_strength: intValue("a.lora_strength", 1) };
+    const b = { seed: intValue("b.seed", 2), steps: intValue("b.steps", 20),
+                cfg: intValue("b.cfg", 7), lora_strength: intValue("b.lora_strength", 0.6) };
+    const count = Math.max(2, Math.min(4, intValue("group_count", 2)));
     const payload = {
       path: value("path"), checkpoint: value("checkpoint"), lora_name: value("lora_name"),
       base_url: value("base_url"), sampler: value("sampler") || "euler",
       scheduler: value("scheduler") || "normal",
       positive: value("positive"), negative: value("negative"),
       width: intValue("width", 512), height: intValue("height", 512),
-      a: { seed: intValue("a.seed", 1), steps: intValue("a.steps", 20),
-           cfg: intValue("a.cfg", 7), lora_strength: intValue("a.lora_strength", 1) },
-      b: { seed: intValue("b.seed", 2), steps: intValue("b.steps", 20),
-           cfg: intValue("b.cfg", 7), lora_strength: intValue("b.lora_strength", 0.6) },
+      a, b,
     };
+    const variants = variantPayload(a, b, count);
+    if (variants) payload.variants = variants;
     if (!payload.checkpoint) { note(t("trial.checkpointRequired"), true); return; }
     busy = true;
     btn.disabled = true;
@@ -224,15 +247,21 @@
       '<span class="wt-dim">' + escText(t("trial.stageLine", { stage: record.stage || "—" })) + "</span>" +
       (record.error ? '<span class="wt-low">' + escText(record.error) + "</span>" : "") + "</div>" +
       '<div class="wt-dim">' + escText([shared.checkpoint, shared.lora_name].filter(Boolean).join(" + ")) + "</div>" +
-      '<div class="wt-imgs">' + ["a", "b"].map((label) => {
-        const names = (record.images || {})[label] || [];
-        return "<div><div><b>" + escText(t("trial.group" + label.toUpperCase())) + "</b> · " +
-          escText(paramsText(params[label])) + "</div>" +
-          (names.length ? names.map((name) =>
-            '<img class="wt-img" data-wt-img="' + escText(label + "/" + name) + '" alt="' +
-            escText(t("trial.outputAlt", { group: t("trial.group" + label.toUpperCase()) })) + '">').join("")
-            : '<div class="wt-dim" style="min-height:80px">' + escText(t("trial.waiting")) + "</div>") + "</div>";
-      }).join("") + "</div>";
+      (() => {
+        const labels = ((record.variants || []).map((item) => item.label).filter(Boolean));
+        const cols = labels.length ? labels : ["a", "b"];
+        return '<div class="wt-imgs" style="grid-template-columns:repeat(' + cols.length +
+          ',minmax(0,1fr))">' + cols.map((label) => {
+            const names = (record.images || {})[label] || [];
+            const group = t("trial.group" + label.toUpperCase());
+            return "<div><div><b>" + escText(group) + "</b> · " +
+              escText(paramsText(params[label])) + "</div>" +
+              (names.length ? names.map((name) =>
+                '<img class="wt-img" data-wt-img="' + escText(label + "/" + name) + '" alt="' +
+                escText(t("trial.outputAlt", { group })) + '">').join("")
+                : '<div class="wt-dim" style="min-height:80px">' + escText(t("trial.waiting")) + "</div>") + "</div>";
+          }).join("") + "</div>";
+      })();
     out.querySelectorAll("[data-wt-img]").forEach((img) => {
       const [label, name] = img.dataset.wtImg.split("/");
       loadImage(img, label, name);

@@ -22,6 +22,9 @@ _SAMPLER_RE = re.compile(r"^[A-Za-z0-9_\-]{1,40}$")
 _BASE_RE = re.compile(r"^https?://[^\s/]+", re.I)
 
 LABELS = ("a", "b")
+VARIANT_LABELS = ("a", "b", "c", "d", "e", "f")
+MIN_VARIANTS = 2
+MAX_VARIANTS = 6
 STATUS_RUNNING = "running"
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
@@ -92,8 +95,27 @@ def normalize(payload):
     if width % 8 or height % 8:
         raise TrialError("宽高必须是 8 的倍数")
     common = {"seed": 1, "steps": 20, "cfg": 7.0, "lora_strength": 1.0}
-    a = _params(payload.get("a"), common)
-    b = _params(payload.get("b"), dict(common, seed=2, lora_strength=0.6 if lora_name else 1.0))
+    raw_variants = payload.get("variants")
+    if raw_variants is not None:
+        if not isinstance(raw_variants, list) or not (MIN_VARIANTS <= len(raw_variants) <= MAX_VARIANTS):
+            raise TrialError("试跑组数必须是 %d–%d 组" % (MIN_VARIANTS, MAX_VARIANTS))
+        variants, seen = [], set()
+        for index, raw in enumerate(raw_variants):
+            if not isinstance(raw, dict):
+                raise TrialError("第 %d 组参数必须是对象" % (index + 1))
+            label = _text(raw.get("label"), 20) or VARIANT_LABELS[index]
+            if label not in VARIANT_LABELS or label in seen:
+                raise TrialError("第 %d 组标签无效或重复" % (index + 1))
+            seen.add(label)
+            variants.append({"label": label,
+                             **_params(raw, dict(common, seed=index + 1))})
+    else:
+        a = _params(payload.get("a"), common)
+        b = _params(payload.get("b"), dict(common, seed=2, lora_strength=0.6 if lora_name else 1.0))
+        variants = [{"label": "a", **a}, {"label": "b", **b}]
+    params_by_label = {item["label"]: {key: item[key] for key in
+                                       ("seed", "steps", "cfg", "lora_strength")}
+                       for item in variants}
     return {
         "base_url": base_url,
         "checkpoint": checkpoint,
@@ -103,7 +125,10 @@ def normalize(payload):
         "width": width, "height": height,
         "sampler": _sampler(payload.get("sampler"), "euler", "sampler"),
         "scheduler": _sampler(payload.get("scheduler"), "normal", "scheduler"),
-        "a": a, "b": b,
+        "labels": [item["label"] for item in variants],
+        "variants": variants,
+        "a": params_by_label.get("a") or params_by_label[list(params_by_label)[0]],
+        "b": params_by_label.get("b") or params_by_label[list(params_by_label)[1]],
     }
 
 
@@ -171,15 +196,24 @@ def pair_graphs(params):
 
 def new_record(trial_id, model_path, params):
     now = int(time.time())
+    variants = [dict(item) for item in (params.get("variants") or [])
+                if isinstance(item, dict) and item.get("label")]
+    labels = [item["label"] for item in variants] or list(LABELS)
+    params_by_label = {item["label"]: {key: item.get(key) for key in
+                                       ("seed", "steps", "cfg", "lora_strength")}
+                       for item in variants}
+    if not params_by_label:
+        params_by_label = {label: dict(params.get(label) or {}) for label in LABELS}
     return {
         "id": str(trial_id), "created_at": now, "started_at": now, "finished_at": 0,
         "status": STATUS_RUNNING, "stage": "starting", "error": "",
         "model": _text(model_path, 1000), "base_url": params.get("base_url", ""),
-        "params": {label: dict(params.get(label) or {}) for label in LABELS},
+        "params": params_by_label,
+        "variants": variants or [{"label": label, **params_by_label[label]} for label in labels],
         "shared": {key: params.get(key) for key in
                    ("checkpoint", "lora_name", "positive", "negative",
                     "width", "height", "sampler", "scheduler")},
-        "prompts": {}, "images": {label: [] for label in LABELS},
+        "prompts": {}, "images": {label: [] for label in labels},
     }
 
 
@@ -338,12 +372,33 @@ def _error_text(entry):
     return "ComfyUI 执行失败"
 
 
+def variant_graphs(record):
+    """按记录里的 variants 生成图；旧记录没有 variants 时退回 A/B。"""
+    shared = dict(record.get("shared") or {})
+    variants = [item for item in (record.get("variants") or []) if isinstance(item, dict)]
+    if not variants:
+        params = record.get("params") or {}
+        variants = [{"label": label, **(params.get(label) or {})} for label in LABELS]
+    graphs = {}
+    for item in variants:
+        label = str(item.get("label") or "")
+        if not label:
+            continue
+        merged = dict(shared)
+        for key in ("seed", "steps", "cfg", "lora_strength"):
+            if key in item:
+                merged[key] = item[key]
+        merged["filename_prefix"] = "cft_trial_%s" % label
+        graphs[label] = build_graph(merged)
+    return graphs
+
+
 def run_pair(record, client, out_dir, cancel=None, on_progress=None,
              poll_interval=POLL_INTERVAL, timeout=POLL_TIMEOUT):
-    """顺序跑 A/B：提交 → 轮询 → 取图；record 原地更新并落盘。"""
-    graphs = pair_graphs(dict(record.get("shared") or {}, **{
-        label: record.get("params", {}).get(label) or {} for label in LABELS}))
-    for label in LABELS:
+    """顺序跑各变体：提交 → 轮询 → 取图；record 原地更新并落盘。"""
+    graphs = variant_graphs(record)
+    labels = [label for label in graphs]
+    for label in labels:
         if cancel is not None and cancel.is_set():
             raise TrialCancelled("已取消")
         record["stage"] = "submit_" + label

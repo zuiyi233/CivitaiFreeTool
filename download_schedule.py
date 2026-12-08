@@ -43,6 +43,41 @@ def window_allows(text, now=None, enabled=True):
     return minute >= start or minute < end
 
 
+def next_open_at(text, now=None, enabled=True):
+    """下一次窗口开始的本地 epoch 秒；已在窗口内、禁用或格式非法时返回 None。"""
+    if not enabled:
+        return None
+    span = parse_window(text)
+    if span is None:
+        return None
+    stamp = time.localtime() if now is None else now
+    minute = stamp.tm_hour * MINUTE + stamp.tm_min
+    start, end = span
+    if start < end:
+        if start <= minute < end:
+            return None
+        target = stamp.tm_yday if minute < start else stamp.tm_yday + 1
+    else:
+        if minute >= start or minute < end:
+            return None
+        target = stamp.tm_yday if minute < start else stamp.tm_yday + 1
+    return int(time.mktime((stamp.tm_year, stamp.tm_mon, stamp.tm_mday, 0, 0, 0,
+                            0, 0, -1))) + (target - stamp.tm_yday) * 86400 + start * MINUTE
+
+
+def schedule_state(text, now=None, enabled=True):
+    """一次返回窗口判定与下一次开启倒计时，供存储中心与下载页共用。"""
+    stamp = time.localtime() if now is None else now
+    allowed = window_allows(text, now=stamp, enabled=enabled)
+    target = next_open_at(text, now=stamp, enabled=enabled)
+    if allowed or target is None:
+        return {"allowed": True, "next_open_at": None, "seconds_until_open": 0}
+    current = int(time.mktime((stamp.tm_year, stamp.tm_mon, stamp.tm_mday, stamp.tm_hour,
+                               stamp.tm_min, stamp.tm_sec, 0, 0, -1)))
+    return {"allowed": False, "next_open_at": target,
+            "seconds_until_open": max(0, target - current)}
+
+
 def describe_window(text, enabled=True):
     """给界面/诊断用的稳定描述；非法输入明确说不限。"""
     if not enabled:

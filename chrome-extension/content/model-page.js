@@ -629,8 +629,22 @@
       chip.textContent = '… 查询下载状态';
       chip.title = '查询这个模型在本机的下载状态';
       chip.addEventListener('click', function () {
-        requestStatus('force');
-        showToast('正在查询下载状态…', false);
+        try {
+          if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+            showToast('侧栏打开失败：扩展上下文不可用', true);
+            return;
+          }
+          chrome.runtime.sendMessage({ __cft: true, to: 'bg', type: 'openSidePanel', payload: {} },
+            function (r) {
+              try { void chrome.runtime.lastError; } catch (_) {}
+              if (!r || r.ok !== true) {
+                showToast('侧栏打开失败：' + String((r && r.msg) || '浏览器未响应')
+                  + '；可点扩展图标里的「侧栏」', true);
+              }
+            });
+        } catch (e) {
+          showToast('侧栏打开失败：' + String((e && e.message) || e), true);
+        }
       });
       d.body.appendChild(chip);
       statusHandledPath = path;

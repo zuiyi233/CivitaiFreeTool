@@ -60,10 +60,26 @@ class SidebarManifestTests(unittest.TestCase):
             html = (ROOT / folder / "popup.html").read_text(encoding="utf-8")
             self.assertIn('id="sideLocal"', html)
 
+    def test_page_chip_opens_sidebar_and_narrow_width(self):
+        background = (ROOT / "chrome-extension" / "background.js").read_text(encoding="utf-8")
+        self.assertIn("async function openExtensionSidePanel", background)
+        self.assertIn("case 'openSidePanel'", background)
+        self.assertIn("sidePanel.open({ windowId })", background)
+        self.assertIn("sidebarAction.open()", background)
+        page = (ROOT / "chrome-extension" / "content" / "model-page.js").read_text(encoding="utf-8")
+        self.assertIn("type: 'openSidePanel'", page)
+        self.assertIn("侧栏打开失败：", page)
+        for folder in ("chrome-extension", "firefox-extension"):
+            css = (ROOT / folder / "popup.css").read_text(encoding="utf-8")
+            self.assertIn("@media (max-width:320px)", css)
+            self.assertIn("body.side-panel .tab-row img.thumb{display:none}", css)
+            popup = (ROOT / folder / "popup.js").read_text(encoding="utf-8")
+            self.assertIn("MS.labelOf(dl, { offline })", popup)
+
     def test_no_unknown_reported_as_not_downloaded(self):
         chrome = (ROOT / "chrome-extension" / "popup.js").read_text(encoding="utf-8")
         block = chrome.split("function renderSideLocal", 1)[1].split("// 连接指示", 1)[0]
-        self.assertIn("unknown: '未知'", block)
+        self.assertIn("MS.labelOf(dl", block)
         self.assertIn("这次没有查到", block)
         self.assertNotIn("not_downloaded: '未知'", block)
 

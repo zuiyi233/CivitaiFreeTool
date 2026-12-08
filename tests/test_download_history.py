@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import threading
+import types
 import unittest
 from unittest.mock import patch
 
@@ -226,6 +228,24 @@ class DownloadHistoryTests(unittest.TestCase):
         self.assertEqual(row["expected_sha256"], "AA" * 32)
         self.assertEqual(row["actual_sha256"], "aa" * 32)
         self.assertEqual(row["verification_status"], "verified")
+
+    def test_web_api_exposes_eta_only_while_downloading(self):
+        import webui
+        task = downloader.DownloadTask("https://example.invalid/download?signature=fixture",
+                                       str(self.root), "example.safetensors")
+        task.status = "downloading"
+        task.total = 10 * 1024 * 1024
+        task.downloaded = 2 * 1024 * 1024
+        task.speed = 1024 * 1024
+        with patch.object(config, "load", return_value={}), patch.object(webui.Api, "_new_api"),              patch.object(webui.Api, "_load_updates", return_value={}),              patch.object(webui.browser_bridge, "start"), patch.object(webui.browser_bridge, "set_api"),              patch.object(webui.browser_bridge, "set_download_handler"):
+            api = webui.Api()
+        api.dl = types.SimpleNamespace(_lock=threading.Lock(), tasks=[task])
+        self.assertEqual(api.get_tasks()[0]["eta_s"], 8)
+        task.speed = 0
+        self.assertIsNone(api.get_tasks()[0]["eta_s"])
+        task.status = "paused"
+        task.speed = 1024 * 1024
+        self.assertIsNone(api.get_tasks()[0]["eta_s"])
 
 
 if __name__ == "__main__":

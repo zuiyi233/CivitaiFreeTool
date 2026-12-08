@@ -1,0 +1,14 @@
+const {chromium}=require(process.env.PLAYWRIGHT_PATH),server=require('../scripts/preview_endfield_settings.cjs'),assert=require('node:assert/strict');
+(async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const b=await chromium.launch();try{const p=await b.newPage({viewport:{width:1200,height:860}}),errors=[];p.on('pageerror',e=>errors.push(e.message));await p.goto('http://127.0.0.1:'+server.address().port+'/?models=grid');await p.waitForFunction(()=>window.__ready);await p.waitForTimeout(300);
+await p.evaluate(()=>{window.__copyText=async(t)=>{window.copiedText=t;return true;};window.mdCalls=[];const old=api.call.bind(api);api.call=async(n,...a)=>{window.mdCalls.push([n,...a]);if(n==='model_dossier')return{ok:true,path:'D:/m/a.safetensors',model:{name:'A',type:'LORA',base:'SDXL',size:10,path:'D:/m/a.safetensors',hash_state:'verified'},hash:{sha256:'a'.repeat(64),original_sha256:'b'.repeat(64),verified_at:1700000000,duplicate_paths:['D:/m/a.safetensors','D:/m/copy/a.safetensors'],duplicate_bytes:10},totals:{model_bytes:10,lineage_bytes:21,versions:2},lineage:[],usage:{usage_count:2,media_count:1,workflow_count:1,last_used:0},missing:[],warnings:[]};if(n==='model_dossier_export')return{ok:true,format:a[1],filename:'a.'+(a[1]==='markdown'?'md':'json'),text:'{"ok":true}'};return old(n,...a);};});
+await p.evaluate(()=>window.CFTModelDossier.open('D:/m/a.safetensors'));
+await p.waitForSelector('.model-dossier');
+const text=await p.locator('.model-dossier').innerText();
+assert(text.includes('哈希与校验'),'哈希段');assert(text.includes('aaaaaaaaaaaaaaaaaaaa'),'短哈希');assert(text.includes('未校验')===false,'已校验');assert(text.includes('重复组'),'重复组');assert(text.includes('同模型总占用'),'总占用');
+await p.locator('[data-md="export-json"]').click();
+await p.waitForFunction(()=>document.querySelector('.model-dossier [data-md="export-json"]'));
+await p.waitForFunction(()=>window.copiedText&&window.copiedText.includes('ok'));
+assert(await p.evaluate(()=>mdCalls.some(c=>c[0]==='model_dossier_export'&&c[2]==='json')),'导出 JSON');
+await p.locator('[data-md="close"]').click();await p.waitForSelector('.model-dossier',{state:'detached'});
+assert.deepEqual(errors,[],'档案弹窗不应抛异常');
+console.log('PASS 模型档案：哈希、重复组、总占用与 JSON 导出');}finally{await b.close();server.close();}})().catch(e=>{console.error(e);process.exitCode=1;server.close();});

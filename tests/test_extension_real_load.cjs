@@ -53,6 +53,13 @@ catch (e) { console.log('SKIP 真扩展：playwright 不可用（' + pwPath + '�
       await page.waitForFunction(() => globalThis.__CFT_SIDE_PANEL__ === true, null, { timeout: 15000 });
       await page.waitForFunction(() => document.body.classList.contains('side-panel'));
       assert.equal(await page.locator('#openSidePanel').isHidden(), true, '侧栏页不该显示“侧栏”入口');
+      await page.setViewportSize({ width: 320, height: 760 });
+      await page.waitForTimeout(150);
+      const overflow = await page.evaluate(() => ({
+        doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        body: document.body.scrollWidth - document.body.clientWidth,
+      }));
+      assert(overflow.doc <= 0 && overflow.body <= 0, '320px 侧栏不应横向滚动：' + JSON.stringify(overflow));
       assert.equal(errors.length, 0, '侧栏页脚本错误：' + errors.join('\n'));
       ok('真扩展：sidepanel.html 在 chrome-extension:// 原点加载，CSP 放行外部 sidepanel.js，side-panel 生效');
       await page.close();

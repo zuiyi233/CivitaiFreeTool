@@ -70,6 +70,13 @@ function fmtTime(ts) {
   return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 
+function fmtEta(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), sec = total % 60;
+  const p = (n) => String(n).padStart(2, "0");
+  return (h ? h + ":" : "") + p(m) + ":" + p(sec);
+}
+
 function esc(s) {
   return String(s == null ? "" : s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -1309,7 +1316,9 @@ async function dlRefresh() {
     const rowsHtml = presentedTasks.map((t) => {
       const st = t.hash_mismatch ? (t.manual_binding ? "已关联 · 校验不一致" : "已下载 · 校验不一致") : { pending: "等待中", downloading: "下载中", retrying: "等待重试", done: "已完成", paused: "已暂停", error: "失败", canceled: "已取消" }[t.status] || t.status;
       const prog = Math.max(0,Math.min(100,t.status === "done" ? 100 : Number(t.progress)||0)).toFixed(1) + "%";
-      const speed = t.speed ? (t.speed / 1048576).toFixed(1) + " MB/s" : "";
+      const _tr = window.CFTI18n ? window.CFTI18n.t : (k) => k;
+      const speed = t.speed ? (t.speed / 1048576).toFixed(1) + " MB/s" +
+        (t.eta_s ? " · " + _tr("dl.eta", { time: fmtEta(t.eta_s) }) : "") : "";
       const size = t.total ? fmtSize(t.downloaded) + " / " + fmtSize(t.total) : fmtSize(t.downloaded);
       const thumb = (state.dlThumbs[t.id] || state.dlThumbs[t.filename]) ? '<img class="thumb" src="data:image/jpeg;base64,' + (state.dlThumbs[t.id] || state.dlThumbs[t.filename]) + '" alt=""/>' : '<span class="thumb thumb-empty"></span>';
       const errText = /^HTTP 403\b/i.test(t.error || "")
@@ -6292,17 +6301,27 @@ $("#settingsForm").addEventListener("click", async (e) => {
 });
 
 // ================= 启动 =================
-function updateDlScheduleHint() {
+async function updateDlScheduleHint() {
   const el = $("#dlScheduleHint");
   if (!el) return;
+  const tr = window.CFTI18n ? window.CFTI18n.t : (k) => k;
   const cfg = state.cfg || {};
   let rate = 0;
   try { rate = Math.max(0, Number(cfg.download_rate_limit_kb) || 0); } catch (_) { rate = 0; }
-  const windowText = String(cfg.download_schedule || "").trim();
+  let schedule = null;
+  try { schedule = await api.call("download_schedule_state"); } catch (_) { schedule = null; }
+  const windowText = (schedule && schedule.window) || String(cfg.download_schedule || "").trim();
   const enabled = cfg.download_schedule_enabled === true;
-  el.textContent = "下载调度：" + (rate ? ("限速 " + rate + " KB/s") : "不限速") +
-    " · " + (enabled && windowText ? ("时段 " + windowText) : "不限时段") +
-    (enabled && windowText ? "（窗口外新任务会等待，已开始的任务继续）" : "");
+  const parts = [tr("storage.schedule") + "：",
+    rate ? tr("dl.rateLimit", { rate }) : tr("dl.rateUnlimited")];
+  parts.push(enabled && windowText ? tr("dl.window", { window: windowText }) : tr("dl.windowAny"));
+  if (enabled && schedule) {
+    parts.push(schedule.allowed ? tr("dl.windowOpen")
+      : tr("dl.windowWaiting", { time: fmtEta(schedule.seconds_until_open || 0) }));
+  } else if (enabled && windowText) {
+    parts.push(tr("dl.windowWaitingUnknown"));
+  }
+  el.textContent = parts.join(" · ");
   el.hidden = false;
 }
 
@@ -6333,6 +6352,7 @@ async function init() {
   addUrlRow();
   dlRefresh();
   setInterval(dlRefresh, 1000);
+  setInterval(updateDlScheduleHint, 30000);
   setInterval(rpRefresh, 2000);
   setStatus("就绪");
   window.dispatchEvent(new Event("cft:ui-ready"));
