@@ -187,6 +187,7 @@ import ext_state
 import model_dispositions
 import model_integrity
 import model_manager
+import model_toolbox
 import path_util
 import posix_compat
 import reverse_parse
@@ -10282,6 +10283,463 @@ class Api:
         except Exception as e:
             return {"ok": False, "msg": "同名冲突检测失败: %s" % e, "groups": [],
                     "totals": {}, "truncated": {}, "warnings": [], "library_ready": False}
+
+    # ---------------------------------------------------------------- 模型工具箱
+    # 只读分析与计划（docs/model-features-v10-contract.md）。执行复用：
+    # 回收站 → mm_dedupe_delete；归档 → model_archive_apply；不在这里直接删/移文件。
+    def _toolbox_rows(self):
+        rows = [r for r in (getattr(self, "model_rows", None) or []) if isinstance(r, dict)]
+        if not rows:
+            rows = [r for r in ((getattr(self, "mm_scan_state", None) or {}).get("rows") or [])
+                    if isinstance(r, dict)]
+        return rows
+
+    def _toolbox_payload(self, payload):
+        if isinstance(payload, str):
+            try:
+                return json.loads(payload or "{}")
+            except ValueError:
+                return {}
+        return payload if isinstance(payload, (dict, list)) else {}
+
+    def _toolbox_hashes(self):
+        """新鲜内容索引 → {norm(path): sha}；过期/缺失不返回。"""
+        out = {}
+        try:
+            data, _warnings = model_integrity.load_index(self._hash_index_path())
+        except Exception:
+            return out
+        for entry in (data.get("entries") or {}).values():
+            if not isinstance(entry, dict):
+                continue
+            path = str(entry.get("path") or "")
+            sha = str(entry.get("sha256") or "")
+            if not path or not model_integrity._SHA_RE.fullmatch(sha):
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if (int(entry.get("size") or 0) == int(st.st_size)
+                    and int(entry.get("mtime") or 0) == int(st.st_mtime_ns)):
+                out[model_integrity.norm_path(path)] = sha.lower()
+        return out
+
+    def _toolbox_enrich_targets(self, paths=None, only_missing=True):
+        wanted = {os.path.normcase(os.path.abspath(str(p)))
+                  for p in (paths or []) if str(p or "").strip()}
+        out, skipped = [], 0
+        for row in self._toolbox_rows():
+            path = str(row.get("path") or "")
+            if not path or not model_integrity.is_weight_file(path) or not os.path.isfile(path):
+                continue
+            if wanted and os.path.normcase(os.path.abspath(path)) not in wanted:
+                continue
+            if only_missing:
+                try:
+                    has_sidecar = bool(model_manager.find_info_file(path))
+                except Exception:
+                    has_sidecar = False
+                if has_sidecar:
+                    skipped += 1
+                    continue
+            out.append(path)
+        return out, skipped
+
+    def _toolbox_apply_info(self, path, info):
+        """补全成功后同步当前行（不必重扫）。"""
+        target = model_integrity.norm_path(path)
+        creator = info.get("creator")
+        creator = creator.get("username", "") if isinstance(creator, dict) else creator or ""
+        version = info.get("version")
+        version = version.get("name", "") if isinstance(version, dict) else version or ""
+        for row in self._toolbox_rows():
+            if model_integrity.norm_path(str(row.get("path") or "")) != target:
+                continue
+            row.update({
+                "info": info, "civitai_name": info.get("name", ""), "author": creator,
+                "ver": version, "modelId": info.get("modelId") or info.get("id") or "",
+                "verId": info.get("versionId") or "", "type": info.get("type", ""),
+                "base": info.get("baseModel") or info.get("base_model", ""),
+                "trainedWords": info.get("trainedWords") or [],
+                "has_cover": bool(row.get("has_cover") or model_manager.find_cover(path)),
+            })
+
+    def _toolbox_usage_maps(self):
+        last_used, referenced = {}, set()
+        try:
+            report = self._model_usage_data(False, 0)
+        except Exception:
+            return last_used, referenced
+        for item in report.get("items") or []:
+            path = str(item.get("path") or "")
+            if not path:
+                continue
+            if int(item.get("usage_count") or 0) > 0:
+                referenced.add(path)
+                used = int(item.get("last_used") or 0)
+                if used:
+                    last_used[model_integrity.norm_path(path)] = used
+        return last_used, referenced
+
+    def mm_toolbox(self, action="status", payload=None):
+        """模型工具箱统一入口：只读分析 + 计划；写盘动作仍走既有确认链路。"""
+        try:
+            data = self._toolbox_payload(payload)
+            data = data if isinstance(data, dict) else {}
+            act = str(action or "status").strip().lower()
+            rows = self._toolbox_rows()
+            if act == "status":
+                weights = [r for r in rows if model_integrity.is_weight_file(str(r.get("path") or ""))]
+                with_meta = sum(1 for r in weights if r.get("modelId") or r.get("info"))
+                hashes = self._toolbox_hashes()
+                return json.dumps({
+                    "ok": True, "models": len(rows), "weights": len(weights),
+                    "with_metadata": with_meta, "missing_metadata": len(weights) - with_meta,
+                    "hashed": len(hashes), "roots": self._models_roots(),
+                }, ensure_ascii=False)
+
+            if act == "risk_scan":
+                if getattr(self, "mm_progress", {}).get("running"):
+                    return json.dumps({"ok": False, "msg": "有其它任务在执行中，稍后再试"},
+                                      ensure_ascii=False)
+                if not rows:
+                    return json.dumps({"ok": False, "msg": "模型库尚未扫描，请先扫描模型目录"},
+                                      ensure_ascii=False)
+                total = sum(1 for r in rows
+                            if model_integrity.is_weight_file(str(r.get("path") or "")))
+                rws = [r for r in rows if model_integrity.is_weight_file(str(r.get("path") or ""))]
+                self.mm_progress = {"operation": "risk", "running": True,
+                                    "total": total, "done": 0,
+                                    "msg": "正在做安全扫描…", "result": None}
+                st = self.mm_progress
+
+                def work():
+                    try:
+                        result = model_toolbox.risk_scan(rws)
+                        st["result"] = result
+                        st["done"] = result.get("checked", 0)
+                        st["msg"] = "安全扫描完成：%d 个权重" % result.get("checked", 0)
+                    except Exception as exc:
+                        st["result"] = {"ok": False, "msg": str(exc)[:200]}
+                        st["msg"] = "安全扫描失败"
+                    finally:
+                        st["running"] = False
+
+                threading.Thread(target=work, daemon=True).start()
+                return json.dumps({"ok": True, "started": True, "total": total},
+                                  ensure_ascii=False)
+
+            if act == "conflicts_plan":
+                base = self.model_conflicts()
+                if not base.get("ok"):
+                    return json.dumps(base, ensure_ascii=False)
+                plan = model_toolbox.conflict_plan(
+                    base.get("groups") or [], str(data.get("strategy") or "keep_shallow"))
+                plan["conflict_totals"] = base.get("totals") or {}
+                plan["library_ready"] = bool(base.get("library_ready"))
+                plan["warnings"] = list(dict.fromkeys(
+                    list(base.get("warnings") or []) + list(plan.get("warnings") or [])))
+                return json.dumps(plan, ensure_ascii=False)
+
+            if act == "enrich_targets":
+                targets, skipped = self._toolbox_enrich_targets(
+                    data.get("paths"), bool(data.get("only_missing", True)))
+                return json.dumps({
+                    "ok": True, "total": len(targets),
+                    "targets": targets[:200], "skipped": skipped,
+                }, ensure_ascii=False)
+
+            if act == "enrich_start":
+                if getattr(self, "mm_progress", {}).get("running"):
+                    return json.dumps({"ok": False, "msg": "有其它任务在执行中，稍后再试"},
+                                      ensure_ascii=False)
+                targets, skipped = self._toolbox_enrich_targets(
+                    data.get("paths"), bool(data.get("only_missing", True)))
+                if not targets:
+                    return json.dumps({"ok": False, "skipped": skipped,
+                                       "msg": "没有需要补全元数据的模型"}, ensure_ascii=False)
+                self._toolbox_enrich_cancel = threading.Event()
+                cancel_ev = self._toolbox_enrich_cancel
+                st = {"operation": "enrich", "running": True, "total": len(targets),
+                      "done": 0, "msg": "准备补全信息…",
+                      "result": {"found": 0, "missing": 0, "failed": 0,
+                                 "errors": [], "cancelled": False, "skipped": skipped}}
+                self.mm_progress = st
+                lock = threading.Lock()
+
+                def one(path):
+                    if cancel_ev.is_set():
+                        return
+                    try:
+                        res = reverse_parse.reverse_by_hash(
+                            path, self.api, self.cfg,
+                            translate_desc=bool(self.cfg.get("auto_translate", True)),
+                            cancel_ev=cancel_ev)
+                    except Exception as exc:
+                        res = {"found": False, "error": str(exc)[:120]}
+                    with lock:
+                        if res.get("found") and res.get("info_path"):
+                            try:
+                                with open(res["info_path"], encoding="utf-8") as fh:
+                                    info = json.load(fh)
+                                self._toolbox_apply_info(path, info)
+                                if self.cfg.get("download_cover", True):
+                                    try:
+                                        self._ensure_download_preview(path, info)
+                                    except Exception:
+                                        pass
+                                st["result"]["found"] += 1
+                            except Exception as exc:
+                                st["result"]["failed"] += 1
+                                if len(st["result"]["errors"]) < 20:
+                                    st["result"]["errors"].append(
+                                        {"file": os.path.basename(path), "msg": str(exc)[:120]})
+                        elif "404" in str(res.get("error") or ""):
+                            st["result"]["missing"] += 1
+                        elif res.get("error") == "已取消":
+                            st["result"]["cancelled"] = True
+                        else:
+                            st["result"]["failed"] += 1
+                            if len(st["result"]["errors"]) < 20:
+                                st["result"]["errors"].append(
+                                    {"file": os.path.basename(path),
+                                     "msg": str(res.get("error") or "未知错误")[:120]})
+                        st["done"] += 1
+                        st["msg"] = "补全信息 %d/%d" % (st["done"], st["total"])
+
+                def run_all():
+                    from queue import Queue, Empty
+                    queue = Queue()
+                    for path in targets:
+                        queue.put(path)
+
+                    def worker():
+                        while not cancel_ev.is_set():
+                            try:
+                                path = queue.get_nowait()
+                            except Empty:
+                                return
+                            one(path)
+
+                    threads = [threading.Thread(target=worker, daemon=True) for _ in range(2)]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join()
+                    if cancel_ev.is_set():
+                        st["result"]["cancelled"] = True
+                    st["running"] = False
+                    st["msg"] = "已补全 %d 个，未收录 %d 个，失败 %d 个" % (
+                        st["result"]["found"], st["result"]["missing"], st["result"]["failed"])
+
+                threading.Thread(target=run_all, daemon=True).start()
+                return json.dumps({"ok": True, "started": True, "total": len(targets)},
+                                  ensure_ascii=False)
+
+            if act == "enrich_stop":
+                ev = getattr(self, "_toolbox_enrich_cancel", None)
+                if ev is not None:
+                    ev.set()
+                return json.dumps({"ok": True}, ensure_ascii=False)
+
+            if act == "lineage":
+                keep = data.get("keep", 2)
+                plan = model_toolbox.retention_plan(
+                    rows, keep=keep, action=str(data.get("mode") or "archive"))
+                return json.dumps(plan, ensure_ascii=False)
+
+            if act == "cold":
+                last_used, referenced = ({}, set())
+                if data.get("use_usage", True):
+                    last_used, referenced = self._toolbox_usage_maps()
+                plan = model_toolbox.cold_plan(
+                    rows, days=data.get("days", 180), min_size_gb=data.get("min_size_gb", 1.0),
+                    last_used=last_used, referenced=referenced)
+                plan["archive_dir"] = str(self.cfg.get("archive_dir") or "")
+                return json.dumps(plan, ensure_ascii=False)
+
+            if act == "compat":
+                return json.dumps(model_toolbox.compat_report(rows, self._models_roots()),
+                                  ensure_ascii=False)
+
+            if act == "compare":
+                paths = [str(p) for p in (data.get("paths") or []) if str(p or "").strip()]
+                if len(paths) != 2:
+                    return json.dumps({"ok": False, "msg": "请选择两个模型"},
+                                      ensure_ascii=False)
+                found = {}
+                for row in rows:
+                    found[model_integrity.norm_path(str(row.get("path") or ""))] = row
+                pair = [found.get(model_integrity.norm_path(p)) for p in paths]
+                if not all(pair):
+                    return json.dumps({"ok": False, "msg": "有模型不在当前扫描结果中"},
+                                      ensure_ascii=False)
+                return json.dumps(model_toolbox.compare(pair[0], pair[1]), ensure_ascii=False)
+
+            if act == "identify":
+                hashes = self._toolbox_hashes()
+                items = []
+                for path in [str(p) for p in (data.get("paths") or []) if str(p or "").strip()][:50]:
+                    if not os.path.isfile(path):
+                        items.append({"ok": False, "path": path, "msg": "文件不存在"})
+                        continue
+                    if model_integrity.is_weight_file(path):
+                        target = model_integrity.norm_path(path)
+                        row = next((r for r in rows
+                                    if model_integrity.norm_path(str(r.get("path") or "")) == target),
+                                   {"path": path, "name": os.path.basename(path)})
+                        sha = hashes.get(target, "")
+                        result = model_toolbox.identify_row(row, rows, sha=sha,
+                                                           index_fresh=bool(sha))
+                        result["size"] = os.path.getsize(path)
+                        items.append(result)
+                    else:
+                        refs = model_toolbox.image_refs(path)
+                        items.append({"ok": True, "path": path, "kind": "image",
+                                      "refs": model_toolbox.match_refs(refs, rows)})
+                return json.dumps({"ok": True, "items": items}, ensure_ascii=False)
+
+            if act == "pack_export":
+                import time as _time
+                wanted = {model_integrity.norm_path(str(p)) for p in (data.get("paths") or [])
+                          if str(p or "").strip()}
+                selected = [r for r in rows if not wanted
+                            or model_integrity.norm_path(str(r.get("path") or "")) in wanted]
+                result = model_toolbox.export_pack(selected, sha_by_path=self._toolbox_hashes())
+                result["json_text"] = json.dumps(result["pack"], ensure_ascii=False, indent=2)
+                result["filename"] = "model-pack-%s.json" % _time.strftime("%Y%m%d-%H%M%S")
+                return json.dumps(result, ensure_ascii=False)
+
+            if act == "pack_import":
+                text = data.get("text") if isinstance(data.get("text"), str) else ""
+                try:
+                    pack = json.loads(text or "{}")
+                except ValueError:
+                    return json.dumps({"ok": False, "msg": "不是有效的 JSON"},
+                                      ensure_ascii=False)
+                return json.dumps(model_toolbox.import_pack(pack, rows), ensure_ascii=False)
+
+            if act == "rules_load":
+                path = os.path.join(config.APP_DIR, "model_rules.json")
+                text = ""
+                if os.path.isfile(path):
+                    try:
+                        with open(path, encoding="utf-8") as fh:
+                            text = fh.read()
+                    except OSError:
+                        text = ""
+                return json.dumps({"ok": True, "exists": bool(text), "text": text},
+                                  ensure_ascii=False)
+
+            if act == "rules_plan":
+                rules = data.get("rules")
+                if isinstance(rules, str):
+                    try:
+                        rules = json.loads(rules or "{}")
+                    except ValueError:
+                        return json.dumps({"ok": False, "errors": ["不是有效的 JSON"],
+                                           "actions": []}, ensure_ascii=False)
+                last_used, referenced = self._toolbox_usage_maps()
+                return json.dumps(model_toolbox.rules_plan(
+                    rows, rules or {}, self._models_roots(),
+                    last_used=last_used, referenced=referenced), ensure_ascii=False)
+
+            if act == "rules_save":
+                rules = data.get("rules")
+                if isinstance(rules, str):
+                    try:
+                        rules = json.loads(rules or "{}")
+                    except ValueError:
+                        return json.dumps({"ok": False, "errors": ["不是有效的 JSON"]},
+                                          ensure_ascii=False)
+                checked, errors = model_toolbox.validate_rules(rules or {})
+                if errors:
+                    return json.dumps({"ok": False, "errors": errors}, ensure_ascii=False)
+                path = os.path.join(config.APP_DIR, "model_rules.json")
+                payload = {"version": model_toolbox.RULES_SCHEMA, "rules": checked}
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "w", encoding="utf-8", newline="") as fh:
+                        json.dump(payload, fh, ensure_ascii=False, indent=2)
+                except OSError as exc:
+                    return json.dumps({"ok": False, "errors": ["写入失败：%s" % str(exc)[:120]]},
+                                      ensure_ascii=False)
+                return json.dumps({"ok": True, "count": len(checked), "path": path},
+                                  ensure_ascii=False)
+
+            if act == "rules_apply":
+                rules = data.get("rules")
+                if isinstance(rules, str):
+                    try:
+                        rules = json.loads(rules or "{}")
+                    except ValueError:
+                        return json.dumps({"ok": False, "errors": ["不是有效的 JSON"]},
+                                          ensure_ascii=False)
+                roots = self._models_roots()
+                last_used, referenced = self._toolbox_usage_maps()
+                plan = model_toolbox.rules_plan(
+                    rows, rules or {}, roots, last_used=last_used, referenced=referenced)
+                if not plan.get("ok"):
+                    return json.dumps(plan, ensure_ascii=False)
+                actions = [a for a in plan.get("actions") or [] if a.get("action")]
+                if data.get("dry_run", True):
+                    return json.dumps(plan, ensure_ascii=False)
+                if not actions:
+                    return json.dumps({"ok": False, "msg": "没有命中的规则"},
+                                      ensure_ascii=False)
+                archived, moved, failed = 0, [], []
+                archive_paths = [a["path"] for a in actions if a["action"] == "archive"]
+                if archive_paths:
+                    out = json.loads(self.model_archive_apply(archive_paths, True))
+                    if not out.get("ok"):
+                        return json.dumps({"ok": False, "msg": out.get("msg") or "归档失败",
+                                           "rejected": out.get("rejected") or []},
+                                          ensure_ascii=False)
+                    archived = int(out.get("count") or len(archive_paths))
+                for action in actions:
+                    if action["action"] != "move":
+                        continue
+                    target = str(action.get("target") or "")
+                    if not target or os.path.exists(target):
+                        failed.append({"path": action["path"], "msg": "目标已存在"})
+                        continue
+                    try:
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        ok, msgs = model_manager.rename_model_bundle(action["path"], target)
+                    except OSError as exc:
+                        ok, msgs = False, [str(exc)[:120]]
+                    if not ok:
+                        failed.append({"path": action["path"], "msg": (msgs or ["移动失败"])[0]})
+                        continue
+                    model_manager._log_move({
+                        "time": __import__("time").strftime("%Y-%m-%d %H:%M:%S"),
+                        "src": action["path"], "dest": target, "mode": "rules", "sides": [],
+                    })
+                    moved.append(target)
+                if moved:
+                    moved_src = {model_integrity.norm_path(a["path"]) for a in actions
+                                 if a["action"] == "move"}
+                    kept = [r for r in rows
+                            if model_integrity.norm_path(str(r.get("path") or "")) not in moved_src]
+                    if getattr(self, "_model_inventory", None) is not None:
+                        self._model_inventory = kept
+                    else:
+                        self.model_rows = kept
+                    self._apply_model_visibility()
+                if archive_paths or moved:
+                    self._mm_dirty = True
+                return json.dumps({"ok": True, "archived": archived, "moved": len(moved),
+                                   "failed": failed,
+                                   "msg": "已归档 %d 个，移动 %d 个%s" % (
+                                       archived, len(moved),
+                                       ("，失败 %d 个" % len(failed)) if failed else "")},
+                                  ensure_ascii=False)
+
+            return json.dumps({"ok": False, "msg": "未知动作：%s" % act}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "模型工具箱执行失败：%s" % str(exc)[:200]},
+                              ensure_ascii=False)
 
     def hash_index_start(self, paths=None, refresh=False):
         """启动内容索引（后台单线程只读）。paths 为空时扫配置的模型根。"""

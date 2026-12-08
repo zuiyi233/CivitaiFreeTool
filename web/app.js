@@ -2176,6 +2176,12 @@ function modelCardHtml(r,i,options={}){
     return '<div class="ms-card' + (checked ? " checked" : "") + (!options.selectionOnly&&normalizedModelPath(state.historyFocusPath)===normalizedModelPath(r.path)?' history-focus':'') + '" '+(window.CFTModelCards?.cardAttributes(r)||'')+' role="'+(options.role||'option')+'" aria-'+(options.role==='checkbox'?'checked':'selected')+'="'+!!checked+'" tabindex="0" data-idx="' + i + '" data-path="' + esc(r.path) + '" aria-label="' + esc(String(r.name || "") + " · " + String(r.path || "")) + '">' +
       (options.decoration??(window.CFTModelCards?.cardDecoration(r)||'')) +
       _msTag(r) +
+      (r.risk === "bad" || r.risk === "warn"
+        ? '<span class="ms-risk" data-risk="' + r.risk + '" role="img" aria-label="' +
+          (r.risk === "bad" ? "文件风险" : "文件提示") + '" title="' +
+          esc(r.risk === "bad" ? "内容头/前缀异常：建议重新下载，或用内容索引复核" : "旧格式或容器无法证明安全：加载前请确认来源") +
+          '">' + (r.risk === "bad" ? "风险" : "注意") + '</span>'
+        : "") +
       (!options.selectionOnly && r.upd && r.upd.has_update ? modelUpdateBadge(r.upd,'ms-upd') : "") +
       '<div class="ms-img-wrap" data-ph="loading"><img class="ms-img" data-idx="' + i + '" data-path="' + esc(r.path) + '" alt=""/><span class="model-underlight" aria-hidden="true"></span></div>' +
       '<div class="ms-info"><div class="ms-titles"><div class="ms-name" data-civitai-name="' + (_cn ? 'true' : 'false') + '">' + (isModelFavorite(r.path)?window.CFTModelCards.favoriteIcon():'') + esc(_disp) + "</div>" +
@@ -2194,7 +2200,7 @@ function mmMasonryColumns(root){
 const mmViewCache=new Map();let mmFilterRevision=0;let mmFilterSignature=null;
 // 缓存键只放真正影响卡片外观的字段；has_cover / mtime / type_filter 也要放，
 // 否则换封面或替换文件后不会重绘。
-function mmViewStamp(rows){return mmFilterRevision+'|'+JSON.stringify(rows.map(r=>[r.path,r.name,r.civitai_name,r.base,r.ver,r.size,r.author,r.type,r.upd,r.has_cover,r.mtime,r.type_filter]))+'|'+JSON.stringify(Object.fromEntries(Object.entries(state.cfg||{}).filter(([k])=>k.startsWith('model_')||k.startsWith('masonry_'))));}
+function mmViewStamp(rows){return mmFilterRevision+'|'+JSON.stringify(rows.map(r=>[r.path,r.name,r.civitai_name,r.base,r.ver,r.size,r.author,r.type,r.upd,r.has_cover,r.mtime,r.type_filter,r.risk]))+'|'+JSON.stringify(Object.fromEntries(Object.entries(state.cfg||{}).filter(([k])=>k.startsWith('model_')||k.startsWith('masonry_'))));}
 function mmSyncCachedSelection(root){for(const card of root.querySelectorAll('.ms-card')){const on=state.mmChecked.has(card.dataset.path);card.classList.toggle('checked',on);card.setAttribute('aria-selected',String(on));}for(const row of root.querySelectorAll('tr[data-path]'))row.classList.toggle('sel-row',state.mmChecked.has(row.dataset.path));$('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';}
 function renderMasonry(rows,restore={}) {
  $('#mmTableWrap').style.display='none';const root=$('#mmMasonry'),view=state.mmView,key=mmViewStamp(rows),version=++mmMasonryRenderVersion;

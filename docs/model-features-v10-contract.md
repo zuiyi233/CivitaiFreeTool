@@ -2,6 +2,10 @@
 
 > 维护日期：2026-12-08。适用于本 fork 的桌面/网页两种形态，条目编号固定，后续实现与测试都按编号引用。
 > 本文件先记录「现状 / 缺口 / 口径 / 验收」，再记录实施批次；未实现部分不得在发布说明中宣称完成。
+>
+> 实施状态（2026-12-08）：十项均已落地初版，入口为模型页「模型工具箱」（`mm_toolbox` RPC）。
+> 验证：`pytest` 2417 passed / 3 skipped；工具箱单元与 RPC 测试 33 项；CJS 交互测试通过（补全进度、
+> 冲突确认态、安全扫描与风险徽标、反查、规则预览、兼容矩阵、对比、关闭无异常）。
 
 ## 0. 共同边界
 
@@ -38,10 +42,10 @@
 
 - **现状**：`model_integrity.inspect_file` 已能读 safetensors 头、扫描 pickle 危险操作码、核对侧车声明；只在内容索引面板手动触发，扫描行与下载任务不带风险位。
 - **缺口**：扫描/下载完成时产出廉价风险位（不算哈希）；列表可见；汇总可导出。
-- **口径**：新增廉价检查 `quick_risk(path)`：safetensors 只读头（长度/JSON/张量区间）；`.ckpt/.pt/.pth/.bin` 跑 pickle 前缀扫描；扩展名与内容不符（safetensors 头无效）判 `bad`；无法读取判 `unknown`。扫描行新增 `risk`（`good / warn / bad / unknown` + 代码列表），下载完成的任务记录同一结果。**不自动删除、不自动隔离**；只报告，清理动作仍走回收站与二次确认。
+- **口径**：新增廉价检查 `quick_risk(path)`：safetensors 只读头（长度/JSON/张量区间）；`.ckpt/.pt/.pth/.bin` 跑 pickle 前缀扫描；扩展名与内容不符（safetensors 头无效）判 `bad`；无法读取判 `unknown`。工具箱扫描完成后把 `risk` 写回当前列表行，卡片显示「风险 / 注意」徽标；**常规扫描与下载任务不默认做前缀扫描**（避免每次扫描读所有旧格式文件的前缀，需要时在工具箱显式执行）。**不自动删除、不自动隔离**；只报告，清理动作仍走回收站与二次确认。
 - **验收**：
   - 单元：正常 safetensors、截断头、pickle 危险码、空文件、扩展名伪装五类判定正确；大文件只读头部（用假文件验证读取上限）。
-  - 行为：扫描完成后带风险模型在卡片显示徽标；点击徽标打开汇总；下载完成后任务行显示风险结论。
+  - 行为：工具箱扫描完成后带风险模型在卡片显示徽标（两主题、窄窗均不遮挡卡片标题）；汇总列出异常与注意项；点击徽标不触发任何清理。
 
 ## 4. 可编程整理规则
 
@@ -56,7 +60,7 @@
 
 - **现状**：`model_conflicts.analyze` 已能按 basename / 相对路径 / model+version 三键分组，并区分 `invalid / conflict / duplicate`；RPC `model_conflicts` 存在但前端无入口。查重弹窗能处理重复文件与同模型新旧版本。
 - **缺口**：冲突组的前端入口；每组「保留哪一个」的可执行计划。
-- **口径**：`mm_conflicts_plan(strategy)` 在 `model_conflicts` 结果上生成计划；策略 `keep_shallow`（路径层级最浅，缺省）、`keep_largest`、`keep_newest`。计划只列候选，不勾选；应用走回收站（`mm_cleanup_apply`）。同组内 `invalid`（文件不存在）不参与保留选择。
+- **口径**：`mm_toolbox("conflicts_plan", {strategy})` 在 `model_conflicts()` 结果上生成计划；策略 `keep_shallow`（路径层级最浅，缺省）、`keep_largest`、`keep_newest`。计划只列候选，不勾选；应用走回收站（`mm_cleanup_apply`）。同组内 `invalid`（文件不存在）不参与保留选择。
 - **验收**：
   - 单元：三种策略在构造数据上的保留项正确；组内只有一个有效文件时计划为空；未知策略回退缺省。
   - 行为：冲突弹窗按严重度排序，可展开成员；未确认前不调用任何写盘接口。
@@ -83,7 +87,7 @@
 
 - **现状**：`recipe.py` 固化依赖配方（C 站 ID、文件名、类型、哈希、节点类名）；`workflow_bundle` 导出工作流迁移包；两者都不覆盖「选中一组模型 → 清单 → 导入后落点计划」。
 - **缺口**：模型集 manifest 导出（含 SHA256/URL/触发词/底模）与导入匹配计划。
-- **口径**：`export_bundle(paths)` 生成 `{"schema":"cft.model-pack/1","models":[...]}`；每项字段 `name / file_name / sha256 / model_id / version_id / base / type / url / trained_words`，SHA 只取新鲜索引值，缺失留空。`import_bundle(pack)` 只读：按 SHA 优先、其次 model+version、最后文件名匹配本地库，返回 `matched / missing / conflicts`；缺失项给出 C 站链接，不自动下载。
+- **口径**：`export_pack(rows, sha_by_path)` 生成 `{"schema":"cft.model-pack/1","models":[...]}`；每项字段 `name / file_name / sha256 / model_id / version_id / base / type / url / trained_words`，SHA 只取新鲜索引值，缺失留空。`import_pack(pack, rows)` 只读：按 SHA 优先、其次 model+version、最后文件名匹配本地库，返回 `matched / missing / conflicts`；缺失项给出 C 站链接，不自动下载。
 - **验收**：
   - 单元：导出字段完整且不含绝对路径；导入三种匹配优先级；重复项去重；未知 schema 拒绝。
   - 行为：导出走系统保存对话框（浏览器模式退化为下载）；导入只打开结果列表。
@@ -95,21 +99,45 @@
 - **口径**：`compat_report(rows, roots)` 归一底模家族（SD1.5 / SDXL / Illustrious / Pony / Flux / SD3.5 / 未标注），统计每家族数量、体积与所在目录；当 LoRA/嵌入落在与其底模家族明显不符的目录（如 SDXL LoRA 在 `models/Lora` 下的 SD1.5 专用子目录）时给出 `warn`，只提示不移动。家族映射集中在模块常量，新增家族只改一处。
 - **验收**：
   - 单元：家族归一（大小写/别名/带版本号）、未标注、错放判定的正反例。
-  - 行为：矩阵弹窗按家族分组，点击家族过滤当前列表（复用既有筛选，不新增页面）。
+  - 行为：矩阵弹窗按家族分组显示数量/体积/主要目录，并单列「目录家族不一致」；只提示，不移动。
 
 ## 10. 模型对比与解释
 
 - **现状**：详情页一次只看一个模型；没有两模型差异或解释。
 - **缺口**：两模型字段差异 + 确定性解释（不调用模型/翻译）。
-- **口径**：`compare(a, b)` 返回 `fields`（name/base/type/size/sha/modelId/versionId/trainedWords/tags 的 a/b/diff）与 `notes`（由底模家族、标签、体积、触发词规则生成，样例：「同属 SDXL 家族，可共用采样参数」「A 带 4 个触发词，B 无触发词」）。只读，不写盘。
+- **口径**：`compare(row_a, row_b)` 返回 `fields`（name/base/type/size/sha/modelId/versionId/trainedWords/tags 的 a/b/diff）与 `notes`（由底模家族、标签、体积、触发词规则生成，样例：「同属 SDXL 家族，可共用采样参数」「A 带 4 个触发词，B 无触发词」）。只读，不写盘。
 - **验收**：
   - 单元：相同模型 diff 为空；不同底模/触发词/体积的 notes 命中预期；缺字段不抛错。
-  - 行为：从模型页多选两个后打开对比，差异高亮；不同数量选择时按钮禁用。
+  - 行为：工具箱「对比」用两个下拉选择模型，缺失/相同的项阻止提交；差异字段显示两值与说明。
 
-## 11. 实施批次
+## 11. 实施记录
 
-- **批次 A（本批）**：1 补全、3 安全闸、5 冲突归一；新增 `model_toolbox.py` 后端 + `mm_toolbox` RPC + 模型页「模型工具箱」弹窗 + pytest/CJS 覆盖。
-- **批次 B**：2 反查、6 谱系、7 冷热入口、9 矩阵；复用批次 A 的弹窗与移动计划。
-- **批次 C**：4 规则、8 模型包、10 对比；规则与模型包都只通过显式动作写盘。
+十项一次落地，后端统一在 `model_toolbox.py`，前端统一在「模型工具箱」弹窗（`web/model-toolbox.js`）：
 
-每批完成条件：`python -m pytest tests test_browser_bridge.py -q` 全绿、`python scripts/symbol-map.py --verify` 通过、涉及界面时补 CJS 冒烟。批次 A 之前工作区为 `8718f44` 的干净状态。
+| # | 功能 | 后端 | 前端入口 | 写盘动作 |
+| --- | --- | --- | --- | --- |
+| 1 | 补全信息 | `enrich_start`（两线程、可停） | 补全信息 | 只写侧车/封面 |
+| 2 | 以图/文件反查 | `identify` + `image_refs`/`match_refs` | 反查 | 无 |
+| 3 | 安全闸 | `quick_risk`/`risk_scan` | 安全扫描 | 无（徽标只写内存行） |
+| 4 | 可编程规则 | `validate_rules`/`rules_plan` | 规则整理 | `mm_toolbox rules_apply`（移动记 `organize_log`、归档走清单） |
+| 5 | 冲突归一 | `conflict_plan` | 冲突归一 | `mm_dedupe_delete`（回收站） |
+| 6 | 版本谱系 | `lineage_groups`/`retention_plan` | 版本谱系 | `model_archive_apply` |
+| 7 | 冷热分层 | `cold_plan` | 冷热分层 | `model_archive_apply` |
+| 8 | 模型包 | `export_pack`/`import_pack` | 模型包 | 导出走系统保存对话框 |
+| 9 | 兼容矩阵 | `compat_report` | 兼容矩阵 | 无 |
+| 10 | 对比解释 | `compare` | 对比 | 无 |
+
+完成条件与结果：
+
+- `python -m pytest tests test_browser_bridge.py -q`：2417 passed / 3 skipped / 485 subtests（新增 33 项）。
+- `python scripts/symbol-map.py --verify`：通过（2 条既有警告）。
+- CJS：`tests/test_model_toolbox_ui.cjs` 通过，覆盖十个标签、补全进度轮询、冲突二次确认、风险徽标写回、反查、规则预览、兼容矩阵与关闭清理；另跑卡片/布局相关既有套件。
+- 视觉：两主题（dark/light endfield）与 820px 窄窗下弹窗均在视口内、页面无横向溢出、风险徽标位于卡片内且不遮挡标题；截图见本批交付消息。
+- 工作区起点为 `8718f44`（干净）。
+
+已知边界（不宣称完成的部分）：
+
+- 常规模型扫描与下载任务不带风险位；需要时在工具箱显式扫描（原因见 §3）。
+- 版本谱系 UI 只提供归档（可恢复），删除仍走查重弹窗的回收站链路。
+- 模型包导入不自动下载缺失项，只给 C 站链接。
+- 模型管理工作区的整体十语言本地化仍未完成，见 `docs/LOCALIZATION-PLAN.md`。

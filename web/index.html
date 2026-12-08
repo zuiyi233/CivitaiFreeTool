@@ -248,6 +248,7 @@
               <div class="mm-item" data-proxy="mmVerify" data-icon="shield">校验完整性</div>
               <div class="mm-item" data-proxy="mmDedupe" data-icon="layers">查重</div>
               <div class="mm-item" data-proxy="mmHealth" data-icon="shield">库体检</div>
+              <div class="mm-item" data-proxy="mmToolbox" data-icon="grid">模型工具箱</div>
               <div class="mm-sep-h"></div>
               <div class="mm-item danger" data-proxy="mmCleanup" data-icon="trash">清理冗余文件</div>
             </div>
@@ -309,6 +310,7 @@
         <button class="btn" id="mmHashIndex" data-tip="后台为模型目录建立内容 SHA256 索引（增量、可暂停）；打开内容索引与只读完整性体检面板"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-shield"/></svg>内容索引</button>
         <button class="btn" id="mmDedupe" data-tip="按 SHA256 查找重复模型（同一文件放了多份）+ 同一模型的新旧版本，可勾选把多余的移入回收站"><span class="emj">🧬</span> 查重</button>
         <button class="btn" id="mmHealth" data-tip="只读体检：缺封面、孤儿附属文件与封面、失效的封面索引、不存在的模型目录；失效索引可一键清理"><span class="emj">🩺</span> 库体检</button>
+        <button class="btn" id="mmToolbox" data-tip="模型工具箱：批量补全元数据、安全扫描、同名冲突归一、版本谱系与保留、冷热分层、兼容矩阵、模型包、两模型对比；计划默认不执行"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-grid"/></svg>模型工具箱</button>
         <button class="btn" id="mmCheckUpd" data-tip="检查更新：对比 C 站，找出同底模有新版的模型（不会自动下载）。有更新的卡片右上角出现 ❗，点击可去 C 站看新版"><span class="emj">⏫</span> 检查更新</button>
         <button class="btn" id="mmUpdDl" data-tip="更新选中：把勾选的、带 ❗ 的模型加入下载队列（新版默认下到旧版所在文件夹；不会动旧版文件）"><span class="emj">⬇️</span> 更新选中</button>
         <span class="btn-group" id="mmRenameGroup">
@@ -820,6 +822,7 @@
 <script src="update-safety.js"></script>
 <script src="model-management.js"></script>
 <script src="model-share.js"></script>
+<script src="model-toolbox.js"></script>
 <script src="endfield-updates.js"></script>
 <script src="update-whitelist.js"></script>
 <script src="endfield-reverse.js"></script>
