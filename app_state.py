@@ -50,6 +50,7 @@ STATE_FILES = (
     ("comfy_install_journal.json", "ComfyUI 安装记录", "dict"),
     ("app_trash.json", "应用回收站索引", "dict"),
     ("state_schema.json", "状态版本", "dict"),
+    ("storage_history.json", "存储容量历史", "dict"),
 )
 # model_hash_index.json 与 media_posters 不在这里：它们按 include_hash_index / include_posters
 # 开关单独打包（体积上限与符号链接检查在 _backup/_restore 里），audit() 不覆盖。
