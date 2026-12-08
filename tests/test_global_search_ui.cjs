@@ -80,13 +80,35 @@ function fixture(query) {
       window.__libDetail = [];
       window.__wfAnalyze = [];
       window.__libLoads = [];
+      window.__savedCalls = [];
       const original = api.call.bind(api);
       api.call = async (method, ...args) => {
         if (method === 'global_search') {
           window.__searchCalls.push(args);
           const key = String(args[0]);
+          if (key === 'more') {
+            const offset = Number(args[3] || 0);
+            return JSON.stringify({
+              ok: true, query: key, total: 1, truncated: false, warnings: [],
+              groups: [{ kind: "models", total: 2, offset: offset,
+                next_offset: offset ? null : 20, items: [{
+                  id: "D:/models/more_" + offset + ".safetensors",
+                  title: "more_" + offset + ".safetensors", subtitle: "LORA",
+                  path: "D:/models/more_" + offset + ".safetensors",
+                  match: "name", action: "model" }] }],
+            });
+          }
           const data = window.__gsFixtures[key] || window.__gsFixtures.none;
           return JSON.stringify(Object.assign({}, data, { query: key }));
+        }
+        if (method === 'saved_searches_list') {
+          return JSON.stringify({ ok: true, items: [
+            { id: "s1", name: "Alpha Lora", query: "alpha" }] });
+        }
+        if (method === 'saved_search_save' || method === 'saved_search_delete') {
+          window.__savedCalls.push([method, ...args]);
+          return JSON.stringify({ ok: true, item: { id: "s2", name: args[1], query: args[2] },
+            removed: 1 });
         }
         return original(method, ...args);
       };
@@ -105,14 +127,52 @@ function fixture(query) {
     assert((await page.locator('.gs-body').innerText()).includes('跨库搜索'));
     ok('Ctrl+K 打开命令面板并聚焦输入框');
 
-    await page.locator('.gs-input').fill('alpha');
-    await page.waitForFunction(() => window.__searchCalls.length === 1);
+    await page.waitForSelector('.gs-saved-run');
+    assert((await page.locator('.gs-saved-run').innerText()).includes('Alpha Lora'));
+    await page.locator('.gs-saved-run').click();
     await page.waitForFunction(() => document.querySelectorAll('.gs-item').length === 6);
-    assert.deepEqual(await page.evaluate(() => window.__searchCalls[0]), ['alpha', null, 20]);
+    assert.equal(await page.locator('.gs-input').inputValue(), 'alpha');
+    ok('空闲态展示保存的搜索，点击直接执行');
+
+    await page.keyboard.press('Escape');
+    await page.locator('.gs-mask').waitFor({ state: 'detached' });
+    await page.keyboard.press('Control+K');
+    await page.locator('.gs-input').fill('alpha');
+    await page.waitForFunction(() => document.querySelectorAll('.gs-item').length === 6);
+    assert.equal(await page.locator('.gs-save').isVisible(), true);
+    await page.locator('.gs-save').click();
+    await page.waitForFunction(() => window.__savedCalls.length === 1);
+    assert.deepEqual(await page.evaluate(() => window.__savedCalls[0]),
+      ['saved_search_save', '', 'alpha', '']);
+    ok('输入后出现保存按钮并保存当前查询');
+
+    await page.locator('.gs-input').fill('more');
+    await page.waitForFunction(() => document.querySelectorAll('.gs-item').length === 1);
+    assert.equal(await page.locator('.gs-more').isVisible(), true);
+    await page.locator('.gs-more').click();
+    await page.waitForFunction(() => document.querySelectorAll('.gs-item').length === 2);
+    const lastCall = await page.evaluate(() => window.__searchCalls.slice(-1)[0]);
+    assert.deepEqual(lastCall, ['more', null, 20, 20]);
+    assert((await page.locator('.gs-summary').innerText()).includes('共 2 条'));
+    ok('加载更多携带 offset 并追加结果');
+
+    await page.keyboard.press('Escape');
+    await page.locator('.gs-mask').waitFor({ state: 'detached' });
+
+    await page.locator('#globalSearchBtn').click();
+    await page.locator('.gs-mask').waitFor();
+    await page.locator('.gs-input').fill('alpha');
+    await page.waitForFunction(() => {
+      const last = window.__searchCalls.slice(-1)[0];
+      return last && last[0] === 'alpha' && last[3] === 0;
+    });
+    await page.waitForFunction(() => document.querySelectorAll('.gs-item').length === 6);
+    assert.deepEqual(await page.evaluate(() => window.__searchCalls.slice(-1)[0]),
+      ['alpha', null, 20, 0]);
     const bodyText = await page.locator('.gs-body').innerText();
     for (const label of ['模型', '资源', '工作流', '下载', '标签']) assert(bodyText.includes(label));
     assert.equal(await page.locator('.gs-item').count(), 6);
-    assert((await page.locator('.gs-summary').innerText()).includes('共 6 条'));
+    assert((await page.locator('.gs-summary').innerText()).includes('已显示 6'));
     ok('输入后跨五类分组展示，调用参数为 (query, null, 20)');
 
     await page.keyboard.press('Escape');

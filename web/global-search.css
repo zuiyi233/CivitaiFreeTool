@@ -42,6 +42,14 @@ html body .nav-search-btn {
   font: inherit; font-size: calc(10px * var(--type-scale, 1)); cursor: pointer;
 }
 .gs-close:hover, .gs-close:focus-visible { color: var(--text); border-color: var(--primary); }
+.gs-save {
+  flex: 0 0 auto; border: 1px solid color-mix(in srgb, var(--primary) 55%, var(--border));
+  border-radius: 5px; padding: 3px 8px; cursor: pointer;
+  background: color-mix(in srgb, var(--primary) 12%, var(--surface2));
+  color: var(--text); font: inherit; font-size: calc(10px * var(--type-scale, 1));
+}
+.gs-save:hover, .gs-save:focus-visible { border-color: var(--primary); }
+.gs-save[hidden] { display: none; }
 .gs-body { flex: 1 1 auto; overflow: auto; padding: 7px; min-height: 90px; }
 .gs-group { margin-bottom: 7px; }
 .gs-group-h {
@@ -90,6 +98,66 @@ html body .nav-search-btn {
 .gs-state b { color: var(--text); font-size: calc(13px * var(--type-scale, 1)); }
 .gs-state-tip { font-size: calc(10px * var(--type-scale, 1)); }
 .gs-state.err { color: #b42318; }
+.gs-syntax {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 5px; padding: 0 12px 10px; color: var(--text-dim);
+  font-size: calc(9px * var(--type-scale, 1));
+}
+.gs-syntax-title { font-weight: 700; margin-right: 2px; }
+.gs-syntax-chip {
+  border: 1px solid var(--border); border-radius: 999px;
+  padding: 1px 7px; background: var(--surface2); color: var(--text-dim);
+  font: inherit; cursor: pointer;
+}
+.gs-syntax-chip:hover, .gs-syntax-chip:focus-visible {
+  border-color: var(--primary); color: var(--text);
+}
+.gs-syntax-hint { flex-basis: 100%; text-align: center; opacity: 0.8; }
+.gs-saved {
+  margin: 4px auto 0; width: min(440px, 92%);
+  border-top: 1px solid var(--border); padding-top: 8px;
+}
+.gs-saved-h {
+  color: var(--text-dim); font-size: calc(10px * var(--type-scale, 1));
+  font-weight: 700; padding: 0 4px 4px;
+}
+.gs-saved-empty {
+  color: var(--text-dim); font-size: calc(10px * var(--type-scale, 1));
+  padding: 4px; text-align: center;
+}
+.gs-saved-item { display: flex; align-items: center; gap: 4px; }
+.gs-saved-run {
+  flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px;
+  padding: 5px 7px; border: 1px solid transparent; border-radius: 6px;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer;
+  font: inherit;
+}
+.gs-saved-run b {
+  font-size: calc(11px * var(--type-scale, 1)); font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.gs-saved-run span {
+  font-size: calc(9px * var(--type-scale, 1)); color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.gs-saved-run:hover, .gs-saved-run:focus-visible {
+  background: var(--surface2); border-color: var(--border);
+}
+.gs-saved-del {
+  flex: 0 0 auto; width: 24px; height: 24px; border-radius: 5px;
+  border: 1px solid transparent; background: transparent; color: var(--text-dim);
+  cursor: pointer; font: inherit; line-height: 1;
+}
+.gs-saved-del:hover, .gs-saved-del:focus-visible {
+  color: var(--text); border-color: var(--border); background: var(--surface2);
+}
+.gs-more {
+  display: block; width: calc(100% - 14px); margin: 6px 7px 2px;
+  padding: 6px 9px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface2); color: var(--text-dim); cursor: pointer;
+  font: inherit; font-size: calc(10px * var(--type-scale, 1));
+}
+.gs-more:hover, .gs-more:focus-visible { color: var(--text); border-color: var(--primary); }
 [data-theme^="dark"] .gs-state.err { color: #ff8d8d; }
 .gs-warn {
   margin: 4px 7px 6px; padding: 5px 8px;

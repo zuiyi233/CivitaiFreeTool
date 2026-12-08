@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-STATUSES = ("running", "done", "failed", "cancelled", "interrupted")
+STATUSES = ("queued", "running", "paused", "done", "failed", "cancelled", "interrupted")
 FINISHED = ("done", "failed", "cancelled", "interrupted")
 MAX_JOBS = 200
 
@@ -47,10 +47,12 @@ class JobStore:
         if len(self._jobs) > self.limit:
             self._jobs = self._jobs[-self.limit:]
 
-    def create(self, kind, label, total=0, meta=None):
+    def create(self, kind, label, total=0, meta=None, status="running"):
+        if status not in STATUSES:
+            status = "running"
         job = {"id": time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6],
                "kind": str(kind or "task"), "label": str(label or ""),
-               "status": "running", "total": max(0, int(total or 0)), "done": 0,
+               "status": status, "total": max(0, int(total or 0)), "done": 0,
                "message": "", "error": "", "created_at": int(time.time()),
                "finished_at": 0, "meta": dict(meta or {})}
         with self._lock:
@@ -70,7 +72,7 @@ class JobStore:
                         if str(item.get("id")) == str(job_id)), None)
             if job is None:
                 return None
-            for key in ("total", "done", "message", "error", "meta"):
+            for key in ("total", "done", "message", "error", "meta", "queue_position"):
                 if key in fields:
                     job[key] = fields[key]
             if fields.get("status") in STATUSES:

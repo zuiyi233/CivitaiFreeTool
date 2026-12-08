@@ -16,7 +16,7 @@
     storage_move: t("jobs.kind.move"), enrich: t("jobs.kind.enrich"),
     trial: t("jobs.kind.trial"),
   });
-  const statusLabel = (s) => t("jobs.status." + (["running", "done", "failed", "cancelled", "interrupted"].includes(s) ? s : "failed"));
+  const statusLabel = (s) => t("jobs.status." + (["queued", "running", "paused", "done", "failed", "cancelled", "interrupted"].includes(s) ? s : "failed"));
   const fmtTime = (ts) => {
     const n = Number(ts || 0);
     if (!n) return "—";
@@ -54,7 +54,7 @@
     const label = kinds()[job.kind] || job.label || job.kind || "";
     const time = fmtTime(job.finished_at || job.created_at);
     const actions = [];
-    if (status === "running") {
+    if (status === "running" || status === "queued" || status === "paused") {
       actions.push('<button class="btn" data-job-cancel="' + esc(job.id) + '">' +
         esc(t("jobs.cancel")) + "</button>");
     } else if (status === "failed" && ["scan_models", "storage_scan"].includes(job.kind)) {

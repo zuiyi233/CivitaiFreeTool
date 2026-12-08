@@ -5,6 +5,11 @@
   const escText = (s) => (typeof window.esc === "function" ? window.esc(s) : String(s == null ? "" : s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;"));
+  const tr = (key, fallback) => {
+    const value = window.CFTI18n && typeof window.CFTI18n.t === "function"
+      ? window.CFTI18n.t(key) : "";
+    return value && value !== key ? value : (fallback || key);
+  };
   const asJson = (raw) => {
     if (typeof raw === "string") {
       try { return JSON.parse(raw || "{}"); } catch (_) { return {}; }
@@ -20,6 +25,7 @@
   };
   const MATCH_LABEL = { name: "名称", path: "路径", model: "模型", tag: "标签" };
   const DEBOUNCE_MS = 140;
+  const PAGE_SIZE = 20;
 
   let current = null;
 
@@ -43,21 +49,58 @@
     current = null;
     st.req++;
     if (st.timer) clearTimeout(st.timer);
+    if (st.onDocKey) document.removeEventListener("keydown", st.onDocKey);
     try { if (st.aiOff) st.aiOff(); } catch (_) { }
     if (st.mask && st.mask.parentNode) st.mask.remove();
   }
 
-  function hintHtml() {
-    return '<div class="gs-state"><b>跨库搜索</b>' +
-      '<span>输入模型名、文件名、路径、提示词片段、标签或下载记录；结果只读，不会打开或修改文件。</span>' +
-      '<span class="gs-state-tip">试试：模型名 · 工作流文件名 · <kbd>Ctrl K</kbd> 随时呼出</span></div>';
+  function syntaxHtml() {
+    const chips = ["type:lora", "base:sdxl", "author:", "tag:", "kind:models"];
+    return '<div class="gs-syntax"><span class="gs-syntax-title">' + escText(tr("search.syntax", "查询语法")) +
+      "</span>" + chips.map((chip) =>
+        '<button type="button" class="gs-syntax-chip" data-gs-syntax="' + escText(chip) + '">' +
+        escText(chip) + "</button>").join("") +
+      '<span class="gs-syntax-hint">' + escText(tr("search.syntaxHint", "按字段收窄结果；引号内可含空格")) + "</span></div>";
+  }
+
+  function savedHtml(st) {
+    const items = st.saved || [];
+    if (!items.length) {
+      return '<div class="gs-saved"><div class="gs-saved-h">' + escText(tr("search.saved", "保存的搜索")) +
+        '</div><div class="gs-saved-empty">' + escText(tr("search.savedEmpty", "还没有保存的搜索")) + "</div></div>";
+    }
+    return '<div class="gs-saved"><div class="gs-saved-h">' + escText(tr("search.saved", "保存的搜索")) +
+      "</div>" + items.map((item) =>
+        '<div class="gs-saved-item" data-gs-saved-id="' + escText(item.id) + '">' +
+        '<button type="button" class="gs-saved-run" data-gs-saved-run="' + escText(item.id) + '" ' +
+        'title="' + escText(item.query) + '"><b>' + escText(item.name || item.query) + "</b>" +
+        '<span>' + escText(item.query) + "</span></button>" +
+        '<button type="button" class="gs-saved-del" data-gs-saved-del="' + escText(item.id) + '" ' +
+        'aria-label="' + escText(tr("search.remove", "删除保存的搜索")) + '" title="' +
+        escText(tr("search.remove", "删除保存的搜索")) + '">×</button></div>').join("") + "</div>";
   }
 
   function renderIdle(st) {
     st.items = [];
     st.selected = 0;
-    st.body.innerHTML = hintHtml();
+    st.offset = 0;
+    st.query = "";
+    st.body.innerHTML = '<div class="gs-state"><b>跨库搜索</b>' +
+      '<span>输入模型名、文件名、路径、提示词片段、标签或下载记录；结果只读，不会打开或修改文件。</span>' +
+      '<span class="gs-state-tip">试试：模型名 · 工作流文件名 · <kbd>Ctrl K</kbd> 随时呼出</span></div>' +
+      syntaxHtml() + savedHtml(st);
     st.summary.textContent = "";
+  }
+
+  async function loadSaved(st) {
+    st.saved = [];
+    try {
+      const data = asJson(await api.call("saved_searches_list"));
+      if (data && data.ok) st.saved = Array.isArray(data.items) ? data.items : [];
+    } catch (_) { }
+    if (current !== st) return;
+    const host = st.body.querySelector(".gs-saved");
+    if (host) host.outerHTML = savedHtml(st);
   }
 
   function renderLoading(st) {
@@ -73,7 +116,7 @@
 
   function renderResults(st, data) {
     st.items = [];
-    const groups = Array.isArray(data.groups) ? data.groups : [];
+    const groups = Array.isArray(st.groups) ? st.groups : [];
     for (const group of groups) {
       for (const item of (Array.isArray(group.items) ? group.items : [])) {
         st.items.push(Object.assign({ kind: group.kind }, item));
@@ -89,7 +132,9 @@
     }
     let index = 0;
     let html = warnings;
+    let more = false;
     for (const group of groups) {
+      if (group.next_offset != null) more = true;
       const meta = GROUP_META[group.kind] || { label: group.kind, icon: "search" };
       const items = Array.isArray(group.items) ? group.items : [];
       if (!items.length) continue;
@@ -108,8 +153,15 @@
       }
       html += "</div>";
     }
+    if (more) {
+      html += '<button type="button" class="gs-more" data-gs-more="1">' +
+        escText(tr("search.loadMore", "加载更多")) + "</button>";
+    }
     st.body.innerHTML = html;
-    st.summary.textContent = "共 " + st.items.length + " 条" + (data.truncated ? "（已截断）" : "");
+    const sum = groups.reduce((n, group) => n + Math.max(
+      Number(group.total || 0), Array.isArray(group.items) ? group.items.length : 0), 0);
+    st.summary.textContent = tr("search.summary", "已显示 {shown} / 共 {total} 条")
+      .replace("{shown}", String(st.items.length)).replace("{total}", String(sum));
     selectDom(st, false);
   }
 
@@ -128,31 +180,79 @@
     selectDom(st, true);
   }
 
-  async function search(st, query) {
+  function mergeGroups(st, groups, append, offset) {
+    if (!append) { st.groups = groups.map((group) => Object.assign({}, group)); return; }
+    const byKind = new Map((st.groups || []).map((group) => [group.kind, group]));
+    for (const group of groups) {
+      const prev = byKind.get(group.kind);
+      if (!prev) {
+        byKind.set(group.kind, Object.assign({}, group));
+        continue;
+      }
+      prev.items = (prev.items || []).concat(group.items || []);
+      prev.total = Math.max(Number(prev.total || 0), Number(group.total || 0));
+      prev.offset = offset;
+      prev.next_offset = group.next_offset;
+    }
+    st.groups = Array.from(byKind.values());
+  }
+
+  async function search(st, query, append) {
     const req = ++st.req;
-    renderLoading(st);
+    const offset = append ? st.offset : 0;
+    if (!append) { st.query = query; st.offset = 0; renderLoading(st); }
     let data = {};
     try {
-      data = asJson(await api.call("global_search", query, null, 20));
+      data = asJson(await api.call("global_search", query, null, PAGE_SIZE, offset));
     } catch (e) {
       if (req !== st.req) return;
-      renderError(st, String((e && e.message) || e));
+      if (append) setStatus(tr("search.loadFailed", "加载更多失败"));
+      else renderError(st, String((e && e.message) || e));
       return;
     }
     if (req !== st.req || current !== st) return;
     if (!data || data.ok === false) {
-      renderError(st, (data && data.msg) || "未知错误");
+      if (append) setStatus(tr("search.loadFailed", "加载更多失败"));
+      else renderError(st, (data && data.msg) || "未知错误");
       return;
     }
+    st.offset = offset + PAGE_SIZE;
+    mergeGroups(st, Array.isArray(data.groups) ? data.groups : [], !!append, offset);
     renderResults(st, data);
+  }
+
+  async function saveCurrent(st) {
+    const query = st.input.value.trim();
+    if (!query) return;
+    try {
+      const data = asJson(await api.call("saved_search_save", "", query, ""));
+      if (!data || data.ok === false) throw new Error((data && data.msg) || "save");
+      setStatus(tr("search.savedDone", "已保存当前搜索"));
+      loadSaved(st);
+    } catch (e) {
+      setStatus(tr("search.saveFailed", "保存搜索失败") + "：" + String((e && e.message) || e));
+    }
+  }
+
+  async function deleteSaved(st, entryId) {
+    try {
+      const data = asJson(await api.call("saved_search_delete", entryId));
+      if (!data || data.ok === false) throw new Error((data && data.msg) || "delete");
+      st.saved = (st.saved || []).filter((item) => String(item.id) !== String(entryId));
+      const host = st.body.querySelector(".gs-saved");
+      if (host) host.outerHTML = savedHtml(st);
+      setStatus(tr("search.deleted", "已删除保存的搜索"));
+    } catch (e) {
+      setStatus(tr("search.deleteFailed", "删除保存的搜索失败"));
+    }
   }
 
   function scheduleSearch(st) {
     st.req++;
     if (st.timer) clearTimeout(st.timer);
     const query = st.input.value.trim();
-    if (!query) { renderIdle(st); return; }
-    st.timer = setTimeout(() => { search(st, query); }, DEBOUNCE_MS);
+    if (!query) { renderIdle(st); loadSaved(st); return; }
+    st.timer = setTimeout(() => { search(st, query, false); }, DEBOUNCE_MS);
   }
 
   function flashRow(selector, attempts) {
@@ -291,6 +391,7 @@
       '<div class="gs-head">' + icon("search") +
       '<input class="gs-input" type="search" placeholder="搜索模型、资源、工作流、下载记录与标签…" ' +
       'aria-label="全局搜索" autocomplete="off" spellcheck="false"/>' +
+      '<button type="button" class="gs-save" hidden>' + escText(tr("search.save", "保存搜索")) + "</button>" +
       '<button type="button" class="gs-close" aria-label="关闭全局搜索">Esc</button></div>' +
       '<div class="gs-body" role="listbox" aria-label="搜索结果"></div>' +
       '<div class="gs-foot"><span><kbd>↑</kbd><kbd>↓</kbd> 选择</span><span><kbd>Enter</kbd> 打开</span>' +
@@ -301,9 +402,17 @@
       input: panel.querySelector(".gs-input"),
       body: panel.querySelector(".gs-body"),
       summary: panel.querySelector(".gs-summary"),
-      items: [], selected: 0, req: 0, timer: 0, aiOff: null,
+      items: [], groups: [], saved: [], offset: 0, query: "",
+      selected: 0, req: 0, timer: 0, aiOff: null,
       openedAt: Date.now(),
     };
+    st.onDocKey = (e) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        e.preventDefault();
+        close();
+      }
+    };
+    document.addEventListener("keydown", st.onDocKey);
     current = st;
     document.body.appendChild(mask);
     st.aiOff = window.CftOverlays
@@ -316,10 +425,40 @@
     panel.addEventListener("click", (e) => {
       const closeBtn = e.target.closest(".gs-close");
       if (closeBtn) { close(); return; }
+      const saveBtn = e.target.closest(".gs-save");
+      if (saveBtn) { saveCurrent(st); return; }
+      const syntax = e.target.closest("[data-gs-syntax]");
+      if (syntax) {
+        const token = String(syntax.dataset.gsSyntax || "");
+        const value = st.input.value;
+        const glue = value && !/\s$/.test(value) ? " " : "";
+        st.input.value = value + glue + token;
+        st.input.focus();
+        scheduleSearch(st);
+        return;
+      }
+      const savedRun = e.target.closest("[data-gs-saved-run]");
+      if (savedRun) {
+        const row = (st.saved || []).find((item) => String(item.id) === savedRun.dataset.gsSavedRun);
+        if (row) {
+          st.input.value = String(row.query || "");
+          st.input.focus();
+          scheduleSearch(st);
+        }
+        return;
+      }
+      const savedDel = e.target.closest("[data-gs-saved-del]");
+      if (savedDel) { deleteSaved(st, savedDel.dataset.gsSavedDel); return; }
+      const more = e.target.closest("[data-gs-more]");
+      if (more && st.query) { search(st, st.query, true); return; }
       const hit = e.target.closest(".gs-item");
       if (hit) activate(st, Number(hit.dataset.gsIdx));
     });
-    st.input.addEventListener("input", () => scheduleSearch(st));
+    st.input.addEventListener("input", () => {
+      const save = panel.querySelector(".gs-save");
+      if (save) save.hidden = !st.input.value.trim();
+      scheduleSearch(st);
+    });
     st.input.addEventListener("keydown", (e) => onKeydown(st, e));
     panel.addEventListener("keydown", (e) => {
       if (e.key === "Escape") { e.preventDefault(); close(); }
@@ -329,6 +468,7 @@
       scheduleSearch(st);
     } else {
       renderIdle(st);
+      loadSaved(st);
     }
     try { st.input.focus(); } catch (_) { }
   }

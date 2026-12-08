@@ -31,7 +31,7 @@
     ["enrich", "补全信息"], ["safety", "安全扫描"], ["conflicts", "冲突归一"],
     ["lineage", "版本谱系"], ["cold", "冷热分层"], ["compat", "兼容矩阵"],
     ["pack", "模型包"], ["compare", "对比"], ["identify", "反查"], ["rules", "规则整理"],
-    ["automation", "自动化"],
+    ["automation", "自动化"], ["consistency", "一致性"],
   ];
 
   let dlg = null, mask = null, body = null, noteEl = null, active = "enrich", opener = null;
@@ -113,7 +113,10 @@
       css.id = "mtStyle";
       css.textContent = ".mt-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 10px}" +
         ".mt-tab{font-size:calc(12px * var(--type-scale,1));padding:4px 10px}" +
-        ".mt-error{color:var(--danger,#d9534f)}.model-toolbox .rd-actions{border-top:1px solid var(--border);padding-top:10px}";
+        ".mt-error{color:var(--danger,#d9534f)}.model-toolbox .rd-actions{border-top:1px solid var(--border);padding-top:10px}" +
+        ".mt-badge{display:inline-block;padding:1px 8px;border-radius:999px;border:1px solid var(--border);font-size:calc(11px * var(--type-scale,1))}" +
+        ".mt-line{display:flex;gap:8px;align-items:flex-start;padding:4px 0;border-bottom:1px solid var(--border);word-break:break-all}" +
+        ".mt-grow{flex:1;min-width:0}";
       document.head.appendChild(css);
     }
     document.body.appendChild(mask);
@@ -163,7 +166,7 @@
       enrich: renderEnrich, safety: renderSafety, conflicts: renderConflicts,
       lineage: renderLineage, cold: renderCold, compat: renderCompat,
       pack: renderPack, compare: renderCompare, identify: renderIdentify, rules: renderRules,
-      automation: renderAutomation,
+      automation: renderAutomation, consistency: renderConsistency,
     }[active];
     if (render) render();
   }
@@ -879,6 +882,65 @@
       const loaded = await automationCall("audit", { limit: 30 });
       if (dlg && loaded.ok) audit.innerHTML = automationAuditHtml(loaded.rows);
       if (result.ok) say(result.msg || t("automation.savedToast"));
+    };
+  }
+
+  async function consistencyCall(method, ...args) {
+    try { return asJson(await api.call(method, ...args)); }
+    catch (e) { return { ok: false, msg: t("common.backendDown", { msg: (e && e.message) || e }) }; }
+  }
+
+  async function renderConsistency() {
+    body.innerHTML = shell('<div style="color:var(--text-dim)">' + escText(t("common.loading")) + "</div>");
+    const data = await consistencyCall("model_consistency", { limit: 2000 });
+    if (!dlg) return;
+    if (!data.ok) {
+      body.innerHTML = '<div class="mt-error">' + escText(data.msg || t("consistency.failed")) + "</div>";
+      return;
+    }
+    const c = data.counters || {};
+    const orphans = data.orphans || [];
+    body.innerHTML = shell(
+      '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
+      '<span class="mt-badge">' + escText(t("consistency.verified", { count: c.verified || 0 })) + "</span>" +
+      '<span class="mt-badge">' + escText(t("consistency.unverified", { count: c.unverified || 0 })) + "</span>" +
+      '<span class="mt-badge">' + escText(t("consistency.stale", { count: c.stale || 0 })) + "</span>" +
+      '<span class="mt-badge">' + escText(t("consistency.duplicates", { count: (data.duplicates || []).length })) + "</span>" +
+      '<span class="mt-badge">' + escText(t("consistency.orphans", { count: orphans.length })) + "</span>" +
+      '<button class="btn" data-cons="refresh">' + escText(t("consistency.refreshIndex")) + "</button></div>" +
+      '<div style="color:var(--text-dim);margin-top:6px">' +
+      escText(t("consistency.hint", { total: data.total || 0, scanned: data.scanned || 0 })) + "</div>" +
+      '<div style="margin-top:10px"><b>' + escText(t("consistency.items")) + "</b>" +
+      ((data.items || []).length ? (data.items || []).slice(0, 200).map((item) =>
+        '<div class="mt-line"><span class="mt-grow">' + escText(item.name || item.path) +
+        '<div style="color:var(--text-dim)">' + escText(item.path) + " · " +
+        escText(item.hash_state || "") + (item.duplicate ? " · " + escText(t("consistency.duplicate")) : "") +
+        (item.sidecar ? "" : " · " + escText(t("consistency.noSidecar"))) + "</div></span></div>").join("")
+        : '<div style="color:var(--text-dim)">' + escText(t("consistency.empty")) + "</div>") + "</div>" +
+      '<div style="margin-top:10px"><b>' + escText(t("consistency.orphanList")) + "</b>" +
+      (orphans.length ? orphans.map((path, index) =>
+        '<label class="mt-line"><input type="checkbox" data-cons-orphan="' + index + '">' +
+        '<span class="mt-grow">' + escText(path) + "</span></label>").join("") +
+        '<button class="btn" data-cons="trash">' + escText(t("consistency.trashOrphans")) + "</button>"
+        : '<div style="color:var(--text-dim)">' + escText(t("consistency.noOrphans")) + "</div>") + "</div>");
+    body.querySelector('[data-cons="refresh"]').onclick = async () => {
+      const out = await consistencyCall("model_consistency_repair", "refresh_index", [], true);
+      note(out.msg || (out.ok ? t("consistency.refreshed") : t("consistency.failed")), !out.ok);
+      if (out.ok) renderConsistency();
+    };
+    const trash = body.querySelector('[data-cons="trash"]');
+    if (trash) trash.onclick = async () => {
+      const paths = [...body.querySelectorAll("[data-cons-orphan]")]
+        .filter((box) => box.checked).map((box) => orphans[Number(box.dataset.consOrphan)]);
+      if (!paths.length) { note(t("common.noSelection"), true); return; }
+      if (trash.dataset.armed !== "1") {
+        trash.dataset.armed = "1";
+        trash.textContent = t("consistency.confirmTrash");
+        return;
+      }
+      const out = await consistencyCall("model_consistency_repair", "trash_orphans", paths, true);
+      note(out.msg || (out.ok ? t("consistency.trashed") : t("consistency.failed")), !out.ok);
+      if (out.ok) renderConsistency();
     };
   }
 

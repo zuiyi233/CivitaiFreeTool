@@ -1,0 +1,61 @@
+# -*- coding: utf-8 -*-
+"""N2 调度：同资源排队、释放后自动唤醒、排队取消与作业状态一致。"""
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import job_scheduler
+import job_store
+
+
+class SchedulerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = job_store.JobStore(os.path.join(self.tmp.name, "jobs.json"))
+        self.scheduler = job_scheduler.TaskScheduler(self.store)
+
+    def job(self, label):
+        return self.store.create("scan_models", label, 1, status="queued")
+
+    def test_queue_and_release_wakes_next(self):
+        first, second = self.job("first"), self.job("second")
+        self.assertTrue(self.scheduler.acquire("scan", first["id"]))
+        self.assertFalse(self.scheduler.acquire("scan", second["id"]))
+        self.assertEqual(self.store.get(second["id"])["status"], "queued")
+        self.assertEqual(self.scheduler.queued_count("scan"), 1)
+        self.assertEqual(self.scheduler.release("scan", first["id"]), second["id"])
+        self.assertTrue(self.scheduler.wait("scan", second["id"], timeout=1))
+        self.assertEqual(self.store.get(second["id"])["status"], "running")
+
+    def test_cancel_queued_marks_cancelled_and_removes(self):
+        first, second = self.job("first"), self.job("second")
+        self.scheduler.acquire("scan", first["id"])
+        self.scheduler.acquire("scan", second["id"])
+        self.assertEqual(self.scheduler.cancel(second["id"]), "scan")
+        self.assertEqual(self.scheduler.queued_count("scan"), 0)
+        row = self.store.get(second["id"])
+        self.assertEqual(row["status"], "cancelled")
+        self.assertFalse(self.scheduler.wait("scan", second["id"], timeout=0.2))
+
+    def test_other_resource_not_blocked(self):
+        scan = self.job("scan")
+        move = self.job("move")
+        self.assertTrue(self.scheduler.acquire("scan", scan["id"]))
+        self.assertTrue(self.scheduler.acquire("storage", move["id"]))
+
+    def test_wait_timeout_does_not_claim(self):
+        first, second = self.job("first"), self.job("second")
+        self.scheduler.acquire("scan", first["id"])
+        self.scheduler.acquire("scan", second["id"])
+        self.assertFalse(self.scheduler.wait("scan", second["id"], timeout=0.1))
+        self.assertEqual(self.store.get(second["id"])["status"], "queued")
+
+
+if __name__ == "__main__":
+    unittest.main()

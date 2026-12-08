@@ -4,6 +4,7 @@
 .jobs-center .jc-meta { color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1)); word-break: break-word; }
 .jobs-center .jc-badge { font-size: calc(11px * var(--type-scale, 1)); padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); }
 .jobs-center .jc-running { color: var(--accent, #4aa3ff); border-color: currentColor; }
+.jobs-center .jc-queued, .jobs-center .jc-paused { color: var(--warn, #b26a00); border-color: currentColor; }
 .jobs-center .jc-done { color: var(--ok, #4caf50); border-color: currentColor; }
 .jobs-center .jc-failed, .jobs-center .jc-interrupted { color: var(--danger, #d9534f); border-color: currentColor; }
 .jobs-center .jc-cancelled { color: var(--text-dim); }
