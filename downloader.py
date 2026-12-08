@@ -16,6 +16,7 @@ from collections import OrderedDict
 
 import civitai_api
 import config
+import download_schedule
 
 CHUNK = 256 * 1024
 SEGMENT_MIN_BYTES = 8 * 1024 * 1024
@@ -150,6 +151,14 @@ class Downloader:
         self._persist_thread = threading.Thread(target=self._persist_loop, daemon=True,
                                                 name="cft-persist")
         self._persist_thread.start()
+        # 限速：全局限速器按当前配置延迟重建；schedule 线程负责在时段窗口打开后唤醒队列。
+        self._rate_lock = threading.Lock()
+        self._rate_limiter = None
+        self._rate_kbps = None
+        self._schedule_stop = threading.Event()
+        self._schedule_thread = threading.Thread(target=self._schedule_loop, daemon=True,
+                                                 name="cft-schedule")
+        self._schedule_thread.start()
         # 自适应并发状态：所有任务共用；_tune_lock 只保护这些标量，不在持锁时拿 _lock。
         self._tune_lock = threading.Lock()
         self._tune_bytes = 0
@@ -620,6 +629,13 @@ class Downloader:
         if (tune_thread is not None and tune_thread.is_alive()
                 and tune_thread is not threading.current_thread()):
             tune_thread.join(timeout=2)
+        schedule_stop = getattr(self, "_schedule_stop", None)
+        if schedule_stop is not None:
+            schedule_stop.set()
+        schedule_thread = getattr(self, "_schedule_thread", None)
+        if (schedule_thread is not None and schedule_thread.is_alive()
+                and schedule_thread is not threading.current_thread()):
+            schedule_thread.join(timeout=2)
 
     @classmethod
     def close_all(cls):
@@ -824,6 +840,47 @@ class Downloader:
         self.save_tasks()
 
     # ---------- 内部 ----------
+    def _schedule_open(self):
+        try:
+            return download_schedule.window_allows(
+                self.cfg.get("download_schedule"),
+                enabled=self.cfg.get("download_schedule_enabled") is True)
+        except Exception:
+            return True
+
+    def _schedule_loop(self):
+        """时段打开后唤醒队列；关闭时段只影响“开始新任务”，在途任务继续。"""
+        stop = getattr(self, "_schedule_stop", None)
+        while stop is None or not stop.wait(5.0):
+            try:
+                if not self._schedule_open():
+                    continue
+                with self._lock:
+                    pending = [task for task in self.tasks
+                               if task.status == ST_PENDING
+                               and task.id not in self._active_ids]
+                if not pending:
+                    continue
+                for task in pending[:100]:
+                    self._queue.put(task)
+                self._ensure_workers()
+            except Exception:
+                continue
+
+    def _throttle(self, nbytes):
+        try:
+            kbps = max(0, int(self.cfg.get("download_rate_limit_kb") or 0))
+        except (TypeError, ValueError, OverflowError):
+            kbps = 0
+        if kbps <= 0:
+            return
+        with self._rate_lock:
+            if self._rate_limiter is None or self._rate_kbps != kbps:
+                self._rate_limiter = download_schedule.RateLimiter(kbps)
+                self._rate_kbps = kbps
+            limiter = self._rate_limiter
+        limiter.consume(nbytes, should_stop=lambda: self._stop)
+
     def _configured_max_active_downloads(self):
         try:
             return max(1, min(32, int(self.cfg.get("max_concurrent_downloads", 5))))
@@ -1174,6 +1231,10 @@ class Downloader:
                 task = self._queue.get(timeout=1)
             except queue.Empty:
                 return
+            if not self._schedule_open():
+                self._queue.put(task)
+                time.sleep(0.5)
+                continue
             # Claim the next ordered task atomically; queue items only wake workers.
             limited=False
             with self._lock:
@@ -1404,6 +1465,7 @@ class Downloader:
         failures, flags = [], {"restart": False, "unsupported": False}
 
         def account(delta):
+            self._throttle(delta)
             now = time.time()
             self._note_tune_bytes(delta)
             with stats_lock:
@@ -1460,6 +1522,7 @@ class Downloader:
                             chunk = resp.read(min(CHUNK, expected - have))
                             if not chunk:
                                 break
+                            self._throttle(len(chunk))
                             f.write(chunk)
                             have += len(chunk)
                             account(len(chunk))
@@ -1804,6 +1867,7 @@ class Downloader:
                         chunk = resp.read(CHUNK)
                         if not chunk:
                             break
+                        self._throttle(len(chunk))
                         f.write(chunk)
                         task.downloaded += len(chunk)
                         self._note_tune_bytes(len(chunk))

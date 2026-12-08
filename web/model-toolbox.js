@@ -3,6 +3,7 @@
 (() => {
   "use strict";
   const q = (s) => document.querySelector(s);
+  const t = (key, params) => (window.CFTI18n ? window.CFTI18n.t(key, params || {}) : key);
   const asJson = (raw) => {
     if (typeof raw === "string") {
       try { return JSON.parse(raw || "{}"); } catch (_) { return {}; }
@@ -30,9 +31,10 @@
     ["enrich", "补全信息"], ["safety", "安全扫描"], ["conflicts", "冲突归一"],
     ["lineage", "版本谱系"], ["cold", "冷热分层"], ["compat", "兼容矩阵"],
     ["pack", "模型包"], ["compare", "对比"], ["identify", "反查"], ["rules", "规则整理"],
+    ["automation", "自动化"],
   ];
 
-  let dlg = null, mask = null, body = null, noteEl = null, active = "enrich";
+  let dlg = null, mask = null, body = null, noteEl = null, active = "enrich", opener = null;
   let timer = 0, token = 0;
 
   function stopPoll() {
@@ -78,10 +80,13 @@
     if (mask) { mask.remove(); mask = null; }
     if (dlg) { dlg.remove(); dlg = null; }
     body = null; noteEl = null;
+    if (opener && typeof opener.focus === "function") { try { opener.focus(); } catch (_) {} }
+    opener = null;
   }
 
-  function open() {
+  function open(from) {
     if (dlg) { dlg.scrollIntoView(); return; }
+    opener = from || document.activeElement;
     token += 1;
     mask = document.createElement("div");
     mask.className = "rd-mask";
@@ -89,17 +94,20 @@
     dlg = document.createElement("div");
     dlg.className = "rename-dialog model-toolbox";
     dlg.dataset.aiOverlay = "1";
+    dlg.setAttribute("role", "dialog");
+    dlg.setAttribute("aria-modal", "true");
     dlg.style.width = "760px";
     dlg.style.maxWidth = "calc(100vw - 32px)";
     dlg.innerHTML =
       '<div class="rd-title">模型工具箱</div>' +
-      '<div class="mt-tabs">' + TABS.map(([key, label]) =>
-        '<button class="btn mt-tab" type="button" data-mt-tab="' + key + '">' + label + "</button>").join("") +
+      '<div class="mt-tabs" role="tablist" aria-label="模型工具箱">' + TABS.map(([key, label]) =>
+        '<button class="btn mt-tab" type="button" role="tab" data-mt-tab="' + key + '">' +
+        escText(key === "automation" ? t("toolbox.tabAutomation") : label) + "</button>").join("") +
       "</div>" +
       '<div class="mt-body" style="max-height:56vh;overflow:auto;padding:2px 2px 8px"></div>' +
       '<div class="rd-actions" style="align-items:center;gap:10px">' +
       '<span class="mt-note" style="flex:1;min-width:0;font-size:calc(12px * var(--type-scale,1));color:var(--text-dim)"></span>' +
-      '<button class="btn btn-primary" type="button" data-mt-close>关闭</button></div>';
+      '<button class="btn btn-primary" type="button" data-mt-close>' + escText(t("common.close")) + '</button></div>';
     if (!document.getElementById("mtStyle")) {
       const css = document.createElement("style");
       css.id = "mtStyle";
@@ -110,10 +118,29 @@
     }
     document.body.appendChild(mask);
     document.body.appendChild(dlg);
+    dlg.tabIndex = -1;
+    try { dlg.focus(); } catch (_) {}
     body = dlg.querySelector(".mt-body");
     noteEl = dlg.querySelector(".mt-note");
     mask.addEventListener("click", close);
     dlg.querySelector("[data-mt-close]").onclick = close;
+    dlg.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") { event.stopPropagation(); close(); return; }
+      const tabs = [...dlg.querySelectorAll("[data-mt-tab]")];
+      const index = tabs.indexOf(document.activeElement);
+      if (index < 0) return;
+      let next = -1;
+      if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      if (next >= 0) {
+        event.preventDefault();
+        show(tabs[next].dataset.mtTab);
+        const target = dlg && dlg.querySelector('[data-mt-tab="' + tabs[next].dataset.mtTab + '"]');
+        if (target) target.focus();
+      }
+    });
     dlg.querySelectorAll("[data-mt-tab]").forEach((btn) => {
       btn.addEventListener("click", () => show(btn.dataset.mtTab));
     });
@@ -127,14 +154,16 @@
     dlg.querySelectorAll("[data-mt-tab]").forEach((btn) => {
       const on = btn.dataset.mtTab === active;
       btn.classList.toggle("btn-primary", on);
-      btn.setAttribute("aria-pressed", String(on));
+      btn.setAttribute("aria-selected", String(on));
+      btn.setAttribute("tabindex", on ? "0" : "-1");
     });
-    body.innerHTML = '<div style="color:var(--text-dim);padding:10px">读取中…</div>';
+    body.innerHTML = '<div style="color:var(--text-dim);padding:10px">' + escText(t("common.loading")) + '</div>';
     note("");
     const render = {
       enrich: renderEnrich, safety: renderSafety, conflicts: renderConflicts,
       lineage: renderLineage, cold: renderCold, compat: renderCompat,
       pack: renderPack, compare: renderCompare, identify: renderIdentify, rules: renderRules,
+      automation: renderAutomation,
     }[active];
     if (render) render();
   }
@@ -646,8 +675,192 @@
     };
   }
 
+  /* ---------------- 自动化规则 ---------------- */
+  const AUTOMATION_SAMPLE = JSON.stringify({
+    version: 1,
+    rules: [
+      { name: "新 LoRA 自动补全信息", on: "download.completed",
+        when: { type: "LORA" }, then: { action: "enrich" }, enabled: true },
+      { name: "扫描完成提醒", on: "scan.finished",
+        when: {}, then: { action: "notify", message: "模型库扫描完成" }, enabled: true },
+    ],
+  }, null, 2);
+  const ACTION_LABEL = { enrich: "automation.actionEnrich", archive: "automation.actionArchive",
+    notify: "automation.actionNotify" };
+
+  async function automationCall(action, payload) {
+    try { return asJson(await api.call("mm_automation", action, payload || {})); }
+    catch (e) { return { ok: false, msg: t("common.backendDown", { msg: (e && e.message) || e }) }; }
+  }
+
+  function actionLabel(action) {
+    const key = ACTION_LABEL[action];
+    return key ? t(key) : String(action || "");
+  }
+
+  function automationActionsHtml(plan) {
+    if (!plan.ok && !(plan.actions || []).length) {
+      return '<div class="mt-error">' + ((plan.errors || [plan.msg || t("automation.noHit")]).map(escText).join("<br>")) + "</div>";
+    }
+    const actions = plan.actions || [];
+    return "<div>" + t("automation.hits", { count: "<b>" + actions.length + "</b>" }) +
+      (plan.truncated ? " · " + escText(t("automation.truncated")) : "") + "</div>" +
+      actions.slice(0, 100).map((item) =>
+        '<div style="padding:4px 0;border-bottom:1px solid var(--border);word-break:break-all">' +
+        "<b>" + escText(actionLabel(item.action)) + "</b> · " + escText(item.rule || "") +
+        '<div style="color:var(--text-dim)">' +
+        escText(item.path || t("automation.noPath")) + "</div></div>").join("");
+  }
+
+  function automationAuditHtml(rows) {
+    const list = rows || [];
+    if (!list.length) return '<div style="color:var(--text-dim)">' + escText(t("automation.auditEmpty")) + "</div>";
+    return list.map((row) =>
+      '<div style="padding:3px 0;border-bottom:1px solid var(--border);word-break:break-all">' +
+      '<span style="color:var(--text-dim)">' + escText(fmtTime(row.time)) + "</span> · " +
+      escText(row.event || "") + " · " + escText(actionLabel(row.action)) +
+      " · " + (row.ok ? '<span style="color:var(--ok,#3a9b5c)">' + escText(t("common.success")) + "</span>"
+        : '<span class="mt-error">' + escText(t("common.failed")) + "</span>") +
+      (row.msg ? '<div style="color:var(--text-dim)">' + escText(row.msg) + "</div>" : "") + "</div>").join("");
+  }
+
+  async function renderAutomation() {
+    const status = await automationCall("status");
+    if (!dlg) return;
+    if (!status.ok) {
+      body.innerHTML = '<div class="mt-error">' + escText(status.msg || t("automation.loadFailed")) + "</div>";
+      return;
+    }
+    body.innerHTML = shell(
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
+      '<button class="btn" data-au="sample">' + escText(t("automation.sample")) + "</button>" +
+      '<button class="btn" data-au="save">' + escText(t("common.save")) + "</button>" +
+      '<button class="btn btn-primary" data-au="plan">' + escText(t("automation.dryRun")) + "</button>" +
+      '<button class="btn" data-au="run">' + escText(t("automation.run")) + "</button></div>" +
+      '<textarea class="input" data-au="text" spellcheck="false" ' +
+      'style="width:100%;height:170px;font-family:ui-monospace,Consolas,monospace;line-height:1.45;resize:vertical"></textarea>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">' +
+      '<select class="input" data-au="event" aria-label="' + escText(t("automation.audit")) + '">' +
+      (status.events || []).map((key) =>
+        '<option value="' + escText(key) + '">' + escText(key) + "</option>").join("") + "</select>" +
+      '<input class="input" data-au="path" placeholder="' + escText(t("automation.pathPlaceholder")) +
+      '" style="flex:1;min-width:220px">' +
+      "</div>" +
+      '<div style="color:var(--text-dim);margin-top:6px">' +
+      escText(t("automation.hint", { keys: (status.when_keys || []).join(" / ") })) + "</div>" +
+      '<div data-au="out" style="margin-top:10px"></div>' +
+      '<div style="margin-top:12px"><b>' + escText(t("automation.savedRules")) + '</b><div data-au="rules"></div></div>' +
+      '<div style="margin-top:12px"><b>' + escText(t("automation.audit")) + '</b><div data-au="audit">' +
+      automationAuditHtml(status.audit) + "</div></div>");
+    const area = body.querySelector('[data-au="text"]');
+    const out = body.querySelector('[data-au="out"]');
+    const audit = body.querySelector('[data-au="audit"]');
+    const rulesBox = body.querySelector('[data-au="rules"]');
+    const eventSel = body.querySelector('[data-au="event"]');
+    const pathInput = body.querySelector('[data-au="path"]');
+    area.value = JSON.stringify({ version: status.version || 1, rules: status.rules || [] }, null, 2);
+    const renderRules = () => {
+      const rules = status.rules || [];
+      rulesBox.innerHTML = rules.length ? rules.map((rule, index) =>
+        '<label class="stc-row" style="display:flex;gap:8px;align-items:center;padding:4px 0;border-bottom:1px solid var(--border)">' +
+        '<input type="checkbox" data-au-rule="' + index + '"' + (rule.enabled ? " checked" : "") + ' aria-label="' +
+        escText(rule.name || t("automation.tab")) + '">' +
+        '<span class="grow" style="flex:1;min-width:0;word-break:break-all">' +
+        escText(rule.name || t("automation.tab")) + '<span style="color:var(--text-dim)"> · ' +
+        escText(rule.on || "") + " · " + escText(actionLabel(rule.then && rule.then.action)) +
+        "</span></span></label>").join("")
+        : '<div style="color:var(--text-dim)">' + escText(t("automation.auditEmpty")) + "</div>";
+      rulesBox.querySelectorAll("[data-au-rule]").forEach((box) => {
+        box.onchange = async () => {
+          const index = Number(box.dataset.auRule);
+          const doc = { version: status.version || 1, rules: (status.rules || []).map((item) => Object.assign({}, item)) };
+          if (!doc.rules[index]) { box.checked = !box.checked; return; }
+          doc.rules[index].enabled = box.checked;
+          const saved = await automationCall("save", { rules: doc });
+          if (!saved.ok) {
+            box.checked = !box.checked;
+            note(saved.msg || t("automation.saveFailed"), true);
+            return;
+          }
+          status.rules = doc.rules;
+          area.value = JSON.stringify(doc, null, 2);
+          note(t("automation.savedToast"));
+        };
+      });
+    };
+    renderRules();
+    body.querySelector('[data-au="sample"]').onclick = () => {
+      area.value = AUTOMATION_SAMPLE;
+      note(t("automation.sampleHint"));
+    };
+    const parsed = () => {
+      try { return JSON.parse(area.value || "{}"); }
+      catch (e) {
+        out.innerHTML = '<div class="mt-error">' +
+          escText(t("automation.invalidJson", { msg: e.message })) + "</div>";
+        return null;
+      }
+    };
+    body.querySelector('[data-au="save"]').onclick = async () => {
+      const doc = parsed();
+      if (!doc) return;
+      const saved = await automationCall("save", { rules: doc });
+      if (!saved.ok) {
+        out.innerHTML = '<div class="mt-error">' +
+          ((saved.errors || [saved.msg || t("automation.saveFailed")]).map(escText).join("<br>")) + "</div>";
+        return;
+      }
+      note(t("automation.saved", { count: saved.count }));
+      say(t("automation.savedToast"));
+    };
+    body.querySelector('[data-au="plan"]').onclick = async () => {
+      const doc = parsed();
+      if (!doc) return;
+      out.innerHTML = '<div style="color:var(--text-dim)">' + escText(t("automation.planning")) + "</div>";
+      const plan = await automationCall("plan", { rules: doc, event: eventSel.value, path: pathInput.value.trim() });
+      out.innerHTML = automationActionsHtml(plan);
+    };
+    const runBtn = body.querySelector('[data-au="run"]');
+    runBtn.onclick = async () => {
+      if (!pathInput.value.trim()) { note(t("automation.needPath"), true); return; }
+      if (!eventSel.value) return;
+      if (runBtn.dataset.armed !== "1") {
+        runBtn.dataset.armed = "1";
+        runBtn.textContent = t("automation.confirmRun");
+        return;
+      }
+      runBtn.disabled = true;
+      const result = await automationCall(
+        "run", { event: eventSel.value, path: pathInput.value.trim(), confirm: true });
+      runBtn.disabled = false;
+      runBtn.dataset.armed = "";
+      runBtn.textContent = t("automation.run");
+      if (result.need_confirm) {
+        out.innerHTML = '<div class="mt-error">' +
+          escText(result.msg || t("automation.needConfirm")) + "</div>";
+        return;
+      }
+      out.innerHTML = automationActionsHtml(result) +
+        ((result.results || []).length ? '<div style="margin-top:8px"><b>' +
+          escText(t("automation.results")) + "</b>" +
+          result.results.map((row) => '<div style="color:var(--text-dim);word-break:break-all">' +
+            (row.ok ? "OK " : "FAIL ") + escText(actionLabel(row.action)) +
+            ": " + escText(row.msg || "") + "</div>").join("") + "</div>" : "");
+      const loaded = await automationCall("audit", { limit: 30 });
+      if (dlg && loaded.ok) audit.innerHTML = automationAuditHtml(loaded.rows);
+      if (result.ok) say(result.msg || t("automation.savedToast"));
+    };
+  }
+
   document.addEventListener("click", (e) => {
-    if (e.target.closest("#mmToolbox")) open();
+    const button = e.target.closest("#mmToolbox");
+    if (button) open(button);
+  });
+  window.addEventListener("cft:language-changed", () => {
+    if (!dlg) return;
+    const auto = dlg.querySelector('[data-mt-tab="automation"]');
+    if (auto) auto.textContent = t("toolbox.tabAutomation");
+    if (active === "automation") show("automation");
   });
   window.CFTModelToolbox = { open, close };
 })();

@@ -1,0 +1,246 @@
+# -*- coding: utf-8 -*-
+"""存储中心：多根目录占用、Top 文件、重复浪费、低盘预警与跨根迁移计划。
+
+统计有界（文件数/秒数），不读文件内容、不跟随符号链接；迁移只产出计划，
+真正移动由 webui 复用 model_manager.rename_model_bundle，并写 storage_move_log.json。
+"""
+import heapq
+import os
+import shutil
+
+MAX_TOP = 20
+MAX_WALK_FILES = 200000
+MAX_WALK_SECONDS = 5.0
+DEFAULT_LOW_FREE_GB = 10.0
+
+
+def _norm(path):
+    try:
+        return os.path.normcase(os.path.abspath(str(path or "")))
+    except (OSError, ValueError):
+        return str(path or "")
+
+
+def _is_reparse(path):
+    try:
+        if os.path.islink(path):
+            return True
+        st = os.stat(path, follow_symlinks=False)
+    except (OSError, ValueError):
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _inside(child, parent):
+    try:
+        return os.path.commonpath([_norm(child), _norm(parent)]) == _norm(parent)
+    except ValueError:
+        return False
+
+
+def walk_root(root, max_files=MAX_WALK_FILES, max_seconds=MAX_WALK_SECONDS,
+              top_limit=MAX_TOP):
+    """有界遍历：返回文件数/字节/是否截断/Top 大文件；不读内容。"""
+    out = {"path": str(root or ""), "exists": False, "files": 0, "bytes": 0,
+           "truncated": False, "top": [], "warnings": []}
+    target = os.path.abspath(os.path.expanduser(str(root or "")))
+    out["path"] = target
+    if not os.path.isdir(target):
+        out["warnings"].append("目录不存在")
+        return out
+    out["exists"] = True
+    if _is_reparse(target):
+        out["warnings"].append("目录是符号链接或 junction，已跳过")
+        return out
+    try:
+        limit = max(1, int(max_files))
+    except (TypeError, ValueError, OverflowError):
+        limit = MAX_WALK_FILES
+    try:
+        seconds = max(0.0, float(max_seconds))
+    except (TypeError, ValueError, OverflowError):
+        seconds = MAX_WALK_SECONDS
+    import time
+    started = time.monotonic()
+    heap = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(target):
+            dirnames[:] = [name for name in dirnames
+                           if not _is_reparse(os.path.join(dirpath, name))]
+            for name in filenames:
+                if out["files"] >= limit or time.monotonic() - started >= seconds:
+                    out["truncated"] = True
+                    break
+                full = os.path.join(dirpath, name)
+                try:
+                    if _is_reparse(full) or not os.path.isfile(full):
+                        continue
+                    size = int(os.path.getsize(full))
+                except OSError:
+                    continue
+                out["files"] += 1
+                out["bytes"] += size
+                if size > 0:
+                    heapq.heappush(heap, (size, _norm(full), full))
+                    if len(heap) > max(1, int(top_limit)):
+                        heapq.heappop(heap)
+            if out["truncated"]:
+                break
+    except OSError as exc:
+        out["warnings"].append("目录读取失败：%s" % type(exc).__name__)
+    if out["truncated"]:
+        out["warnings"].append("达到统计上限，结果已截断")
+    out["top"] = [{"path": full, "size": size}
+                  for size, _key, full in sorted(heap, reverse=True)]
+    return out
+
+
+def _free_bytes(path):
+    try:
+        return int(shutil.disk_usage(path).free)
+    except (OSError, ValueError):
+        return 0
+
+
+def _duplicates(entries, roots, limit=MAX_TOP):
+    groups = {}
+    for entry in (entries or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("path") or "")
+        sha = str(entry.get("sha256") or "").strip().lower()
+        if len(sha) != 64 or not path or not os.path.isfile(path):
+            continue
+        if roots and not any(_inside(path, root) for root in roots):
+            continue
+        try:
+            size = int(entry.get("size") or os.path.getsize(path))
+        except (OSError, TypeError, ValueError):
+            size = 0
+        groups.setdefault(sha, []).append({"path": path, "size": size})
+    picked, waste = [], 0
+    for sha, items in groups.items():
+        if len(items) < 2:
+            continue
+        items.sort(key=lambda item: item["path"].casefold())
+        extra = sum(item["size"] for item in items[1:])
+        waste += extra
+        picked.append({"sha256": sha, "count": len(items), "bytes": extra,
+                       "paths": [item["path"] for item in items[:6]]})
+    picked.sort(key=lambda item: (-item["bytes"], item["sha256"]))
+    return {"groups": picked[:limit], "group_count": len(picked), "bytes": waste}
+
+
+def scan(roots, rows=None, hash_entries=None, archive_dir="",
+         low_free_gb=DEFAULT_LOW_FREE_GB):
+    """多根目录只读统计；返回给存储中心弹窗直接渲染的结构。"""
+    roots = [str(root) for root in (roots or []) if str(root or "").strip()]
+    seen, unique = set(), []
+    for root in roots:
+        key = _norm(root)
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    warnings = []
+    try:
+        low_bytes = max(0.0, float(low_free_gb)) * 1024 ** 3
+    except (TypeError, ValueError):
+        low_bytes = DEFAULT_LOW_FREE_GB * 1024 ** 3
+    items = []
+    for root in unique:
+        usage = walk_root(root)
+        free = _free_bytes(usage["path"]) if usage.get("exists") else 0
+        item = {**usage, "free_bytes": free, "low_free": bool(
+            usage.get("exists") and free and free < low_bytes)}
+        items.append(item)
+        warnings.extend("%s：%s" % (os.path.basename(usage["path"]) or usage["path"], w)
+                        for w in usage.get("warnings") or [])
+        if item["low_free"]:
+            warnings.append("%s 可用空间不足 %.1f GB" % (
+                usage["path"], low_bytes / 1024 ** 3))
+    top = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        path = str(row.get("path") or "")
+        if not path or not any(_inside(path, root) for root in unique):
+            continue
+        try:
+            size = int(row.get("size") or os.path.getsize(path))
+        except (OSError, TypeError, ValueError):
+            size = 0
+        if size > 0:
+            top.append({"path": path, "name": os.path.basename(path), "size": size})
+    top.sort(key=lambda item: (-item["size"], item["path"].casefold()))
+    top = top[:MAX_TOP]
+    duplicates = _duplicates(hash_entries, unique)
+    archive = walk_root(archive_dir) if str(archive_dir or "").strip() else None
+    return {
+        "ok": True,
+        "roots": items,
+        "top": top,
+        "duplicates": duplicates,
+        "archive": archive,
+        "totals": {
+            "roots": len(items),
+            "files": sum(item["files"] for item in items),
+            "bytes": sum(item["bytes"] for item in items),
+            "free_bytes": sum(item["free_bytes"] for item in items),
+            "duplicate_bytes": duplicates["bytes"],
+            "truncated": any(item["truncated"] for item in items),
+            "low_free": [item["path"] for item in items if item["low_free"]],
+        },
+        "warnings": list(dict.fromkeys(warnings))[:30],
+    }
+
+
+def move_plan(rows, src_root, dst_root):
+    """跨根迁移计划：只列目标与冲突；同根/嵌套/目录不存在整单拒绝。"""
+    src = os.path.abspath(os.path.expanduser(str(src_root or "").strip()))
+    dst = os.path.abspath(os.path.expanduser(str(dst_root or "").strip()))
+    if not src or not dst:
+        return {"ok": False, "msg": "需要源目录和目标目录", "items": []}
+    if _norm(src) == _norm(dst):
+        return {"ok": False, "msg": "源目录与目标目录相同", "items": []}
+    if not os.path.isdir(src):
+        return {"ok": False, "msg": "源目录不存在", "items": []}
+    if not os.path.isdir(dst):
+        return {"ok": False, "msg": "目标目录不存在（请先创建）", "items": []}
+    if _inside(dst, src) or _inside(src, dst):
+        return {"ok": False, "msg": "源目录与目标目录不能互相嵌套", "items": []}
+    items, blocked, total = [], [], 0
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        path = str(row.get("path") or "")
+        if not path or not _inside(path, src) or not os.path.isfile(path):
+            continue
+        try:
+            rel = os.path.relpath(path, src)
+            size = int(row.get("size") or os.path.getsize(path))
+        except (OSError, ValueError, TypeError):
+            blocked.append({"path": path, "reason": "无法计算相对路径或大小"})
+            continue
+        target = os.path.join(dst, rel)
+        reason = ""
+        if os.path.lexists(target):
+            reason = "目标已存在"
+        elif _is_reparse(path):
+            reason = "源文件是符号链接或 junction"
+        item = {"path": path, "target": target, "size": max(0, size),
+                "ok": not reason, "reason": reason}
+        items.append(item)
+        total += item["size"]
+        if reason:
+            blocked.append({"path": path, "reason": reason})
+    if not items:
+        return {"ok": False, "msg": "源目录下没有可迁移的模型文件",
+                "items": [], "blocked": []}
+    return {
+        "ok": True, "src": src, "dst": dst, "items": items,
+        "blocked": blocked[:50], "total": len(items),
+        "ready": sum(1 for item in items if item["ok"]),
+        "bytes": total,
+        "warnings": ["跨盘移动会复制后删除，速度取决于磁盘；中断后需按日志复核。"]
+        if _norm(src)[:2].casefold() != _norm(dst)[:2].casefold() else [],
+    }

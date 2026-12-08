@@ -10,7 +10,8 @@ class ContractTest(unittest.TestCase):
     def test_public_counts_are_pinned(self):
         # 传输层只能投影契约，不能顺手加工具/事件；数字变化必须显式改这里。
         # 2026-11-13：35 → 37（用户批准扩容 cft_comfy_lora_catalog / cft_comfy_lora_run）。
-        self.assertEqual(len(ai_contract.TOOLS), 37)
+        # 2026-12-08：37 → 41（模型工具箱只读/确认执行、存储中心只读、模型档案）。
+        self.assertEqual(len(ai_contract.TOOLS), 41)
         self.assertEqual(len(ai_contract.EVENTS), 21)
         self.assertEqual(len(ai_contract.DOMAIN_EVENT_TYPES), 20)
 
@@ -48,10 +49,10 @@ class ContractTest(unittest.TestCase):
             json.dumps(tool["inputSchema"])
 
     def test_profiles_are_ordered_and_expected_sizes(self):
-        self.assertEqual(len(ai_contract.tools_for_profile("text")), 26)
-        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 31)
-        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 32)
-        self.assertEqual(len(ai_contract.tools_for_profile("all")), 37)
+        self.assertEqual(len(ai_contract.tools_for_profile("text")), 30)
+        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 35)
+        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 36)
+        self.assertEqual(len(ai_contract.tools_for_profile("all")), 41)
         self.assertEqual(ai_contract.tools_for_profile("nope")[0]["toolset"], "core")
 
     def test_destructive_tools_are_marked(self):

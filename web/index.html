@@ -145,6 +145,7 @@
         <button class="btn btn-tiny" id="btnDlTarget" data-tip="从模型目录里选一个文件夹，之后下载的模型直接放进它">选择文件夹</button>
         <button class="btn btn-tiny" id="btnDlTargetReset" data-tip="改回默认下载目录">用默认</button>
       </div>
+      <p class="hint" id="dlScheduleHint" hidden></p>
       <div id="urlRows" class="url-rows"></div>
       <div class="btn-row">
         <button class="btn btn-primary" id="btnParse"><span class="emj">🔍</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-search"/></svg>解析并加入下载队列</button>
@@ -311,6 +312,8 @@
         <button class="btn" id="mmDedupe" data-tip="按 SHA256 查找重复模型（同一文件放了多份）+ 同一模型的新旧版本，可勾选把多余的移入回收站"><span class="emj">🧬</span> 查重</button>
         <button class="btn" id="mmHealth" data-tip="只读体检：缺封面、孤儿附属文件与封面、失效的封面索引、不存在的模型目录；失效索引可一键清理"><span class="emj">🩺</span> 库体检</button>
         <button class="btn" id="mmToolbox" data-tip="模型工具箱：批量补全元数据、安全扫描、同名冲突归一、版本谱系与保留、冷热分层、兼容矩阵、模型包、两模型对比；计划默认不执行"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-grid"/></svg>模型工具箱</button>
+        <button class="btn" id="mmStorage" data-tip="存储中心：多目录占用、最大文件、重复浪费、低盘预警、跨目录迁移计划；模型索引可重建并搜索"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="storage.title">存储中心</span></button>
+        <button class="btn" id="mmTrial" data-tip="对照试跑：用标准 txt2img 图把本地模型按 A/B 两组参数提交本机 ComfyUI，取回两张图对照；不改工作流、不装节点"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-image"/></svg><span data-i18n="models.trial">对照试跑</span></button>
         <button class="btn" id="mmCheckUpd" data-tip="检查更新：对比 C 站，找出同底模有新版的模型（不会自动下载）。有更新的卡片右上角出现 ❗，点击可去 C 站看新版"><span class="emj">⏫</span> 检查更新</button>
         <button class="btn" id="mmUpdDl" data-tip="更新选中：把勾选的、带 ❗ 的模型加入下载队列（新版默认下到旧版所在文件夹；不会动旧版文件）"><span class="emj">⬇️</span> 更新选中</button>
         <span class="btn-group" id="mmRenameGroup">
@@ -673,7 +676,7 @@
   <!-- 工作流分析：同一份内容，大窗检查器 / 小窗阅读报告 -->
   <section class="page" id="page-workflow">
     <div class="card wf-workspace" data-layout="report">
-      <div class="title-row"><span class="page-title">工作流分析</span><span class="hint">分析 ComfyUI 工作流与 Forge / A1111 图片生成参数</span><button type="button" class="btn" id="wfLibrary" data-tip="扫描标准工作流目录与分析历史，查看每个工作流的模型/节点就绪度；只读">工作流库</button><span class="wf-view-switch"><button type="button" class="btn" id="wfSimple">精简</button><button type="button" class="btn" id="wfFull">完整</button></span><span class="wf-status" id="wfStatus" role="status"></span></div>
+      <div class="title-row"><span class="page-title">工作流分析</span><span class="hint">分析 ComfyUI 工作流与 Forge / A1111 图片生成参数</span><button type="button" class="btn" id="wfLibrary" data-tip="扫描标准工作流目录与分析历史，查看每个工作流的模型/节点就绪度；只读">工作流库</button><button type="button" class="btn" id="wfRepair" data-i18n="repair.button" data-tip="按当前工作流生成修复计划：缺哪些节点包/自定义节点/模型，可复制命令；不安装、不下载">修复计划</button><span class="wf-view-switch"><button type="button" class="btn" id="wfSimple">精简</button><button type="button" class="btn" id="wfFull">完整</button></span><span class="wf-status" id="wfStatus" role="status"></span></div>
       <div class="wf-drop" id="wfDrop">
         <div class="wf-drop-icon"><svg class="ic" viewBox="0 0 24 24"><use href="#i-upload"/></svg></div>
         <div class="wf-drop-text">拖入工作流文件，或 <button class="btn btn-primary" id="wfPick">选择文件</button></div>
@@ -823,6 +826,10 @@
 <script src="model-management.js"></script>
 <script src="model-share.js"></script>
 <script src="model-toolbox.js"></script>
+<script src="storage-center.js"></script>
+<script src="model-dossier.js"></script>
+<script src="workflow-repair.js"></script>
+<script src="workflow-trial.js"></script>
 <script src="endfield-updates.js"></script>
 <script src="update-whitelist.js"></script>
 <script src="endfield-reverse.js"></script>

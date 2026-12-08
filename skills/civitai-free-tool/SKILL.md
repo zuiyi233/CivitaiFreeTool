@@ -104,5 +104,5 @@ description: "Control the local CivitaiFreeTool desktop app via MCP; search, dow
 
 - 只操作本机 app；不暴露 47531/47532，不转发端口，不做公网代理。
 - 不伪造图片、提示词、哈希、下载完成、任务状态；工具没返回就说明没拿到。
-- 37 个 `cft_*` 工具只覆盖 Civitai 与本机 ComfyUI；HuggingFace 链接走桌面端自身流程，不要编造 `cft_*` HF 调用。
+- 41 个 `cft_*` 工具只覆盖 Civitai 与本机 ComfyUI；HuggingFace 链接走桌面端自身流程，不要编造 `cft_*` HF 调用。
 - 只读默认；`admin` 工具集显式开启；不确定时先问用户。

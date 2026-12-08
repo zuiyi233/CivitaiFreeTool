@@ -5252,7 +5252,7 @@ function showModelContextMenu(e,row){
   const action=(act,label,icon,tip)=>contextAction(act,label,icon,tip);
   const group=(label,icon,items)=>'<details class="ctx-group"><summary class="ctx-group-label" data-tip="展开'+esc(label)+'功能；菜单项可悬停查看用途">'+_icon(icon)+label+_icon('chevron-down','ic ctx-chevron')+'</summary><div>'+items+'</div></details>';
   menu.innerHTML='<div class="ctx-caption">'+esc(row.civitai_name||row.name||'模型操作')+'</div>'+
-    action('detail','查看模型信息','info')+action('share',CFTI18n.t('share.action'),'external')+action('favorite',isModelFavorite(row.path)?'取消收藏置顶':'收藏并置顶','star')+action('folder','打开所在文件夹','folder')+action('move','移动到…文件夹','folder','只移动当前右键模型及附属文件、图片文件夹，不包含其它勾选模型')+action('site','打开 C站','external')+
+    action('detail','查看模型信息','info')+action('dossier',(window.CFTI18n?CFTI18n.t('models.dossier'):'查看模型档案'),'info','版本谱系、触发词、使用画像、风险与缺件；只读')+action('trial',(window.CFTI18n?CFTI18n.t('models.trial'):'对照试跑（A/B）'),'image','用标准 txt2img 图把模型按两组参数提交本机 ComfyUI；只提交，不改工作流')+action('share',CFTI18n.t('share.action'),'external')+action('favorite',isModelFavorite(row.path)?'取消收藏置顶':'收藏并置顶','star')+action('folder','打开所在文件夹','folder')+action('move','移动到…文件夹','folder','只移动当前右键模型及附属文件、图片文件夹，不包含其它勾选模型')+action('site','打开 C站','external')+
     '<hr class="ctx-sep"/>'+group('复制','copy',action('copy_name','复制文件名','copy')+action('copy_cname','复制 C站模型名','copy')+action('copy_path',CFTI18n.t('models.copyPath'),'copy')+action('copy_site',CFTI18n.t('models.copySite'),'copy')+action('copy_cover',CFTI18n.t('models.copyCover'),'copy'))+
     group('改名与整理','pencil',action('rename','自定义改名','pencil')+action('rename_c','文件名 → C站名称','pencil')+action('localize','文件名翻译为中文','file')+action('organize','按分类规则整理','folder','按设置里的分类规则移动此模型及附属文件；不是刷新或扫描，需先配置目标环境'))+
     group('元数据与更新','settings',action('rp','识别模型信息','search')+action('sdjson','生成 SD 元数据 JSON','file')+action('wl','不再提醒此模型更新','refresh'))+
@@ -5294,6 +5294,8 @@ $("#ctxMenu").addEventListener("click", async (e) => {
     }
     if (act === "favorite") {await toggleModelFavorite(path);return;}
     if (act === "detail") {await showModelDetail(path,"",{full:true});return;}
+    if (act === "dossier") {if (window.CFTModelDossier) window.CFTModelDossier.open(path);return;}
+    if (act === "trial") {if (window.CFTWorkflowTrial) window.CFTWorkflowTrial.open(path);return;}
     if (act === "folder") { api.call("open_in_folder", path); return; }
     if (act === "copy_name") {
       try { await window.__copyText(ctxRow.name || ""); setStatus("已复制文件名: " + ctxRow.name); }
@@ -5760,6 +5762,9 @@ const SETTING_FIELDS = [
   ["下载", "max_concurrent_downloads", "同时下载任务数上限", "number"],
   ["下载", "download_connections_per_file", "每个文件并发连接数上限", "number"],
   ["下载", "download_auto_tune", "自动扩缩容（按实测吞吐升降档）", "bool"],
+  ["下载", "download_rate_limit_kb", "下载限速（KB/s，0=不限）", "number"],
+  ["下载", "download_schedule_enabled", "只在指定时段开始下载", "bool"],
+  ["下载", "download_schedule", "下载时段（如 00:00-08:00，留空不限）", "text"],
   ["网络", "download_timeout", "下载超时(秒)", "number"],
   ["网络", "download_retry", "断流自动重试次数", "number"],
   ["网络", "hash_threads", "哈希线程数", "number"],
@@ -5965,6 +5970,9 @@ const SETTING_TIPS = {
   "download_auto_tune": "每 30–60 秒实测总吞吐：升档只在确实变快时保留，否则回退并冷却 5 分钟；遇到 429 限速或连续断流立即降档。关闭后按上面两个上限固定，不做自动调整。",
   "download_timeout": "单个文件下载无响应超过该秒数判定失败并重试",
   "download_retry": "连接被掐断（SSL EOF / 超时，代理节点不稳定时常见）自动重试次数：每次从已下载的断点续传，不重下。0 = 不重试",
+  "download_rate_limit_kb": "全局下载限速（KB/s），对所有任务与分段连接生效；0 = 不限速。改小立即生效，改大无需重启。",
+  "download_schedule_enabled": "开启后只在下面的时段内开始新任务；已在下载的任务不会被打断，窗口外队列保持等待，时段打开后自动继续。",
+  "download_schedule": "本地时间窗口，如 00:00-08:00 或 22:00-06:00（跨午夜）；格式错误按不限处理，避免笔误把下载全锁死。",
   "rename_clean_rules": "下载命名与「改成 C 站名」一键改名时清理符号：ComfyUI 会把文件名里的逗号当成提示词分隔符，导致找不到 lora（如 py,ill,xl 这种名字）。推荐「去逗号」",
   "hash_threads": "计算文件哈希（校验/反向解析用）的线程数",
   "gen_metadata": "下载完成后自动生成 <模型名>.civitai.info / .json 元数据；没有它，模型管理里看不到名称/触发词",
@@ -6081,6 +6089,7 @@ async function saveSettings() {
   if (!(await api.call("save_config", cfg))) { setStatus("设置保存失败，请检查目录写入权限"); return; }
   state.cfg = await api.call("get_config");
   setStatus("设置已保存");
+  updateDlScheduleHint();
   updateOrganizeBtns();
   // 不刷新页面：直接应用主题/缩放/表单（避免白屏闪烁）
   applyZoom(Number(state.cfg.ui_zoom) || 100);
@@ -6283,11 +6292,26 @@ $("#settingsForm").addEventListener("click", async (e) => {
 });
 
 // ================= 启动 =================
+function updateDlScheduleHint() {
+  const el = $("#dlScheduleHint");
+  if (!el) return;
+  const cfg = state.cfg || {};
+  let rate = 0;
+  try { rate = Math.max(0, Number(cfg.download_rate_limit_kb) || 0); } catch (_) { rate = 0; }
+  const windowText = String(cfg.download_schedule || "").trim();
+  const enabled = cfg.download_schedule_enabled === true;
+  el.textContent = "下载调度：" + (rate ? ("限速 " + rate + " KB/s") : "不限速") +
+    " · " + (enabled && windowText ? ("时段 " + windowText) : "不限时段") +
+    (enabled && windowText ? "（窗口外新任务会等待，已开始的任务继续）" : "");
+  el.hidden = false;
+}
+
 async function init() {
   state.cfg = await api.call("get_config");
   refreshApiKeyGates();
   window.__ready = true;
   refreshDlTarget();
+  updateDlScheduleHint();
   // 旧主题归一到终末地亮/暗后再首屏绘制。
   normalizeThemeConfig(state.cfg);
   const theme = state.cfg.theme;

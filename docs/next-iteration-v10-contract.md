@@ -119,3 +119,11 @@
 - **批次 C**：N6 试跑、N7 扩展侧栏、N9 AI 工具、N10 本地化收尾。
 
 每批完成条件：全量 `pytest tests test_browser_bridge.py -q`、`symbol-map --verify`、涉及界面时 CJS 冒烟。起点工作区 `67b2a08`（干净）。
+
+## 12. 实施状态（2026-12-08）
+
+- 批次 A：已完成。`download_schedule` / `storage_center` / `model_index`，下载限速与时段、跨盘迁移、索引进 `global_search`，RPC 与存储中心 UI；测试见 `tests/test_next_iteration_foundation.py`、`test_next_iteration_api.py`、`test_storage_center_ui.cjs`。
+- 批次 B：已完成。`model_dossier` / `comfy_repair` / `automation_rules` 已接 RPC 与界面；下载完成与扫描完成事件触发规则，事件幂等键为 `(event, path, mtime)`，执行结果写 `automation_audit.json`；归档仍走可恢复清单。
+- 批次 C：N6 `workflow_trial` + `trial_start/status/cancel/runs/image` + 模型页弹窗；N7 Chrome `side_panel` 与 Firefox `sidebar_action` 共用侧栏页，当前页显示本地版本/更新/未下载与检查时间，未知不落成未下载；N9 新增 `cft_model_toolbox`、`cft_model_toolbox_apply`（confirm 闸门）、`cft_storage_center`（只读）、`cft_model_dossier`，工具表 37 → 41，技能文档同步；N10 新界面 179 个词条 × 10 语言、方向键/Escape/焦点返回、窄窗与 125%/150% 缩放。
+- 验证：全量 `pytest tests test_browser_bridge.py -q`、`python scripts/symbol-map.py --verify`、新增 CJS（存储中心、档案/修复/自动化、试跑、侧栏契约、键盘/缩放）均通过。
+- 未覆盖：跨盘 `shutil.move` 仅单测同盘路径；限速/时段未做真实下载端到端；旧七页工具栏仍按 `docs/LOCALIZATION-PLAN.md` 后续迁移，不宣称全量多语言。

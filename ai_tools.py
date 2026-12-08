@@ -497,6 +497,91 @@ def _comfy_lora_run_payload(tool, args, api, t0):
                       "elapsed_s": round(time.time() - t0, 1)}, t0=t0)
 
 
+# ---- 模型工具箱 / 存储中心 / 档案（cft_model_toolbox* / cft_storage_center / cft_model_dossier） ----
+
+_TOOLBOX_READ_ACTIONS = frozenset({
+    "status", "risk_scan", "conflicts_plan", "enrich_targets", "lineage",
+    "cold", "compat", "compare", "identify", "pack_export", "rules_load", "rules_plan",
+})
+_TOOLBOX_WRITE_ACTIONS = frozenset({"enrich_start", "rules_save", "rules_apply", "pack_import"})
+_STORAGE_READ_ACTIONS = frozenset({"status", "index_stats", "index_search", "move_plan"})
+
+
+def _tool_api_json(tool, api, method, args, t0):
+    fn = getattr(api, method, None) if api is not None else None
+    if not callable(fn):
+        return None, _err(tool, 500, {"msg": "应用接口不可用: %s" % method}, t0)
+    try:
+        raw = fn(*args)
+    except Exception as exc:
+        return None, _err(tool, 500, {"msg": "%s 执行失败: %s" % (method, str(exc)[:200])}, t0)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except ValueError:
+            return None, _err(tool, 502, {"msg": "%s 返回了非 JSON 结果" % method}, t0)
+    if isinstance(raw, dict) and raw.get("ok") is False:
+        return raw, _err(tool, 400, raw, t0)
+    return raw, None
+
+
+def _model_toolbox_payload(tool, args, api, t0, apply=False):
+    action = str(args.get("action") or "status").strip().lower()
+    payload = args.get("payload") if isinstance(args.get("payload"), dict) else {}
+    if apply:
+        if action not in _TOOLBOX_WRITE_ACTIONS:
+            return _err(tool, 400, {
+                "msg": "cft_model_toolbox_apply 不支持动作: %s" % action,
+                "hint": "可用：" + " / ".join(sorted(_TOOLBOX_WRITE_ACTIONS)),
+            }, t0)
+        if not args.get("confirm"):
+            return _err(tool, 409, {
+                "code": "destructive_requires_confirm",
+                "msg": "该动作会写盘，必须由用户确认后传 confirm=true",
+                "need_confirm": True, "action": action,
+                "hint": "先用 cft_model_toolbox 生成计划并展示给用户",
+            }, t0)
+    elif action not in _TOOLBOX_READ_ACTIONS:
+        return _err(tool, 400, {
+            "msg": "cft_model_toolbox 只接受只读动作: %s" % action,
+            "hint": "写操作走 cft_model_toolbox_apply（确认后）",
+        }, t0)
+    data, failure = _tool_api_json(tool, api, "mm_toolbox", (action, payload), t0)
+    if failure:
+        return failure
+    if not isinstance(data, dict):
+        return _err(tool, 502, {"msg": "模型工具箱返回格式错误"}, t0)
+    return _ok(tool, data, t0=t0)
+
+
+def _storage_center_payload(tool, args, api, t0):
+    action = str(args.get("action") or "status").strip().lower()
+    payload = args.get("payload") if isinstance(args.get("payload"), dict) else {}
+    if action not in _STORAGE_READ_ACTIONS:
+        return _err(tool, 400, {
+            "msg": "cft_storage_center 只开放只读动作: %s" % action,
+            "hint": "移动/重建索引请在桌面端 UI 里确认执行",
+        }, t0)
+    data, failure = _tool_api_json(tool, api, "mm_storage", (action, payload), t0)
+    if failure:
+        return failure
+    if not isinstance(data, dict):
+        return _err(tool, 502, {"msg": "存储中心返回格式错误"}, t0)
+    return _ok(tool, data, t0=t0)
+
+
+def _model_dossier_payload(tool, args, api, t0):
+    path = str(args.get("path") or "").strip()
+    if not path:
+        return _err(tool, 400, {"msg": "path 不能为空"}, t0)
+    data, failure = _tool_api_json(tool, api, "model_dossier", (path,), t0)
+    if failure:
+        return failure
+    if not isinstance(data, dict):
+        return _err(tool, 502, {"msg": "模型档案返回格式错误"}, t0)
+    return _ok(tool, data, t0=t0)
+
+
 def _browser_tabs_payload(tool, args, ctx, t0):
     """读取桌面桥里扩展上报的模型标签页索引（只读、本机回环）。"""
     import urllib.error
@@ -1314,6 +1399,18 @@ def execute_tool(name, arguments, api, ctx, dispatch_fn):
 
         if handler == "comfy_lora_run":
             return _comfy_lora_run_payload(name, args, api, t0)
+
+        if handler == "model_toolbox":
+            return _model_toolbox_payload(name, args, api, t0)
+
+        if handler == "model_toolbox_apply":
+            return _model_toolbox_payload(name, args, api, t0, apply=True)
+
+        if handler == "storage_center":
+            return _storage_center_payload(name, args, api, t0)
+
+        if handler == "model_dossier":
+            return _model_dossier_payload(name, args, api, t0)
 
         if handler == "describe_model":
             return _describe_model(dispatch_fn, api, ctx, args, t0)

@@ -186,7 +186,10 @@ def find_cover(model_path):
 
 
 def rename_model_bundle(model_path, destination):
-    """Rename model, all recognized sidecars, its flat example frames and .images as one bundle."""
+    """Rename/move model, all recognized sidecars, flat example frames and .images as one bundle.
+
+    Same-volume uses os.rename; cross-volume falls back to shutil.move (copy + delete) and
+    rolls back with the same mechanism. 存储中心的跨盘迁移走这条路径。"""
     src_base = os.path.splitext(model_path)[0]
     dst_base = os.path.splitext(destination)[0]
     pairs = [(model_path, destination)] + [(src_base + suffix, dst_base + suffix)
@@ -209,19 +212,31 @@ def rename_model_bundle(model_path, destination):
             pairs.append((fp, new))
     if any(os.path.lexists(dst) for src, dst in pairs):
         return False, ["目标存在同名模型或附属文件/图片文件夹，未改名"]
+    try:
+        same_volume = (os.path.splitdrive(os.path.abspath(model_path))[0].casefold()
+                       == os.path.splitdrive(os.path.abspath(destination))[0].casefold())
+    except (OSError, ValueError):
+        same_volume = True
+
+    def move(src, dst):
+        if same_volume:
+            os.rename(src, dst)
+        else:
+            shutil.move(src, dst)
+
     changed = []
     try:
         for src, dst in pairs:
             if os.path.lexists(dst):
                 raise FileExistsError("目标已存在: " + os.path.basename(dst))
-            os.rename(src, dst)
+            move(src, dst)
             changed.append((src, dst))
     except OSError as error:
         failed = []
         for src, dst in reversed(changed):
             try:
                 if not os.path.lexists(src):
-                    os.rename(dst, src)
+                    move(dst, src)
                 else:
                     failed.append(src)
             except OSError:

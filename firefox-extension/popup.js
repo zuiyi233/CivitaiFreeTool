@@ -1,5 +1,7 @@
 const ext = typeof browser !== 'undefined' ? browser : chrome;
 const $ = id => document.getElementById(id);
+const SIDE = globalThis.__CFT_SIDE_PANEL__ === true;
+if (SIDE) document.body.classList.add('side-panel');
 // tabs-common.js 以 <script> 先于本文件加载，全局为 CftTabs；文件缺失时兜底成空对象，别让整窗白屏
 const CT = globalThis.CftTabs || {};
 // 依赖顺序 tabs-common → lib/tabrows.js → lib/enrich.js（与 chrome 版同一份文件、同一份契约，
@@ -653,6 +655,37 @@ function updateCurrentMeta() {
   if (MS && row.dl && dlMeta.loaded) bits.push(MS.labelOf(row.dl).text);
   if (!row.meta) bits.push('信息待联网补全');
   $('modelUrl').textContent = bits.join(' · ');
+  if (SIDE) renderSideLocal(row);
+}
+// 侧栏当前页：本地版本 / 有更新 / 未下载 + 最近检查时间；未知不得说成未下载。
+function renderSideLocal(row) {
+  const el = $('sideLocal');
+  if (!el) return;
+  el.hidden = false;
+  const dl = row && row.dl;
+  if (!MS) { el.textContent = '本机状态：模块未加载'; el.dataset.state = 'unknown'; return; }
+  if (!dlMeta.loaded) { el.textContent = '本机状态：查询中…'; el.dataset.state = 'unknown'; return; }
+  if (!dl) { el.textContent = '本机状态：未知（这次没有查到）'; el.dataset.state = 'unknown'; return; }
+  const state = dl.state || 'unknown';
+  const labels = {
+    downloaded: '本地已有', update_available: '有更新', downloading: '下载中',
+    other_version: '本地是其他版本', not_downloaded: '未下载', unknown: '未知',
+    paid_permanent: '未解锁（买断）', early_access: '未解锁（EA）',
+  };
+  const parts = ['本机 · ' + (labels[state] || '未知')];
+  if (dl.local && ['downloaded', 'update_available', 'other_version', 'downloading'].includes(state)) {
+    const lv = dl.local.version_name || (dl.local.version_id ? '版本 ' + dl.local.version_id : '');
+    if (lv) parts.push('本地 ' + lv);
+  }
+  if (dl.update && dl.update.has_update) {
+    const latest = dl.update.latest_name || dl.update.latest_version;
+    if (latest) parts.push('最新 ' + latest);
+  }
+  if (dlMeta.offline || statusHealthOffline) parts.push('CFT 未连接，显示缓存');
+  const at = Number(dl.checkedAt || dlMeta.at) || 0;
+  parts.push(at ? '检查于 ' + CLOCK(at) : '尚未检查');
+  el.textContent = parts.join(' · ');
+  el.dataset.state = state;
 }
 // 连接指示只认真正的 CFT：CftTabs.cftHealth 校验 ok + app 标识 + 最低版本，别把端口上的别的服务当成本机软件
 function showConnection() {

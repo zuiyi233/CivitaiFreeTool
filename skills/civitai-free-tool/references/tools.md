@@ -8,7 +8,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 - Contract API: `1.0`
 - MCP server: `civitai-free-tool` `1.0.0`
 - Minimum app version: `2.7.0`
-- Tools: **37** (core 26, vision 5, admin 6)
+- Tools: **41** (core 30, vision 5, admin 6)
 - Toolsets are opt-in: `core` is the default; multimodal hosts add `vision`; `admin` is explicit only.
 - Profiles: text=core, vision=core+vision, admin=core+admin, all=core+vision+admin.
 - `additionalProperties: false` on every schema: unknown arguments are rejected.
@@ -48,6 +48,10 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_search_reference` | core | read · idem · local | text |
 | `cft_comfy_lora_catalog` | core | read · idem · net | text |
 | `cft_comfy_lora_run` | core | write · net | text |
+| `cft_model_toolbox` | core | read · idem · local | text |
+| `cft_model_toolbox_apply` | core | write · local | text |
+| `cft_storage_center` | core | read · idem · local | text |
+| `cft_model_dossier` | core | read · idem · local | text |
 | `cft_diagnostics` | core | read · idem · local | text |
 | `cft_browser_tabs` | core | read · idem · local | text |
 | `cft_describe_model` | core | read · idem · local | text |
@@ -413,6 +417,54 @@ Read-only search over saved reference images (saved by cft_save_reference_image 
 | `timeout_s` | integer | no | 等待出图的预算秒数；超时返回 prompt_id 供续查; default: 300; min: 10; max: 1800 |
 
 Each `loras` entry is an object with required `name` plus optional `sm` (model strength; default 1.0, min -10, max 10) and `sc` (CLIP strength; defaults to `sm`).
+
+### `cft_model_toolbox`
+
+模型工具箱只读计划：补全目标、风险扫描、同名冲突、版本谱系、冷热分层、兼容矩阵、模型包导出与两模型对比。只返回计划/统计，不写盘；要执行补全或应用规则请用 cft_model_toolbox_apply（必须 confirm=true）。
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `action` | string | no | 只读动作; enum: "status", "risk_scan", "conflicts_plan", "enrich_targets", "lineage", "cold", "compat", "compare", "identify", "pack_export", "rules_load", "rules_plan"; default: "status" |
+| `payload` | object | no | 动作参数：paths / path_a / path_b / rules / limit 等，按动作取用 |
+
+### `cft_model_toolbox_apply`
+
+执行模型工具箱里允许的写操作（补全元数据、应用整理规则、导入模型包）。必须先拿到用户确认再传 confirm=true；未确认返回 need_confirm，不执行。
+
+- Safety: write · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `action` | string | yes | 可执行动作; enum: "enrich_start", "rules_save", "rules_apply", "pack_import"; minLength: 1 |
+| `payload` | object | no | 动作参数：paths / rules / zip_path / confirm 等 |
+| `confirm` | boolean | no | 用户已确认执行；false 或缺省时返回 need_confirm |
+
+### `cft_storage_center`
+
+存储中心只读视图：多根目录占用、最大文件、重复浪费、低盘预警、跨目录迁移计划与模型索引统计/搜索。action=move_plan 只生成计划；move_apply/index_rebuild 等写操作不在此工具开放。
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `action` | string | no | 只读动作; enum: "status", "index_stats", "index_search", "move_plan"; default: "status" |
+| `payload` | object | no | 参数：query / filters / limit / offset / src / dst 等 |
+
+### `cft_model_dossier`
+
+只读模型档案：名称/类型/底模/路径/C 站 ID、同模型版本谱系、触发词与标签、资源库/工作流使用样本、风险与缺件提示。不返回模型字节，也不修改任何文件。
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `path` | string | yes | 模型绝对路径; minLength: 1 |
 
 ### `cft_diagnostics`
 

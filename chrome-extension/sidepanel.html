@@ -4,7 +4,7 @@
 <header><img src="icons/icon32.png" alt=""/><div><strong>CivitaiFreeTool</strong><small>一键发送 · 标签页批量下载 · 一键归档</small></div><span id="connection" role="status">连接中…</span><button id="openSidePanel" class="quiet" type="button" title="在侧边栏打开常驻工作台" hidden>侧栏</button></header>
 <nav aria-label="发送模式"><button id="modeCurrent" class="active" aria-pressed="true">当前页面</button><button id="modeBatch" aria-pressed="false">批量标签页</button></nav>
 <p id="sendHint" class="muted" hidden></p>
-<section id="currentPanel"><h2 id="modelName">正在读取…</h2><p id="modelUrl" class="muted"></p><button id="sendCurrent" class="primary" disabled>发送当前页到 CFT</button>
+<section id="currentPanel"><h2 id="modelName">正在读取…</h2><p id="modelUrl" class="muted"></p><p id="sideLocal" class="muted" data-state="unknown" aria-live="polite" hidden></p><button id="sendCurrent" class="primary" disabled>发送当前页到 CFT</button>
 <button id="btnArchive" class="primary" disabled>🗂 一键归档到本地</button><p id="archiveNote" class="muted" hidden></p><p id="archiveStatus" class="muted" hidden></p>
 <section id="depPanel" hidden aria-label="当前页依赖"><div class="tools"><h3>当前页依赖</h3><button id="depCheck" class="quiet" type="button">检查</button></div><p id="depStatus" class="muted"></p><div id="depList"></div><div class="tools"><button id="depSend" class="primary" type="button" disabled>在桌面端补齐</button></div></section></section>
 <section id="batchPanel" hidden>

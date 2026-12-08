@@ -23,7 +23,7 @@ class AiToolsTest(unittest.TestCase):
         st, out = ai_tools.execute_tool("cft_capabilities", {}, None, {"version": "2.7.0"}, FakeDispatch())
         self.assertEqual(st, 200)
         self.assertTrue(out["data"]["mcp"]["stdio"])
-        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 26)
+        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 30)
 
     def test_capabilities_reports_extension_and_mcp_http(self):
         def ext():
@@ -603,6 +603,81 @@ class AiToolsTest(unittest.TestCase):
                                         None, {}, FakeDispatch())
         self.assertEqual(st, 400)
         self.assertIn("zip_path", out["msg"])
+
+
+    def test_model_toolbox_read_only_and_confirm_gate(self):
+        class FakeApi:
+            def __init__(self):
+                self.calls = []
+
+            def mm_toolbox(self, action, payload=None):
+                self.calls.append((action, payload))
+                return json.dumps({"ok": True, "action": action})
+
+        api = FakeApi()
+        st, out = ai_tools.execute_tool(
+            "cft_model_toolbox", {"action": "pack_export", "payload": {"paths": ["a"]}},
+            api, {}, FakeDispatch())
+        self.assertEqual(st, 200, out)
+        self.assertEqual(api.calls, [("pack_export", {"paths": ["a"]})])
+        st, out = ai_tools.execute_tool(
+            "cft_model_toolbox", {"action": "rules_apply"}, api, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertEqual(len(api.calls), 1)
+        st, out = ai_tools.execute_tool(
+            "cft_model_toolbox_apply", {"action": "rules_apply"}, api, {}, FakeDispatch())
+        self.assertEqual(st, 409)
+        self.assertTrue(out["need_confirm"])
+        self.assertEqual(len(api.calls), 1)
+        st, out = ai_tools.execute_tool(
+            "cft_model_toolbox_apply", {"action": "rules_apply", "confirm": True},
+            api, {}, FakeDispatch())
+        self.assertEqual(st, 200, out)
+        self.assertEqual(api.calls[-1][0], "rules_apply")
+        st, out = ai_tools.execute_tool(
+            "cft_model_toolbox_apply", {"action": "move_apply", "confirm": True},
+            api, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertEqual(len(api.calls), 2)
+
+    def test_storage_center_is_read_only(self):
+        class FakeApi:
+            def __init__(self):
+                self.calls = []
+
+            def mm_storage(self, action, payload=None):
+                self.calls.append((action, payload))
+                return json.dumps({"ok": True, "action": action})
+
+        api = FakeApi()
+        st, out = ai_tools.execute_tool(
+            "cft_storage_center", {"action": "move_plan", "payload": {"src": "D:/a", "dst": "D:/b"}},
+            api, {}, FakeDispatch())
+        self.assertEqual(st, 200, out)
+        self.assertEqual(api.calls[0][0], "move_plan")
+        for action in ("move_apply", "index_rebuild", "scan"):
+            st, out = ai_tools.execute_tool(
+                "cft_storage_center", {"action": action}, api, {}, FakeDispatch())
+            self.assertEqual(st, 400, action)
+        self.assertEqual(len(api.calls), 1)
+
+    def test_model_dossier_requires_path_and_returns_data(self):
+        class FakeApi:
+            def __init__(self):
+                self.paths = []
+
+            def model_dossier(self, path):
+                self.paths.append(path)
+                return json.dumps({"ok": True, "model": {"path": path}})
+
+        api = FakeApi()
+        st, out = ai_tools.execute_tool("cft_model_dossier", {}, api, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        self.assertEqual(api.paths, [])
+        st, out = ai_tools.execute_tool(
+            "cft_model_dossier", {"path": "D:/m/a.safetensors"}, api, {}, FakeDispatch())
+        self.assertEqual(st, 200, out)
+        self.assertEqual(out["data"]["model"]["path"], "D:/m/a.safetensors")
 
 
 if __name__ == "__main__":

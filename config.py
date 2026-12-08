@@ -53,6 +53,9 @@ DEFAULTS = {
     "multi_file_download": "ask",       # ask / first / all；无人操作 10 秒默认第一个
     "download_timeout": 300,
     "download_retry": 5,                 # 网络中断（SSL EOF/超时）自动重试次数，每次断点续传
+    "download_rate_limit_kb": 0,         # 全局限速 KB/s；0=不限
+    "download_schedule_enabled": False,  # 下载时段开关；false=任何时间都可开始
+    "download_schedule": "",             # 允许开始新任务的本地时段，如 00:00-08:00；空=不限
     "auto_translate": True,
     "save_raw_json": True,
     "save_translated_json": True,
@@ -386,7 +389,7 @@ def normalize_ui_preferences(cfg):
     if cfg.get("download_name_mode", "original") not in ("original", "civitai", "chinese"): cfg["download_name_mode"] = "original"
     cfg["filename_include_version"] = cfg.get("filename_include_version") is True
     if cfg.get("multi_file_download", "ask") not in ("ask", "first", "all"): cfg["multi_file_download"] = "ask"
-    for key,default,lo,hi in [("model_grid_size",220,100,500),("model_page_size",60,12,240),("model_glow_opacity",100,0,100),("max_concurrent_downloads",5,1,32),("download_connections_per_file",4,1,16),("effects_fps_limit",60,15,360),("gallery_cache_mb",8192,64,65536),("image_max_mb",20,1,2000),("video_max_mb",100,1,4096),("fetch_deadline_s",120,5,3600),("gallery_display_width",1440,256,4096),("gallery_display_quality",80,40,100),("model_list_size",3,1,3),("name_scroll_speed",70,10,240),("name_scroll_start_pause",350,0,5000),("name_scroll_end_pause",250,0,5000),("media_page_size",200,20,500),("max_images_per_model",5,0,200),("video_limit_per_model",0,0,200)]:
+    for key,default,lo,hi in [("model_grid_size",220,100,500),("model_page_size",60,12,240),("model_glow_opacity",100,0,100),("max_concurrent_downloads",5,1,32),("download_connections_per_file",4,1,16),("download_rate_limit_kb",0,0,1048576),("effects_fps_limit",60,15,360),("gallery_cache_mb",8192,64,65536),("image_max_mb",20,1,2000),("video_max_mb",100,1,4096),("fetch_deadline_s",120,5,3600),("gallery_display_width",1440,256,4096),("gallery_display_quality",80,40,100),("model_list_size",3,1,3),("name_scroll_speed",70,10,240),("name_scroll_start_pause",350,0,5000),("name_scroll_end_pause",250,0,5000),("media_page_size",200,20,500),("max_images_per_model",5,0,200),("video_limit_per_model",0,0,200)]:
         try:value=int(cfg.get(key,default));cfg[key]=0 if key=="effects_fps_limit" and value==0 else max(lo,min(hi,value))
         except (TypeError,ValueError,OverflowError):cfg[key]=default
     cfg['show_fps']=cfg.get('show_fps') is True
@@ -400,6 +403,8 @@ def normalize_ui_preferences(cfg):
     cfg['comfyui_models_root']=str(cfg.get('comfyui_models_root') or '').strip()
     cfg['comfyui_root']=str(cfg.get('comfyui_root') or '').strip()
     cfg['comfyui_url']=str(cfg.get('comfyui_url') or 'http://127.0.0.1:8188').strip()[:500]
+    cfg['download_schedule_enabled']=cfg.get('download_schedule_enabled') is True
+    cfg['download_schedule']=str(cfg.get('download_schedule') or '').strip()[:20]
     cfg['mcp_http_autostart']=cfg.get('mcp_http_autostart', True) is not False
     cfg['shortcuts_enabled']=cfg.get('shortcuts_enabled') is True
     legacy_shortcuts=cfg.pop("shortcuts_preset", None)

@@ -564,6 +564,54 @@ def _build_tools():
         })))
 
     add(_tool(
+        "cft_model_toolbox", "Model toolbox (read-only plans)",
+        "模型工具箱只读计划：补全目标、风险扫描、同名冲突、版本谱系、冷热分层、兼容矩阵、"
+        "模型包导出与两模型对比。只返回计划/统计，不写盘；要执行补全或应用规则请用 "
+        "cft_model_toolbox_apply（必须 confirm=true）。",
+        "core", "model_toolbox", annotations=_READ,
+        input_schema=_obj({
+            "action": _str("只读动作。",
+                           enum=["status", "risk_scan", "conflicts_plan", "enrich_targets",
+                                 "lineage", "cold", "compat", "compare", "identify",
+                                 "pack_export", "rules_load", "rules_plan"],
+                           default="status"),
+            "payload": _any_obj("动作参数：paths / path_a / path_b / rules / limit 等，按动作取用。"),
+        })))
+
+    add(_tool(
+        "cft_model_toolbox_apply", "Apply model toolbox action",
+        "执行模型工具箱里允许的写操作（补全元数据、应用整理规则、导入模型包）。"
+        "必须先拿到用户确认再传 confirm=true；未确认返回 need_confirm，不执行。",
+        "core", "model_toolbox_apply", annotations=_WRITE,
+        input_schema=_obj({
+            "action": _str("可执行动作。",
+                           enum=["enrich_start", "rules_save", "rules_apply", "pack_import"],
+                           min_length=1),
+            "payload": _any_obj("动作参数：paths / rules / zip_path / confirm 等。"),
+            "confirm": _bool("用户已确认执行；false 或缺省时返回 need_confirm。", False),
+        }, required=["action"])))
+
+    add(_tool(
+        "cft_storage_center", "Storage center (read-only)",
+        "存储中心只读视图：多根目录占用、最大文件、重复浪费、低盘预警、跨目录迁移计划与模型索引"
+        "统计/搜索。action=move_plan 只生成计划；move_apply/index_rebuild 等写操作不在此工具开放。",
+        "core", "storage_center", annotations=_READ,
+        input_schema=_obj({
+            "action": _str("只读动作。", enum=["status", "index_stats", "index_search", "move_plan"],
+                           default="status"),
+            "payload": _any_obj("参数：query / filters / limit / offset / src / dst 等。"),
+        })))
+
+    add(_tool(
+        "cft_model_dossier", "Model dossier",
+        "只读模型档案：名称/类型/底模/路径/C 站 ID、同模型版本谱系、触发词与标签、"
+        "资源库/工作流使用样本、风险与缺件提示。不返回模型字节，也不修改任何文件。",
+        "core", "model_dossier", annotations=_READ,
+        input_schema=_obj({
+            "path": _str("模型绝对路径。", min_length=1),
+        }, required=["path"])))
+
+    add(_tool(
         "cft_browser_tabs", "Search open browser tabs",
         "Search Civitai model pages open in the connected browser extension. Returns title, "
         "sanitized URL, model/version ids, copy count and freshness. Read-only: only model-page "
