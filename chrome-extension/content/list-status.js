@@ -13,9 +13,14 @@
   var MAX_QUERY = 200;
   var SCAN_DEBOUNCE_MS = 300;
   var ROUTE_CHECK_MS = 1000;
+  var VIEW_MARGIN = '320px 0px';
+  var QUERY_REPEAT_MS = 15000;
+  var QUERY_NEW_KEYS_MS = 1200;
 
   var observer = null, scanTimer = 0, routeTimer = 0, armed = false, querying = false, handledPath = '';
-  var lastQueryAt = 0;
+  var lastQueryAt = 0, lastQuerySig = '', queryRetryTimer = 0, queryRetryAt = 0;
+  var cardObserver = null, observedCards = null, nearCards = null;
+  var cachePromise = null;
 
   function warn() {
     try { console.warn.apply(console, ['[cft:list-status]'].concat([].slice.call(arguments))); } catch (_) {}
@@ -58,6 +63,72 @@
     } catch (_) { return anchor.parentElement; }
   }
 
+  // 卡片视口观察：只给视口附近的卡片贴徽章、查状态，长列表滚走的不留 DOM。
+  function resetCardObserver() {
+    if (cardObserver) { try { cardObserver.disconnect(); } catch (_) {} }
+    cardObserver = null;
+    observedCards = null;
+    nearCards = null;
+  }
+
+  function ensureCardObserver() {
+    if (cardObserver) return cardObserver;
+    if (typeof IntersectionObserver !== 'function') return null;
+    try {
+      var obs = new IntersectionObserver(function (entries) {
+        if (cardObserver !== obs) return;
+        var changed = false;
+        for (var i = 0; i < entries.length; i++) {
+          var card = entries[i].target;
+          if (!card || card.isConnected === false) continue;
+          if (entries[i].isIntersecting) {
+            if (!nearCards.has(card)) { nearCards.add(card); changed = true; }
+          } else if (nearCards.delete(card)) {
+            removeBadge(card);
+          }
+        }
+        if (changed) scheduleScan();
+      }, { rootMargin: VIEW_MARGIN });
+      cardObserver = obs;
+      observedCards = new WeakSet();
+      nearCards = new WeakSet();
+    } catch (e) { warn('card observer failed', e); resetCardObserver(); }
+    return cardObserver;
+  }
+
+  function observeCard(card) {
+    if (!card) return;
+    var obs = ensureCardObserver();
+    if (!obs || !observedCards || observedCards.has(card)) return;
+    observedCards.add(card);
+    try { obs.observe(card); } catch (_) { observedCards.delete(card); }
+  }
+
+  function observeCards(anchors) {
+    for (var i = 0; i < anchors.length; i++) observeCard(anchors[i].card);
+  }
+
+  function loadCache() {
+    if (!MS) return Promise.resolve(null);
+    if (cachePromise) return cachePromise;
+    cachePromise = storageGet(CACHE_KEY).then(function (raw) {
+      return MS.sanitizeCache(raw);
+    });
+    return cachePromise;
+  }
+
+  // cache 已在 loadCache/onChanged 里 sanitize 过；这里直接查 key，避免 MS.getEntry
+  // 对每个模型重复 sanitize 整张缓存（长列表里这一项会随卡片数线性放大）。
+  function entryOf(cache, info) {
+    try {
+      var entries = cache && cache.entries;
+      if (!entries || !info) return null;
+      if (info.versionId && entries['version:' + info.versionId]) return entries['version:' + info.versionId];
+      if (info.modelId && entries['model:' + info.modelId]) return entries['model:' + info.modelId];
+    } catch (_) { /* 忽略 */ }
+    return null;
+  }
+
   function badgeOf(card) {
     try {
       if (!card) return null;
@@ -80,6 +151,7 @@
 
   function render(card, entry) {
     if (!card || !MS) return;
+    if (nearCards && !nearCards.has(card)) { removeBadge(card); return; }
     var lab = MS.labelOf(entry, { offline: !!(entry && entry.offline) });
     // unknown 不贴：还没查到不是结论；缓存里明确未知时也不占卡片位置
     if (!entry || !lab || lab.state === 'unknown') { removeBadge(card); return; }
@@ -176,13 +248,17 @@
     if (!isTarget()) { clearAll(); return; }
     var anchors = collectAnchors();
     if (!anchors.length) return;
-    var cache = MS ? MS.sanitizeCache(await storageGet(CACHE_KEY)) : null;
+    observeCards(anchors);
+    var cache = await loadCache();
     var now = Date.now();
     var entries = {}, unique = {}, missing = [];
+    var gated = !!nearCards;
     for (var i = 0; i < anchors.length; i++) {
+      // 长列表里视口外的卡片不查也不贴；滚动到附近时由观察者再触发扫描
+      if (gated && !nearCards.has(anchors[i].card)) continue;
       var key = anchors[i].info.key;
       if (!entries[key]) {
-        var e = MS ? MS.getEntry(cache, anchors[i].info.modelId, anchors[i].info.versionId) : null;
+        var e = MS ? entryOf(cache, anchors[i].info) : null;
         entries[key] = e || null;
       }
       if (!unique[key]) {
@@ -192,19 +268,38 @@
     }
     applyEntries(anchors, entries);
     if (!missing.length || querying || document.hidden) return;
-    if (Date.now() - lastQueryAt < 15000) return;   // 同一页滚动/变更不反复打桥
+    var requested = missing.slice(0, MAX_QUERY).map(function (m) {
+      return { key: m.key, modelId: m.modelId, versionId: m.versionId, url: m.url };
+    });
+    var sig = requested.map(function (m) { return m.key; }).join('|');
+    var wait = sig === lastQuerySig ? QUERY_REPEAT_MS : QUERY_NEW_KEYS_MS;
+    var elapsed = Date.now() - lastQueryAt;
+    if (elapsed < wait) { scheduleQueryRetry(wait - elapsed); return; }
     lastQueryAt = Date.now();
+    lastQuerySig = sig;
     querying = true;
     try {
-      var result = await bgQuery(missing.slice(0, MAX_QUERY).map(function (m) {
-        return { key: m.key, modelId: m.modelId, versionId: m.versionId, url: m.url };
-      }));
+      var result = await bgQuery(requested);
       if (result && result.ok === true && result.byKey) {
         for (var k in result.byKey) if (result.byKey[k]) entries[k] = result.byKey[k];
         applyEntries(anchors, entries);
       }
     } catch (e) { warn('status query failed', e); }
     finally { querying = false; }
+  }
+
+  function scheduleQueryRetry(ms) {
+    var at = Date.now() + Math.max(0, ms);
+    if (queryRetryTimer) {
+      if (queryRetryAt <= at) return; // 已有更早的唤醒：不要被同一批的 15s 冷却推后
+      clearTimeout(queryRetryTimer);
+    }
+    queryRetryAt = at;
+    queryRetryTimer = setTimeout(function () {
+      queryRetryTimer = 0;
+      queryRetryAt = 0;
+      scheduleScan();
+    }, Math.max(0, ms));
   }
 
   function scheduleScan() {
@@ -215,6 +310,7 @@
   function arm() {
     if (armed || !isTarget()) return;
     armed = true;
+    ensureCardObserver();
     try {
       observer = new MutationObserver(scheduleScan);
       observer.observe(document.body, { childList: true, subtree: true });
@@ -226,6 +322,10 @@
     armed = false;
     if (observer) { try { observer.disconnect(); } catch (_) {} observer = null; }
     clearAll();
+    resetCardObserver();
+    if (queryRetryTimer) { clearTimeout(queryRetryTimer); queryRetryTimer = 0; queryRetryAt = 0; }
+    lastQueryAt = 0;
+    lastQuerySig = '';
   }
 
   function routeCheck() {
@@ -242,7 +342,10 @@
       try {
         if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
           chrome.storage.onChanged.addListener(function (changes, area) {
-            if (area === 'local' && changes && changes[CACHE_KEY]) scheduleScan();
+            if (area === 'local' && changes && changes[CACHE_KEY]) {
+              cachePromise = MS ? Promise.resolve(MS.sanitizeCache(changes[CACHE_KEY].newValue)) : null;
+              scheduleScan();
+            }
           });
         }
       } catch (_) {}

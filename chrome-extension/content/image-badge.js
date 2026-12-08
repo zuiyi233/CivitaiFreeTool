@@ -18,6 +18,8 @@
   var ROUTE_WATCH_MS = 5000;     // 仅「路由已离开 images/posts、观察者已断开」时运行：纯字符串复查
   var DIRTY_CAP = 64;            // 单帧待查锚点上限，超出退化成一次全表扫描
   var DIRTY_ROOT_CAP = 24;       // 单帧待查容器上限，同上
+  var VIEW_MARGIN = '320px 0px'; // 图片徽章只给视口上下各一屏内的图挂；首屏之外的页不建 DOM、不查参考图
+  var FALLBACK_BADGE_MAX = 40;   // 没有 IntersectionObserver 时的硬上限，宁少不卡
   var FAIL_REVERT_MS = 2000;
   var REF_CHECK_CONCURRENCY = 8;        // 预点亮并发滑窗：本地桥 GET 很快，串行会让大图集页点亮太慢
   var REF_OFFLINE_COOLDOWN_MS = 60000;  // 桌面端不在：自动预检静默冷却（点击不受冷却限制，点了仍实时尝试）
@@ -46,6 +48,9 @@
   var dirtyRoots = [];      // 本帧待查的新增容器
   var needFullScan = true;  // 首帧 / 路由变化 / 兜底 → 全表扫描
   var scanScheduled = false;
+  var viewObserver = null;  // 图片锚点视口观察者：只给近处图片建徽章、发参考图预检
+  var pendingAnchors = null; // 已交给 viewObserver 的锚点，避免重复 observe；弱引用不拦住页面回收
+  var fallbackCount = 0;    // 无 IntersectionObserver 时的徽章硬上限计数
   var handledPath = '';     // 上次扫描时的 pathname
   var eventsArmed = false;  // window/document 事件只挂一次
 
@@ -648,18 +653,78 @@
     return (loc && loc.pathname) ? String(loc.pathname) : '';
   }
 
-  // 单个锚点：与旧版循环体等价，命中就挂徽章（已挂过的靠 data-cft-badge-anchor 早退）
-  function scanAnchor(a, loc) {
+  // 单个锚点：先交给视口观察者，靠近视口后才解析并挂徽章；没有观察者时才退回数量上限
+  function ensurePendingAnchors() {
+    if (!pendingAnchors) pendingAnchors = new WeakSet();
+    return pendingAnchors;
+  }
+
+  function unobserveViewAnchor(a) {
+    try { if (viewObserver) viewObserver.unobserve(a); } catch (_) { /* 忽略 */ }
+    try { if (pendingAnchors) pendingAnchors.delete(a); } catch (_) { /* 忽略 */ }
+  }
+
+  function disconnectViewObserver() {
+    try { if (viewObserver) viewObserver.disconnect(); } catch (_) { /* 忽略 */ }
+    viewObserver = null;
+    pendingAnchors = null;
+    fallbackCount = 0;
+  }
+
+  function ensureViewObserver() {
+    if (viewObserver) return viewObserver;
+    if (typeof IntersectionObserver !== 'function') return null;
+    try {
+      var obs = new IntersectionObserver(function (entries) {
+        if (viewObserver !== obs) return;
+        if (!isBadgePath(safePathname())) return;
+        for (var i = 0; i < entries.length; i++) {
+          var entry = entries[i];
+          if (!entry.isIntersecting) continue;
+          var a = entry.target;
+          if (!a || a.isConnected === false) continue;
+          try { pendingAnchors.delete(a); obs.unobserve(a); } catch (_) { /* 忽略 */ }
+          attachAnchorBadge(a, currentLoc());
+        }
+      }, { rootMargin: VIEW_MARGIN });
+      viewObserver = obs;
+    } catch (e) { warn('viewport observer failed', e); viewObserver = null; }
+    return viewObserver;
+  }
+
+  function attachAnchorBadge(a, loc) {
     try {
       if (!a || a.nodeType !== 1) return;
       if (a.getAttribute('data-cft-badge-anchor') === 'true') return;
       var img = a.querySelector ? a.querySelector('img') : null;
-      if (!img) return;
+      if (!img) { unobserveViewAnchor(a); return; }
       var imageId = getImageIdFromHref(a.getAttribute('href'), loc);
-      if (!imageId) return;
+      if (!imageId) { unobserveViewAnchor(a); return; }
       var built = buildOriginalUrl(img.src, imageId);
-      if (!built) { warn('解析图片URL失败', img.src); return; }
+      if (!built) { warn('解析图片URL失败', img.src); unobserveViewAnchor(a); return; }
+      unobserveViewAnchor(a);
       attachBadge(a, imageId, built, loc);
+    } catch (e) {
+      unobserveViewAnchor(a);
+      warn('scan anchor failed', e);
+    }
+  }
+
+  function scanAnchor(a, loc) {
+    try {
+      if (!a || a.nodeType !== 1) return;
+      if (a.getAttribute('data-cft-badge-anchor') === 'true') return;
+      var obs = ensureViewObserver();
+      if (!obs) { // 极老浏览器：保留少量徽章而不是把整页卡片都挂满
+        if (fallbackCount >= FALLBACK_BADGE_MAX) return;
+        fallbackCount++;
+        attachAnchorBadge(a, loc);
+        return;
+      }
+      var pending = ensurePendingAnchors();
+      if (pending.has(a)) return;
+      pending.add(a);
+      try { obs.observe(a); } catch (e) { pending.delete(a); throw e; }
     } catch (e) { warn('scan anchor failed', e); }
   }
 
@@ -754,6 +819,7 @@
   function stopObserving() {
     try { if (observer) observer.disconnect(); } catch (_) {}
     observer = null;
+    disconnectViewObserver();
     clearScanTimer();
     startRouteWatch(); // 路由回到 images/posts 时靠它（纯字符串比较）复活
   }
@@ -815,6 +881,7 @@
     clearScanTimer();
     try { if (observer) observer.disconnect(); } catch (_) {}
     observer = null;
+    disconnectViewObserver();
     handledPath = '';
   }
 
