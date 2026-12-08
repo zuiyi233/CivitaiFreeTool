@@ -327,7 +327,6 @@ html[data-endfield=true] body :is(#mmMasonry,.model-card-gallery)[data-model-vie
 html[data-endfield=true] body :is(#mmMasonry,.model-card-gallery)[data-model-view=grid]>.ms-card{background:transparent!important;border-color:transparent!important}
 html[data-endfield=true] body :is(#mmMasonry,.model-card-gallery)[data-model-view=grid] .ms-img-wrap,html[data-endfield=true] body :is(#mmMasonry,.model-card-gallery)[data-model-view=grid] .ms-card:has(.model-shell) .ms-img-wrap{inset:15%;width:auto;height:auto}
 html[data-endfield=true] body :is(#mmMasonry,.model-card-gallery)[data-model-view=grid] .ms-info,html[data-endfield=true] body :is(#mmMasonry,.model-card-gallery)[data-model-view=grid] .ms-card:has(.model-shell) .ms-info{left:15%!important;right:15%!important;bottom:15%!important}
-html[data-endfield=true] :is(#mmMasonry,.model-card-gallery)[data-model-view=grid] .model-shell{inset:auto;left:var(--shell-left);top:var(--shell-top);width:var(--shell-width);height:var(--shell-height)}
 html[data-endfield=true] :is(#mmMasonry,.model-card-gallery) .ms-img-wrap{position:relative;isolation:isolate}
 html[data-endfield=true] :is(#mmMasonry,.model-card-gallery)[data-model-view=grid] .ms-img-wrap{position:absolute}
 html[data-endfield=true] body :is(#mmMasonry,.model-card-gallery) .ms-card.checked{outline:none!important;box-shadow:none!important}
@@ -452,3 +451,6 @@ html[data-endfield=true] .mm-pagination-options .ef-select-trigger{justify-conte
 html[data-endfield=true] .mm-pagination-options [hidden]{display:none!important}
 html[data-endfield=true] .model-update-marker{color:var(--ef-yellow)!important;filter:drop-shadow(0 0 2px #141a14) drop-shadow(0 0 5px #0008)}
 html[data-endfield=true] .ms-card:has(.model-update-marker) .ms-img-wrap{outline:2px solid var(--ef-yellow);outline-offset:-2px}
+
+/* Frame ornaments must never cover the card labels. */
+html[data-endfield=true] body :is(#mmMasonry,.model-card-gallery)[data-model-view=grid] .ms-info{z-index:8}

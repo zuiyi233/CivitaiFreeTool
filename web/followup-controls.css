@@ -47,9 +47,6 @@ html[data-endfield=true] #updTable .upd-go .ef-action-caption{white-space:nowrap
 @media(max-width:1200px){html[data-endfield=true] #updTable tr{grid-template-columns:0 minmax(0,1.4fr) minmax(84px,.8fr) 76px}html[data-endfield=true] #updTable .c-act{grid-column:2/5;grid-row:3;width:124px}}
 @media(max-width:520px){html[data-endfield=true] #updTable tr{grid-template-columns:0 minmax(0,1fr) 88px}html[data-endfield=true] #updTable .c-act{grid-column:2/4;grid-row:4}}
 
-/* The shell canvas includes transparent margins. Reserve room for its actual ornaments,
-   including the first/last column, instead of clipping them at the scroll viewport. */
-html[data-endfield=true] body #mmMasonry[data-model-view=grid]:has(.model-shell){padding:max(24px,calc(var(--model-grid-size,220px) * .24))!important;gap:max(24px,calc(var(--model-grid-size,220px) * .24))}
 html[data-endfield=true] body #mmMasonry .ms-card.checked>.ms-info{z-index:8;color:#f5f5ee!important}
 html[data-endfield=true] body #mmMasonry .ms-card.checked .ms-info :is(.ms-name,.ms-sub,.ms-meta,.ms-size,.ms-author){color:#f5f5ee!important;text-shadow:0 1px 3px #000}
 
