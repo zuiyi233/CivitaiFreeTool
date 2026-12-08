@@ -158,6 +158,16 @@ function client(ws) {
     assert(info.href === popup.url, 'popup 不应被跳到其它页面：' + info.href);
     assert(info.text.includes('发送当前页到 CFT'), '弹层主按钮应可见');
     assert(info.text.includes('Firefox 版没有「一键归档」'), 'Firefox 能力差异说明应保留');
+    let modeBound = false;
+    for (let i = 0; i < 30 && !modeBound; i++) {
+      const raw = await api.send('script.evaluate', {
+        expression: 'typeof document.getElementById("modeBatch").onclick === "function"',
+        target: { context: popup.context }, awaitPromise: false,
+      });
+      modeBound = bidiValue(raw.result) === true;
+      if (!modeBound) await sleep(100);
+    }
+    assert(modeBound, '弹层脚本应在点击前完成事件绑定');
     const mode = bidiValue((await api.send('script.evaluate', {
       expression: '(function(){document.getElementById("modeBatch").click();return {batchHidden:document.getElementById("batchPanel").hidden,currentHidden:document.getElementById("currentPanel").hidden,pressed:document.getElementById("modeBatch").getAttribute("aria-pressed")};})()',
       target: { context: popup.context }, awaitPromise: false,

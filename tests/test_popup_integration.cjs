@@ -192,6 +192,13 @@ const fetcherPlan = (statuses, docs) => async (url) => {
       const req = JSON.parse(body || '{}');
       if (req.method === 'get_tasks') return { status: 200, body: { result: world.rpc.tasks } };
       if (req.method === 'get_parse_state') return { status: 200, body: { result: world.rpc.parse } };
+      if (req.method === 'download_task_action') {
+        world.rpc.actions = world.rpc.actions || [];
+        world.rpc.actions.push(req.args || []);
+        const act = String((req.args || [])[1] || '');
+        const labels = { pause: '已暂停', resume: '已继续', cancel: '已取消', retry: '已重试' };
+        return { status: 200, body: { result: { ok: true, msg: labels[act] || '操作成功' } } };
+      }
       if (req.method === 'library_check') return { status: 200, body: { result: { ok: true, found: false, paths: [] } } };
       return { status: 400, body: { error: '测试桥不支持：' + req.method } };
     }
@@ -386,6 +393,23 @@ const fetcherPlan = (statuses, docs) => async (url) => {
     assert(snap.items.some(i => i.cft && i.cft.phase === 'done'), JSON.stringify(snap.items));
     ok('任务区显示每个模型的 CFT 状态（下载中 42% / 已完成）、字节口径的速度与落盘目录');
 
+    // 下载动作走真实 /api/rpc：按钮 → download_task_action → 重新拉任务状态，反馈不能被轮询盖掉
+    await page.locator('#taskList button').filter({ hasText: '暂停' }).first().click();
+    await waitUntil(() => (world.rpc.actions || []).some(a => a[0] === 't1' && a[1] === 'pause' && a[2] === true),
+      '暂停应调用 download_task_action(t1,pause,true)');
+    await page.waitForFunction(() => /已暂停/.test(document.querySelector('#feedback').textContent));
+    world.rpc.tasks[0].status = 'paused';
+    await page.click('#taskRefresh');
+    await page.waitForFunction(() => [...document.querySelectorAll('#taskList button')].some(b => b.textContent === '继续'));
+    await page.locator('#taskList button').filter({ hasText: '继续' }).first().click();
+    await waitUntil(() => (world.rpc.actions || []).some(a => a[0] === 't1' && a[1] === 'resume' && a[2] === true),
+      '继续应调用 download_task_action(t1,resume,true)');
+    await page.waitForFunction(() => /已继续/.test(document.querySelector('#feedback').textContent));
+    world.rpc.tasks[0].status = 'downloading';
+    await page.click('#taskRefresh');
+    await page.waitForFunction(() => [...document.querySelectorAll('#taskList .task-item')].some(e => e.textContent.includes('下载中 42')));
+    ok('下载任务行暂停/继续：真实 /api/rpc 调用、按钮随状态切换、操作反馈不被轮询覆盖');
+
     // 「已提交但 CFT 没入队」也要看得见：改桥的应答后点「查询最新状态」
     world.rpc.tasks = world.rpc.tasks.filter(t => t.id !== 't2');
     world.rpc.parse = { running: false, total: 1, done: 1, finished: true,
@@ -418,6 +442,29 @@ const fetcherPlan = (statuses, docs) => async (url) => {
     assert.equal(again.errors.length, 0, '界面脚本错误: ' + again.errors.join('\n'));
     ok('提交后关闭小窗再打开仍能看到跟踪状态（进度/落盘/失败原因都在），CFT 离线时如实说明而不是清空');
     await again.page.close();
+
+    // ---- B6. 离线待确认：提交成功后要认领旧 URL 记录，不能在队列里留幽灵 ----
+    blank();
+    const offlineUrl = 'https://civitai.red/models/2998224?modelVersionId=3400711';
+    world.store.set('cftExtTasks', { at: Date.now(), items: [{
+      key: offlineUrl, url: offlineUrl, modelId: '2998224', versionId: '3400711', name: 'Offline Model',
+      sent: false, offline: true, status: 'offline', cft: null, checkedAt: 0,
+    }] });
+    const off = await openPopup();
+    await off.page.waitForFunction(() => !document.querySelector('#offlineQueue').hidden
+      && document.querySelectorAll('#offlineList button').length === 1);
+    const offBtn = off.page.locator('#offlineList button').first();
+    await waitUntil(() => offBtn.isEnabled(), '离线确认按钮应在桥在线后可用');
+    await offBtn.click();
+    await waitUntil(() => {
+      const s = world.store.get('cftExtTasks');
+      return !!(s && s.items.length === 1 && s.items[0].sent === true);
+    }, '确认提交后快照应变为已提交且不再多出一条');
+    await off.page.waitForFunction(() => document.querySelector('#offlineQueue').hidden);
+    assert.equal(await off.page.locator('#offlineList button').count(), 0, '提交成功后离线队列应清空');
+    assert.equal(off.errors.length, 0, '界面脚本错误: ' + off.errors.join('\n'));
+    ok('Chrome 离线队列：提交成功后按 URL 认领旧记录，不留下幽灵条目');
+    await off.page.close();
   } finally {
     await browser.close();
     await new Promise(r => server.close(r));

@@ -228,6 +228,13 @@ function popupWorld(opt = {}) {
       const req = JSON.parse((o && o.body) || '{}');
       if (req.method === 'get_tasks') return { ok: true, status: 200, body: { result: world.rpc.tasks } };
       if (req.method === 'get_parse_state') return { ok: true, status: 200, body: { result: world.rpc.parse } };
+      if (req.method === 'download_task_action') {
+        world.rpc.actions = world.rpc.actions || [];
+        world.rpc.actions.push(req.args || []);
+        const act = String((req.args || [])[1] || '');
+        const labels = { pause: '已暂停', resume: '已继续', cancel: '已取消', retry: '已重试' };
+        return { ok: true, status: 200, body: { result: { ok: true, msg: labels[act] || '操作成功' } } };
+      }
       if (req.method === 'library_check') return { ok: true, status: 200, body: { result: { ok: true, found: false, paths: [] } } };
       if (req.method === 'mm_check_updates') {
         world.rpc.check = req.args;
@@ -896,6 +903,32 @@ function popupWorld(opt = {}) {
   assert(tD.includes('队列里还没有这个模型的任务'), 'CFT 还没入队时要说"还没查到"，不能塌成"已完成"：' + tD);
   const ts = w.el('taskSummary').textContent;
   assert(ts.includes('已完成 1') && ts.includes('下载中 1') && ts.includes('等待解析 1'), ts);
+  const actionButton = (text) => w.el('taskList').find((c) => c.tagName === 'BUTTON' && c.textContent === text)[0];
+  assert(actionButton('暂停') && actionButton('取消'), '下载中的任务行要有暂停/取消');
+  assert(!actionButton('继续') && !actionButton('重试'), '未暂停/未失败的任务行不该出现继续/重试');
+  await actionButton('暂停').dispatch('click');
+  await w.wait(() => (w.rpc.actions || []).some((a) => a[0] === 't1' && a[1] === 'pause' && a[2] === true),
+    '暂停按钮应调用 download_task_action(t1,pause,true)');
+  await w.wait(() => /已暂停/.test(w.el('feedback').textContent), '暂停后应显示已暂停：' + w.el('feedback').textContent);
+  w.rpc.tasks[0].status = 'paused';
+  await w.el('taskRefresh').onclick();
+  await w.wait(() => !!actionButton('继续') && !!actionButton('取消'), '暂停后任务行应变成继续/取消');
+  await actionButton('继续').dispatch('click');
+  await w.wait(() => (w.rpc.actions || []).some((a) => a[0] === 't1' && a[1] === 'resume' && a[2] === true),
+    '继续按钮应调用 download_task_action(t1,resume,true)');
+  w.rpc.tasks[0].status = 'error';
+  w.rpc.tasks[0].error = '测试失败';
+  await w.el('taskRefresh').onclick();
+  await w.wait(() => !!actionButton('重试'), '失败后任务行应出现重试');
+  await actionButton('重试').dispatch('click');
+  await w.wait(() => (w.rpc.actions || []).some((a) => a[0] === 't1' && a[1] === 'retry' && a[2] === true),
+    '重试按钮应调用 download_task_action(t1,retry,true)');
+  w.rpc.tasks[0].status = 'downloading';
+  w.rpc.tasks[0].error = '';
+  await w.el('taskRefresh').onclick();
+  await w.wait(() => w.el('taskList').children.map((c) => c.textContent).some((t) => t.includes('下载中 42')),
+    '动作测试后恢复下载中状态');
+  ok('Firefox 任务行动作：暂停/继续/取消/重试都走 download_task_action，状态决定按钮');
   // 任务区的解释句是静态文案（DOM shim 不解析 HTML 正文），所以直接钉 popup.html 的源码
   assert(/「已提交」只代表扩展把链接交给了 CFT/.test(popupHtml) && /只有显示「已完成」才算下到本地/.test(popupHtml),
     '任务区必须自带"已提交 ≠ 已下载完成"的说明');
@@ -917,6 +950,28 @@ function popupWorld(opt = {}) {
   again.document.hidden = true; again.document.fire('visibilitychange');   // 停表，别让定时器挂在测试进程上
   w.document.hidden = true; w.document.fire('visibilitychange');
   ok('提交后关闭再开仍能看到跟踪状态（进度/落盘/失败原因）；CFT 离线时如实说明且发送按钮保持禁用');
+
+  // 离线只留链接、恢复连接后逐条确认；Firefox 与 Chrome 的弹层必须同一套语义
+  const offline = popupWorld({ stored: { cftExtTasks: { at: Date.now(), items: [{
+    key: 'https://civitai.red/models/2998224?modelVersionId=3400711',
+    url: 'https://civitai.red/models/2998224?modelVersionId=3400711', modelId: '2998224', versionId: '3400711',
+    name: 'Offline Model', sent: false, offline: true, status: 'offline', cft: null, checkedAt: 0,
+  }] } } });
+  offline.document.fire('DOMContentLoaded');
+  await offline.wait(() => !offline.el('offlineQueue').hidden
+    && offline.el('offlineList').find((c) => c.tagName === 'BUTTON' && c.textContent === '确认提交').length === 1,
+    '离线队列应出现一条待确认记录');
+  assert.equal(offline.el('offlineCount').textContent, '1 项');
+  assert(/CFT 未连接或这次提交失败时只保存链接/.test(read('firefox-extension/popup.html').toString('utf8')),
+    '离线队列必须写明不会自动提交');
+  const confirmOffline = offline.el('offlineList').find((c) => c.tagName === 'BUTTON' && c.textContent === '确认提交')[0];
+  await offline.wait(() => !confirmOffline.disabled, '桥在线后确认按钮可用');
+  await confirmOffline.dispatch('click');
+  await offline.wait(() => offline.sent.length === 1, '确认提交只发这一条链接');
+  await offline.wait(() => offline.el('offlineQueue').hidden, '提交成功后离线队列应收起');
+  assert.equal(offline.stored.cftExtTasks.items[0].sent, true, '提交成功后快照要改成已提交');
+  offline.document.hidden = true; offline.document.fire('visibilitychange');
+  ok('Firefox 离线队列：只保存链接、逐条确认、提交后才收起');
 
   // ============ 5. 宿主 storage 不返 Promise：缓存层退化必须如实说明 ============
   const cb = popupWorld({ callbackStyle: true });

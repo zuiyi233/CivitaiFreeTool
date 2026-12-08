@@ -1116,10 +1116,14 @@ function recordSubmission(items, sourceRows) {
     const row = allRows().find(r => r.key === raw.key)
       || byMid.get(String(raw.id || modelIdOf(raw.url) || '')) || {};
     const key = raw.key || row.key || raw.url;
-    const prev = byKey.get(key);
+    const url = raw.url || row.url || '';
+    // 离线记录用 URL 当 key，重新提交后后台回的是 model:<id>/其他 key；按目标 URL 认领旧行，
+    // 否则会在队列里留下一条永远不消失的“待确认”，同时再长出一条新记录。
+    const prev = byKey.get(key) || [...byKey.values()].find(it => it.url && sameTarget(it.url, url));
+    const finalKey = prev && prev.key ? prev.key : key;
     const versionId = String(raw.version || row.version || row.enrichVersionId || (row.meta && row.meta.versionId) || '');
-    byKey.set(key, {
-      key, url: raw.url || row.url || '', modelId: String(raw.id || row.id || modelIdOf(raw.url || '') || ''),
+    byKey.set(finalKey, {
+      key: finalKey, url, modelId: String(raw.id || row.id || modelIdOf(raw.url || '') || ''),
       versionId, name: (row.meta && row.meta.name) || raw.title || row.title || ('ID ' + (raw.id || '')),
       sent: raw.status === 'sent', pending: raw.status !== 'sent', msg: raw.msg || '',
       status: raw.status || '', offline: raw.status === 'offline' || raw.offline === true,
@@ -1352,8 +1356,9 @@ function renderTasks() {
         btn.addEventListener('click', async () => {
           btn.disabled = true;
           const r = await taskAction(cft.task_id, action);
-          $('feedback').textContent = r.ok ? (r.result && r.result.msg || action + ' 已提交') : (r.error || '任务操作失败');
+          const msg = r.ok ? (r.result && r.result.msg || action + ' 已提交') : (r.error || '任务操作失败');
           if (r.ok) await pollTasks();
+          $('feedback').textContent = msg;
           btn.disabled = false;
         });
         grow.append(btn);
