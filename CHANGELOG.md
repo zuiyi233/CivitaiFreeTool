@@ -4,6 +4,57 @@
 >
 > 本次同步**不改变本地版本轨和发布契约**：桌面仍为 2 系列（当前 2.13.6），Chrome 2.8.4 / Firefox 1.9.1，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.28 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.28.md`。
 
+## 未发版：标签页清理可靠性（开发中）
+
+> 桌面端仍为 2.13.6，Chrome 2.8.4 / Firefox 1.9.1 版本轨不变；本段只记录开发态改动，正式发版时
+> 再统一 bump 并补发布说明。
+
+- 桥新增 `tab_cleanup.json`：媒体下载账本、持久幂等关闭队列、最近 200 条审计、清理会话与最近关闭页面。
+- 媒体行补 `tabIds` / `audible`；`GET /api/ext/tabs` 回 `downloaded / archived / cleanable / ledger_status`。
+- 新增 `POST /api/ext/media/ledger`、`POST /api/ext/media/status`；单图保存成功后扩展上报路径、字节与 SHA-256。
+- `POST /api/ext/tabs/close` 支持 `require_downloaded`、`include_copies`、`idempotency_key`；
+  `POST /api/ext/tabs/cleanup` 按窗口/类型建会话；`GET /api/ext/tabs/history` 审计；
+  `POST /api/ext/tabs/reopen` 重开刚关闭页面。
+- 扩展加安全阀（pinned/active/audible/最后一页）、重开指令、协议 2 能力字段与弹层媒体清理状态；
+  `POST/GET /api/ext/tabs/policy` 控制自动清理（默认关）。
+- 真扩展 Playwright E2E 覆盖协议/媒体索引/关闭回执/弹层；全量 pytest 通过。
+
+### 资产真相与批量调度（批次 A）
+
+- 新增 `asset_state.json` 资产真相账本：合并任务、历史、模型行与媒体账本，
+  区分 `verified / present_unverified / archived / failed / missing`；任务 error 但文件存在时
+  归为 `present_unverified`，不再被当成“没下载”。新增 `GET /api/assets` 与
+  `POST /api/assets/reconcile`（默认 dry-run，扩展只能读）。
+- 关闭标签页的 `require_downloaded` 扩展为模型页也能读资产证明；没有证明的页面继续拒绝，
+  不按标题/任务状态猜。
+- 新增 `download_batches.json` 批次账本与 `POST/GET /api/download/batch`：一次最多 500 条、
+  URL 去重、服务端解析限速（默认 2 条/秒）、429 等待、逐条终局；扩展批量勾选优先走一次批次请求，
+  老桌面端 404/405 才回退逐条提交。
+- 配置中的 `api_key / translation_api_key / baidu_key / webhook_secret / proxy_address`
+  在 Windows 上改用 DPAPI 加密落盘（`dpapi:v1:`），启动时自动迁移旧明文；健康检查暴露
+  `secrets.protected`，不返回密钥内容。
+- `state_schema` 清单增加逐文件 `file_versions` 与目标版本，为后续逐文件迁移提供落点。
+- 新增契约：[资产真相](docs/asset-state-contract.md)、[下载批次](docs/download-batch-contract.md)。
+
+### 资产运营（批次 B）
+
+- 新增 `reclaim.py` 与存储中心「空间回收」：按内容 SHA256 跨模型目录合并重复副本，
+  默认保留最浅路径，展示可回收字节与 `unknown` 哈希项；执行只需当前计划中的非保留项，
+  逐项移入系统回收站，失败尽力整批回滚，成功后可按 `reclaim-*` 批次撤销。
+- 新增 `local_search.py` 统一 FTS5 索引：模型触发词/描述、媒体提示词/标签、工作流文本、
+  下载失败原因进入一份离线索引；结果返回 `matched_fields` 与命中片段，索引未建/过期明确标记，
+  全局搜索优先使用统一索引并在过期时退回逐项扫描。新增 `search_index_status/rebuild/query`。
+- 工作流环境锁补强：模型条目增加完整 SHA256、模型/版本 ID；导入对比新增
+  `hash_state=match|mismatch|unknown|not_locked`，哈希不符不会静默替换。
+- 新增 `model_watch.py` 与更新页订阅条带：订阅模型/作者，按间隔检查新版本，记录底模变化、
+  版本名、发布时间、主文件大小与变更摘要；忽略版本、标记已读、取消订阅；默认不自动下载，
+  EA 默认跳过，失败保留上次结果并标 `stale`。
+- 扩展共享源码由 `extensions.json` + `scripts/sync_extensions.py` 约束，新增
+  `tests/test_extension_sources.cjs` 字节校验全部 7 个共享文件；新增
+  `docs/extension-permissions.md` 权限矩阵与 `POST/GET /api/ext/logs`（脱敏、限长、去重）。
+- 新增契约：[空间回收](docs/reclaim-contract.md)、[统一本地检索](docs/local-search-contract.md)、
+  [模型更新订阅](docs/model-watch-contract.md)。
+
 ## v2.13.6：吸收上游 v3.0.29 + 质量闸门 / 上游同步体检 / 模型库体检（2026-12-08）
 
 > 桌面端 2.13.5 → 2.13.6；Chrome 扩展 2.8.4、Firefox 扩展 1.9.1 不变。

@@ -30,11 +30,14 @@
       if(key){
         if(cache.has(key))cover.src=cache.get(key);
         else{
-          if(!inflight.has(key))inflight.set(key,task?api.call('get_task_hover_cover',task):api.call('get_covers',[path],1024));
+          if(!inflight.has(key))inflight.set(key,task?api.call('get_task_hover_cover',task):api.call('cover_urls',[path],'large'));
           const request=inflight.get(key);
           request.then(value=>{try{
-            const data=task?value:(typeof value==='string'?JSON.parse(value):value)?.[path];
-            if(data){const src='data:image/jpeg;base64,'+data;if(src.length<=8*1024*1024&&!cache.has(key)){while(cache.size&&(cache.size>=128||cacheBytes+src.length>32*1024*1024)){const first=cache.keys().next().value;cacheBytes-=cache.get(first).length;cache.delete(first);}cache.set(key,src);cacheBytes+=src.length;}if(target===candidate&&popup)cover.src=src;}
+            const raw=task?value:(typeof value==='string'?JSON.parse(value):value)||{};
+            const url=task?'':(raw.urls?.[path]||'');
+            const data=task?raw:'';
+            const src=url||(data?'data:image/jpeg;base64,'+data:'');
+            if(src){if(!cache.has(key)){while(cache.size>=128){const first=cache.keys().next().value;cacheBytes-=cache.get(first).length;cache.delete(first);}cache.set(key,src);cacheBytes+=src.length;}if(target===candidate&&popup)cover.src=src;}
           }catch(_){}}).catch(()=>{}).finally(()=>{if(inflight.get(key)===request)inflight.delete(key);});
         }
       }

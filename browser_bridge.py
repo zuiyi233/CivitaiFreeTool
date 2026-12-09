@@ -41,6 +41,9 @@ import socket
 import threading
 import time
 import urllib.parse
+
+import asset_state
+import tab_cleanup
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
@@ -80,6 +83,7 @@ _ext_history_append_fn = None  # def (records) -> dict {ok, total, changed}
 _ext_history_get_fn = None    # def (limit) -> dict {total, records}
 _model_status_fn = None    # def status(items, include_updates=True) -> dict
 _reveal_fn = None          # def reveal(path) -> dict（扩展「打开所在目录」；只认桌面端已登记路径）
+_cover_fn = None           # def cover(k, edge) -> {body, etag, ...}（封面字节端点，只认已登记 token）
 # 资源库媒体流（GET /api/media）：可读根目录由 webui.Api 注入，桥层不 import webui
 _media_roots_fn = None     # def media_roots() -> [绝对根目录]
 
@@ -304,6 +308,7 @@ AUTOMATION_CONFIG_KEYS = (
     # 出站 webhook：默认关闭；secret/URL 在状态与保存响应里打码
     "webhook_enabled", "webhook_url", "webhook_events",
     "webhook_secret", "webhook_allow_remote",
+    "model_watch_enabled", "model_watch_interval_hours",
 )
 
 
@@ -483,6 +488,16 @@ def port():
     return _server.server_port if _server is not None else 0
 
 
+def base_url():
+    """本机桥的稳定基址；未启动返回空串，调用方必须自行回退到旧 base64 路径。"""
+    if _server is None:
+        return ""
+    try:
+        return "http://127.0.0.1:%d" % int(_server.server_port)
+    except Exception:
+        return ""
+
+
 def touch():
     global _last_seen
     _last_seen = time.time()
@@ -496,6 +511,12 @@ def set_model_status_handler(fn):
     """
     global _model_status_fn
     _model_status_fn = fn
+
+
+def set_cover_handler(fn):
+    """注册封面字节端点（webui.Api.cover_http）：只读、只认 cover_urls 登记过的 token。"""
+    global _cover_fn
+    _cover_fn = fn
 
 
 def set_reveal_handler(fn):
@@ -640,24 +661,99 @@ def is_model_url(url):
 # 只收「Civitai 模型详情页」的标题/URL/ID：不读网页正文、Cookie、API Key 或非 C 站页面。
 # 契约见 docs/browser-tabs-bridge.md；索引不落盘，桌面端退出即清空。
 TAB_INDEX_VERSION = 1
+TAB_PROTOCOL_VERSION = 2
+TAB_FEATURES = ("media", "media_ledger", "close", "close_queue", "audit",
+                "sessions", "reopen", "safety", "asset_state", "batch_download")
+TAB_CLEANUP_FILE = "tab_cleanup.json"
+ASSET_STATE_FILE = "asset_state.json"
 TAB_INDEX_MAX_BYTES = 512 * 1024
 TAB_INDEX_MAX_ROWS = 2000
 TAB_INDEX_MAX_INPUT_ROWS = 5000
 TAB_INDEX_STALE_S = 150.0
 
 _TAB_MODEL_PATH_RE = re.compile(r"^/models/([1-9]\d*)(?:/[^/?#]*)?$", re.I)
+_TAB_MEDIA_PATH_RE = re.compile(r"^/(images|posts)/([1-9]\d*)(?:/[^/?#]*)?$", re.I)
 _TAB_BAD_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _TAB_TITLE_SUFFIX_RE = re.compile(r"\s*\|\s*Civitai\s*$", re.I)
 _TAB_TITLE_PREFIX_RE = re.compile(r"^Civitai\s*\|\s*", re.I)
 _EXT_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,31}$")
 
-_TAB_INDEX = {"at": 0.0, "source": "", "ext_version": "", "counts": {}, "rows": []}
+_TAB_INDEX = {"at": 0.0, "source": "", "ext_version": "", "protocol": 1, "features": [],
+              "counts": {}, "rows": [], "media_rows": []}
 _TAB_INDEX_LOCK = threading.Lock()
+_TAB_CLEANUP_PATH = ""
+_ASSET_STATE_PATH = ""
 
 # 开发态重载：桌面端置 reload_at，扩展在下次索引上报的响应里看到新时间戳后 runtime.reload()。
 # 只影响「扩展何时重载」，不传页面数据、不执行任意代码；pushed_at 用于确认新代码已跑起来。
 _EXT_DEV = {"reload_at": 0.0, "pushed_at": 0.0}
 _EXT_DEV_LOCK = threading.Lock()
+
+
+def tab_capabilities():
+    """桥对扩展声明的能力；旧桌面端没有这个对象，新扩展应明确提示升级。"""
+    return {"protocol": TAB_PROTOCOL_VERSION, "features": list(TAB_FEATURES),
+            "app_version": _version}
+
+
+def _secret_protected():
+    try:
+        import secret_store
+        return secret_store.available()
+    except Exception:
+        return False
+
+
+def set_tab_cleanup_path(path):
+    """测试与启动入口注入；生产默认放在应用数据目录。"""
+    global _TAB_CLEANUP_PATH
+    _TAB_CLEANUP_PATH = str(path or "")
+
+
+def tab_cleanup_path():
+    global _TAB_CLEANUP_PATH
+    if _TAB_CLEANUP_PATH:
+        return _TAB_CLEANUP_PATH
+    try:
+        import config
+        _TAB_CLEANUP_PATH = os.path.join(config.APP_DIR, TAB_CLEANUP_FILE)
+    except Exception:
+        _TAB_CLEANUP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), TAB_CLEANUP_FILE)
+    return _TAB_CLEANUP_PATH
+
+def asset_state_path():
+    global _ASSET_STATE_PATH
+    if _ASSET_STATE_PATH:
+        return _ASSET_STATE_PATH
+    try:
+        import config
+        _ASSET_STATE_PATH = os.path.join(config.APP_DIR, ASSET_STATE_FILE)
+    except Exception:
+        _ASSET_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ASSET_STATE_FILE)
+    return _ASSET_STATE_PATH
+
+
+def _asset_status_map():
+    """桌面端已就绪时读统一资产账本；旧桌面端/未初始化时返回空表，不伪造证明。"""
+    api = _api
+    fn = getattr(api, "asset_status_map", None) if api is not None else None
+    if not callable(fn):
+        return {}
+    try:
+        return fn() or {}
+    except Exception:
+        return {}
+
+
+def _cleanup_data():
+    return tab_cleanup.load(tab_cleanup_path())
+
+
+def _media_key(row):
+    kind = str((row or {}).get("kind") or "").strip().lower()
+    page_id = str((row or {}).get("imageId") if kind == "image"
+                  else (row or {}).get("postId") if kind == "post" else "").strip()
+    return tab_cleanup._key(kind, page_id) if hasattr(tab_cleanup, "_key") else ""
 
 
 def _tab_int(value, minimum=0, maximum=None):
@@ -674,12 +770,12 @@ def _tab_int(value, minimum=0, maximum=None):
     return value
 
 
-def _tab_clean_title(raw):
+def _tab_clean_title(raw, fallback="Civitai 模型"):
     text = _TAB_BAD_CHARS_RE.sub(" ", str(raw or ""))
     text = _TAB_TITLE_SUFFIX_RE.sub("", text).strip()
     text = _TAB_TITLE_PREFIX_RE.sub("", text).strip()
     text = re.sub(r"\s+", " ", text)
-    return text[:300] or "Civitai 模型"
+    return text[:300] or fallback
 
 
 def _tab_clean_url(raw, model_id, version_id):
@@ -754,27 +850,106 @@ def _sanitize_tab_row(row):
         "discarded": row.get("discarded") is True,
         "copies": _tab_int(row.get("copies"), minimum=1, maximum=999) or 1,
     }
+    tab_ids = []
+    for value in [row.get("tabId")] + (row.get("tabIds") if isinstance(row.get("tabIds"), list) else []):
+        tid = _tab_int(value, minimum=1, maximum=2 ** 53 - 1)
+        if tid is not None and tid not in tab_ids:
+            tab_ids.append(tid)
+        if len(tab_ids) >= 50:
+            break
+    out["tabIds"] = tab_ids
+    out["audible"] = row.get("audible") is True
     return out
 
 
-def _tab_index_counts(raw, accepted):
+def _tab_clean_media_url(raw, kind=None, page_id=None):
+    """图片/帖子页只保留站点与页面 ID；查询串/锚点一律丢弃。"""
+    try:
+        u = urlsplit(str(raw or "").strip())
+        port = u.port
+    except (TypeError, ValueError):
+        return None
+    if u.scheme not in ("http", "https") or port is not None:
+        return None
+    if not u.hostname or not _URL_HOST_RE.match(u.hostname):
+        return None
+    if u.username or u.password:
+        return None
+    match = _TAB_MEDIA_PATH_RE.match(u.path or "")
+    if not match:
+        return None
+    path_kind = 'image' if match.group(1).lower() == 'images' else 'post'
+    path_id = _tab_int(match.group(2), minimum=1)
+    if path_id is None:
+        return None
+    if kind is not None and kind != path_kind:
+        return None
+    if page_id is not None and page_id != path_id:
+        return None
+    clean_url = urllib.parse.urlunsplit((u.scheme, u.netloc.lower(), u.path, "", ""))
+    return clean_url, path_kind, path_id
+
+
+def _sanitize_media_row(row):
+    """校验扩展上报的图片/帖子行；只接受 C 站页面根路径，不读正文。"""
+    if not isinstance(row, dict):
+        return None
+    kind = str(row.get("kind") or "").strip().lower()
+    if kind not in ("image", "post"):
+        return None
+    claimed_id = _tab_int(row.get("imageId" if kind == "image" else "postId"), minimum=1)
+    cleaned = _tab_clean_media_url(row.get("url"), kind, claimed_id)
+    if cleaned is None:
+        return None
+    url, kind, page_id = cleaned
+    tab_ids = []
+    raw_ids = row.get("tabIds") if isinstance(row.get("tabIds"), list) else []
+    for value in [row.get("tabId")] + raw_ids:
+        tid = _tab_int(value, minimum=1, maximum=2 ** 53 - 1)
+        if tid is not None and tid not in tab_ids:
+            tab_ids.append(tid)
+        if len(tab_ids) >= 50:
+            break
+    primary = tab_ids[0] if tab_ids else _tab_int(row.get("tabId"), minimum=0)
+    return {
+        "tabId": primary,
+        "tabIds": tab_ids,
+        "windowId": _tab_int(row.get("windowId"), minimum=0),
+        "title": _tab_clean_title(row.get("title"), "Civitai 页面"),
+        "url": url,
+        "kind": kind,
+        "imageId": str(page_id) if kind == "image" else "",
+        "postId": str(page_id) if kind == "post" else "",
+        "active": row.get("active") is True,
+        "pinned": row.get("pinned") is True,
+        "audible": row.get("audible") is True,
+        "discarded": row.get("discarded") is True,
+        "copies": max(1, _tab_int(row.get("copies"), minimum=1, maximum=999) or len(tab_ids) or 1),
+    }
+
+
+def _tab_index_counts(raw, accepted, media_accepted=None):
     raw = raw if isinstance(raw, dict) else {}
 
     def num(key, fallback=0):
         value = _tab_int(raw.get(key), minimum=0, maximum=10 ** 9)
         return value if value is not None else fallback
 
+    media_accepted = media_accepted or []
     return {
         "tabs": num("tabs"),
         "civitai": num("civitai"),
         "models": len(accepted),
+        "media": len(media_accepted),
+        "images": sum(1 for row in media_accepted if row.get("kind") == "image"),
+        "posts": sum(1 for row in media_accepted if row.get("kind") == "post"),
         "windows": num("windows"),
         "discarded": num("discarded"),
     }
 
 
 def store_tab_index(payload, origin=""):
-    """校验并替换内存索引；返回 {ok, accepted, rejected, received_at} 或抛 ValueError。"""
+    """校验并替换内存索引；模型页与图片/帖子页分开存，旧扩展不传 media 时行为不变。"""
     if not isinstance(payload, dict):
         raise ValueError("body 必须是 JSON 对象")
     version = payload.get("v", TAB_INDEX_VERSION)
@@ -783,8 +958,11 @@ def store_tab_index(payload, origin=""):
     rows = payload.get("tabs")
     if not isinstance(rows, list):
         raise ValueError("tabs 必须是数组")
-    if len(rows) > TAB_INDEX_MAX_INPUT_ROWS:
-        raise ValueError("tabs 超过上限 %d" % TAB_INDEX_MAX_INPUT_ROWS)
+    media_rows_raw = payload.get("media", [])
+    if not isinstance(media_rows_raw, list):
+        raise ValueError("media 必须是数组")
+    if len(rows) > TAB_INDEX_MAX_INPUT_ROWS or len(media_rows_raw) > TAB_INDEX_MAX_INPUT_ROWS:
+        raise ValueError("标签页索引超过上限 %d" % TAB_INDEX_MAX_INPUT_ROWS)
     accepted, rejected, seen = [], 0, set()
     for row in rows:
         clean = _sanitize_tab_row(row)
@@ -799,24 +977,49 @@ def store_tab_index(payload, origin=""):
         accepted.append(clean)
         if len(accepted) >= TAB_INDEX_MAX_ROWS:
             break
-    if rows and not accepted:
-        raise ValueError("没有合法的 Civitai 模型页")
+    media_accepted, media_rejected, media_seen = [], 0, set()
+    for row in media_rows_raw:
+        clean = _sanitize_media_row(row)
+        if clean is None:
+            media_rejected += 1
+            continue
+        key = (clean["url"], clean["tabId"])
+        if key in media_seen:
+            media_rejected += 1
+            continue
+        media_seen.add(key)
+        media_accepted.append(clean)
+        if len(media_accepted) >= TAB_INDEX_MAX_ROWS:
+            break
+    if (rows or media_rows_raw) and not accepted and not media_accepted:
+        raise ValueError("没有合法的 Civitai 页面")
     source = str(payload.get("source") or "").strip().lower()[:32]
     if source not in ("chrome-extension", "firefox-extension"):
         source = "firefox-extension" if origin.startswith("moz-extension://") else "chrome-extension"
     ext_version = str(payload.get("ext_version") or "").strip()
     if not _EXT_VERSION_RE.match(ext_version):
         ext_version = ""
+    protocol = _tab_int(payload.get("protocol"), minimum=1, maximum=99) or 1
+    raw_features = payload.get("features") if isinstance(payload.get("features"), list) else []
+    features = []
+    for value in raw_features[:32]:
+        name = str(value or "").strip()[:32]
+        if name and name not in features:
+            features.append(name)
     at = time.time()
     with _TAB_INDEX_LOCK:
         _TAB_INDEX.update({
             "at": at,
             "source": source,
             "ext_version": ext_version,
-            "counts": _tab_index_counts(payload.get("counts"), accepted),
+            "protocol": protocol,
+            "features": features,
+            "counts": _tab_index_counts(payload.get("counts"), accepted, media_accepted),
             "rows": accepted,
+            "media_rows": media_accepted,
         })
-    return {"ok": True, "received_at": at, "accepted": len(accepted), "rejected": rejected}
+    return {"ok": True, "received_at": at, "accepted": len(accepted),
+            "media_accepted": len(media_accepted), "rejected": rejected + media_rejected}
 
 
 def tab_index_snapshot():
@@ -825,27 +1028,75 @@ def tab_index_snapshot():
             "at": _TAB_INDEX["at"],
             "source": _TAB_INDEX["source"],
             "ext_version": _TAB_INDEX.get("ext_version", ""),
+            "protocol": _TAB_INDEX.get("protocol", 1),
+            "features": list(_TAB_INDEX.get("features") or []),
             "counts": dict(_TAB_INDEX["counts"]),
             "rows": [dict(row) for row in _TAB_INDEX["rows"]],
+            "media_rows": [dict(row) for row in _TAB_INDEX.get("media_rows", [])],
         }
+
+
+def _enrich_media_rows(rows):
+    """把本地下载账本状态并到媒体行；不把本地绝对路径透给扩展。"""
+    ledger = _cleanup_data().get("ledger") or {}
+    out = []
+    for raw in rows or []:
+        row = dict(raw)
+        key = tab_cleanup._key(row.get("kind"), row.get("imageId") if row.get("kind") == "image"
+                               else row.get("postId") if row.get("kind") == "post" else "")
+        item = ledger.get(key) if key else None
+        row["ledger_status"] = (item or {}).get("status") or "missing"
+        row["downloaded"] = bool((item or {}).get("downloaded"))
+        row["archived"] = bool((item or {}).get("archived"))
+        row["cleanable"] = bool(row["downloaded"] or row["archived"])
+        out.append(row)
+    return out
+
+
+def _enrich_model_rows(rows):
+    """把统一资产账本并到模型行；没有证明就明确 not_recorded，不靠任务表猜。"""
+    assets = _asset_status_map()
+    out = []
+    for raw in rows or []:
+        row = dict(raw)
+        mid, vid = str(row.get("modelId") or ""), str(row.get("versionId") or "")
+        proof = assets.get("model:%s:%s" % (mid, vid)) if (mid or vid) else None
+        status = asset_state.proof_status(proof)
+        row["asset_status"] = (proof or {}).get("status") or "not_recorded"
+        row["downloaded"] = bool(status)
+        row["cleanable"] = bool(status)
+        out.append(row)
+    return out
 
 
 def search_tab_index(query="", limit=50, include_discarded=False, window_id=None, active_only=False):
     """只读搜索内存索引；返回 Agent 可直接消费的结构（URL 已清洗）。"""
     snap = tab_index_snapshot()
     rows = snap["rows"]
+    media_rows = snap.get("media_rows", [])
     if not include_discarded:
         rows = [row for row in rows if not row["discarded"]]
+        media_rows = [row for row in media_rows if not row["discarded"]]
     if window_id is not None:
         rows = [row for row in rows if row["windowId"] == window_id]
+        media_rows = [row for row in media_rows if row["windowId"] == window_id]
     if active_only:
         rows = [row for row in rows if row["active"]]
+        media_rows = [row for row in media_rows if row["active"]]
     tokens = [token for token in str(query or "").lower().split() if token]
     if tokens:
-        def hit(row):
-            hay = " ".join((row["title"], row["url"], row["modelId"], row["versionId"])).lower()
+        def hit(row, is_media=False):
+            fields = [row["title"], row["url"]]
+            if is_media:
+                fields += [row.get("imageId", ""), row.get("postId", ""), row.get("kind", "")]
+            else:
+                fields += [row["modelId"], row["versionId"]]
+            hay = " ".join(fields).lower()
             return all(token in hay for token in tokens)
         rows = [row for row in rows if hit(row)]
+        media_rows = [row for row in media_rows if hit(row, True)]
+    rows = _enrich_model_rows(rows)
+    media_rows = _enrich_media_rows(media_rows)
     try:
         limit = max(1, min(200, int(limit)))
     except (TypeError, ValueError):
@@ -859,10 +1110,15 @@ def search_tab_index(query="", limit=50, include_discarded=False, window_id=None
         "stale": stale,
         "source": snap["source"],
         "ext_version": snap["ext_version"],
+        "protocol": snap.get("protocol", 1),
+        "features": list(snap.get("features") or []),
+        "bridge": tab_capabilities(),
         "counts": snap["counts"],
         "total": len(rows),
         "matched": min(len(rows), limit),
         "items": rows[:limit],
+        "media_total": len(media_rows),
+        "media": media_rows[:limit],
     }
     if not snap["at"]:
         out["hint"] = "扩展尚未上报标签页索引：确认浏览器扩展已安装并启用，且桌面端正在运行"
@@ -877,13 +1133,9 @@ def search_tab_index(query="", limit=50, include_discarded=False, window_id=None
 TAB_CLOSE_MAX_IDS = 500
 TAB_CLOSE_MAX_BYTES = 64 * 1024
 TAB_CLOSE_MAX_RESULT_ITEMS = 500
-TAB_CLOSE_TTL_S = 120.0
 
 # 关闭只认站点根：www.civitai.com / civitai.red 这类页面。image/delivery 等 CDN 子域不算。
 _TAB_CLOSE_HOST_RE = re.compile(r"^(www\.)?civitai\.(com|red)$", re.I)
-
-_TAB_CLOSE = {"seq": 0, "cmd": None}
-_TAB_CLOSE_LOCK = threading.Lock()
 
 # ---- 扩展状态上收（docs/ext-state-contract.md §3）----
 EXT_CONFIG_MAX_BYTES = 8 * 1024      # 九个开关的补丁，用不到更大
@@ -903,11 +1155,192 @@ def _tab_close_url_ok(url):
             and bool(u.hostname) and bool(_TAB_CLOSE_HOST_RE.match(u.hostname)))
 
 
-def plan_tab_close(tab_ids, rows, confirm=False):
+def tab_cleanup_policy():
+    """自动关页与安全阀的桌面配置；缺省全保守，用户没开启就绝不自动关。"""
+    cfg = getattr(_api, "cfg", None) or {}
+    def num(key, fallback, lo, hi):
+        try:
+            return max(lo, min(hi, int(cfg.get(key, fallback))))
+        except (TypeError, ValueError, OverflowError):
+            return fallback
+    return {
+        "auto_close": cfg.get("tab_cleanup_auto_close") is True,
+        "grace_s": num("tab_cleanup_auto_close_grace_s", 30, 0, 3600),
+        "require_downloaded": cfg.get("tab_cleanup_require_ledger", True) is not False,
+        "skip_pinned": cfg.get("tab_cleanup_skip_pinned", True) is not False,
+        "skip_active": cfg.get("tab_cleanup_skip_active", True) is not False,
+        "skip_audible": cfg.get("tab_cleanup_skip_audible", True) is not False,
+        "keep_last_tab": cfg.get("tab_cleanup_keep_last_tab", True) is not False,
+    }
+
+
+def _normalize_media_ledger_item(item):
+    if not isinstance(item, dict):
+        return None
+    kind = str(item.get("kind") or "").strip().lower()
+    if kind not in ("image", "post"):
+        return None
+    page_id = _tab_int(item.get("id") or item.get("imageId" if kind == "image" else "postId"), minimum=1)
+    cleaned = _tab_clean_media_url(item.get("url"), kind, page_id)
+    if cleaned is None:
+        return None
+    url, kind, page_id = cleaned
+    status = str(item.get("status") or "downloaded").strip().lower()
+    if status not in tab_cleanup.MEDIA_STATUSES:
+        status = "downloaded"
+    return {
+        "kind": kind, "id": str(page_id), "url": url,
+        "title": _tab_clean_title(item.get("title"), "Civitai 页面"),
+        "status": status, "path": str(item.get("path") or "")[:1000],
+        "bytes": _tab_int(item.get("bytes"), minimum=0, maximum=2 ** 53 - 1) or 0,
+        "sha256": str(item.get("sha256") or "").strip().lower()[:128],
+        "source": str(item.get("source") or "extension")[:64],
+        "at": _tab_int(item.get("at"), minimum=0) or int(time.time()),
+    }
+
+
+def record_media_ledger_items(items, source="extension"):
+    accepted, rejected, results = 0, 0, []
+    for raw in items if isinstance(items, list) else []:
+        if accepted >= 200:
+            break
+        item = _normalize_media_ledger_item(raw)
+        if item is None:
+            rejected += 1
+            continue
+        if not item.get("source") or item.get("source") == "extension":
+            item["source"] = str(source or "extension")[:64]
+        saved = tab_cleanup.record_media(tab_cleanup_path(), item)
+        accepted += 1
+        results.append({"kind": saved["kind"], "id": saved["id"], "status": saved["status"],
+                        "downloaded": saved["downloaded"], "archived": saved["archived"]})
+    return {"ok": True, "accepted": accepted, "rejected": rejected, "items": results}
+
+
+def media_status_items(items):
+    out = []
+    for raw in items if isinstance(items, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("kind") or "").strip().lower()
+        page_id = raw.get("id") or raw.get("imageId" if kind == "image" else "postId")
+        state = tab_cleanup.media_state(tab_cleanup_path(), kind, page_id)
+        out.append({
+            "kind": kind,
+            "id": str(page_id or ""),
+            "status": (state or {}).get("status") or "missing",
+            "downloaded": bool((state or {}).get("downloaded")),
+            "archived": bool((state or {}).get("archived")),
+            "cleanable": bool((state or {}).get("cleanable")),
+            "at": (state or {}).get("at") or 0,
+        })
+        if len(out) >= 500:
+            break
+    return {"ok": True, "items": out}
+
+
+def _maybe_auto_close_media(items):
+    """媒体落盘后按配置自动排关闭；默认关闭，宽限期由持久队列的 not_before 实现。"""
+    policy = tab_cleanup_policy()
+    if not policy["auto_close"]:
+        return None
+    snap = tab_index_snapshot()
+    rows = list(snap.get("rows") or []) + list(snap.get("media_rows") or [])
+    targets, seen = [], set()
+    for item in items if isinstance(items, list) else []:
+        kind = str(item.get("kind") or "").strip().lower()
+        page_id = str(item.get("id") or "").strip()
+        for row in rows:
+            if row.get("kind") != kind:
+                continue
+            if str(row.get("imageId") if kind == "image" else row.get("postId")) != page_id:
+                continue
+            plan = plan_tab_close([row.get("tabId")], rows, require_downloaded=True,
+                                  include_copies=True, assets=_asset_status_map())
+            for target in plan["will_close"]:
+                tid = target.get("tabId")
+                if tid not in seen:
+                    seen.add(tid)
+                    targets.append(target)
+    if not targets:
+        return None
+    key = "auto:" + ",".join(sorted(str(row.get("tabId")) for row in targets))
+    try:
+        cmd, _created = tab_cleanup.enqueue(
+            tab_cleanup_path(), targets, label="自动清理已下载媒体页",
+            idempotency_key=key, require_downloaded=True,
+            not_before=time.time() + policy["grace_s"],
+            safety={"skipPinned": policy["skip_pinned"], "skipActive": policy["skip_active"], "skipAudible": policy["skip_audible"], "keepLastTab": policy["keep_last_tab"]})
+        return cmd
+    except ValueError:
+        return None
+
+
+def tab_cleanup_policy_patch(data):
+    """只允许改清理策略白名单键，走桌面 save_config，绝不接受任意配置写入。"""
+    if not isinstance(data, dict):
+        raise ValueError("请求必须是对象")
+    mapping = {
+        "auto_close": "tab_cleanup_auto_close",
+        "require_downloaded": "tab_cleanup_require_ledger",
+        "skip_pinned": "tab_cleanup_skip_pinned",
+        "skip_active": "tab_cleanup_skip_active",
+        "skip_audible": "tab_cleanup_skip_audible",
+        "keep_last_tab": "tab_cleanup_keep_last_tab",
+    }
+    patch = {}
+    for src, dst in mapping.items():
+        if src in data:
+            patch[dst] = data.get(src) is True
+    if "grace_s" in data:
+        try:
+            patch["tab_cleanup_auto_close_grace_s"] = max(0, min(3600, int(data.get("grace_s"))))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("grace_s 必须是 0..3600 的整数")
+    if not patch:
+        raise ValueError("没有可修改的策略键")
+    api = _api
+    if api is None or not callable(getattr(api, "save_config", None)):
+        raise RuntimeError("配置服务未就绪")
+    if not api.save_config(patch):
+        raise RuntimeError("配置保存失败")
+    return tab_cleanup_policy()
+
+
+def _media_ledger_state(row, ledger=None):
+    ledger = ledger if isinstance(ledger, dict) else (_cleanup_data().get("ledger") or {})
+    key = tab_cleanup._key(row.get("kind"), row.get("imageId") if row.get("kind") == "image"
+                           else row.get("postId") if row.get("kind") == "post" else "")
+    return ledger.get(key) if key else None
+
+
+def _asset_proof_for_row(row, assets):
+    if not isinstance(assets, dict):
+        return None
+    kind = row.get("kind")
+    if kind in ("image", "post"):
+        page_id = row.get("imageId") if kind == "image" else row.get("postId")
+        return assets.get("%s:%s" % (kind, page_id))
+    mid, vid = str(row.get("modelId") or ""), str(row.get("versionId") or "")
+    if mid or vid:
+        for key in ("model:%s:%s" % (mid, vid), "model::%s" % vid, "model:%s:*" % mid):
+            found = assets.get(key)
+            if found:
+                return found
+    try:
+        norm = os.path.normcase(os.path.normpath(str(row.get("url") or "")))
+    except Exception:
+        norm = ""
+    return assets.get("path:%s" % norm) if norm else None
+
+
+def plan_tab_close(tab_ids, rows, confirm=False, require_downloaded=False,
+                   include_copies=False, ledger=None, assets=None):
     """把显式 tabId 名单核成「将关闭 / 拒绝」两张表（纯函数，便于单测）。
 
     只认索引里确实存在的 tabId，且该行 URL 仍是 C 站站点；索引侧已校验过一次，这里不信上游。
-    未知 id / 非 C 站 / 非法值一律进 refused，绝不按「大概是谁」替用户关页面。
+    `require_downloaded=True` 时，图片/帖子还必须在本机下载账本里有 verified 记录。
+    `include_copies=True` 时，同一页面在扩展上报的 tabIds 会一起进入关闭名单。
     """
     if not isinstance(tab_ids, list) or not tab_ids:
         raise ValueError("tab_ids 必须是非空数组")
@@ -931,86 +1364,78 @@ def plan_tab_close(tab_ids, rows, confirm=False):
         if not _tab_close_url_ok(row.get("url")):
             refused.append({"tabId": tid, "reason": "not_civitai"})
             continue
-        will.append({key: row.get(key) for key in ("tabId", "windowId", "modelId", "title", "url")})
+        proof = None
+        if row.get("kind") in ("image", "post"):
+            proof = _media_ledger_state(row, ledger)
+            if proof is None:
+                proof = _asset_proof_for_row(row, assets)
+            if require_downloaded and not (proof and (proof.get("downloaded") or proof.get("archived")
+                                                       or asset_state.proof_status(proof))):
+                refused.append({"tabId": tid, "reason": "not_downloaded"})
+                continue
+        else:
+            proof = _asset_proof_for_row(row, assets)
+            if require_downloaded and not (proof and (proof.get("downloaded") or proof.get("archived")
+                                                       or asset_state.proof_status(proof))):
+                refused.append({"tabId": tid, "reason": "not_downloaded"})
+                continue
+        targets = [row]
+        if include_copies and isinstance(row.get("tabIds"), list):
+            for extra in row.get("tabIds"):
+                extra_id = _tab_int(extra, minimum=1)
+                if extra_id is None or extra_id in seen:
+                    continue
+                seen.add(extra_id)
+                copy = dict(row)
+                copy["tabId"] = extra_id
+                targets.append(copy)
+        for target in targets:
+            out = {key: target.get(key) for key in
+                   ("tabId", "windowId", "kind", "modelId", "versionId", "imageId", "postId",
+                    "title", "url", "pinned", "active", "audible", "tabIds")
+                   if target.get(key) is not None}
+            proof_status = asset_state.proof_status(proof)
+            out["downloaded"] = bool((proof and proof.get("downloaded")) or proof_status)
+            out["archived"] = bool(proof and (proof.get("archived") or proof_status == "archived"))
+            out["cleanable"] = bool(out["downloaded"] or out["archived"] or proof_status)
+            if proof_status:
+                out["asset_status"] = proof_status
+            will.append(out)
+            if len(will) >= TAB_CLOSE_MAX_IDS:
+                break
     return {"will_close": will, "refused": refused, "count": len(will), "confirm": confirm is True}
 
 
-def queue_tab_close(will_close):
-    """入队一条关闭指令（单槽：新指令替换旧指令，避免历史指令在扩展迟到上报时突然生效）。"""
-    at = time.time()
-    with _TAB_CLOSE_LOCK:
-        _TAB_CLOSE["seq"] = int(_TAB_CLOSE.get("seq") or 0) + 1
-        _TAB_CLOSE["cmd"] = {"id": _TAB_CLOSE["seq"], "at": at, "rows": list(will_close)}
-        return _TAB_CLOSE["seq"], at
+def queue_tab_close(will_close, label="", idempotency_key="", session_id="",
+                    force=False, require_downloaded=False, not_before=0, safety=None):
+    """持久化入队；返回 (id, created_at) 保持旧调用方兼容。"""
+    cmd, _created = tab_cleanup.enqueue(
+        tab_cleanup_path(), will_close, label=label, session_id=session_id,
+        idempotency_key=idempotency_key, force=force,
+        require_downloaded=require_downloaded, not_before=not_before, safety=safety)
+    return cmd["id"], cmd["created_at"]
 
 
 def take_tab_close_command():
-    """扩展每次上报时取一次；同一指令只发一次，否则已关掉的 id 会在下一轮反复失败。"""
-    now = time.time()
-    with _TAB_CLOSE_LOCK:
-        cmd = _TAB_CLOSE.get("cmd")
-        if not cmd:
-            return None
-        if now - cmd["at"] > TAB_CLOSE_TTL_S:
-            _TAB_CLOSE["cmd"] = None
-            return None
-        if cmd.get("sent_at"):
-            return None
-        cmd["sent_at"] = now
-        return {"id": cmd["id"], "count": len(cmd["rows"]),
-                "tab_ids": [row["tabId"] for row in cmd["rows"]]}
+    """扩展每次上报时取一条到期指令；同一指令只发一次。"""
+    return tab_cleanup.take(tab_cleanup_path())
 
 
 def _close_result_items(raw):
-    out = []
-    if not isinstance(raw, list):
-        return out
-    for item in raw[:TAB_CLOSE_MAX_RESULT_ITEMS]:
-        if isinstance(item, dict):
-            tid = _tab_int(item.get("tabId"), minimum=1)
-            if tid is not None:
-                out.append({"tabId": tid, "reason": str(item.get("reason") or "")[:40]})
-        else:
-            tid = _tab_int(item, minimum=1)
-            if tid is not None:
-                out.append(tid)
-    return out
+    return tab_cleanup._result_items(raw)
 
 
 def record_tab_close_result(payload):
-    """扩展回传执行结果；只认当前指令的 id，形状不对就丢弃（宁可显示 pending，也不编结果）。"""
-    if not isinstance(payload, dict):
-        return False
-    cid = _tab_int(payload.get("id"), minimum=1)
-    with _TAB_CLOSE_LOCK:
-        cmd = _TAB_CLOSE.get("cmd")
-        if not cmd or cid is None or cid != cmd["id"]:
-            return False
-        cmd["result"] = {
-            "id": cid, "at": time.time(),
-            "closed": _close_result_items(payload.get("closed")),
-            "skipped": _close_result_items(payload.get("skipped")),
-            "failed": _close_result_items(payload.get("failed")),
-        }
-        return True
+    return tab_cleanup.record_result(tab_cleanup_path(), payload)
 
 
 def tab_close_state(command_id=None):
-    """指令状态：pending（还没被取走）/ sent（扩展已取走，等回执）/ done / expired。"""
-    now = time.time()
-    with _TAB_CLOSE_LOCK:
-        cmd = _TAB_CLOSE.get("cmd")
-        if not cmd:
-            return {"ok": True, "command": None, "hint": "没有待执行的关闭指令"}
-        if command_id is not None and _tab_int(command_id, minimum=1) != cmd["id"]:
-            return {"ok": True, "command": None, "hint": "指令 id 不匹配（可能已过期或被新指令替换）"}
-        age = round(now - cmd["at"], 1)
-        state = "done" if cmd.get("result") else ("sent" if cmd.get("sent_at") else "pending")
-        if not cmd.get("result") and age > TAB_CLOSE_TTL_S:
-            state = "expired"
-        return {"ok": True, "command": {"id": cmd["id"], "at": cmd["at"], "age_s": age,
-                                        "state": state, "count": len(cmd["rows"]),
-                                        "result": cmd.get("result")}}
+    out = tab_cleanup.state(tab_cleanup_path(), command_id)
+    if not out.get("command"):
+        out.setdefault("hint", "没有待执行的关闭指令")
+    else:
+        out["command"]["state"] = out["command"].get("state") or "pending"
+    return out
 
 
 def tab_index_status():
@@ -1022,6 +1447,9 @@ def tab_index_status():
         "stale": snap["at"] == 0 or (age_s is not None and age_s > TAB_INDEX_STALE_S),
         "source": snap["source"],
         "ext_version": snap["ext_version"],
+        "protocol": snap.get("protocol", 1),
+        "features": list(snap.get("features") or []),
+        "bridge": tab_capabilities(),
         "counts": snap["counts"],
         "accepted": len(snap["rows"]),
         "pushed_at": _EXT_DEV["pushed_at"],
@@ -1140,7 +1568,9 @@ class _Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         touch()
         if path == "/api/health":
-            d = {"ok": True, "app": "CivitaiFreeTool", "version": _version}
+            d = {"ok": True, "app": "CivitaiFreeTool", "version": _version,
+             "tab_cleanup": tab_capabilities(),
+             "secrets": {"protected": bool(_secret_protected())}}
             try:
                 d.update(_ui_state)          # mode / window / pid：看门狗与诊断用
             except Exception:
@@ -1154,8 +1584,20 @@ class _Handler(BaseHTTPRequestHandler):
             return self._automation_sse(origin)
         if path == "/api/ext/tabs":
             return self._handle_ext_tabs_get(origin)
+        if path == "/api/ext/logs":
+            return self._handle_ext_logs_get(origin)
+        if path == "/api/assets":
+            return self._handle_assets_get(origin)
+        if path == "/api/download/batch":
+            return self._handle_download_batch(origin, "GET")
         if path == "/api/ext/tabs/close":
             return self._handle_ext_tabs_close_state(origin)
+        if path == "/api/ext/tabs/policy":
+            return self._handle_ext_tabs_policy_get(origin)
+        if path == "/api/ext/tabs/history":
+            return self._handle_ext_tabs_history(origin)
+        if path == "/api/ext/tabs/cleanup":
+            return self._handle_ext_tabs_cleanup_state(origin)
         if path == "/api/ext/dev/state":
             return self._handle_ext_dev_state(origin)
         if path == "/api/ext/config":
@@ -1195,6 +1637,8 @@ class _Handler(BaseHTTPRequestHandler):
             out = {"ok": True, "found": bool(result.get("found")),
                    "paths": list(result.get("paths") or [])}
             return self._json(200, out, origin)
+        if path == "/api/cover":
+            return self._handle_cover(origin)
         if path == "/api/media":
             # 显式排在 _serve_static 之前：/api/ 前缀本就不会走静态，排序只为可读与更稳
             return self._media_stream(origin)
@@ -1707,6 +2151,21 @@ class _Handler(BaseHTTPRequestHandler):
         if saved is False or saved is None:
             return self._json(400, {"ok": False, "msg": "写入失败"}, origin)
         note_extension_archive("file")
+        image_match = re.match(r"^civitai_image_([1-9]\d*)\.(?:jpe?g|png|webp|gif|mp4|webm|mov|mkv)$",
+                               os.path.basename(str(rel_path or filename or "")), re.I)
+        if image_match:
+            try:
+                item = _normalize_media_ledger_item({
+                    "kind": "image", "id": image_match.group(1),
+                    "url": "https://civitai.com/images/" + image_match.group(1),
+                    "status": "downloaded", "path": str(saved), "bytes": len(blob),
+                    "source": "archive-file",
+                })
+                if item:
+                    tab_cleanup.record_media(tab_cleanup_path(), item)
+                    _maybe_auto_close_media([item])
+            except Exception:
+                pass
         return self._json(200, {"ok": True, "path": str(saved)}, origin)
 
     def _handle_archive_done(self, origin):
@@ -1769,6 +2228,308 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(500, {"ok": False, "msg": "状态查询返回格式异常"}, origin)
         return self._json(200, {"ok": True, **result} if result.get("ok") is not False else result, origin)
 
+    def _handle_ext_logs_get(self, origin):
+        """GET /api/ext/logs：支持包读取扩展脱敏日志，不返回网页正文/Cookie/Key。"""
+        import config
+        import ext_logs
+        try:
+            raw = urlsplit(self.path).query
+            limit = 200
+            for part in raw.split("&"):
+                if part.startswith("limit="):
+                    limit = int(part.split("=", 1)[1] or 200)
+                    break
+            return self._json(200, ext_logs.read(config.APP_DIR, limit), origin)
+        except Exception as exc:
+            return self._json(500, {"ok": False, "msg": "日志读取失败：%s" % str(exc)[:120]}, origin)
+
+    def _handle_ext_logs_post(self, origin):
+        """POST /api/ext/logs：只接受浏览器扩展来源；入参 {entries:[...]}，最多 500 条。"""
+        if origin and not _EXT_ORIGIN_RE.match(origin):
+            return self._json(403, {"ok": False, "msg": "只接受浏览器扩展日志"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 512 * 1024)) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            return self._json(400, {"ok": False, "msg": "entries 必须是数组"}, origin)
+        if len(data["entries"]) > 500:
+            return self._json(400, {"ok": False, "msg": "一次最多 500 条日志"}, origin)
+        import config
+        import ext_logs
+        source = "firefox-extension" if str(origin).startswith("moz-extension://") else "chrome-extension"
+        try:
+            return self._json(200, ext_logs.append(config.APP_DIR, data["entries"], source=source), origin)
+        except Exception as exc:
+            return self._json(500, {"ok": False, "msg": "日志写入失败：%s" % str(exc)[:120]}, origin)
+
+    def _handle_ext_tabs_policy_get(self, origin):
+        return self._json(200, {"ok": True, "policy": tab_cleanup_policy()}, origin)
+
+    def _handle_ext_tabs_policy_patch(self, origin):
+        if origin and not _EXT_ORIGIN_RE.match(origin):
+            return self._json(403, {"ok": False, "msg": "只接受浏览器扩展来源"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 64 * 1024)) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        try:
+            policy = tab_cleanup_policy_patch(data)
+        except ValueError as e:
+            return self._json(400, {"ok": False, "msg": str(e)[:160]}, origin)
+        except RuntimeError as e:
+            return self._json(503, {"ok": False, "msg": str(e)[:160]}, origin)
+        return self._json(200, {"ok": True, "policy": policy}, origin)
+
+    def _handle_ext_media_ledger(self, origin):
+        """POST /api/ext/media/ledger：扩展单图保存成功后上报可核验的落盘记录。"""
+        if origin and not _EXT_ORIGIN_RE.match(origin):
+            return self._json(403, {"ok": False, "msg": "只接受浏览器扩展上报"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 256 * 1024)) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            return self._json(400, {"ok": False, "msg": "items 必须是数组"}, origin)
+        if len(data["items"]) > 200:
+            return self._json(400, {"ok": False, "msg": "一次最多 200 条"}, origin)
+        source = "firefox-extension" if origin.startswith("moz-extension://") else "chrome-extension"
+        try:
+            out = record_media_ledger_items(data["items"], source=source)
+        except ValueError as e:
+            return self._json(400, {"ok": False, "msg": str(e)[:160]}, origin)
+        auto = _maybe_auto_close_media(data["items"])
+        if auto:
+            out["auto_close"] = {"command_id": auto["id"], "count": auto["count"],
+                                 "not_before": auto["not_before"]}
+        return self._json(200, out, origin)
+
+    def _handle_ext_media_status(self, origin):
+        """POST /api/ext/media/status：批量查询本机媒体下载账本（不联网）。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 128 * 1024)) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            return self._json(400, {"ok": False, "msg": "items 必须是数组"}, origin)
+        if len(data["items"]) > 500:
+            return self._json(400, {"ok": False, "msg": "一次最多 500 条"}, origin)
+        return self._json(200, media_status_items(data["items"]), origin)
+
+    def _handle_ext_tabs_cleanup(self, origin):
+        """POST /api/ext/tabs/cleanup：按窗口/类型/显式 tabId 建清理会话（默认 dry-run）。"""
+        if origin and not _EXT_ORIGIN_RE.match(origin):
+            return self._json(403, {"ok": False, "msg": "只接受浏览器扩展来源"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, TAB_CLOSE_MAX_BYTES)) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict):
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        snap = tab_index_snapshot()
+        age_s = max(0.0, time.time() - snap["at"]) if snap["at"] else None
+        if not snap["at"] or (age_s is not None and age_s > TAB_INDEX_STALE_S):
+            return self._json(409, {"ok": False, "msg": "标签页索引已过期，先等扩展下一次上报",
+                                    "age_s": round(age_s, 1) if age_s is not None else None}, origin)
+        all_rows = list(snap.get("rows") or []) + list(snap.get("media_rows") or [])
+        ids = data.get("tab_ids")
+        if ids is not None:
+            if not isinstance(ids, list):
+                return self._json(400, {"ok": False, "msg": "tab_ids 必须是数组"}, origin)
+            candidate_ids = ids
+        else:
+            window_id = _tab_int(data.get("window_id"), minimum=0)
+            kinds = data.get("kinds") if isinstance(data.get("kinds"), list) else ["image", "post"]
+            kinds = {str(kind).strip().lower() for kind in kinds}
+            candidate_ids = []
+            for row in all_rows:
+                if window_id is not None and row.get("windowId") != window_id:
+                    continue
+                if kinds and str(row.get("kind") or "") not in kinds:
+                    continue
+                candidate_ids.append(row.get("tabId"))
+        require_downloaded = data.get("require_downloaded") is not False
+        include_copies = data.get("include_copies") is not False
+        try:
+            plan = plan_tab_close(candidate_ids, all_rows, confirm=data.get("confirm") is True,
+                                  require_downloaded=require_downloaded,
+                                  include_copies=include_copies, assets=_asset_status_map())
+        except ValueError as e:
+            return self._json(400, {"ok": False, "msg": str(e)}, origin)
+        out = {"ok": True, "dry_run": not plan["confirm"], "count": plan["count"],
+               "will_close": plan["will_close"], "refused": plan["refused"],
+               "require_downloaded": require_downloaded, "include_copies": include_copies}
+        if not plan["confirm"]:
+            out["hint"] = "这是 dry-run：核对 will_close 后带 confirm:true 创建清理会话"
+            return self._json(200, out, origin)
+        if not plan["count"]:
+            out["hint"] = "没有可清理的标签页（全部被拒绝），未建会话"
+            return self._json(200, out, origin)
+        try:
+            session, commands = tab_cleanup.create_session(
+                tab_cleanup_path(), plan["will_close"],
+                label=str(data.get("label") or "清理已下载页面")[:120],
+                force=data.get("force") is True,
+                require_downloaded=require_downloaded,
+                safety={"skipPinned": tab_cleanup_policy()["skip_pinned"], "skipActive": tab_cleanup_policy()["skip_active"], "skipAudible": tab_cleanup_policy()["skip_audible"], "keepLastTab": tab_cleanup_policy()["keep_last_tab"]})
+        except ValueError as e:
+            return self._json(400, {"ok": False, "msg": str(e)[:160]}, origin)
+        out.update({"session": session, "command_ids": [cmd["id"] for cmd in commands],
+                    "hint": "会话已持久化；扩展下一次上报时逐条执行"})
+        return self._json(200, out, origin)
+
+    def _handle_download_batch(self, origin, method):
+        api = _api
+        if method == "GET":
+            fn = getattr(api, "download_batch_state", None) if api is not None else None
+        else:
+            fn = getattr(api, "dl_submit_urls", None) if api is not None else None
+        if not callable(fn):
+            return self._json(503, {"ok": False, "msg": "桌面端未就绪，请升级 CivitaiFreeTool"}, origin)
+        if method == "GET":
+            try:
+                query = urllib.parse.parse_qs(urlsplit(self.path).query)
+                batch_id = (query.get("batch_id") or [""])[0]
+                limit = (query.get("limit") or ["500"])[0]
+            except Exception:
+                batch_id, limit = "", "500"
+            if not batch_id:
+                return self._json(400, {"ok": False, "msg": "缺少 batch_id"}, origin)
+            try:
+                out = fn(batch_id=batch_id, limit=limit)
+            except Exception as e:
+                return self._json(500, {"ok": False, "msg": "批次读取失败: %s" % str(e)[:120]}, origin)
+            return self._json(200 if out.get("ok") else 404,
+                              out if isinstance(out, dict) else {"ok": False, "msg": "返回格式异常"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > 256 * 1024:
+            self._drain_rejected_body(length, 256 * 1024)
+            return self._json(413, {"ok": False, "msg": "批次请求过大"}, origin)
+        try:
+            raw = self.rfile.read(length) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict):
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        urls = data.get("urls")
+        if not isinstance(urls, list) or not urls:
+            return self._json(400, {"ok": False, "msg": "urls 必须是非空数组"}, origin)
+        try:
+            out = fn(urls=urls, dest_subdir=str(data.get("dest_subdir") or ""),
+                     allow_paid=data.get("allow_paid") is True,
+                     batch_id=str(data.get("batch_id") or ""),
+                     rate_per_s=data.get("rate_per_s"), label=str(data.get("label") or ""))
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": "批次提交失败: %s" % str(e)[:120]}, origin)
+        out = out if isinstance(out, dict) else {"ok": False, "msg": "返回格式异常"}
+        return self._json(200 if out.get("ok") else 400, out, origin)
+
+    def _handle_assets_get(self, origin):
+        api = _api
+        fn = getattr(api, "asset_states", None) if api is not None else None
+        if not callable(fn):
+            return self._json(503, {"ok": False, "msg": "桌面端未就绪，请升级 CivitaiFreeTool"}, origin)
+        try:
+            query = urllib.parse.parse_qs(urlsplit(self.path).query)
+        except Exception:
+            query = {}
+        def one(key, default=""):
+            return (query.get(key) or [default])[0]
+        try:
+            out = fn(kind=one("kind"), query=one("q"), status=one("status"),
+                     limit=one("limit", "50"))
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": "资产状态读取失败: %s" % str(e)[:120]}, origin)
+        if isinstance(out, dict) and isinstance(out.get("items"), list):
+            out = dict(out)
+            out["items"] = [{key: value for key, value in item.items()
+                             if key not in ("path", "sha256", "expected_sha256")}
+                            for item in out["items"] if isinstance(item, dict)]
+        return self._json(200, out if isinstance(out, dict) else {"ok": False, "msg": "返回格式异常"}, origin)
+
+    def _handle_assets_reconcile(self, origin):
+        if origin and _EXT_ORIGIN_RE.match(origin):
+            return self._json(403, {"ok": False, "msg": "扩展只能读资产状态，不能触发全量对账"}, origin)
+        api = _api
+        fn = getattr(api, "asset_reconcile", None) if api is not None else None
+        if not callable(fn):
+            return self._json(503, {"ok": False, "msg": "桌面端未就绪，请升级 CivitaiFreeTool"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 64 * 1024)) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict):
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        try:
+            out = fn(preview=data.get("preview") is not False)
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": "资产对账失败: %s" % str(e)[:120]}, origin)
+        out = out if isinstance(out, dict) else {"ok": False, "msg": "返回格式异常"}
+        return self._json(200, out, origin)
+
+    def _handle_ext_tabs_history(self, origin):
+        try:
+            query = urllib.parse.parse_qs(urlsplit(self.path).query)
+        except Exception:
+            query = {}
+        try:
+            limit = int((query.get("limit") or ["20"])[0])
+        except (TypeError, ValueError):
+            limit = 20
+        return self._json(200, tab_cleanup.history(tab_cleanup_path(), limit), origin)
+
+    def _handle_ext_tabs_cleanup_state(self, origin):
+        try:
+            query = urllib.parse.parse_qs(urlsplit(self.path).query)
+        except Exception:
+            query = {}
+        sid = (query.get("session_id") or [""])[0]
+        if not sid:
+            return self._json(200, tab_cleanup.list_sessions(tab_cleanup_path()), origin)
+        state = tab_cleanup.session_state(tab_cleanup_path(), sid)
+        if not state:
+            return self._json(404, {"ok": False, "msg": "会话不存在"}, origin)
+        return self._json(200, {"ok": True, "session": state}, origin)
+
+    def _handle_ext_tabs_reopen(self, origin):
+        if origin and not _EXT_ORIGIN_RE.match(origin):
+            return self._json(403, {"ok": False, "msg": "只接受浏览器扩展来源"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 64 * 1024)) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict):
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        ids = data.get("tab_ids") if isinstance(data.get("tab_ids"), list) else []
+        try:
+            cmd, created = tab_cleanup.enqueue_reopen(
+                tab_cleanup_path(), tab_ids=ids, latest=data.get("latest") is True,
+                idempotency_key=str(data.get("idempotency_key") or "")[:120])
+        except ValueError as e:
+            return self._json(400, {"ok": False, "msg": str(e)[:160]}, origin)
+        if not cmd:
+            return self._json(404, {"ok": False, "msg": "没有可重新打开的已关闭页面"}, origin)
+        return self._json(200, {"ok": True, "queued": cmd["count"], "command_id": cmd["id"],
+                                "created": created, "hint": "扩展下一次上报时打开"}, origin)
+
     def _handle_ext_tabs(self, origin):
         """POST /api/ext/tabs：扩展上报打开的 C 站模型页索引（只读、仅内存）。
 
@@ -1793,6 +2554,7 @@ class _Handler(BaseHTTPRequestHandler):
             result = store_tab_index(data, origin)
         except ValueError as e:
             return self._json(400, {"ok": False, "msg": str(e)}, origin)
+        result["bridge"] = tab_capabilities()
         record_tab_close_result(data.get("command_result"))
         with _EXT_DEV_LOCK:
             _EXT_DEV["pushed_at"] = time.time()
@@ -1801,7 +2563,7 @@ class _Handler(BaseHTTPRequestHandler):
             result["dev_reload_at"] = reload_at
         cmd = take_tab_close_command()
         if cmd:
-            result["tab_close"] = cmd
+            result["tab_reopen" if cmd.get("kind") == "reopen" else "tab_close"] = cmd
         return self._json(200, result, origin)
 
     def _handle_ext_tabs_close(self, origin):
@@ -1836,19 +2598,32 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(409, {
                 "ok": False, "msg": "标签页索引已过期，先等扩展下一次上报（≤1 分钟）",
                 "age_s": round(age_s, 1) if age_s is not None else None}, origin)
+        require_downloaded = data.get("require_downloaded") is True
+        include_copies = data.get("include_copies") is True
         try:
-            plan = plan_tab_close(data.get("tab_ids"), snap["rows"], confirm=data.get("confirm") is True)
+            plan = plan_tab_close(data.get("tab_ids"), snap["rows"] + snap.get("media_rows", []),
+                             confirm=data.get("confirm") is True,
+                             require_downloaded=require_downloaded,
+                             include_copies=include_copies, assets=_asset_status_map())
         except ValueError as e:
             return self._json(400, {"ok": False, "msg": str(e)}, origin)
         out = {"ok": True, "dry_run": not plan["confirm"], "count": plan["count"],
-               "will_close": plan["will_close"], "refused": plan["refused"]}
+               "will_close": plan["will_close"], "refused": plan["refused"],
+               "require_downloaded": require_downloaded, "include_copies": include_copies}
         if not plan["confirm"]:
             out["hint"] = "这是 dry-run：核对 will_close 后带 confirm:true 再调一次才会真的关闭"
             return self._json(200, out, origin)
         if not plan["count"]:
             out["hint"] = "没有可关闭的标签页（全部被拒绝），未入队"
             return self._json(200, out, origin)
-        cmd_id, at = queue_tab_close(plan["will_close"])
+        cmd_id, at = queue_tab_close(plan["will_close"], label=str(data.get("label") or "")[:120],
+                                     idempotency_key=str(data.get("idempotency_key") or "")[:120],
+                                     session_id=str(data.get("session_id") or "")[:80],
+                                     force=data.get("force") is True,
+                                     require_downloaded=require_downloaded,
+                                     not_before=(time.time() + min(3600, max(0, _tab_int(data.get("not_before"), minimum=0) or 0)))
+                                     if _tab_int(data.get("not_before"), minimum=0) else 0,
+                                     safety={"skipPinned": tab_cleanup_policy()["skip_pinned"], "skipActive": tab_cleanup_policy()["skip_active"], "skipAudible": tab_cleanup_policy()["skip_audible"], "keepLastTab": tab_cleanup_policy()["keep_last_tab"]})
         out.update({"dry_run": False, "queued": plan["count"], "command_id": cmd_id, "queued_at": at,
                     "hint": "扩展下一次索引上报（≤1 分钟）时执行；"
                             "GET /api/ext/tabs/close?command_id=%d 查结果" % cmd_id})
@@ -2049,6 +2824,48 @@ class _Handler(BaseHTTPRequestHandler):
         ("POST", "/api/reference/delete"): "reference_delete",
     }
 
+    def _handle_cover(self, origin):
+        """GET /api/cover：只读封面字节，带 ETag/immutable；304 让 WebView2 真正复用磁盘缓存。"""
+        fn = _cover_fn
+        if fn is None:
+            return self._json(500, {"ok": False, "msg": "封面端点未就绪"}, origin)
+        try:
+            qs = urllib.parse.parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            k = (qs.get("k") or [""])[0]
+            edge = (qs.get("edge") or ["256"])[0]
+            result = fn(k, edge)
+        except Exception as em:
+            return self._json(500, {"ok": False, "msg": str(em)[:120]}, origin)
+        if not isinstance(result, dict) or not isinstance(result.get("body"), (bytes, bytearray)):
+            code = int(result.get("code") or 404) if isinstance(result, dict) else 404
+            msg = str(result.get("msg") or "封面不存在")[:120] if isinstance(result, dict) else "封面不存在"
+            return self._json(code, {"ok": False, "msg": msg}, origin)
+        body = bytes(result["body"])
+        etag = str(result.get("etag") or "").strip()
+        cache_control = str(result.get("cache_control") or "private, max-age=31536000, immutable")
+        if etag and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            self._cors(origin)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", str(result.get("mime") or "image/jpeg"))
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control)
+        if etag:
+            self.send_header("ETag", etag)
+        last_modified = str(result.get("last_modified") or "")
+        if last_modified:
+            self.send_header("Last-Modified", last_modified)
+        self._cors(origin)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
     def _raw_bytes(self, code, body, ctype, origin):
         """二进制响应（缩略图）：img 标签不需要 CORS，但带上与 _json 一致的头不留暗坑"""
         self.send_response(code)
@@ -2124,14 +2941,30 @@ class _Handler(BaseHTTPRequestHandler):
             return self._automation(origin, "POST")
         if path == "/api/ext/tabs":
             return self._handle_ext_tabs(origin)
+        if path == "/api/assets/reconcile":
+            return self._handle_assets_reconcile(origin)
+        if path == "/api/download/batch":
+            return self._handle_download_batch(origin, "POST")
         if path == "/api/ext/tabs/close":
             return self._handle_ext_tabs_close(origin)
+        if path == "/api/ext/tabs/cleanup":
+            return self._handle_ext_tabs_cleanup(origin)
+        if path == "/api/ext/tabs/reopen":
+            return self._handle_ext_tabs_reopen(origin)
+        if path == "/api/ext/tabs/policy":
+            return self._handle_ext_tabs_policy_patch(origin)
+        if path == "/api/ext/media/ledger":
+            return self._handle_ext_media_ledger(origin)
+        if path == "/api/ext/media/status":
+            return self._handle_ext_media_status(origin)
         if path == "/api/ext/dev/reload":
             return self._handle_ext_dev_reload(origin)
         if path == "/api/ext/config":
             return self._handle_ext_config_patch(origin)
         if path == "/api/ext/history/append":
             return self._handle_ext_history_append(origin)
+        if path == "/api/ext/logs":
+            return self._handle_ext_logs_post(origin)
         if path == "/api/model/status":
             return self._handle_model_status(origin)
         if path.startswith("/api/reference/"):

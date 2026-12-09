@@ -275,8 +275,10 @@ def match_ref(index, ref):
 
     if len(entries) == 1:
         entry = entries[0]
+        raw_hash = str(entry.get("hash") or "").strip()
         out.update({"local": True, "path": entry.get("path") or "",
-                    "sha256": (entry.get("hash") or "")[:16],
+                    "sha256": raw_hash[:16],
+                    "sha256_full": raw_hash.lower() if len(raw_hash) == 64 else "",
                     "match": "local"})
         for key in ("type", "base", "model_id", "version_id"):
             if not out.get(key) and entry.get(key):

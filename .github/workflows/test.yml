@@ -49,6 +49,17 @@ jobs:
         run: |
           npm install --no-save playwright@1.64.0
           npx playwright install --with-deps chromium
+      - name: Run real extension tab cleanup E2E
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          CFT_E2E_HEADFUL=1 xvfb-run -a node tests/test_tab_cleanup_e2e.cjs
+      - name: Run extension contract suites
+        run: |
+          node tests/test_extension_batch.cjs
+          node tests/test_tab_index.cjs
+          node tests/test_firefox_parity.cjs
+          node tests/test_extension_sources.cjs
+          node tests/test_i18n_catalog.cjs
       - name: Run download page suites
         run: |
           # test_download_extras 暂时排除：workflow 结果面板在「渲染后再切完整视图」时会盖住图，

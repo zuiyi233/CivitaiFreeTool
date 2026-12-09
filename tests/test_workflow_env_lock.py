@@ -177,6 +177,27 @@ class DiffLockTests(unittest.TestCase):
         status["packs"]["installed"] = [anima]
         return status
 
+    def test_sha256_mismatch_is_visible_not_silently_replaced(self):
+        digest = "a" * 64
+        lock = workflow_env_lock.build_lock(
+            row_fixture(), status_fixture(),
+            [{"name": "a.safetensors", "match": "local",
+              "model_id": "101", "version_id": "202", "sha256_full": digest}],
+            now=1700000000)
+        self.assertEqual(lock["models"][0]["sha256"], digest)
+        index = model_deps.build_index([{
+            "path": "D:/models/a.safetensors", "name": "a.safetensors",
+            "modelId": "101", "verId": "202",
+            "info": {"files": [{"name": "a.safetensors",
+                                "hashes": {"SHA256": digest.upper()}}]},
+        }])
+        out = workflow_env_lock.diff_lock(lock, status_fixture(), index)
+        self.assertEqual(out["models"][0]["hash_state"], "match")
+        lock["models"][0]["sha256"] = "b" * 64
+        out = workflow_env_lock.diff_lock(lock, status_fixture(), index)
+        self.assertEqual(out["models"][0]["hash_state"], "mismatch")
+        self.assertEqual(out["models"][0]["state"], "hash_mismatch")
+
     def test_counts_missing_pack_and_model(self):
         out = workflow_env_lock.diff_lock(self.lock, self.local_status(), self.index)
         packs = {row["title"]: row for row in out["packs"]}

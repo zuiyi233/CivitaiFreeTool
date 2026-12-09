@@ -13,8 +13,26 @@
  function fillRowCovers(){
   if(!$r('#page-reverse')?.classList.contains('active'))return;
   const queued=[],bounds=$r('.rp-wrap').getBoundingClientRect();
-  for(const row of $r('#rpTable tbody').querySelectorAll('tr[data-path]')){const r=(state.rpRows||[]).find(r=>r.path===row.dataset.path);if(!r)continue;const key=JSON.stringify([r.path,r.status]),cached=state.coverCache.get(r.path)||rowCovers.get(key);if(cached){setCover(row,cached);continue;}const rect=row.getBoundingClientRect();if(rowCovers.has(key)||coverPending.has(key)||rect.bottom<bounds.top||rect.top>bounds.bottom)continue;coverPending.add(key);queued.push({path:r.path,key});}
-  for(let i=0;i<queued.length;i+=40){const batch=queued.slice(i,i+40);Promise.resolve(api.call('get_covers',batch.map(r=>r.path),480)).then(result=>{const covers=typeof result==='string'?JSON.parse(result):result||{};for(const r of batch){const b64=String(covers[r.path]||'');rowCovers.set(r.key,/^[A-Za-z0-9+/=\r\n]+$/.test(b64)?'data:image/jpeg;base64,'+b64:'');}while(rowCovers.size>600)rowCovers.delete(rowCovers.keys().next().value);if(ready)for(const row of $r('#rpTable tbody').querySelectorAll('tr[data-path]')){const r=(state.rpRows||[]).find(r=>r.path===row.dataset.path);if(r)setCover(row,state.coverCache.get(r.path)||rowCovers.get(JSON.stringify([r.path,r.status])));}}).catch(()=>batch.forEach(r=>rowCovers.set(r.key,''))).finally(()=>batch.forEach(r=>coverPending.delete(r.key)));}
+  for(const row of $r('#rpTable tbody').querySelectorAll('tr[data-path]')){
+    const r=(state.rpRows||[]).find(r=>r.path===row.dataset.path);if(!r)continue;
+    const key=JSON.stringify([r.path,r.status]),cached=state.coverUrls.get(r.path)||state.coverCache.get(r.path)||rowCovers.get(key);
+    if(cached){setCover(row,cached);continue;}
+    const rect=row.getBoundingClientRect();
+    if(rowCovers.has(key)||coverPending.has(key)||rect.bottom<bounds.top||rect.top>bounds.bottom)continue;
+    coverPending.add(key);queued.push({path:r.path,key});
+  }
+  for(let i=0;i<queued.length;i+=40){
+    const batch=queued.slice(i,i+40);
+    Promise.resolve(api.call('cover_urls',batch.map(r=>r.path),'thumb')).then(raw=>{
+      const res=typeof raw==='string'?JSON.parse(raw||'{}'):(raw||{});
+      if(!res?.ok)throw new Error('url unavailable');
+      for(const r of batch){const u=res.urls?.[r.path];if(u){state.coverUrls.set(r.path,u);rowCovers.set(r.key,u);}}
+      if(ready)for(const row of $r('#rpTable tbody').querySelectorAll('tr[data-path]')){
+        const r=(state.rpRows||[]).find(r=>r.path===row.dataset.path);
+        if(r)setCover(row,state.coverUrls.get(r.path));
+      }
+    }).catch(()=>batch.forEach(r=>rowCovers.set(r.key,''))).finally(()=>batch.forEach(r=>coverPending.delete(r.key)));
+  }
  }
  function matches(r){return phase==='all'||phaseOf(r)===phase;}
  function setup(){

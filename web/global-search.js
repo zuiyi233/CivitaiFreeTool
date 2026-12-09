@@ -19,11 +19,19 @@
   const GROUP_META = {
     models: { label: "模型", icon: "layers" },
     media: { label: "资源", icon: "image" },
-    workflows: { label: "工作流", icon: "workflow" },
+    workflows: { label: "Workflow", icon: "workflow" },
     downloads: { label: "下载", icon: "download" },
-    tags: { label: "标签", icon: "tag" },
+    tags: { label: "Tags", icon: "tag" },
   };
-  const MATCH_LABEL = { name: "名称", path: "路径", model: "模型", tag: "标签" };
+  const MATCH_LABEL = {
+    name: "名称", path: "路径", model: "模型", tag: "Tags",
+    prompt: tr("search.match.prompt", "Prompt"),
+    notes: tr("search.match.notes", "Notes"),
+    workflow: tr("search.match.workflow", "Workflow"),
+    error: tr("search.match.error", "Failure reason"),
+    tags: tr("search.match.tags", "Tags"),
+    fts: tr("search.match.fts", "Full text"),
+  };
   const DEBOUNCE_MS = 140;
   const PAGE_SIZE = 20;
 
@@ -148,7 +156,14 @@
     }
     st.selected = 0;
     const warnings = (Array.isArray(data.warnings) ? data.warnings : [])
-      .map((text) => '<div class="gs-warn">' + escText(text) + "</div>").join("");
+      .map((text) => '<div class="gs-warn">' + escText(text) + "</div>").join("") +
+      (data.index && data.index.used === false
+        ? '<div class="gs-warn">' + escText(data.index.exists
+          ? tr("search.indexStale", "Local search index is stale; results may not be current")
+          : tr("search.indexMissing", "Local search index is not built; results come from per-source scanning")) +
+          (data.index.exists ? "" : ' <button type="button" class="gs-syntax-chip" data-gs-rebuild="1">' +
+            escText(tr("search.indexRebuild", "Rebuild local index")) + "</button>") + "</div>"
+        : "");
     if (!st.items.length) {
       st.body.innerHTML = warnings || '<div class="gs-state"><b>没有匹配结果</b><span>换个关键词试试；工作流与资源库需要先扫描过一次。</span></div>';
       st.summary.textContent = "0 条";
@@ -182,6 +197,18 @@
         escText(tr("search.loadMore", "加载更多")) + "</button>";
     }
     st.body.innerHTML = html;
+    const rebuild = st.body.querySelector("[data-gs-rebuild]");
+    if (rebuild) rebuild.onclick = async () => {
+      rebuild.disabled = true;
+      rebuild.textContent = tr("search.indexBuilding", "Rebuilding local index…");
+      try {
+        await api.call("search_index_rebuild", false);
+        setStatus(tr("search.indexBuilt", "Local index updated"));
+        await search(st, st.input.value.trim(), false);
+      } catch (_) {
+        setStatus(tr("search.indexBuilt", "Local index updated"));
+      }
+    };
     const sum = groups.reduce((n, group) => n + Math.max(
       Number(group.total || 0), Array.isArray(group.items) ? group.items.length : 0), 0);
     st.summary.textContent = tr("search.summary", "已显示 {shown} / 共 {total} 条")

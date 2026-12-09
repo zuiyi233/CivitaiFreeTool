@@ -24,14 +24,26 @@
 
 ## 标签页索引（给本机 Agent 用）
 
-后台在标签页创建/更新/关闭/移动/切换后去抖 1.2s、每分钟心跳一次，把打开的 **C 站模型页**标题、URL、模型/版本 ID 以只读索引推到本机桥 `POST /api/ext/tabs`。桌面端 `GET /api/ext/tabs` 与只读工具 `cft_browser_tabs` 可搜索这份索引，Agent 找到后可直接用 `cft_download_model` 下载，不需要模拟键鼠。索引只在内存、只含模型页，不读页面正文、Cookie、API Key 或非 C 站页面；普通网页来源会被桥拒绝。随索引上报的 `ext_version` 用于诊断版本不匹配。需要含该路由的 CFT（v2.7.0+）。
+后台在标签页创建/更新/关闭/移动/切换后去抖 1.2s、每分钟心跳一次，把打开的 **C 站模型页**标题、URL、模型/版本 ID，以及 **图片/帖子页**的页面 ID/URL
+以只读索引推到本机桥 `POST /api/ext/tabs`。桌面端 `GET /api/ext/tabs` 与只读工具 `cft_browser_tabs` 可搜索这份索引，Agent 找到后可直接用 `cft_download_model` 下载；图片/帖子页也可按 tabId 走同一个关页接口，不需要模拟键鼠。索引只在内存，模型页与图片/帖子页分表，不读页面正文、Cookie、API Key 或非 C 站页面；普通网页来源会被桥拒绝。随索引上报的 `ext_version` 用于诊断版本不匹配。需要含该路由的 CFT（v2.7.0+）。
 
-**按名单关闭标签页**（2.8.1 起）：桌面端 `POST /api/ext/tabs/close` 可以让你把一批已下完的
-C 站模型页关掉。安全边界在两侧都写死——桥只收**显式 tabId 白名单**（整数、≤500、去重），
-逐条对照当前索引，URL 必须是 `civitai.com` / `civitai.red`（CDN 子域不认），索引过期直接拒绝，
-`confirm` 必须是 `true` 才入队，否则只做 dry-run；扩展执行前还会逐个 `tabs.get` 复核 URL，
-不在名单里的标签页一概不碰。回执只带 tabId 与原因常量（`gone` / `not_civitai` / `remove_failed`），
-不含标题和 URL。这条通道**只认模型页**：搜索页/榜单页不在索引里，给不了 tabId。
+**按名单关闭标签页 / 清理会话**（2.8.1 起，2.8.4 扩展媒体清理）：
+
+桌面端 `POST /api/ext/tabs/close` 只收**显式 tabId 白名单**（整数、≤500、去重），逐条对照当前索引，
+URL 必须是 `civitai.com` / `civitai.red`（CDN 子域不认），索引过期直接拒绝；`confirm` 必须是
+`true` 才入队，否则只做 dry-run；图片/帖子还要有 `tab_cleanup.json` 里的下载账本记录，
+`require_downloaded:true` 时没有记录进 `not_downloaded`。扩展执行前逐个 `tabs.get` 复核 URL，
+并按策略跳过置顶、当前激活、正在发声、窗口最后一页；回执只带 tabId 与原因常量，不含标题和 URL。
+
+- 关闭指令持久化、幂等（`idempotency_key`），桌面端重启不丢；每 1 分钟心跳只发一条，避免迟到指令。
+- `POST /api/ext/tabs/cleanup` 可按窗口/类型建清理会话；`GET /api/ext/tabs/cleanup?session_id=` 看进度。
+- `POST /api/ext/tabs/reopen` 可重新打开刚关闭的页面。
+- `POST /api/ext/tabs/policy` 控制自动清理（默认关）与安全阀；弹层里也能开启“下载完成后自动清理”，
+  媒体页逐行显示账本徽章（已下载/已归档/未下载），并可“重开最近关闭”。
+- 新桌面端在响应里带 `bridge.protocol/features`；旧桌面端没有该对象，弹层会提示升级，媒体清理不会被静默当成成功。
+- 关闭通道只处理 C 站模型页与图片/帖子页；搜索页/榜单页不在索引里，给不了 tabId。
+- 批量勾选多条时优先 `POST /api/download/batch`（一次提交、服务端限速）；老桌面端没有该端点
+  才回退逐条 `/api/download`，不会在错误后自动重发。
 
 ## 状态所有权在 CFT（2.8.2 起）
 
@@ -92,3 +104,13 @@ python scripts/dev_extension.py watch    # 改源码后自动请求重载
 
 其它权限：`storage` 保存配置、提交记录、状态缓存与页面历史；`downloads` 只在软件写盘不可用时降级落盘，且会显式提示降级；`contextMenus` 提供右键“发送到 CFT”；`offscreen` 让归档在你关掉小窗后继续执行；`sidePanel` 提供常驻侧栏；`scripting` 只用于上面说的"把自家已声明的脚本注回已匹配的 C 站页面"，不执行任意代码、不注到站外；`notifications` + `alarms` 用于任务完成通知、后台守望（最多 2 小时，全部落地即停）、标签页索引每分钟心跳与下载状态每 2 分钟心跳。代码只连接硬编码的 `http://127.0.0.1:47531`，不访问其它本机端口；`/api/reveal` 只接受桌面端已登记的落点。
 只获取此浏览器可访问的标签，不能跨 Chrome / Firefox 枚举；隐私窗口须在浏览器中明确允许扩展访问。
+
+## 诊断日志与共享源码
+
+- `lib/log.js` 的环形日志（最多 500 条）由 `background.js` 每 8 秒批量上报
+  `POST /api/ext/logs`；桌面端再次脱敏、去重、限长后写入 `extension_logs.json`。
+  支持包用 `GET /api/ext/logs?limit=200` 读取，不返回网页正文、Cookie、请求头或 URL 查询串。
+- 共享纯逻辑（`tabs-common.js`、`lib/tab-index.js`、`lib/enrich.js`、`lib/model-status.js`、
+  `lib/tabrows.js`、`lib/page-deps.js`、`sidepanel.js`）以本目录为唯一源；
+  `python scripts/sync_extensions.py` 生成 Firefox 副本，`node tests/test_extension_sources.cjs`
+  校验全部共享文件字节一致。`background.js`、`popup.js`、`manifest.json` 是浏览器适配层。

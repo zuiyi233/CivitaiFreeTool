@@ -133,3 +133,9 @@ body.side-panel #sideLocal[data-state="unknown"]{color:var(--dim)}
   body.side-panel .filters select{flex:1 1 100%;max-width:100%}
   body.side-panel #tabList{max-height:calc(100vh - 340px)}
 }
+
+/* ---- 媒体页清理：逐行账本徽章与「重开最近关闭」 ---- */
+#mediaCleanupList{max-height:150px;overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+#mediaCleanupList .tab-row{cursor:default;padding:7px 9px}
+#mediaCleanupList .tab-row strong{font-size:12px}
+#mediaCleanupList .tab-row small{font-size:10px;margin-top:2px}

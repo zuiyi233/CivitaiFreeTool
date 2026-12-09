@@ -136,7 +136,7 @@ window.CftWorkflow = (() => {
       if(r.disabled_models?.length)q('#wfModels').insertAdjacentHTML('beforeend','<details class="wf-disabled-models"><summary>已关闭 / 未启用的模型 '+r.disabled_models.length+' 个（不计入引用）</summary><ul>'+r.disabled_models.map(n=>'<li>'+h(n)+'</li>').join('')+'</ul></details>');
       overview(r,refs.length,matches,'done');
       const paths=matches.filter(m=>m.local).map(m=>m.path);
-      if(paths.length){try{const covers=decode(await api.call('get_covers',paths,512));if(token!==revision)return;q('#wfModels').querySelectorAll('[data-wf-cover]').forEach(img=>{const b=covers?.[img.dataset.wfCover];if(b){img.src='data:image/jpeg;base64,'+b;img.hidden=false;}});}catch(_){}}
+      if(paths.length){try{const raw=await api.call('cover_urls',paths,'preview');const found=typeof raw==='string'?JSON.parse(raw||'{}'):(raw||{});if(token!==revision)return;q('#wfModels').querySelectorAll('[data-wf-cover]').forEach(img=>{const u=found?.urls?.[img.dataset.wfCover];if(u){img.src=u;img.hidden=false;}});}catch(_){}}
     } catch (_) {
       if (token !== revision) return;
       q('#wfModels').innerHTML = '<div class="wf-empty">本地匹配失败，请重新分析</div>';

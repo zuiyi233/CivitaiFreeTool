@@ -10,6 +10,7 @@ import threading
 import shutil
 
 import data_storage
+import secret_store
 INSTALL_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys,"frozen",False) else __file__))
 APP_DIR, STORAGE_WARNING = data_storage.resolve_directory(INSTALL_DIR, use_global=bool(getattr(sys,"frozen",False)))
 
@@ -45,6 +46,7 @@ DEFAULTS = {
     "download_dir": os.path.join(INSTALL_DIR, "downloads", "models"),
     "models_dir": os.path.join(INSTALL_DIR, "downloads", "models"),
     "models_dirs": [],               # 多模型目录（每行一个；WebUI 与 ComfyUI 分开时都填）
+    "download_batch_rate_per_s": 2.0,  # 批量提交时服务端逐条解析的最小间隔（条/秒）
     "max_concurrent_downloads": 5,
     "download_connections_per_file": 4,   # 单文件分段并发数上限（1–16）；开自动扩缩容时从 8 起逐档升
     "download_auto_tune": True,           # 30–60 秒窗口实测吞吐升/降档；关闭=按上面两个上限固定
@@ -60,6 +62,14 @@ DEFAULTS = {
     "save_raw_json": True,
     "save_translated_json": True,
     "max_images_per_model": 5,          # 自动补齐示例图时每个模型最多存几张（0=不自动补；手动「下载全部示例图」不受限）
+    # 标签页清理：默认只记录、不自动关；开启后按 grace 延迟排入持久关闭队列
+    "tab_cleanup_auto_close": False,
+    "tab_cleanup_auto_close_grace_s": 30,
+    "tab_cleanup_require_ledger": True,
+    "tab_cleanup_skip_pinned": True,
+    "tab_cleanup_skip_active": True,
+    "tab_cleanup_skip_audible": True,
+    "tab_cleanup_keep_last_tab": True,
     "video_limit_per_model": 0,         # 每个模型最多落几条视频原片（0=不限，2026-10-29 起）；磁盘余量闸与单条体积闸不受此影响
     "modelspec_inject": False,          # 往 safetensors 头写 modelspec/ss_*（默认关：改头=改字节，见 modelspec_meta.py 顶部）
     "proxy_enabled": False,
@@ -86,6 +96,10 @@ DEFAULTS = {
     # 恢复点：手动或按间隔创建脱敏状态备份；默认关闭，轮换只处理本应用命名的 ZIP
     "recovery_enabled": False,
     "recovery_dir": "",
+    # 模型更新订阅：只写本地通知清单，绝不自动下载/购买；后台检查间隔可按订阅覆盖
+    "model_watch_enabled": True,
+    "model_watch_interval_hours": 24,
+    "model_watch_include_early_access": False,
     "recovery_keep": 5,
     "recovery_interval_days": 7,
     "recovery_last_at": 0,
@@ -274,6 +288,7 @@ def load():
     except Exception:
         pass
     _import_legacy(cfg)
+    secret_store.unprotect_fields(cfg)
     if "download_name_mode" not in disk and cfg.get("translate_filename") is True: cfg["download_name_mode"] = "chinese"
     # 旧配置只有 dark_mode 时兼容为 theme
     if "theme" not in disk:
@@ -285,6 +300,15 @@ def load():
         cfg["window_wait_seconds"] = 30
     normalize_ui_preferences(cfg)
     normalize_ext_config(cfg)
+    cfg["tab_cleanup_auto_close"] = cfg.get("tab_cleanup_auto_close") is True
+    try:
+        cfg["tab_cleanup_auto_close_grace_s"] = max(0, min(3600, int(cfg.get("tab_cleanup_auto_close_grace_s", 30))))
+    except (TypeError, ValueError, OverflowError):
+        cfg["tab_cleanup_auto_close_grace_s"] = 30
+    for key in ("tab_cleanup_require_ledger", "tab_cleanup_skip_pinned",
+                "tab_cleanup_skip_active", "tab_cleanup_skip_audible",
+                "tab_cleanup_keep_last_tab"):
+        cfg[key] = cfg.get(key, True) is not False
     return cfg
 
 
@@ -418,6 +442,11 @@ def normalize_ui_preferences(cfg):
     cfg["model_favorites"]=list(dict.fromkeys(p for p in values if isinstance(p,str) and p.strip()))[:10000] if isinstance(values,list) else []
     # 恢复点：保留数与间隔钳制在 1–30；路径只做去空白，合法性由 app_state 在读写时校验
     cfg["recovery_enabled"]=cfg.get("recovery_enabled") is True
+    cfg["model_watch_enabled"]=cfg.get("model_watch_enabled", True) is not False
+    cfg["model_watch_include_early_access"]=cfg.get("model_watch_include_early_access") is True
+    for key,default,lo,hi in [("model_watch_interval_hours",24,1,720)]:
+        try:cfg[key]=max(lo,min(hi,int(cfg.get(key,default))))
+        except (TypeError,ValueError,OverflowError):cfg[key]=default
     cfg["recovery_dir"]=str(cfg.get("recovery_dir") or "").strip()[:1000]
     for key,default,lo,hi in [("recovery_keep",5,1,30),("recovery_interval_days",7,1,30)]:
         try:cfg[key]=max(lo,min(hi,int(cfg.get(key,default))))
@@ -557,7 +586,31 @@ def save(cfg):
     # in-memory configuration before an atomic save has succeeded.
     saved = dict(cfg)
     normalize_theme_preferences(saved)
+    secret_store.protect_fields(saved)
     return _save_json_atomic(CONFIG_PATH, saved)
+
+
+def migrate_secrets():
+    """把旧明文密钥迁移成 DPAPI；失败不动原文件，返回是否写过盘。"""
+    if not secret_store.available():
+        return False
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            disk = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(disk, dict):
+        return False
+    changed = False
+    for key in secret_store.SECRET_KEYS:
+        if disk.get(key) and not secret_store.is_protected(disk[key]):
+            protected = secret_store.protect(disk[key])
+            if protected != disk[key]:
+                disk[key] = protected
+                changed = True
+    if changed:
+        return bool(_save_json_atomic(CONFIG_PATH, disk))
+    return False
 
 
 def _load_json_list(path):

@@ -195,3 +195,17 @@ html[data-endfield=true] body #updateWhitelistGrid .wl-card.wl-card-no-cover .ms
 html[data-endfield=true] body #updateWhitelistGrid .wl-card.wl-card-no-cover .ms-info{background:var(--surface2)!important;color:var(--text)!important;opacity:1!important;transform:none!important;padding:14px!important;min-height:110px;display:flex!important;flex-direction:column;justify-content:center}
 html[data-endfield=true] body #updateWhitelistGrid .wl-card.wl-card-no-cover .ms-info :is(.ms-name,.ms-sub,.ms-meta,.ms-size,.ms-author){color:inherit!important;text-shadow:none}
 #updateWhitelistGrid .wl-card-no-cover .ms-size{display:none!important}
+
+/* 更新订阅：本地通知条带；新增版本只读展示，绝不自动下载。 */
+.upd-watch{margin:0 0 10px;padding:10px 12px;border:1px solid var(--border);border-radius:12px;background:var(--surface2);display:none}
+.upd-watch.is-on{display:block}
+.upd-watch-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.upd-watch-head b{font-size:12px}
+.upd-watch-list{display:grid;gap:6px;max-height:220px;overflow:auto}
+.upd-watch-row{display:flex;align-items:flex-start;gap:8px;padding:6px 0;border-top:1px solid var(--border)}
+.upd-watch-row:first-child{border-top:0}
+.upd-watch-main{flex:1;min-width:0;font-size:12px;line-height:1.5}
+.upd-watch-sub{color:var(--text-dim);font-size:11px}
+.upd-watch-acts{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end}
+.upd-watch-acts .btn{font-size:11px;padding:3px 7px}
+@media(max-width:680px){.upd-watch-row{flex-wrap:wrap}.upd-watch-acts{justify-content:flex-start}}

@@ -45,7 +45,7 @@ function worker(saved=null,hold=null,options={}){
  const ctx=vm.createContext({chrome:ext,URL,URLSearchParams,AbortController,setTimeout,clearTimeout,
   setInterval,clearInterval,queueMicrotask,console,TextEncoder,TextDecoder,
   structuredClone:(v)=>clone(v),crypto:{randomUUID:()=>'00000000-0000-4000-8000-000000000000'},
-  fetch:async(url,o)=>{const body=o&&o.body?JSON.parse(o.body):{};requests.push({url:String(url),body});if(String(url).includes('/api/download'))calls.push(body.url);if(hold)await hold;
+  fetch:async(url,o)=>{const body=o&&o.body?JSON.parse(o.body):{};requests.push({url:String(url),body});if(String(url).endsWith('/api/download'))calls.push(body.url);if(options.batch404&&String(url).endsWith('/api/download/batch'))return {ok:false,status:404,json:async()=>({})};if(hold)await hold;
    const payload=Object.assign({ok:true},String(url).includes('/api/ext/tabs')?(options.tabIndexData||{}):{});
    if(String(url).includes('/api/rpc')&&options.rpc&&Object.prototype.hasOwnProperty.call(options.rpc,body.method)){
      payload.result=options.rpc[body.method];
@@ -82,7 +82,8 @@ const payloadMessage=(w,type,payload,sender={id:'test-id'})=>new Promise((resolv
  assert.equal((await w.message('cft-batch-start',['https://civitai.red/models/1','https://evil.example/models/2'])).ok,false);assert.equal(w.calls.length,0);ok('批量含无效链接时零发送');
  let release;const hold=new Promise(r=>release=r),running=worker(null,hold);
  assert((await running.message('cft-batch-start',['https://civitai.red/models/1','https://civitai.red/models/2'])).ok);assert.equal((await running.message('cft-batch-start',['https://civitai.red/models/3'])).ok,false);ok('批量提交互斥，不重复启动');
- release();await wait(()=>!running.stored.lastBatch?.running);assert.equal(running.calls.length,2);assert(running.stored.lastBatch.items.every(r=>r.status==='sent'));ok('无需 popup 存活，后台继续按顺序提交全部勾选链接');
+ release();await wait(()=>!running.stored.lastBatch?.running);assert.equal(running.requests.filter(r=>r.url.includes('/api/download/batch')).length,1);assert.equal(running.calls.length,0);assert(running.stored.lastBatch.items.every(r=>r.status==='sent'));ok('无需 popup 存活，后台用一个批次请求提交全部勾选链接');
+ const oldDesk=worker(null,null,{batch404:true});assert((await oldDesk.message('cft-batch-start',['https://civitai.red/models/1','https://civitai.red/models/2'])).ok);await wait(()=>!oldDesk.stored.lastBatch?.running);assert.equal(oldDesk.calls.length,2);assert(oldDesk.stored.lastBatch.items.every(r=>r.status==='sent'));ok('老桌面端无批次端点时回退逐条提交');
  assert.equal((await running.message('cft-batch-start',['https://civitai.red/models/1'])).ok,false);assert((await running.message('cft-batch-clear')).ok);assert((await running.message('cft-batch-start',['https://civitai.red/models/1'])).ok);await wait(()=>!running.stored.lastBatch?.running);ok('重复发送必须显式清除记录，CFT 任务不删除');
  const interrupted=worker({id:'old',running:true,items:[{key:'a',status:'sending'},{key:'b',status:'waiting'},{key:'c',status:'sent'}]});const status=await interrupted.message('cft-batch-status');assert.equal(status.job.items[0].status,'uncertain');assert.equal(status.job.items[1].status,'failed');assert.equal(interrupted.calls.length,0);ok('浏览器重启后中断记录可见，绝不自动重试未知请求');
  // 标签页变化 → 后台把 C 站模型页索引推到本机桥；token 与站外页不得进入载荷

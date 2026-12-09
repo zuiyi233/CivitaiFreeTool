@@ -62,6 +62,15 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(state_schema.manifest(self.tmp.name)["version"],
                          state_schema.CURRENT + 1)
 
+    def test_file_versions_registry_covers_new_state_files(self):
+        Path(self.tmp.name, "asset_state.json").write_text("{}", encoding="utf-8")
+        out = state_schema.preview(self.tmp.name)
+        self.assertEqual(out["target_file_versions"]["asset_state.json"], 1)
+        state_schema.migrate(self.tmp.name, dry_run=False)
+        versions = state_schema.manifest(self.tmp.name)["file_versions"]
+        self.assertEqual(versions["asset_state.json"], 1)
+        self.assertIn("jobs.json", versions)
+
     def test_ensure_is_idempotent(self):
         state_schema.migrate(self.tmp.name, dry_run=False)
         again = state_schema.ensure(self.tmp.name)

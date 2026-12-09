@@ -1100,6 +1100,28 @@ class MediaLibrary(object):
                 "kinds": kinds, "starred": int(starred), "no_meta": int(no_meta),
                 "missing": int(missing), "total": int(total)}
 
+    def search_documents(self, limit=100000):
+        """只读导出统一检索所需的媒体文档；含提示词/负面词/标签，不返回文件内容。"""
+        try:
+            limit = max(1, min(200000, int(limit or 100000)))
+        except (TypeError, ValueError, OverflowError):
+            limit = 100000
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT m.id, m.path, m.filename, m.kind, m.size, m.mtime, m.checkpoint, "
+                "m.prompt, m.negative, m.search_text, m.starred, "
+                "(SELECT group_concat(t.name, ' | ') FROM tags t JOIN item_tags it "
+                " ON it.tag_id=t.id WHERE it.item_id=m.id) AS tag_names "
+                "FROM items m WHERE m.missing_since IS NULL ORDER BY m.mtime DESC LIMIT ?",
+                [limit]).fetchall()
+        return [{
+            "id": row["id"], "path": row["path"], "filename": row["filename"],
+            "kind": row["kind"], "size": row["size"], "mtime": row["mtime"],
+            "checkpoint": row["checkpoint"] or "", "prompt": row["prompt"] or "",
+            "negative": row["negative"] or "", "search_text": row["search_text"] or "",
+            "tags": row["tag_names"] or "", "starred": bool(row["starred"]),
+        } for row in rows]
+
     def dependency_rows(self, limit=10000):
         """依赖总览用的轻量行：只取模型引用相关列，不重解析文件、不联网。"""
         limit = max(1, min(50000, int(limit or 10000)))

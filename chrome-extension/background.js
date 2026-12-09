@@ -28,6 +28,8 @@ const TASK_WATCH_MAX_MS = 2 * 60 * 60 * 1000;   // 守望上限 2 小时，避�
 const TAB_INDEX_ALARM = 'cftTabIndex';
 const TAB_INDEX_DEBOUNCE_MS = 1200;
 const DEV_RELOAD_SEEN_KEY = 'cftDevReloadSeenV1';
+const BRIDGE_CAPS_KEY = 'cftBridgeCapsV1';
+const TAB_CLOSE_SAFETY = {skipPinned:true,skipActive:true,skipAudible:true,keepLastTab:true};
 const BRIDGE = 'http://127.0.0.1:47531';
 const CIVITAI_RE = /^https?:\/\/(www\.)?civitai\.(red|com)\/(api\/download\/)?models\//i;
 const OFFSCREEN_URL = 'offscreen/archive-worker.html';
@@ -52,6 +54,29 @@ const _statusInflight = new Map();
 function bgLog(lvl, msg, err) {
   try { CFT.log.log(lvl, 'bg', msg, err); } catch (_) {}
 }
+
+// 扩展环形日志上报：调用方只在本地写环，最多每 8 秒把最新 200 条推给本机桥一次。
+// 桥侧还会再次脱敏/去重；旧桌面端没有该端点时静默失败，不影响任何按钮。
+let _logSyncTimer = null;
+function scheduleLogSync() {
+  if (_logSyncTimer) return;
+  _logSyncTimer = setTimeout(async () => {
+    _logSyncTimer = null;
+    try {
+      const entries = CFT.log.read(200);
+      if (!entries.length) return;
+      await bridgeFetch('/api/ext/logs', { method: 'POST', body: { entries }, timeoutMs: 8000 });
+    } catch (_) { /* 旧版桌面/桥离线：保留本地环，不重试风暴 */ }
+  }, 8000);
+}
+try {
+  const _rawLog = CFT.log.log;
+  CFT.log.log = function () {
+    const entry = _rawLog.apply(CFT.log, arguments);
+    scheduleLogSync();
+    return entry;
+  };
+} catch (_) {}
 CFT.config.load().then(() => bgLog('info', 'background 启动，配置已加载')).catch(() => {});
 
 // ---- 批量提交：上次批次恢复（上游 v1.3.0） ----
@@ -103,6 +128,37 @@ function submitResultMsg(data) {
 }
 async function run() {
   try {
+    // 多条走一次批次端点：127 条逐条 POST 会把 C 站元数据 API 打到 429。
+    // 老桌面端没有该端点时（404/405）才退回逐条提交，绝不因一次网络错误重发。
+    if (job.items.length > 1) {
+      for (const row of job.items) row.status = 'sending';
+      await save();
+      const res = await bridgeFetch('/api/download/batch', {
+        method: 'POST', timeoutMs: 30000,
+        body: { urls: job.items.map((row) => row.url), label: '扩展批量提交' },
+      });
+      const data = res.data || {};
+      if (res.status === 404 || res.status === 405) {
+        for (const row of job.items) row.status = 'waiting';
+        await save();
+      } else if (res.httpOk && data.ok) {
+        job.batchId = String(data.batch_id || '');
+        for (const row of job.items) {
+          row.status = 'sent';
+          row.msg = '已提交批次 ' + (data.batch_id || '') + '，在 CFT 查看解析结果';
+          try { await markSubmitted(row.url); } catch (_) {}
+        }
+        await save();
+        return;
+      } else {
+        for (const row of job.items) {
+          row.status = 'failed';
+          row.msg = data.msg || ('批次提交失败（HTTP ' + res.status + '）');
+        }
+        await save();
+        return;
+      }
+    }
     for (const row of job.items) {
       row.status = 'sending'; await save();
       Object.assign(row, await post(row.url)); await save();
@@ -182,6 +238,12 @@ async function pushTabIndex() {
       source, extVersion: extensionVersion(), commandResult: sentCloseResult,
     });
     const res = await bridgeFetch('/api/ext/tabs', { method: 'POST', body: payload, timeoutMs: 5000 });
+    try {
+      const caps = res && res.data && res.data.bridge;
+      await ext.storage.local.set({ [BRIDGE_CAPS_KEY]: caps && typeof caps === 'object'
+        ? { protocol: Number(caps.protocol) || 1, features: Array.isArray(caps.features) ? caps.features.slice(0, 32) : [] }
+        : { protocol: 1, features: [] } });
+    } catch (_) { /* 能力提示是增强项，写不进去不影响索引 */ }
     if (sentCloseResult && pendingCloseResult === sentCloseResult) pendingCloseResult = null;
     await maybeDevReload(res);
     await maybeCloseTabs(res);
@@ -220,13 +282,28 @@ async function maybeDevReload(resp) {
   try { ext.runtime.reload(); } catch (_) {}
 }
 
-// 关闭标签页：桥在索引上报的响应里带 tab_close 指令（显式 tabId 白名单，契约见 docs/browser-tabs-bridge.md）。
-// 执行前逐个复核 URL 仍是 C 站站点 —— 桥侧校验过一次，这里不信单一来源；不在名单里的标签页一概不碰。
+// 关闭/重开标签页：桥在索引上报的响应里带显式指令；执行前再复核 URL 与安全阀。
+// 不认标题/模型名，不在名单里的标签页一概不碰；置顶、当前激活、正在发声、窗口最后一页默认跳过。
 async function maybeCloseTabs(resp) {
   const cmd = CftTabIndex && typeof CftTabIndex.parseCloseCommand === 'function'
     ? CftTabIndex.parseCloseCommand(resp && resp.data) : null;
   if (!cmd) return;
-  const result = { id: cmd.id, closed: [], skipped: [], failed: [] };
+  if (cmd.kind === 'reopen') {
+    const opened = [];
+    for (const row of cmd.rows || []) {
+      try {
+        const props = { url: row.url, active: false };
+        if (row.windowId) props.windowId = row.windowId;
+        const tab = await ext.tabs.create(props);
+        if (tab && Number.isInteger(tab.id)) opened.push(tab.id);
+      } catch (_) { /* 窗口已关/URL 被浏览器拒绝：不扩大影响范围 */ }
+    }
+    pendingCloseResult = { id: cmd.id, closed: [], skipped: [], failed: [], opened };
+    scheduleTabIndexPush(400);
+    return;
+  }
+  const result = { id: cmd.id, closed: [], skipped: [], failed: [], opened: [] };
+  const safety = Object.assign({}, TAB_CLOSE_SAFETY, cmd.safety && typeof cmd.safety === 'object' ? cmd.safety : {});
   for (const tabId of cmd.tabIds) {
     let tab = null;
     try { tab = await ext.tabs.get(tabId); }
@@ -234,6 +311,17 @@ async function maybeCloseTabs(resp) {
     if (!tab || !CftTabIndex.isCivitaiSite(tab.url)) {
       result.skipped.push({ tabId, reason: 'not_civitai' });
       continue;
+    }
+    if (!cmd.force) {
+      if (safety.skipPinned && tab.pinned) { result.skipped.push({ tabId, reason: 'pinned' }); continue; }
+      if (safety.skipActive && tab.active) { result.skipped.push({ tabId, reason: 'active' }); continue; }
+      if (safety.skipAudible && tab.audible) { result.skipped.push({ tabId, reason: 'audible' }); continue; }
+      if (safety.keepLastTab) {
+        try {
+          const siblings = await ext.tabs.query({ windowId: tab.windowId });
+          if ((siblings || []).length <= 1) { result.skipped.push({ tabId, reason: 'last_tab' }); continue; }
+        } catch (_) { /* 查询失败不阻断，但不会因此误关；继续走 remove */ }
+      }
     }
     try { await ext.tabs.remove(tabId); result.closed.push(tabId); }
     catch (_) { result.failed.push({ tabId, reason: 'remove_failed' }); }
@@ -1281,7 +1369,7 @@ async function trySoftwareWrite(target, dataB64) {
   const ok = !!(r.httpOk && r.data && r.data.ok);
   // 失败原因要带出来（令牌过期/文件名非法这类 4xx 只有桌面端知道），否则降级文案只能说"写盘失败"
   const msg = ok ? '' : String((r.data && (r.data.msg || r.data.error)) || ('软件写盘失败（HTTP ' + r.status + '）'));
-  return { ok, msg };
+  return { ok, msg, path: ok ? String((r.data && r.data.path) || '') : '' };
 }
 async function tryDownloadsWrite(relPath, dataB64) {
   const cfg = CFT.config.get() || {};
@@ -1324,7 +1412,7 @@ async function handleWriteFile(payload) {
     try {
       const w = await trySoftwareWrite(target, dataB64);
       if (w.ok) {
-        return { ok: true, saved: 'software', channel: 'software', msg: '' };
+        return { ok: true, saved: 'software', channel: 'software', msg: '', path: w.path };
       }
       softwareErrMsg = w.msg;
       invalidateArchiveConfigCache('软件写盘返回失败，缓存的软件通道已不可信');
@@ -1354,6 +1442,32 @@ async function handleWriteFile(payload) {
       msg: '浏览器下载失败: ' + String((e && e.message) || e),
       degradedMsg: degraded ? DEGRADED_SOFTWARE_MSG + '（浏览器下载也失败）' + (softwareErrMsg ? '：' + softwareErrMsg : '') : '',
     };
+  }
+}
+
+async function handleRecordMediaLedger(payload) {
+  const p = payload || {};
+  const kind = String(p.kind || 'image').slice(0, 8);
+  const imageId = String(p.imageId || p.id || '').slice(0, 40);
+  if (!/^\d+$/.test(imageId) || !['image', 'post'].includes(kind)) {
+    return { ok: false, msg: '无效的媒体 ID' };
+  }
+  const body = { items: [{
+    kind, id: imageId, url: String(p.url || p.pageUrl || ''),
+    title: String(p.title || '').slice(0, 300),
+    status: p.status === 'archived' ? 'archived' : 'downloaded',
+    path: String(p.path || '').slice(0, 1000),
+    bytes: Number(p.bytes) >= 0 ? Math.floor(Number(p.bytes)) : 0,
+    sha256: String(p.sha256 || '').slice(0, 128),
+    source: 'chrome-extension',
+  }] };
+  try {
+    const r = await bridgeFetch('/api/ext/media/ledger', { method: 'POST', body, timeoutMs: 8000 });
+    const d = (r && r.data) || {};
+    return { ok: !!(r.httpOk && d.ok && d.accepted), accepted: d.accepted || 0,
+      autoClose: d.auto_close || null, msg: String(d.msg || '') };
+  } catch (_) {
+    return { ok: false, unreachable: true, msg: '桌面端未响应' };
   }
 }
 
@@ -1739,6 +1853,9 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           break;
         case 'writeFile':
           respond(await handleWriteFile(payload));
+          break;
+        case 'recordMediaLedger':
+          respond(await handleRecordMediaLedger(payload));
           break;
         case 'sendModelToSoftware':
           respond(await handleSendModelToSoftware(payload));

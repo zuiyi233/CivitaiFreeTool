@@ -48,6 +48,7 @@ def _cover_index_remember(model_path, cover_path):
     global _cover_index_dirty
     if not cover_path:
         return
+    _cover_missing_forget(model_path)
     idx = _cover_index_load()
     key = os.path.normcase(model_path)
     if idx.get(key) != cover_path:
@@ -68,6 +69,78 @@ def _cover_index_save():
         _cover_index_dirty = False
     except Exception:
         pass
+
+# ===== 无封面负缓存：避免 398 条无封面模型每次启动/每个入口都重新探测 =====
+_COVER_MISSING_TTL = 6 * 60 * 60
+_cover_missing = None
+_cover_missing_dirty = False
+
+
+def _cover_missing_path():
+    return os.path.join(config.APP_DIR, "cover_missing.json")
+
+
+def _cover_missing_load():
+    global _cover_missing
+    if _cover_missing is None:
+        try:
+            with open(_cover_missing_path(), "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            _cover_missing = {str(k): float(v) for k, v in raw.items()
+                              if isinstance(v, (int, float))} if isinstance(raw, dict) else {}
+        except Exception:
+            _cover_missing = {}
+    return _cover_missing
+
+
+def _cover_missing_get(model_path):
+    idx = _cover_missing_load()
+    key = os.path.normcase(model_path)
+    until = idx.get(key)
+    if not until:
+        return False
+    if until > time.time():
+        return True
+    idx.pop(key, None)
+    globals()["_cover_missing_dirty"] = True
+    return False
+
+
+def _cover_missing_forget(model_path):
+    global _cover_missing_dirty
+    idx = _cover_missing_load()
+    if idx.pop(os.path.normcase(model_path), None) is not None:
+        _cover_missing_dirty = True
+
+
+def _cover_missing_remember(model_path):
+    global _cover_missing_dirty
+    idx = _cover_missing_load()
+    idx[os.path.normcase(model_path)] = time.time() + _COVER_MISSING_TTL
+    _cover_missing_dirty = True
+
+
+def _cover_missing_clear():
+    global _cover_missing_dirty
+    _cover_missing_load().clear()
+    _cover_missing_dirty = True
+
+
+def _cover_missing_save():
+    global _cover_missing_dirty
+    if not _cover_missing_dirty:
+        return
+    idx = _cover_missing_load()
+    try:
+        tmp = _cover_missing_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(idx, fh, ensure_ascii=False)
+        os.replace(tmp, _cover_missing_path())
+        _cover_missing_dirty = False
+    except Exception:
+        pass
+
+
 
 
 # ===== 封面写盘：统一写 SD WebUI 认的 <模型>.<ext>，不再落 .cover.* =====
@@ -138,10 +211,11 @@ def _drop_stale_covers(base):
 
 
 def _cover_index_forget(model_path):
-    """封面文件被改写后，删掉索引里的旧记录，下一次 _cover_for 会重新探测。"""
+    """封面文件被改写后，删掉索引里的旧记录与负缓存，下一次 _cover_for 会重新探测。"""
     idx = _cover_index_load()
     if idx.pop(os.path.normcase(model_path), None) is not None:
         _cover_index_save()
+    _cover_missing_forget(model_path)
 
 
 def _cover_memory_forget(client, model_path):
@@ -155,7 +229,9 @@ def _cover_memory_forget(client, model_path):
 
 
 def _cover_for(model_path):
-    """优先用索引里的封面路径（一次 stat），失效才退回完整探测。"""
+    """优先用索引里的封面路径（一次 stat），失效才退回完整探测；无封面带负缓存。"""
+    if _cover_missing_get(model_path):
+        return None
     idx = _cover_index_load()
     key = os.path.normcase(model_path)
     cover = idx.get(key)
@@ -164,6 +240,7 @@ def _cover_for(model_path):
     cover = model_manager.find_cover(model_path)
     if cover:
         _cover_index_remember(model_path, cover)
+        _cover_missing_forget(model_path)
     return cover
 
 
@@ -183,9 +260,11 @@ def requires_civitai_key(kind="dict"):
     return decorate
 
 import civitai_api
+import asset_state
 import automation_rules
 import comfy_repair
 import config
+import cover_cache
 import downloader
 import example_media
 import ext_state
@@ -195,6 +274,7 @@ import model_index
 import model_integrity
 import model_consistency
 import app_trash
+import download_batches
 import sidecar_repair
 import media_library
 import model_manager
@@ -203,6 +283,7 @@ import storage_center
 import workflow_trial
 import path_util
 import posix_compat
+import tab_cleanup
 import reverse_parse
 import translator
 import browser_bridge
@@ -1227,6 +1308,10 @@ class Api:
     def __init__(self):
         self._file_choices = FileChoiceBroker()
         self.cfg = config.load()
+        try:
+            config.migrate_secrets()
+        except Exception:
+            pass
         from system_proxy import enable_detected_proxy
         if enable_detected_proxy(self.cfg):config.save(self.cfg)
         self.api = self._new_api()
@@ -1239,6 +1324,9 @@ class Api:
         # from_bridge 版要多收一个 caps（能力协商：对面能不能吃 bundle 令牌决定要不要分流）
         browser_bridge.set_download_handler(self.dl_submit_url_from_bridge)
         browser_bridge.set_api(self)     # 浏览器模式：/api/rpc 的方法调用目标
+        _set_cover = getattr(browser_bridge, "set_cover_handler", None)
+        if callable(_set_cover):
+            _set_cover(self.cover_http)
         browser_bridge.set_archive_handlers(config_fn=self.archive_config,
                                             write_fn=self.archive_write,
                                             done_fn=self.archive_done,
@@ -1275,9 +1363,17 @@ class Api:
         self._dep_req_at = 0.0
         self._model_inventory = None
         self._model_scan_cache = {}
-        # 封面缩略图缓存：{(path, mtime_ns, size, edge): b64} —— 删除/刷新后无需重算重传
+        # 封面缩略图缓存：{(path, source, mtime_ns, size, edge[, seq]): JPEG bytes}
+        # 内存只放原始字节；返回旧 RPC 契约时再按调用方需要编码，避免每次命中都重新 base64。
         self._cover_cache = {}
         self._cover_cache_lock = threading.RLock()
+        self._cover_stats = {"memory_hits": 0, "disk_hits": 0, "misses": 0,
+                             "corrupt": 0, "served": 0, "bytes": 0, "ms": 0.0,
+                             "last_ms": 0.0, "requests": 0}
+        self._cover_tokens = None
+        self._cover_tokens_lock = threading.RLock()
+        self._cover_disk_stats_cache = None
+        self._cover_disk_stats_at = 0.0
         self.mm_checked_paths = []
         self.mm_progress = {"running": False, "total": 0, "done": 0, "msg": "", "result": None}
         # 状态 schema：旧版本先备份再迁移；失败只记录，不阻止应用启动。
@@ -1303,6 +1399,19 @@ class Api:
         self._mm_upd_state = {"running": False, "total": 0, "done": 0, "newer": 0, "other_base": 0,
                               "msg": "", "checked_at": 0, "items": {}}
         self._updates = self._load_updates()
+        # 模型更新订阅：只缓存通知，不自动下载；已有订阅时启动后台到期检查。
+        self._model_watch_path = os.path.join(config.APP_DIR, "model_watch.json")
+        self._watch_state = {"running": False, "checked_at": 0, "msg": "",
+                             "new": 0, "errors": []}
+        self._watch_stop = threading.Event()
+        try:
+            import model_watch
+            if (self.cfg.get("model_watch_enabled") is True
+                    and model_watch.summary(self._model_watch_path).get("total")):
+                self._watch_thread_started = True
+                threading.Thread(target=self._watch_loop, daemon=True).start()
+        except Exception:
+            pass
         # 扩展「模型下载状态」：历史 ID 回填缓存 + 自动扫描节流（见 model_status）
         self._status_hist_meta = {}
         self._status_scan_started_at = 0.0
@@ -1328,6 +1437,11 @@ class Api:
         # 桥在所有端点要读的状态之后才启动：model_status 直接用 self.mm_scan_state / self._updates，
         # 早一步开监听就会在启动瞬间给扩展回 500（而不是"还没就绪"的明确状态）。
         browser_bridge.start(version=APP_VERSION)
+        # 封面缓存 GC 与 token 清单不阻塞启动：只清派生缩略图，不碰模型/用户封面。
+        try:
+            threading.Thread(target=self._cover_cache_startup, daemon=True).start()
+        except Exception:
+            pass
         # 所有回调依赖都初始化后再恢复。重启只恢复记录，不擅自开始网络下载。
         self.dl.load_tasks(resume=False)
         # MCP HTTP 侧车：冻结版随桌面端常驻；失败静默，不阻塞 UI/下载（源码运行不启动）。
@@ -2200,7 +2314,7 @@ class Api:
             return json.dumps({"ok": False, "msg": "恢复失败：%s" % str(e)[:200]},
                               ensure_ascii=False)
 
-    def _trash_paths_timed(self, paths, timeout=25):
+    def _trash_paths_timed(self, paths, timeout=25, batch=""):
         """移入回收站；超时按失败处理（宁可保留），两条实现都失败时返回 False。"""
         res = {"v": False}
 
@@ -2221,7 +2335,7 @@ class Api:
         if ok:
             try:
                 app_trash.record(config.APP_DIR, paths,
-                                 batch=time.strftime("trash-%Y%m%d-%H%M%S"))
+                                 batch=batch or time.strftime("trash-%Y%m%d-%H%M%S"))
             except OSError:
                 pass
         return ok
@@ -3027,6 +3141,60 @@ class Api:
         return getattr(self, "_parse_state", {"running": False, "items": [], "finished": False})
 
     # ---------------- 下载管理 ----------------
+    def _asset_state_path(self):
+        return os.path.join(config.APP_DIR, "asset_state.json")
+
+    def _asset_media_ledger(self):
+        try:
+            path = os.path.join(config.APP_DIR, "tab_cleanup.json")
+            return tab_cleanup.load(path).get("ledger") or {}
+        except Exception:
+            return {}
+
+    def _asset_inputs(self):
+        tasks = []
+        for task in getattr(getattr(self, "dl", None), "tasks", []) or []:
+            try:
+                tasks.append(task.to_dict())
+            except Exception:
+                continue
+        try:
+            history = list(self.dl.get_history()) if getattr(self, "dl", None) is not None else []
+        except Exception:
+            history = []
+        return tasks, history, list(getattr(self, "model_rows", None) or []), self._asset_media_ledger()
+
+    def asset_reconcile(self, preview=False):
+        """把任务/历史/模型行/媒体账本归并成资产真相；preview=True 不写盘。"""
+        tasks, history, models, ledger = self._asset_inputs()
+        return asset_state.reconcile(self._asset_state_path(), tasks=tasks, history=history,
+                                     models=models, media_ledger=ledger, preview=preview is True)
+
+    def asset_states(self, kind="", query="", status="", limit=50):
+        path = self._asset_state_path()
+        if not os.path.isfile(path):
+            self.asset_reconcile(preview=False)
+        return asset_state.find(path, kind=kind, query=query, status=status, limit=limit)
+
+    def asset_status_map(self):
+        path = self._asset_state_path()
+        if not os.path.isfile(path):
+            self.asset_reconcile(preview=False)
+        return asset_state.status_map(path)
+
+    def _asset_sync_tasks(self, rows):
+        """任务终态出现后低频落账，避免每次 UI 轮询都全量写盘。"""
+        if time.time() - float(getattr(self, "_asset_sync_at", 0) or 0) < 10:
+            return
+        terminal = [row for row in rows or [] if row.get("status") in ("done", "error", "canceled")]
+        if not terminal:
+            return
+        self._asset_sync_at = time.time()
+        try:
+            asset_state.reconcile(self._asset_state_path(), tasks=terminal)
+        except Exception:
+            pass
+
     def get_tasks(self):
         """精简任务列表（不含 meta/info 大对象）"""
         import download_binding
@@ -3066,7 +3234,8 @@ class Api:
                     "created_at": t.created_at, "finished_at": t.finished_at,
                     "batch_id": getattr(t,"batch_id",""), "batch_started_at": getattr(t,"batch_started_at",None),
                 })
-            return out
+        self._asset_sync_tasks(out)
+        return out
 
     def download_task_action(self, task_id, action="cancel", confirm=False):
         """扩展/桌面的统一任务动作：cancel、retry、pause、resume。
@@ -3891,6 +4060,7 @@ class Api:
         def work():
             cancelled = False
             self._mm_dirty = False   # 扫描开始即清脏位；失败在 except 里恢复，下次进入模型页重试
+            _cover_missing_clear()   # 扫描可能补/删封面；负缓存必须先失效再探测
             try:
                 if not self._job_gate_wait("scan", scan_job, self.mm_scan_state):
                     return
@@ -5460,7 +5630,7 @@ class Api:
                 "name": str((m.get("name") if isinstance(m, dict) else "") or v.get("name") or "")}
 
     @requires_civitai_key("dict")
-    def _enqueue_one(self, url, dest_dir=None, skip_if_exists=False, _version=None, _file=None, _model_id=None, dest_subdir="", allow_route=True, allow_paid=False, _model_obj=None):
+    def _enqueue_one(self, url, dest_dir=None, skip_if_exists=False, _version=None, _file=None, _model_id=None, dest_subdir="", allow_route=True, allow_paid=False, _model_obj=None, batch_id=""):
         """同步解析单条 URL 并入队。返回 item dict：{url, ok, msg, task_id?}
 
         dest_subdir 非空时落盘到归档根下该子目录（逃逸校验复用 _safe_archive_path），为空保持下载目录。
@@ -5560,6 +5730,8 @@ class Api:
             info = {"fileId": f.get("id"), "source": "civitai", "model_name": model_name or base_name,
                     "modelName": model_name, "versionName": version.get("name", ""),
                     "baseModel": version.get("baseModel") or ""}
+            if batch_id:
+                info["batch_id"] = str(batch_id)[:80]
             if model_id:
                 info["model_id"] = model_id
                 info["url"] = "https://%s/models/%s" % ((self.cfg.get("site_domain") or "civitai.red"), model_id)
@@ -5696,6 +5868,7 @@ class Api:
             self._enqueue_queue = queue.Queue(maxsize=2000)
             self._enqueue_workers = []
             self._enqueue_lock = threading.Lock()
+            self._batch_last = {}
 
     def _ensure_enqueue_workers(self):
         self._ensure_enqueue_runtime()
@@ -5713,20 +5886,27 @@ class Api:
             try:
                 if job is None:
                     return
-                url, dest_subdir, allow_route, allow_paid, state = job
+                url, dest_subdir, allow_route, allow_paid, state, batch_id, min_interval = job
+                if batch_id and min_interval:
+                    self._batch_wait(batch_id, min_interval)
                 try:
+                    kwargs = {"dest_subdir": dest_subdir, "allow_route": allow_route}
                     if allow_paid:
-                        item = self._enqueue_one(url, dest_subdir=dest_subdir,
-                                                 allow_route=allow_route, allow_paid=True)
-                    else:
-                        item = self._enqueue_one(url, dest_subdir=dest_subdir,
-                                                 allow_route=allow_route)
+                        kwargs["allow_paid"] = True
+                    if batch_id:
+                        kwargs["batch_id"] = batch_id
+                    item = self._enqueue_one(url, **kwargs)
                 except Exception as e:
                     item = {"url": url, "ok": False, "msg": str(e)[:200]}
                 state["items"].append(item)
                 state["done"] += 1
                 state["finished"] = True
                 state["running"] = False
+                if batch_id:
+                    try:
+                        download_batches.record(self._download_batches_path(), batch_id, item)
+                    except Exception:
+                        pass
                 if item.get("paid"):
                     self._note_paid_skipped(url, item)
                 elif not item.get("ok") and not item.get("cancelled"):
@@ -5800,7 +5980,8 @@ class Api:
         return stats
 
     @requires_civitai_key("dict")
-    def dl_enqueue_url(self, url, dest_subdir="", allow_route=True, allow_paid=False):
+    def dl_enqueue_url(self, url, dest_subdir="", allow_route=True, allow_paid=False,
+                       batch_id="", min_interval=0):
         """把 URL 投递到有界入队队列（后台逐条解析入队）。
 
         这里不再每条 URL 起一个线程：扩展列表批量一次几十上百条时，线程会与
@@ -5813,7 +5994,8 @@ class Api:
         self._parse_state = state
         self._ensure_enqueue_runtime()
         try:
-            self._enqueue_queue.put_nowait((url, dest_subdir, allow_route, allow_paid, state))
+            self._enqueue_queue.put_nowait((url, dest_subdir, allow_route, allow_paid, state,
+                                             str(batch_id or ""), float(min_interval or 0)))
         except queue.Full:
             state.update({"running": False, "finished": True,
                           "items": [{"url": url, "ok": False,
@@ -5822,6 +6004,78 @@ class Api:
                     "msg": "入队队列已满（2000 条），请等当前批次解析完再提交"}
         self._ensure_enqueue_workers()
         return {"started": True}
+
+    def _download_batches_path(self):
+        return os.path.join(config.APP_DIR, "download_batches.json")
+
+    def _batch_wait(self, batch_id, min_interval):
+        if not batch_id or not min_interval:
+            return
+        if not hasattr(self, "_batch_last"):
+            self._batch_last = {}
+        with self._enqueue_lock:
+            now = time.monotonic()
+            last = float(self._batch_last.get(batch_id) or 0)
+            delay = last + float(min_interval) - now
+            if delay > 0:
+                time.sleep(min(delay, 30.0))
+            self._batch_last[batch_id] = time.monotonic()
+
+    @requires_civitai_key("dict")
+    def dl_submit_urls(self, urls, dest_subdir="", allow_paid=False, batch_id="",
+                       rate_per_s=None, label=""):
+        """批量提交：只做 URL 形状校验与入队，逐条解析仍在后台串行执行。
+
+        批次账本记录每条 URL 的终局（ok/skipped/failed），任务表只记真正建出的任务；
+        速率限制按批次生效，避免 127 条连发把 C 站元数据 API 打成 429。
+        """
+        if not isinstance(urls, list) or not urls:
+            return {"ok": False, "msg": "urls 必须是非空数组"}
+        clean, rejected, seen = [], [], set()
+        for raw in urls:
+            url = str(raw or "").strip()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            if not browser_bridge.is_model_url(url):
+                rejected.append({"url": url[:300], "reason": "not_model_url"})
+                continue
+            clean.append(url)
+        if not clean:
+            return {"ok": False, "msg": "没有有效的 Civitai 模型链接", "rejected": rejected}
+        try:
+            rate = max(0.2, min(10.0, float(rate_per_s if rate_per_s is not None
+                                              else self.cfg.get("download_batch_rate_per_s", 2.0))))
+        except (TypeError, ValueError, OverflowError):
+            rate = 2.0
+        interval = 1.0 / rate
+        try:
+            batch = download_batches.create(self._download_batches_path(), clean,
+                                            batch_id=batch_id, label=label)
+        except ValueError as e:
+            return {"ok": False, "msg": str(e)}
+        queued = []
+        for url in batch["urls"]:
+            result = self.dl_enqueue_url(url, dest_subdir, allow_paid=allow_paid,
+                                         batch_id=batch["id"], min_interval=interval)
+            if result.get("started"):
+                queued.append(url)
+            else:
+                try:
+                    download_batches.record(self._download_batches_path(), batch["id"],
+                                            {"url": url, "ok": False,
+                                             "msg": result.get("msg") or "入队失败"})
+                except Exception:
+                    pass
+        return {"ok": bool(queued), "batch_id": batch["id"], "accepted": len(clean),
+                "queued": len(queued), "rejected": rejected,
+                "batch": download_batches.get(self._download_batches_path(), batch["id"])}
+
+    def download_batch_state(self, batch_id="", limit=500):
+        batch = download_batches.get(self._download_batches_path(), batch_id, limit=limit)
+        if batch is None:
+            return {"ok": False, "msg": "批次不存在", "batch_id": str(batch_id or "")}
+        return {"ok": True, "batch": batch}
 
     @requires_civitai_key("dict")
     def dl_enqueue_url_sync(self, url, dest_subdir="", allow_route=True, allow_paid=False):
@@ -8071,7 +8325,10 @@ class Api:
             index = self._model_index(False)
             matches = model_deps.match_refs(index, row.get("models") or [])
             lock = workflow_env_lock.build_lock(row, status, matches)
-            return json.dumps({"ok": True, "lock": lock}, ensure_ascii=False)
+            name = os.path.splitext(os.path.basename(str(row.get("title") or row.get("path") or "")))[0]
+            return json.dumps({"ok": True, "lock": lock,
+                               "filename": (name or "workflow") + ".workflow.lock.json"},
+                              ensure_ascii=False)
         except Exception as e:
             return json.dumps({"ok": False, "msg": "环境锁导出失败：%s" % str(e)[:200]},
                               ensure_ascii=False)
@@ -8093,6 +8350,233 @@ class Api:
         except Exception as e:
             return json.dumps({"ok": False, "msg": "环境锁对比失败：%s" % str(e)[:200]},
                               ensure_ascii=False)
+
+    # ---------------- 统一本地检索索引（模型/资源/工作流/下载/标签） ----------------
+    def _local_search_path(self):
+        import local_search
+        return local_search.db_path(config.APP_DIR)
+
+    def _local_search_signature(self):
+        """源数据指纹：数量 + 修改时间摘要；不读文件内容，不计算哈希。"""
+        try:
+            rows = list(getattr(self, "model_rows", None) or [])
+            model_sig = [len(rows), sum(int(row.get("mtime") or 0) for row in rows
+                                        if isinstance(row, dict)) % 10**12,
+                         sum(len(str(row.get("path") or "")) for row in rows
+                             if isinstance(row, dict)) % 10**12]
+            # 启动后 model_rows 要等一次扫描才填充；用持久化模型索引的计数/构建时间，
+            # 避免“索引刚建好、重启就过期”。索引库不存在时仍回退内存行指纹。
+            try:
+                import model_index
+                stats = model_index.stats(model_index.db_path(config.APP_DIR))
+                count = int(stats.get("count") or 0)
+                if stats.get("exists") and count > 0 and (not rows or count == len(rows)):
+                    # 只取持久化计数；built_at 会随一次索引同步变化，放进来会让重启后误报过期。
+                    model_sig = [count, 0, 0]
+            except Exception:
+                pass
+        except Exception:
+            model_sig = [0, 0, 0]
+        media_sig = [0, 0]
+        try:
+            import media_library
+            if os.path.isfile(media_library.db_path()):
+                stats = self._media_lib().stats()
+                media_sig = [int(stats.get("total") or 0),
+                             int(self._media_lib().last_scan_at() or 0)]
+        except Exception:
+            pass
+        # 工作流扫描时间只活在内存缓存里：把它写进指纹会让应用重启后刚建好的索引立刻“过期”。
+        # 工作流文档仍会进入索引；新增/修改工作流由用户手动重建索引触发，不在重启时误报。
+        wf_sig = 0
+        dl_sig = [0, 0]
+        try:
+            history = self.dl.get_history() if getattr(self, "dl", None) else []
+            dl_sig = [len(history), max([int(row.get("finished_at") or row.get("updated_at") or 0)
+                                         for row in history] or [0])]
+        except Exception:
+            pass
+        return "m%s|d%s|w%s|h%s" % (":".join(map(str, model_sig)), ":".join(map(str, media_sig)),
+                                    wf_sig, ":".join(map(str, dl_sig)))
+
+    def _local_search_state(self):
+        state = getattr(self, "_search_index_state", None)
+        if not isinstance(state, dict):
+            state = {"running": False, "started_at": 0, "finished_at": 0,
+                     "count": 0, "msg": "", "error": "", "signature": ""}
+            self._search_index_state = state
+        if getattr(self, "_search_index_lock", None) is None:
+            self._search_index_lock = threading.Lock()
+        return state
+
+    def search_index_status(self):
+        """索引是否存在/过期/构建中；只读元数据，不触发扫描。"""
+        import local_search
+        state = self._local_search_state()
+        out = local_search.status(self._local_search_path(), self._local_search_signature())
+        out.update({"path": self._local_search_path(),
+                    "building": bool(state.get("running")),
+                    "state": dict(state)})
+        return out
+
+    def _local_search_docs(self):
+        """从当前已扫描数据构建文档；不联网、不遍历媒体文件、不执行工作流。"""
+        docs = []
+        tag_seen = set()
+        model_source = list(getattr(self, "model_rows", None) or [])
+        if not model_source:
+            try:
+                import model_index
+                model_source = model_index.documents(model_index.db_path(config.APP_DIR))
+            except Exception:
+                model_source = []
+        for row in model_source:
+            if not isinstance(row, dict) or not row.get("path"):
+                continue
+            info = row.get("info") if isinstance(row.get("info"), dict) else {}
+            if isinstance(row.get("tags"), str):
+                tags = row.get("tags") or ""
+            else:
+                try:
+                    import model_index
+                    tags = model_index._tags(row)
+                except Exception:
+                    tags = ""
+            words = info.get("trainedWords") or row.get("trainedWords") or []
+            if isinstance(words, str):
+                words = [words]
+            words = " ".join(str(item.get("name") if isinstance(item, dict) else item)
+                             for item in words if item)
+            description = row.get("description") or info.get("description") or ""
+            notes = row.get("notes") or info.get("notes") or ""
+            prompt = " ".join(bit for bit in (words, description) if bit)
+            docs.append({
+                "kind": "models", "key": row["path"],
+                "title": row.get("name") or row.get("civitai_name") or os.path.basename(row["path"]),
+                "path": row["path"], "type": row.get("type") or info.get("type") or "",
+                "base": row.get("base") or info.get("baseModel") or "",
+                "author": row.get("author") or "", "tags": tags.replace(" ", "\x1f"),
+                "prompt": prompt, "notes": notes,
+                "model_id": row.get("modelId") or row.get("model_id") or "",
+                "version_id": row.get("verId") or row.get("version_id") or "",
+                "size": row.get("size") or 0, "mtime": row.get("mtime") or 0,
+            })
+            for tag in tags.split():
+                token = tag.casefold()
+                if token not in tag_seen:
+                    tag_seen.add(token)
+                    docs.append({"kind": "tags", "key": "model:" + token,
+                                 "title": "#" + tag, "tags": tag, "mtime": row.get("mtime") or 0})
+        try:
+            import media_library
+            if os.path.isfile(media_library.db_path()):
+                lib = self._media_lib()
+                for row in lib.search_documents(200000):
+                    tags = str(row.get("tags") or "").replace(" | ", "\x1f")
+                    docs.append({
+                        "kind": "media", "key": str(row.get("path") or row.get("id")),
+                        "title": row.get("filename") or os.path.basename(str(row.get("path") or "")),
+                        "path": row.get("path") or "", "type": row.get("kind") or "",
+                        "base": row.get("checkpoint") or "", "tags": tags,
+                        "prompt": " ".join(bit for bit in (row.get("prompt"), row.get("negative"))
+                                           if bit),
+                        "notes": " ".join(bit for bit in (row.get("search_text"),
+                                                         "已收藏" if row.get("starred") else "")
+                                          if bit),
+                        "size": row.get("size") or 0, "mtime": row.get("mtime") or 0,
+                    })
+                for tag in lib.list_tags() or []:
+                    name = str(tag.get("name") or "")
+                    if not name:
+                        continue
+                    token = name.casefold()
+                    if token in tag_seen:
+                        continue
+                    tag_seen.add(token)
+                    docs.append({"kind": "tags", "key": str(tag.get("id") or ("media:" + token)),
+                                 "title": "#" + name, "tags": name,
+                                 "mtime": 0})
+        except Exception:
+            pass
+        try:
+            scan = self._workflow_usage_scan(False)
+            for row in scan.get("items") or []:
+                if not isinstance(row, dict) or row.get("error"):
+                    continue
+                models = " ".join(str(item) for item in (row.get("models") or []))
+                classes = " ".join(str(item) for item in (row.get("node_types") or []))
+                docs.append({
+                    "kind": "workflows", "key": row.get("path") or "",
+                    "title": row.get("title") or os.path.basename(str(row.get("path") or "")),
+                    "path": row.get("path") or "", "workflow": " ".join((classes, models)),
+                    "mtime": row.get("mtime") or 0,
+                })
+        except Exception:
+            pass
+        try:
+            history = self.dl.get_history() if getattr(self, "dl", None) else []
+            for row in history:
+                if not isinstance(row, dict):
+                    continue
+                status = str(row.get("status") or "")
+                if status not in ("error", "canceled"):
+                    continue
+                path = row.get("file_path") or os.path.join(
+                    str(row.get("dest_dir") or ""), str(row.get("filename") or ""))
+                docs.append({
+                    "kind": "downloads", "key": str(row.get("id") or path),
+                    "title": row.get("filename") or os.path.basename(path),
+                    "path": path, "type": status,
+                    "error": row.get("error") or "", "notes": row.get("dest_dir") or "",
+                    "model_id": row.get("model_id") or "", "version_id": row.get("version_id") or "",
+                    "mtime": row.get("finished_at") or row.get("updated_at") or 0,
+                })
+        except Exception:
+            pass
+        return docs
+
+    def search_index_rebuild(self, wait=False):
+        """重建统一索引；默认后台执行，返回 started，不阻塞桥。"""
+        state = self._local_search_state()
+        if state.get("running"):
+            return {"ok": True, "started": False, "msg": "索引正在重建", "state": dict(state)}
+        signature = self._local_search_signature()
+        state.update({"running": True, "started_at": int(time.time()), "finished_at": 0,
+                      "count": 0, "msg": "正在收集本地文档…", "error": "",
+                      "signature": signature})
+
+        def work():
+            try:
+                import local_search
+                docs = self._local_search_docs()
+                # 工作流扫描可能刚写入 scanned_at；指纹必须在收集完文档后再取一次，
+                # 否则刚建好的索引下一次状态检查就会被误判为过期。
+                signature_now = self._local_search_signature()
+                state["signature"] = signature_now
+                state["msg"] = "正在写入离线索引…"
+                out = local_search.rebuild(self._local_search_path(), docs, signature_now)
+                state.update({"count": int(out.get("count") or 0),
+                              "finished_at": int(time.time()),
+                              "msg": "索引已更新：%d 条" % int(out.get("count") or 0),
+                              "error": "" if out.get("ok") else str(out.get("msg") or "")})
+            except Exception as exc:
+                state.update({"finished_at": int(time.time()),
+                              "msg": "索引重建失败", "error": str(exc)[:300]})
+            finally:
+                state["running"] = False
+
+        if wait:
+            work()
+            return {"ok": not bool(state.get("error")), "started": True,
+                    "msg": state.get("msg"), "state": dict(state)}
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True, "started": True, "msg": "已开始重建本地检索索引"}
+
+    def search_index_query(self, query="", kinds=None, limit=20, offset=0):
+        """查询统一索引；返回 matched_fields 与 stale 标记，不联网。"""
+        import local_search
+        return local_search.search(self._local_search_path(), query, kinds,
+                                   limit, offset, self._local_search_signature())
 
     @staticmethod
     def _search_tokens(text):
@@ -8180,6 +8664,74 @@ class Api:
         if not wanted:
             payload["hint"] = "没有可搜索的类型"
             return json.dumps(payload, ensure_ascii=False)
+
+        # 统一索引优先：同一份文档表覆盖模型/资源/工作流/下载/标签，结果可解释命中字段。
+        # 索引缺失或过期时退回下方既有子串路径，并在 warnings 里明确说明，不伪装成实时结果。
+        if text:
+            try:
+                sig = self._local_search_signature()
+                import local_search
+                index_status = local_search.status(self._local_search_path(), sig)
+                payload["index"] = {"used": False, "exists": bool(index_status.get("exists")),
+                                    "stale": bool(index_status.get("stale")),
+                                    "built_at": int(index_status.get("built_at") or 0)}
+                if index_status.get("exists") and not index_status.get("stale"):
+                    groups, total_all, more = [], 0, False
+                    group_meta = {
+                        "models": ("model", "path", "model"),
+                        "media": ("media", "path", "media"),
+                        "workflows": ("workflow", "path", "workflow"),
+                        "downloads": ("download", "id", "download"),
+                        "tags": ("tag", "id", "tag"),
+                    }
+                    for kind in wanted:
+                        found = local_search.search(self._local_search_path(), raw_text, [kind],
+                                                    group_limit, offset, sig)
+                        items = []
+                        for row in found.get("results") or []:
+                            action, id_field, default_match = group_meta.get(
+                                kind, ("", "key", "fts"))
+                            matched = row.get("matched_fields") or []
+                            match = matched[0] if matched else default_match
+                            bits = [row.get("type"), row.get("base"), row.get("author")]
+                            subtitle = " · ".join(bit for bit in bits if bit)
+                            if any(field in ("prompt", "notes", "workflow", "error")
+                                   for field in matched):
+                                subtitle = (subtitle + " ｜ " if subtitle else "") + row.get("snippet", "")
+                            item = {
+                                "id": row.get(id_field) or row.get("key") or "",
+                                "title": row.get("title") or "(未命名)",
+                                "subtitle": subtitle[:300],
+                                "path": row.get("path") or "",
+                                "match": match,
+                                "matched_fields": matched,
+                                "snippet": row.get("snippet") or "",
+                                "action": action,
+                            }
+                            if kind == "downloads":
+                                item["scope"] = "history"
+                                item["status"] = row.get("type") or ""
+                            items.append(item)
+                        kind_total = int(found.get("total") or 0)
+                        total_all += kind_total
+                        if items:
+                            groups.append({"kind": kind, "items": items, "total": kind_total,
+                                           "next_offset": (offset + group_limit
+                                                           if offset + group_limit < kind_total
+                                                           else None)})
+                            if offset + group_limit < kind_total:
+                                more = True
+                    payload["groups"] = groups
+                    payload["total"] = sum(len(group["items"]) for group in groups)
+                    payload["truncated"] = more
+                    payload["index"] = {"used": True, "exists": True, "stale": False,
+                                        "built_at": int(index_status.get("built_at") or 0),
+                                        "matched": total_all}
+                    return json.dumps(payload, ensure_ascii=False)
+                if index_status.get("exists"):
+                    payload["warnings"].append("本地检索索引已过期，当前结果来自逐项扫描；重建索引后可用字段解释")
+            except Exception as exc:
+                payload["warnings"].append("统一索引不可用，已退回逐项检索：%s" % str(exc)[:120])
 
         if "models" in wanted:
             try:
@@ -9816,32 +10368,66 @@ class Api:
         ordered = sorted(numbered, key=_frame_slot) if numbered else files
         return ordered[0]
 
-    def _cover_thumb(self, p, cover, size, seq=0, thumb_dir=None):
-        """单张封面缩略图：融合本地 cache_dir/多帧签名与上游锁、LRU 和持久磁盘缓存。
+    def _cover_stat(self, name, amount=1, elapsed=None, served=False):
+        """线程安全的低开销计数；测试用 Api.__new__ 时也能懒初始化。"""
+        stats = getattr(self, "_cover_stats", None)
+        if not isinstance(stats, dict):
+            stats = {"memory_hits": 0, "disk_hits": 0, "misses": 0,
+                     "corrupt": 0, "served": 0, "bytes": 0, "ms": 0.0,
+                     "last_ms": 0.0, "requests": 0}
+            self._cover_stats = stats
+        lock = getattr(self, "_cover_stats_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._cover_stats_lock = lock
+        with lock:
+            stats[name] = stats.get(name, 0) + amount
+            if served:
+                stats["served"] = stats.get("served", 0) + 1
+            if elapsed is not None:
+                stats["ms"] = round(float(stats.get("ms", 0.0)) + elapsed, 3)
+                stats["last_ms"] = round(float(elapsed), 3)
 
-        seq>0 的内存键包含帧序号；本地显式 cache_dir 仍按历史命名落盘。seq=0 额外写
-        detail_thumb_cache，重启后可直接复用。失败返回 ''，由调用方决定忽略。
+    def _cover_thumb_raw(self, p, cover, size, seq=0, thumb_dir=None):
+        """单张封面缩略图的 JPEG bytes；融合内存 LRU、磁盘命中、JPEG 校验与源图回退。
+
+        返回 bytes 而不是 base64：本机封面端点直接写字节，旧 get_covers 再编码。
+        磁盘文件头尾不合法时删除并重新生成，避免截断缓存被永久复用。
         """
+        started = time.perf_counter()
+        result = b""
+        self._cover_stat("requests")
         try:
             stt = os.stat(cover)
             edge = int(size)
             source = os.path.normcase(os.path.abspath(cover))
             key = (p, source, int(stt.st_mtime_ns), int(stt.st_size), edge) + ((int(seq),) if seq else ())
-            if not hasattr(self, "_cover_cache_lock"):
-                self._cover_cache_lock = threading.RLock()
-            if getattr(self, "_cover_cache", None) is None:
-                self._cover_cache = {}
-            with self._cover_cache_lock:
-                hit = self._cover_cache.pop(key, None)
+            lock = getattr(self, "_cover_cache_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                self._cover_cache_lock = lock
+            cache = getattr(self, "_cover_cache", None)
+            if not isinstance(cache, dict):
+                cache = {}
+                self._cover_cache = cache
+            with lock:
+                hit = cache.pop(key, None)
                 if hit:
-                    self._cover_cache[key] = hit
+                    cache[key] = hit
             if hit:
-                return hit
+                raw = hit if isinstance(hit, bytes) else b""
+                if isinstance(hit, str):
+                    try:
+                        import base64
+                        raw = base64.b64decode(hit)
+                    except Exception:
+                        raw = b""
+                if cover_cache.valid_jpeg(raw):
+                    self._cover_stat("memory_hits")
+                    result = raw
+                    return result
 
             import hashlib
-            import io
-            import base64
-            import tempfile
             disk_paths = []
             persistent_path = None
             if not seq:
@@ -9861,26 +10447,35 @@ class Api:
                     thumb_dir, "%s_%d_%d%s.jpg" % (cache_key, mtime, edge, cache_sub)))
 
             def remember(raw):
-                b64s = base64.b64encode(raw).decode()
-                with self._cover_cache_lock:
-                    self._cover_cache[key] = b64s
-                    cache_bytes = sum(len(v) for v in self._cover_cache.values())
-                    while len(self._cover_cache) > 192 or cache_bytes > 96 * 1024 * 1024:
-                        oldest = next(iter(self._cover_cache))
-                        cache_bytes -= len(self._cover_cache.pop(oldest))
-                return b64s
+                with lock:
+                    cache[key] = raw
+                    cache_bytes = sum(len(v) for v in cache.values() if isinstance(v, (bytes, str)))
+                    while len(cache) > 192 or cache_bytes > 96 * 1024 * 1024:
+                        oldest = next(iter(cache))
+                        old = cache.pop(oldest)
+                        cache_bytes -= len(old) if isinstance(old, (bytes, str)) else 0
 
             for cache_path in disk_paths:
                 try:
                     if os.path.isfile(cache_path) and not os.path.islink(cache_path):
                         with open(cache_path, "rb") as fh:
                             raw = fh.read(_THUMB_FETCH_CAP + 1)
-                        if raw and len(raw) <= _THUMB_FETCH_CAP:
-                            return remember(raw)
+                        if raw and len(raw) <= _THUMB_FETCH_CAP and cover_cache.valid_jpeg(raw):
+                            remember(raw)
+                            self._cover_stat("disk_hits")
+                            result = raw
+                            return result
+                        if raw:
+                            try:
+                                os.unlink(cache_path)
+                            except OSError:
+                                pass
+                            self._cover_stat("corrupt")
                 except Exception:
                     pass
 
             from PIL import Image
+            import io
             with Image.open(cover) as original:
                 original.draft("RGB", (edge, edge))
                 original.thumbnail((edge, edge), Image.Resampling.LANCZOS)
@@ -9894,10 +10489,11 @@ class Api:
             finally:
                 im.close()
 
+            import tempfile
             for cache_path in disk_paths:
                 try:
                     if cache_path == persistent_path:
-                        with self._cover_cache_lock:
+                        with lock:
                             if getattr(self, "_cover_disk_root", None) != os.path.dirname(cache_path):
                                 os.makedirs(os.path.dirname(cache_path), exist_ok=True)
                                 self._cover_disk_count = len([
@@ -9916,7 +10512,7 @@ class Api:
                             if os.path.exists(tmp):
                                 os.unlink(tmp)
                         if not existed:
-                            with self._cover_cache_lock:
+                            with lock:
                                 self._cover_disk_count = getattr(self, "_cover_disk_count", 0) + 1
                     else:
                         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
@@ -9930,9 +10526,231 @@ class Api:
                                 os.unlink(tmp)
                 except Exception:
                     pass
-            return remember(raw)
+            remember(raw)
+            self._cover_stat("misses")
+            result = raw
+            return result
         except Exception:
+            return b""
+        finally:
+            if result:
+                self._cover_stat("bytes", len(result))
+            self._cover_stat("ms", elapsed=time.perf_counter() - started,
+                             served=bool(result))
+
+    def _cover_thumb(self, p, cover, size, seq=0, thumb_dir=None):
+        """旧 RPC 契约：返回 base64；内部复用 _cover_thumb_raw 的内存/磁盘缓存。"""
+        raw = self._cover_thumb_raw(p, cover, size, seq, thumb_dir)
+        if not raw:
             return ""
+        import base64
+        return base64.b64encode(raw).decode()
+
+    def _cover_disk_dirs(self):
+        dirs = []
+        try:
+            root = posix_compat.thumb_cache_dir()
+            if root:
+                dirs.append(root)
+        except Exception:
+            pass
+        dirs.append(os.path.join(config.APP_DIR, "detail_thumb_cache"))
+        return list(dict.fromkeys(os.path.abspath(d) for d in dirs if d))
+
+    @staticmethod
+    def _cover_cache_file(name):
+        """只把本模块写出的缩略图计入 GC，绝不碰 thumb_cache 里的其他用户文件。"""
+        import re
+        return bool(re.match(r"^[0-9a-f]{40}_\d+_\d+(?:_\d+)?\.jpg$", name)
+                    or re.match(r"^cov-\d+-[0-9a-f]{32}\.jpg$", name)
+                    or re.match(r"^[0-9a-f]{64}\.jpg$", name))
+
+    def _cover_disk_stats(self, refresh=False):
+        now = time.time()
+        cached = getattr(self, "_cover_disk_stats_cache", None)
+        if cached and not refresh and now - float(getattr(self, "_cover_disk_stats_at", 0) or 0) < 5:
+            return cached
+        out = {"dirs": [], "files": 0, "bytes": 0}
+        for root in self._cover_disk_dirs():
+            if not os.path.isdir(root):
+                continue
+            count = size = 0
+            try:
+                with os.scandir(root) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_file(follow_symlinks=False) and self._cover_cache_file(entry.name):
+                                count += 1
+                                size += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            out["dirs"].append({"path": root, "files": count, "bytes": size})
+            out["files"] += count
+            out["bytes"] += size
+        self._cover_disk_stats_cache = out
+        self._cover_disk_stats_at = now
+        return out
+
+    def cover_cache_stats(self):
+        """封面缓存观测：内存命中、磁盘命中、源图解码、字节与磁盘占用。"""
+        mem = getattr(self, "_cover_cache", {}) or {}
+        mem_bytes = sum(len(v) for v in mem.values() if isinstance(v, (bytes, str)))
+        stats = dict(getattr(self, "_cover_stats", {}) or {})
+        disk = self._cover_disk_stats(refresh=True)
+        return {"ok": True, "memory": {"entries": len(mem), "bytes": mem_bytes},
+                "stats": stats, "disk": disk, "roles": dict(cover_cache.ROLE_SIZES),
+                "base_url": browser_bridge.base_url()}
+
+    def cover_cache_gc(self, max_bytes=256 * 1024 * 1024, dry_run=False):
+        """按字节上限清理派生缩略图；只删本模块命名的文件，可 dry-run。"""
+        try:
+            max_bytes = max(16 * 1024 * 1024, int(max_bytes or 256 * 1024 * 1024))
+        except (TypeError, ValueError):
+            max_bytes = 256 * 1024 * 1024
+        files = []
+        for root in self._cover_disk_dirs():
+            if not os.path.isdir(root):
+                continue
+            try:
+                with os.scandir(root) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_file(follow_symlinks=False) and self._cover_cache_file(entry.name):
+                                stt = entry.stat(follow_symlinks=False)
+                                files.append((stt.st_mtime, stt.st_size, entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        total = sum(size for _, size, _ in files)
+        before = total
+        removed = removed_bytes = 0
+        for _, size, path in sorted(files, key=lambda item: item[0]):
+            if total <= max_bytes:
+                break
+            if dry_run:
+                removed += 1
+                removed_bytes += size
+                total -= size
+                continue
+            try:
+                os.unlink(path)
+                removed += 1
+                removed_bytes += size
+                total -= size
+            except OSError:
+                continue
+        if removed and not dry_run:
+            self._cover_disk_stats_cache = None
+        return {"ok": True, "dry_run": bool(dry_run), "before_bytes": before,
+                "removed": removed, "removed_bytes": removed_bytes, "after_bytes": total,
+                "limit_bytes": max_bytes}
+
+    def _cover_cache_startup(self):
+        """启动后低成本维护：超过上限才清理；不阻塞窗口与扫描。"""
+        try:
+            if self._cover_disk_stats(refresh=True)["bytes"] > 256 * 1024 * 1024:
+                self.cover_cache_gc(256 * 1024 * 1024)
+        except Exception:
+            pass
+
+    def _cover_registry(self):
+        lock = getattr(self, "_cover_tokens_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._cover_tokens_lock = lock
+        with lock:
+            if not isinstance(getattr(self, "_cover_tokens", None), dict):
+                self._cover_tokens = cover_cache.load_registry(cover_cache.registry_path(config.APP_DIR))
+            return self._cover_tokens
+
+    def cover_urls(self, paths, role="thumb"):
+        """返回模型封面在本机桥上的稳定 URL；页面由 WebView2 自己做 HTTP 磁盘缓存。"""
+        base = browser_bridge.base_url()
+        if not base:
+            return json.dumps({"ok": False, "urls": {}, "reason": "bridge_unavailable"}, ensure_ascii=False)
+        if isinstance(paths, str):
+            try:
+                paths = json.loads(paths)
+            except Exception:
+                paths = [paths]
+        if not isinstance(paths, (list, tuple)):
+            paths = []
+        edge = cover_cache.role_size(role)
+        registry = self._cover_registry()
+        out = {}
+        dirty = False
+        for p in list(paths)[:200]:
+            if not p or _cover_missing_get(p):
+                continue
+            cover = _cover_for(p)
+            if not cover or not os.path.isfile(cover):
+                cover = self._images_dir_first(p)
+                if cover:
+                    _cover_index_remember(p, cover)
+            if not cover or not os.path.isfile(cover):
+                _cover_missing_remember(p)
+                continue
+            try:
+                stt = os.stat(cover)
+            except OSError:
+                continue
+            token, changed = cover_cache.register(registry, p, cover)
+            dirty = dirty or changed
+            out[p] = "%s/api/cover?k=%s&edge=%d&v=%d" % (base, token, edge, int(stt.st_mtime_ns))
+        if dirty:
+            cover_cache.save_registry(cover_cache.registry_path(config.APP_DIR), registry)
+        _cover_index_save()
+        _cover_missing_save()
+        return json.dumps({"ok": True, "urls": out, "role": str(role or "thumb"),
+                           "edge": edge}, ensure_ascii=False)
+
+    def _cover_file_url(self, path, size=256, registry=None):
+        """独立图片文件（轮播帧/poster）的本机 URL；bridge 不可用返回空串。"""
+        base = browser_bridge.base_url()
+        if not base or not path or not os.path.isfile(path) or _is_reparse_path(path):
+            return ""
+        try:
+            stt = os.stat(path)
+        except OSError:
+            return ""
+        reg = registry if isinstance(registry, dict) else self._cover_registry()
+        token, changed = cover_cache.register_file(reg, path)
+        if changed:
+            self._cover_tokens_dirty = True
+        edge = cover_cache.normalize_edge(size)
+        return "%s/api/cover?k=%s&edge=%d&v=%d" % (base, token, edge, int(stt.st_mtime_ns))
+
+    def cover_http(self, k="", edge="256"):
+        """浏览器桥 /api/cover 的字节响应；只认 cover_urls 登记过的 token。"""
+        token = str(k or "").strip()
+        entry = self._cover_registry().get(token)
+        if not entry:
+            return {"ok": False, "code": 404, "msg": "封面令牌无效"}
+        cover = str(entry.get("cover") or "")
+        if not cover or not os.path.isfile(cover) or _is_reparse_path(cover):
+            return {"ok": False, "code": 404, "msg": "封面不存在"}
+        try:
+            wanted = cover_cache.normalize_edge(int(edge))
+        except (TypeError, ValueError, OverflowError):
+            wanted = cover_cache.role_size()
+        raw = self._cover_thumb_raw(entry.get("model") or "", cover, wanted, 0,
+                                    posix_compat.thumb_cache_dir())
+        if not raw:
+            return {"ok": False, "code": 404, "msg": "封面生成失败"}
+        try:
+            stt = os.stat(cover)
+            etag = '"%s-%d-%d-%d"' % (token[:16], wanted, int(stt.st_mtime_ns), int(stt.st_size))
+            import email.utils
+            last_modified = email.utils.formatdate(stt.st_mtime, usegmt=True)
+        except OSError:
+            etag = '"%s-%d"' % (token[:16], wanted)
+            last_modified = ""
+        return {"ok": True, "body": raw, "mime": "image/jpeg", "etag": etag,
+                "cache_control": "private, max-age=31536000, immutable",
+                "last_modified": last_modified}
 
     def get_covers(self, paths, size=64, cache_dir=None):
         """批量返回封面（JSON：{path: base64}），融合索引、示例帧回退与两套磁盘缓存。
@@ -9953,15 +10771,21 @@ class Api:
             except Exception:
                 thumb_dir = None
         for p in (paths or [])[:80]:
+            if _cover_missing_get(p):
+                continue
             cover = _cover_for(p)
             if not cover or not os.path.exists(cover):
                 cover = self._images_dir_first(p)
+                if cover:
+                    _cover_index_remember(p, cover)
             if not cover or not os.path.exists(cover):
+                _cover_missing_remember(p)
                 continue
             thumb = self._cover_thumb(p, cover, size, 0, thumb_dir)
             if thumb:
                 out[p] = thumb
         _cover_index_save()
+        _cover_missing_save()
         return json.dumps(out, ensure_ascii=False)
 
     def _remote_frame_thumb(self, url, size=_WATERFALL_THUMB_W):
@@ -9982,7 +10806,7 @@ class Api:
         self._warm_url_thumb(u, size)
         return _civitai_thumb_url(u, size)
 
-    def get_covers_multi(self, paths, size=220, n=3):
+    def get_covers_multi(self, paths, size=220, n=3, urls=False):
         """批量返回轮播帧（JSON：{path: [[src, isVideo], [mp4, True, poster, infoIndex], ...]}）。
 
         帧顺序 = **本地优先于远程**：封面（.preview.* 或 .images 里第一张**静帧**）→ 按 info 序号依次取帧，
@@ -10015,6 +10839,7 @@ class Api:
             thumb_dir = posix_compat.thumb_cache_dir()
         except Exception:
             thumb_dir = None
+        frame_registry = self._cover_registry() if urls is True else None
         for p in (paths or [])[:80]:
             try:
                 items = []
@@ -10054,10 +10879,15 @@ class Api:
                     stills = [local_by_idx[k] for k in sorted(local_by_idx) if k not in video_idx]
                     cover = (stills or unnumbered or [""])[0]
                 if cover and os.path.exists(cover):
-                    b = self._cover_thumb(p, cover, size, 0, thumb_dir)
-                    if b:
-                        items.append([_data(b), False])
+                    src = self._cover_file_url(cover, size, frame_registry) if urls is True else ""
+                    if src:
+                        items.append([src, False])
                         emitted.add(os.path.normcase(os.path.abspath(cover)))
+                    else:
+                        b = self._cover_thumb(p, cover, size, 0, thumb_dir)
+                        if b:
+                            items.append([_data(b), False])
+                            emitted.add(os.path.normcase(os.path.abspath(cover)))
                 # 封面占了哪个序号，那个序号的远程 URL 就不能再出一次。
                 # 只按 normcase 路径去重不够：封面常是 image_02.jpg（字典序首图或具名封面），
                 # 此时 local_by_idx[1] 命中「已出过」被跳过，循环却继续走远程分支，同一帧出两层。
@@ -10072,9 +10902,12 @@ class Api:
                     img = remote.get(i)
                     local_fp = local_by_idx.get(i)
                     if i not in video_idx and local_fp and os.path.normcase(os.path.abspath(local_fp)) not in emitted:
-                        b = self._cover_thumb(p, local_fp, size, seq, None)  # seq>0 仅内存缓存，防 thumb_cache 膨胀
-                        if b:
-                            items.append([_data(b), False])
+                        src = self._cover_file_url(local_fp, size, frame_registry) if urls is True else ""
+                        if not src:
+                            b = self._cover_thumb(p, local_fp, size, seq, None)
+                            src = _data(b) if b else ""
+                        if src:
+                            items.append([src, False])
                             seq += 1
                             emitted.add(os.path.normcase(os.path.abspath(local_fp)))
                         continue
@@ -10087,9 +10920,11 @@ class Api:
                         poster = ""
                         poster_fp = local_by_idx.get(i)
                         if poster_fp:
-                            b = self._cover_thumb(p, poster_fp, size, seq, None)
-                            if b:
-                                poster = _data(b)
+                            poster = self._cover_file_url(poster_fp, size, frame_registry) if urls is True else ""
+                            if not poster:
+                                b = self._cover_thumb(p, poster_fp, size, seq, None)
+                                if b:
+                                    poster = _data(b)
                         if not poster:
                             poster = self._remote_frame_thumb(_still_poster_url(img) or None)
                         local_uri = _file_uri(_find_local_video(base_p, i + 1))
@@ -10108,9 +10943,12 @@ class Api:
                     for fimg in unnumbered:
                         if os.path.normcase(os.path.abspath(fimg)) in emitted:
                             continue
-                        b = self._cover_thumb(p, fimg, size, seq, None)
-                        if b:
-                            items.append([_data(b), False])
+                        src = self._cover_file_url(fimg, size, frame_registry) if urls is True else ""
+                        if not src:
+                            b = self._cover_thumb(p, fimg, size, seq, None)
+                            src = _data(b) if b else ""
+                        if src:
+                            items.append([src, False])
                             seq += 1
                             emitted.add(os.path.normcase(os.path.abspath(fimg)))
                             if len(items) >= n:
@@ -10120,6 +10958,9 @@ class Api:
             except Exception:
                 continue
         _cover_index_save()
+        if urls is True and getattr(self, "_cover_tokens_dirty", False):
+            cover_cache.save_registry(cover_cache.registry_path(config.APP_DIR), frame_registry or {})
+            self._cover_tokens_dirty = False
         return json.dumps(out, ensure_ascii=False)
 
     def get_settings_dirty(self):
@@ -13016,6 +13857,100 @@ class Api:
             list(warnings) + list(plan.get("warnings") or [])))
         return plan
 
+    def reclaim_preview(self, keeper="shallow", keep_paths=None):
+        """跨根目录空间回收预览：内容哈希归组、保留项与 unknown；只读，不删除。"""
+        try:
+            import reclaim
+            roots = self._models_roots()
+            if not roots:
+                return {"ok": False, "msg": "还没有可用的模型目录", "groups": [],
+                        "totals": {}, "unknown": [], "warnings": []}
+            data, warnings = model_integrity.load_index(self._hash_index_path())
+            plan = reclaim.build_plan(getattr(self, "model_rows", None) or [],
+                                      data.get("entries") or {}, roots,
+                                      keeper=keeper if keeper in ("shallow", "newest", "oldest") else "shallow",
+                                      keep_paths=keep_paths)
+            plan["warnings"] = list(dict.fromkeys(
+                list(warnings) + list(plan.get("warnings") or [])))
+            return plan
+        except Exception as exc:
+            return {"ok": False, "msg": "空间回收预览失败：%s" % str(exc)[:200],
+                    "groups": [], "totals": {}, "unknown": [], "warnings": []}
+
+    def reclaim_apply(self, paths=None, confirm=False, batch_id=""):
+        """把预览中选中的重复副本移入回收站；确认前不执行，失败尽力整批回滚。"""
+        try:
+            import reclaim
+            if not confirm:
+                return {"ok": False, "need_confirm": True,
+                        "msg": "回收会把这些文件移入系统回收站；确认后才执行",
+                        "paths": list(paths or [])}
+            plan = self.reclaim_preview("shallow")
+            if not plan.get("ok"):
+                return plan
+            batch = str(batch_id or "").strip()[:80]
+            if not batch:
+                batch = "reclaim-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+
+            def trash_one(items):
+                return self._trash_paths_timed(items, timeout=25, batch=batch)
+
+            out = reclaim.apply_selection(plan, paths or [], trash_one,
+                                           restore_one=lambda items: app_trash.restore(config.APP_DIR, items))
+            out["batch_id"] = batch
+            if out.get("ok") and out.get("trashed"):
+                entry = operation_journal.record(
+                    self.operation_journal_path, "delete",
+                    "空间回收：%d 个重复副本（%s）" % (len(out["trashed"]), batch),
+                    [{"old": path} for path in out["trashed"]], True,
+                    {"batch": batch, "kind": "reclaim", "bytes": int(out.get("bytes") or 0)})
+                out["journal_id"] = entry["id"]
+                try:
+                    self._hash_index_remove(out["trashed"])
+                except Exception:
+                    pass
+            return out
+        except Exception as exc:
+            return {"ok": False, "msg": "空间回收失败：%s" % str(exc)[:200]}
+
+    def reclaim_undo(self, batch_id=""):
+        """按回收批次从系统回收站还原；只接受本应用记录过的批次。"""
+        try:
+            entries = app_trash.load(config.APP_DIR)["entries"]
+            batch = str(batch_id or "").strip()
+            if not batch:
+                reclaims = [row for row in entries
+                            if str(row.get("batch") or "").startswith("reclaim-")]
+                if not reclaims:
+                    return {"ok": False, "msg": "没有可撤销的空间回收批次"}
+                batch = str(reclaims[-1].get("batch") or "")
+            paths = [row["path"] for row in entries
+                     if str(row.get("batch") or "") == batch and row.get("status") == "trashed"]
+            if not paths:
+                return {"ok": False, "msg": "该批次没有可还原的文件"}
+            out = app_trash.restore(config.APP_DIR, paths)
+            out["batch_id"] = batch
+            if out.get("ok"):
+                out["msg"] = "已从回收站还原 %d 个文件" % len(out.get("restored") or [])
+            return out
+        except Exception as exc:
+            return {"ok": False, "msg": "撤销回收失败：%s" % str(exc)[:200]}
+
+    def _hash_index_remove(self, paths):
+        """回收成功后从内容索引移除，避免下一次预览把已删文件当成候选。"""
+        wanted = {model_integrity.norm_path(path) for path in paths or [] if str(path or "").strip()}
+        if not wanted:
+            return 0
+        path = self._hash_index_path()
+        with self._hash_index_lock:
+            data, _warnings = model_integrity.load_index(path)
+            entries = data.get("entries") or {}
+            removed = sum(1 for key in wanted if entries.pop(key, None) is not None)
+            if removed:
+                data["updated_at"] = int(time.time())
+                model_integrity.save_index(path, data)
+        return removed
+
     def get_dedupe_result(self):
         """Last completed review, independent of the shared operation progress."""
         try:
@@ -13794,6 +14729,195 @@ class Api:
         batches = batches if isinstance(batches, list) else []
         self._updates["batches"] = [batch] + [b for b in batches if isinstance(b, dict) and b.get("id") != batch["id"]][:19]
         return batch
+
+    # ---------------- 模型更新订阅 ----------------
+    def _watch_file(self):
+        return getattr(self, "_model_watch_path", "") or os.path.join(
+            config.APP_DIR, "model_watch.json")
+
+    def _watch_loop(self):
+        """每 5 分钟检查一次是否有到期订阅；实际网络请求仍按每订阅间隔节流。"""
+        stop = getattr(self, "_watch_stop", None)
+        if stop is None:
+            self._watch_stop = stop = threading.Event()
+        while not stop.wait(300):
+            try:
+                if self.cfg.get("model_watch_enabled") is not True:
+                    continue
+                import model_watch
+                due = model_watch.due(self._watch_file())
+                if due:
+                    self._watch_run([item["id"] for item in due])
+            except Exception:
+                continue
+
+    def model_watch_list(self):
+        """订阅列表 + 未读数 + stale；只读本地清单。"""
+        try:
+            import model_watch
+            out = model_watch.summary(self._watch_file())
+            out["enabled"] = self.cfg.get("model_watch_enabled") is True
+            out["interval_hours"] = int(self.cfg.get("model_watch_interval_hours") or 24)
+            out["state"] = dict(getattr(self, "_watch_state", None) or {})
+            return out
+        except Exception as exc:
+            return {"ok": False, "msg": "订阅读取失败：%s" % str(exc)[:200],
+                    "subscriptions": [], "total": 0, "unread": 0, "stale": 0}
+
+    def model_watch_add(self, model_id="", author="", name="", path="",
+                        local_version_id="", include_early_access=None,
+                        interval_hours=None):
+        """订阅模型或作者；path 可指向本地模型行，用于自动填 ID/版本。"""
+        try:
+            import model_watch
+            row = None
+            if path:
+                target = model_integrity.norm_path(path)
+                row = next((item for item in (getattr(self, "model_rows", None) or [])
+                            if model_integrity.norm_path(str(item.get("path") or "")) == target),
+                           None)
+                if row:
+                    model_id = model_id or row.get("modelId") or ""
+                    author = author or row.get("author") or ""
+                    name = name or row.get("name") or ""
+                    local_version_id = local_version_id or row.get("verId") or ""
+            local_versions = {}
+            for item in getattr(self, "model_rows", None) or []:
+                mid = str(item.get("modelId") or "")
+                if not mid or not item.get("verId"):
+                    continue
+                if item.get("author") and author and str(item.get("author")).casefold() == str(author).casefold():
+                    local_versions[mid] = str(item.get("verId") or "")
+            if row:
+                mid = str(row.get("modelId") or "")
+                if mid:
+                    local_versions[mid] = str(row.get("verId") or "")
+            if include_early_access is None:
+                include_early_access = self.cfg.get("model_watch_include_early_access") is True
+            if interval_hours is None:
+                interval_hours = self.cfg.get("model_watch_interval_hours") or 24
+            item = model_watch.add(self._watch_file(), model_id, author, name,
+                                   local_version_id, include_early_access, interval_hours,
+                                   local_versions=local_versions)
+            if self.cfg.get("model_watch_enabled") is True and not getattr(
+                    self, "_watch_thread_started", False):
+                self._watch_thread_started = True
+                threading.Thread(target=self._watch_loop, daemon=True).start()
+            return {"ok": True, "subscription": item}
+        except ValueError as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+        except Exception as exc:
+            return {"ok": False, "msg": "订阅失败：%s" % str(exc)[:200]}
+
+    def model_watch_remove(self, watch_id):
+        try:
+            import model_watch
+            removed = model_watch.remove(self._watch_file(), watch_id)
+            return {"ok": bool(removed), "removed": removed,
+                    "msg": "已取消订阅" if removed else "订阅不存在"}
+        except Exception as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+
+    def model_watch_ignore(self, watch_id, version_id):
+        try:
+            import model_watch
+            return model_watch.ignore_version(self._watch_file(), watch_id, version_id)
+        except Exception as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+
+    def model_watch_ack(self, watch_id, version_ids=None):
+        try:
+            import model_watch
+            return model_watch.acknowledge(self._watch_file(), watch_id, version_ids)
+        except Exception as exc:
+            return {"ok": False, "msg": str(exc)[:200]}
+
+    def _watch_fetch_model(self, model_id):
+        if not getattr(self, "api", None):
+            return None
+        return self.api.get_model(str(model_id))
+
+    def _watch_run(self, watch_ids=None):
+        """同步执行一次到期检查；调用方负责放到后台线程。绝不下载/购买。"""
+        import model_watch
+        wanted = {str(item) for item in (watch_ids or []) if str(item)}
+        data = model_watch.load(self._watch_file())
+        subs = [item for item in data["subscriptions"]
+                if not wanted or item["id"] in wanted]
+        checked = new = 0
+        errors = []
+        if not subs:
+            return {"ok": False, "msg": "没有到期订阅", "checked": 0}
+        for item in subs:
+            try:
+                if item.get("kind") == "author":
+                    rows = [row for row in (getattr(self, "model_rows", None) or [])
+                            if str(row.get("author") or "").casefold() ==
+                            str(item.get("author") or "").casefold()
+                            and row.get("modelId")]
+                    seen = set()
+                    models = []
+                    for row in rows:
+                        model_id = str(row.get("modelId"))
+                        if model_id in seen:
+                            continue
+                        seen.add(model_id)
+                        fetched = self._watch_fetch_model(model_id)
+                        if isinstance(fetched, dict):
+                            models.append(fetched)
+                        if len(models) >= 50:
+                            break
+                    out = model_watch.check_author(self._watch_file(), item["id"], models)
+                else:
+                    fetched = self._watch_fetch_model(item.get("model_id"))
+                    if not isinstance(fetched, dict):
+                        raise RuntimeError("接口未返回模型")
+                    out = model_watch.check_model(self._watch_file(), item["id"], fetched)
+                checked += 1
+                new += int(out.get("new") or 0)
+            except Exception as exc:
+                model_watch.check_failed(self._watch_file(), item["id"], str(exc)[:300])
+                errors.append({"id": item["id"], "msg": str(exc)[:200]})
+        self._watch_state = {"running": False, "checked_at": int(time.time()),
+                             "msg": "已检查 %d 个订阅" % checked,
+                             "new": new, "errors": errors}
+        return {"ok": not errors, "checked": checked, "new": new, "errors": errors,
+                "msg": self._watch_state["msg"]}
+
+    def model_watch_check(self, watch_id="", force=False, wait=False):
+        """检查订阅更新；默认后台。失败保留上次结果并标 stale。"""
+        import model_watch
+        if getattr(self, "_watch_state", {}).get("running"):
+            return {"ok": True, "started": False, "msg": "正在检查订阅"}
+        if watch_id:
+            item = model_watch.get(self._watch_file(), watch_id)
+            ids = [watch_id] if item else []
+        else:
+            ids = [item["id"] for item in model_watch.due(self._watch_file(), force=force)]
+        if not ids:
+            return {"ok": True, "started": False, "msg": "没有到期的订阅"}
+        state = {"running": True, "checked_at": 0, "msg": "正在检查订阅…",
+                 "new": 0, "errors": []}
+        self._watch_state = state
+
+        def work():
+            try:
+                result = self._watch_run(ids)
+                state.update({"new": int(result.get("new") or 0),
+                              "errors": result.get("errors") or []})
+            except Exception as exc:
+                state.update({"errors": [{"id": "", "msg": str(exc)[:300]}],
+                              "msg": "检查失败"})
+            finally:
+                state["running"] = False
+                state["checked_at"] = int(time.time())
+
+        if wait:
+            work()
+            return {"ok": not bool(state.get("errors")), "started": True,
+                    "msg": state.get("msg"), "state": dict(state)}
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True, "started": True, "msg": "已开始检查订阅", "state": dict(state)}
 
     def get_model_updates(self):
         """缓存的更新检查结果（模型列表挂 ❗ 用）+ 上次检查时间

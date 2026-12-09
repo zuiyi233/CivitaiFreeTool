@@ -576,6 +576,10 @@ def main():
     try:
         import config
         _cfg = config.load()
+        try:
+            config.migrate_secrets()
+        except Exception:
+            pass
     except Exception:
         _cfg = {}
     if _launch_ui_mode(sys.argv,_cfg)=='browser':

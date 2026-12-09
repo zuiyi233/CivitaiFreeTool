@@ -12,7 +12,7 @@ RECORD_NAME = 'data_location.json'
 JSON_NAMES = ('user_config.json','download_tasks.json','download_history.json','model_updates.json',
               'update_whitelist.json','update_journal.json','analyzed_workflows.json',
               'todo_downloads.json','organize_log.json','model_archive.json',
-              'smart_albums.json','ext_archive_history.json','model_dispositions.json',
+              'smart_albums.json','ext_archive_history.json','tab_cleanup.json','asset_state.json','download_batches.json','model_watch.json','extension_logs.json','model_dispositions.json',
               'jobs.json','repair_sessions.json','storage_move_journal.json',
               'operation_journal.json','saved_searches.json','recent_searches.json',
               'comfy_install_journal.json','app_trash.json','state_schema.json',

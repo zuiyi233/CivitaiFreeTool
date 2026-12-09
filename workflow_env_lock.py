@@ -160,6 +160,7 @@ def build_lock(workflow_row, status, matches, now=None):
             "match": _text(match.get("match"), 20) or "unknown",
             "model_id": _text(match.get("model_id"), 40),
             "version_id": _text(match.get("version_id"), 40),
+            "sha256": _text(match.get("sha256_full"), 64).lower(),
         })
 
     notes = []
@@ -232,6 +233,8 @@ def validate_lock(raw):
             "match": _text(item.get("match"), 20) or "unknown",
             "model_id": _text(item.get("model_id"), 40),
             "version_id": _text(item.get("version_id"), 40),
+            "sha256": _text(item.get("sha256"), 64).lower()
+                      if len(_text(item.get("sha256"), 64)) == 64 else "",
         })
     for item in (raw.get("classes") or [])[:MAX_CLASSES]:
         cls = _text(item.get("class_type") if isinstance(item, dict) else item, 200)
@@ -332,6 +335,13 @@ def diff_lock(lock, status, index):
             state = "exact"
         else:
             state = "candidate"
+        lock_hash = str(item.get("sha256") or "").lower()
+        local_hash = str(match.get("sha256_full") or "").lower()
+        hash_state = ("not_locked" if not lock_hash else
+                      "unknown" if not local_hash else
+                      "match" if lock_hash == local_hash else "mismatch")
+        if hash_state == "mismatch":
+            state = "hash_mismatch" if state == "local" else state
         model_counts[state] = model_counts.get(state, 0) + 1
         model_rows.append({
             "name": item.get("name") or "",
@@ -341,6 +351,9 @@ def diff_lock(lock, status, index):
             "state": state,
             "model_id": item.get("model_id") or "",
             "version_id": item.get("version_id") or "",
+            "sha256": lock_hash,
+            "local_sha256": local_hash,
+            "hash_state": hash_state,
             "local_count": len(match.get("paths") or []) if match.get("ambiguous") else int(bool(match.get("local"))),
         })
 
@@ -380,6 +393,8 @@ def diff_lock(lock, status, index):
                 "可按版本精确补齐" if row["state"] == "exact" else "需要选择版本或候选"))
         elif row["state"] == "duplicate":
             suggestions.append("本机同名模型有多份：%s" % (row["name"] or "未命名"))
+        elif row["state"] == "hash_mismatch":
+            suggestions.append("模型 SHA256 与锁文件不一致，未自动替换：%s" % (row["name"] or "未命名"))
     if class_counts["missing"]:
         suggestions.append("有 %d 类节点在本机不可用" % class_counts["missing"])
 
@@ -390,7 +405,8 @@ def diff_lock(lock, status, index):
         notes.append("未找到节点映射：未装节点包的归属无法自动判断。")
     differences = (pack_counts["missing"] + pack_counts["changed"] + pack_counts["disabled"]
                    + model_counts["exact"] + model_counts["candidate"]
-                   + model_counts["duplicate"] + class_counts["missing"])
+                   + model_counts["duplicate"] + model_counts.get("hash_mismatch", 0)
+                   + class_counts["missing"])
     return {
         "ok": True,
         "workflow": lock.get("workflow") or {},

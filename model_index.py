@@ -279,6 +279,25 @@ def search(path, query="", filters=None, limit=50, offset=0):
         conn.close()
 
 
+def documents(path, limit=200000):
+    """只读导出索引内的模型展示字段，供统一检索在未扫描时复用。"""
+    if not os.path.isfile(path):
+        return []
+    try:
+        conn = _connect(path)
+        try:
+            _ensure(conn)
+            rows = conn.execute(
+                "SELECT path,name,civitai_name,base,type,author,folder,tags,model_id,"
+                "version_id,size,mtime FROM models ORDER BY mtime DESC LIMIT ?",
+                [max(1, min(200000, int(limit or 200000)))]).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return []
+
+
 def stats(path):
     if not os.path.isfile(path):
         return {"ok": True, "exists": False, "count": 0, "bytes": 0}

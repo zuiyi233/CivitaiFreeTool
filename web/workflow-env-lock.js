@@ -179,6 +179,7 @@
       st.loading = false;
       if (!raw.ok) throw new Error(raw.msg || "环境锁导出失败");
       st.lock = raw.lock || {};
+      st.filename = raw.filename || "workflow.lock.json";
       render();
     } catch (e) {
       if (current !== st) return;
@@ -198,7 +199,7 @@
 
   async function saveLock(st) {
     if (!st.lock) return;
-    const name = String(((st.lock.workflow || {}).name) || "workflow") + "-env-lock.json";
+    const name = st.filename || "workflow.lock.json";
     st.message = "正在保存…";
     render();
     try {

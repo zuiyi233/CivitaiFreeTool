@@ -23,15 +23,20 @@ const TABS = [
   { id: 14, windowId: 3, title: 'GitHub', url: 'https://github.com/x/y?token=OUTSIDE' },
   { id: 15, windowId: 3, title: 'Image', url: 'https://civitai.com/images/123' },
   { id: 16, windowId: 3, title: 'No version | Civitai', url: 'https://civitai.red/models/777/foo' },
+  { id: 17, windowId: 3, title: 'Post | Civitai', url: 'https://civitai.red/posts/456?token=SECRET' },
+  { id: 18, windowId: 3, title: 'Image duplicate', url: 'https://civitai.red/images/123?token=DUP' },
 ];
 
 const payload = CftTabIndex.buildPayload(TABS, { source: 'chrome-extension' });
 assert.equal(payload.v, 1);
+assert.equal(payload.protocol, 2);
+assert(payload.features.includes('media_ledger'));
 assert.equal(payload.source, 'chrome-extension');
 assert.equal(payload.ext_version, '');
 assert.equal(payload.tabs.length, 3);
+assert.equal(payload.media.length, 2);
 assert.deepEqual(JSON.parse(JSON.stringify(payload.counts)),
-  { tabs: 6, civitai: 5, models: 3, windows: 3, discarded: 1 });
+  { tabs: 8, civitai: 7, models: 3, media: 2, images: 1, posts: 1, windows: 3, discarded: 1 });
 ok('只保留 C 站模型页并统计全部标签页/窗口');
 
 const versioned = CftTabIndex.buildPayload(TABS, { source: 'chrome-extension', extVersion: '2.6.1' });
@@ -45,11 +50,22 @@ assert.equal(first.url, 'https://civitai.red/models/1264662/live-wallpaper-style
 assert.equal(first.modelId, '1264662');
 assert.equal(first.versionId, '3351608');
 assert.equal(first.copies, 2);
+assert.equal(JSON.stringify(first.tabIds), JSON.stringify([11, 12]));
 assert.equal(first.active, true);
 assert.equal(first.pinned, true);
 assert(!JSON.stringify(payload).includes('SECRET'));
 assert(!JSON.stringify(payload).includes('OUTSIDE'));
 assert(!JSON.stringify(payload).includes('token'));
+const image = payload.media.find((r) => r.kind === 'image');
+const post = payload.media.find((r) => r.kind === 'post');
+assert.equal(image.imageId, '123');
+assert.equal(image.postId, '');
+assert.equal(JSON.stringify(image.tabIds), JSON.stringify([15, 18]));
+assert.equal(image.copies, 2);
+assert.equal(post.postId, '456');
+assert.equal(post.imageId, '');
+assert.equal(post.url, 'https://civitai.red/posts/456');
+assert(!JSON.stringify(payload.media).includes('SECRET'));
 ok('同版本跨 red/com 合并，URL 去掉 token/utm，保留 active/pinned');
 
 const other = payload.tabs.find((r) => r.versionId === '9999');
@@ -72,8 +88,14 @@ assert.equal(CftTabIndex.isCivitaiSite('https://civitai.red:8443/models/1'), fal
 assert.equal(CftTabIndex.isCivitaiSite('https://evil.example.com/models/1'), false);
 ok('关闭只看站点根：www/civitai.red 通过，CDN 子域与端口一律不认');
 
-const cmd = CftTabIndex.parseCloseCommand({ tab_close: { id: 7, tab_ids: [11, 11, -1, '12', 13] } });
-assert.equal(JSON.stringify(cmd), JSON.stringify({ id: 7, tabIds: [11, 13] }));
+const cmd = CftTabIndex.parseCloseCommand({ tab_close: { id: 7, tab_ids: [11, 11, -1, '12', 13], force: true } });
+assert.equal(JSON.stringify(cmd), JSON.stringify({ id: 7, tabIds: [11, 13], rows: [], kind: 'close', force: true }));
+const reopen = CftTabIndex.parseCloseCommand({ tab_reopen: { id: 8, rows: [
+  { tabId: 21, url: 'https://civitai.red/images/1', title: 'x' },
+  { tabId: 22, url: 'https://evil.example.com/x', title: 'bad' }] } });
+assert.equal(reopen.kind, 'reopen');
+assert.equal(reopen.tabIds.length, 1);
+assert.equal(reopen.rows[0].url, 'https://civitai.red/images/1');
 ok('关闭指令只认正整数 tabId，去重并丢掉非法值');
 
 for (const bad of [{}, { tab_close: null }, { tab_close: { id: 0, tab_ids: [1] } },
@@ -93,7 +115,7 @@ const sent = CftTabIndex.buildPayload(TABS, {
   commandResult: { id: 7, closed: [11, 'x'], skipped: [{ tabId: 12, reason: 'gone' }], failed: [], title: 'SECRET' },
 });
 assert.equal(JSON.stringify(sent.command_result),
-  JSON.stringify({ id: 7, closed: [11], skipped: [{ tabId: 12, reason: 'gone' }], failed: [] }));
+  JSON.stringify({ id: 7, closed: [11], skipped: [{ tabId: 12, reason: 'gone' }], failed: [], opened: [] }));
 assert(!JSON.stringify(sent).includes('SECRET'));
 ok('回执只带 tabId 与原因，标题等页面信息不外传');
 

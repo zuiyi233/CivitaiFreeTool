@@ -2,6 +2,8 @@
 user_config.json
 cover_index.json
 cover_index.json.tmp
+cover_missing.json
+cover_tokens.json
 download_tasks.json
 download_history.json
 user_config.json.bak
@@ -13,6 +15,16 @@ analyzed_workflows.json
 analyzed_workflows.json.bak
 model_updates.json
 model_updates.json.bak
+tab_cleanup.json
+tab_cleanup.json.bak
+asset_state.json
+asset_state.json.bak
+download_batches.json
+download_batches.json.bak
+model_watch.json
+model_watch.json.bak
+extension_logs.json
+extension_logs.json.bak
 update_journal.json
 update_journal.json.bak
 model_hash_index.json

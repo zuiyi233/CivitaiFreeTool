@@ -212,8 +212,11 @@
           ((result.warnings || []).length ? '<div style="margin-top:10px" class="stc-dim">' +
             result.warnings.map((w) => "· " + escText(w)).join("<br>") + "</div>" : "") +
           '<div style="margin-top:10px"><button class="btn" data-stc="tier">' +
-            escText(t("storage.tierPlan")) + "</button></div>" +
+            escText(t("storage.tierPlan")) + "</button>" +
+            '<button class="btn" data-stc="reclaim" style="margin-left:8px">' +
+            escText(t("storage.reclaim")) + "</button></div>" +
           '<div data-stc="tier-out" style="margin-top:6px"></div>' +
+          '<div data-stc="reclaim-out" style="margin-top:10px"></div>' +
           renderMovePanel(result.roots || []);
         bindMove(out);
         const tierBtn = out.querySelector('[data-stc="tier"]');
@@ -234,6 +237,7 @@
               " · " + escText(item.reason) + "</div></div><span>" + fmtSize(item.size) +
               "</span></div>").join("");
         };
+        bindReclaim(out, result.roots || []);
       };
       const scanBtn = body.querySelector('[data-stc="scan"]');
       scanBtn.onclick = async () => {
@@ -246,6 +250,103 @@
           (p) => { scanBtn.disabled = false; renderResult(p.result); note(t("storage.scanDone")); });
       };
     });
+  }
+
+  function bindReclaim(out, roots) {
+    const btn = out.querySelector('[data-stc="reclaim"]');
+    const box = out.querySelector('[data-stc="reclaim-out"]');
+    if (!btn || !box) return;
+    let plan = null;
+    let armed = false;
+    let lastBatch = "";
+    const renderPlan = (data) => {
+      plan = data;
+      if (!data || !data.ok) {
+        box.innerHTML = '<div class="stc-error">' + escText((data && data.msg) || t("storage.scanFailed")) + "</div>";
+        return;
+      }
+      const groups = data.groups || [];
+      const totals = data.totals || {};
+      if (!groups.length) {
+        box.innerHTML = '<div class="stc-dim">' + escText(t("storage.reclaimEmpty")) +
+          (totals.unknown ? " · " + escText(String(totals.unknown)) + " " + escText(t("common.unknown")) : "") + "</div>" +
+          (lastBatch ? '<button class="btn" data-stc-reclaim="undo">' + escText(t("storage.reclaimUndo")) + "</button>" : "");
+        bindUndo();
+        return;
+      }
+      const rows = groups.map((group, index) => {
+        const keep = group.keep || {};
+        return '<div class="stc-row" style="align-items:flex-start"><div class="grow">' +
+          '<b>' + escText(keep.path || keep.name || "") + "</b>" +
+          '<div class="stc-dim">' + escText(t("storage.reclaimLine", {
+            count: group.count || 0, size: fmtSize(group.bytes) })) + "</div>" +
+          (group.duplicates || []).map((item, j) =>
+            '<label style="display:block;margin-top:4px"><input type="checkbox" checked ' +
+            'data-reclaim-group="' + index + '" data-reclaim-item="' + j + '"> ' +
+            escText(item.path || "") + " · " + fmtSize(item.size) + "</label>").join("") +
+          "</div></div>";
+      }).join("");
+      box.innerHTML = '<div class="stc-dim">' + escText(t("storage.reclaimHint")) +
+        (totals.unknown ? "<br>" + escText(String(totals.unknown)) + " " +
+          escText(t("common.unknown")) + " · " + fmtSize(totals.unknown_bytes) : "") + "</div>" + rows +
+        '<button class="btn btn-primary" data-stc-reclaim="apply" style="margin-top:8px">' +
+        escText(t("storage.reclaimApply")) + "</button>" +
+        (lastBatch ? '<button class="btn" data-stc-reclaim="undo" style="margin-left:8px">' +
+          escText(t("storage.reclaimUndo")) + "</button>" : "");
+      bindActions();
+    };
+    const bindUndo = () => {
+      const undo = box.querySelector('[data-stc-reclaim="undo"]');
+      if (undo) undo.onclick = async () => {
+        undo.disabled = true;
+        const res = await call("reclaim_undo", lastBatch);
+        undo.disabled = false;
+        if (res.ok) {
+          lastBatch = "";
+          note(t("storage.reclaimUndone", { count: (res.restored || []).length }));
+          renderPlan(plan);
+        } else {
+          note(res.msg || "undo failed");
+        }
+      };
+    };
+    const bindActions = () => {
+      const applyBtn = box.querySelector('[data-stc-reclaim="apply"]');
+      if (applyBtn) applyBtn.onclick = async () => {
+        if (!armed) {
+          armed = true;
+          applyBtn.textContent = t("storage.reclaimApply") + " · " + t("common.confirm");
+          return;
+        }
+        const paths = [];
+        box.querySelectorAll("[data-reclaim-group]").forEach((input) => {
+          if (!input.checked) return;
+          const group = (plan.groups || [])[Number(input.dataset.reclaimGroup)] || {};
+          const item = (group.duplicates || [])[Number(input.dataset.reclaimItem)] || {};
+          if (item.path) paths.push(item.path);
+        });
+        if (!paths.length) { note(t("storage.reclaimEmpty")); return; }
+        applyBtn.disabled = true;
+        const res = await call("reclaim_apply", paths, true);
+        applyBtn.disabled = false;
+        armed = false;
+        if (!res.ok) {
+          note(t("storage.reclaimFailed", { msg: res.msg || "" }));
+          return;
+        }
+        lastBatch = res.batch_id || "";
+        note(t("storage.reclaimDone", { count: (res.trashed || []).length, size: fmtSize(res.bytes) }));
+        renderPlan({ ok: true, groups: [], totals: {}, unknown: [], warnings: [] });
+      };
+      bindUndo();
+    };
+    btn.onclick = async () => {
+      btn.disabled = true;
+      box.innerHTML = '<div class="stc-dim">' + escText(t("common.loading")) + "</div>";
+      const data = await call("reclaim_preview");
+      btn.disabled = false;
+      renderPlan(data);
+    };
   }
 
   function renderMovePanel(roots) {

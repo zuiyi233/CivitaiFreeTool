@@ -11,6 +11,8 @@ import time
 
 CURRENT = 1
 MANIFEST = "state_schema.json"
+FILE_TARGETS = {"asset_state.json": 1, "download_batches.json": 1, "tab_cleanup.json": 1,
+                "model_watch.json": 1, "extension_logs.json": 1}
 BACKUP_DIR = "state_migrations"
 SECRET_FILES = ("user_config.json",)
 # 迁移前备份覆盖 app_state.STATE_FILES 的全部非密钥状态文件；密钥文件单独由
@@ -50,14 +52,17 @@ def _write_json(path, data):
 def manifest(app_dir):
     data = _read_json(_path(app_dir))
     if not isinstance(data, dict):
-        return {"version": 0, "migrated_at": 0, "files": []}
+        return {"version": 0, "migrated_at": 0, "files": [], "file_versions": {}}
     try:
         version = int(data.get("version") or 0)
     except (TypeError, ValueError, OverflowError):
         version = 0
+    versions = data.get("file_versions") if isinstance(data.get("file_versions"), dict) else {}
     return {"version": max(0, version),
             "migrated_at": int(data.get("migrated_at") or 0),
-            "files": list(data.get("files") or [])}
+            "files": list(data.get("files") or []),
+            "file_versions": {str(k): int(v) for k, v in versions.items()
+                              if isinstance(v, int) or str(v).isdigit()}}
 
 
 def _normalize_jobs(data):
@@ -113,10 +118,13 @@ def preview(app_dir):
     current = manifest(app_dir)["version"]
     pending = [version for version in sorted(MIGRATIONS) if version > current]
     files = [name for name in FILES if os.path.isfile(os.path.join(app_dir, name))]
+    versions = manifest(app_dir)["file_versions"]
     return {"ok": True, "current": current, "target": CURRENT,
             "future": current > CURRENT, "pending": pending, "files": files,
             "tracked": list(FILES), "uncovered": [name for name in SECRET_FILES
                                                   if os.path.isfile(os.path.join(app_dir, name))],
+            "file_versions": versions,
+            "target_file_versions": {name: FILE_TARGETS.get(name, 1) for name in files},
             "backup": os.path.join(app_dir, BACKUP_DIR)}
 
 
@@ -144,8 +152,11 @@ def migrate(app_dir, dry_run=True, now=None):
                 shutil.copy2(source, os.path.join(backup, name))
         for version in info["pending"]:
             changed.extend(MIGRATIONS[version](app_dir))
+        versions = dict(manifest(app_dir).get("file_versions") or {})
+        for name in info["files"]:
+            versions[name] = FILE_TARGETS.get(name, 1)
         _write_json(_path(app_dir), {"version": CURRENT, "migrated_at": int(now or time.time()),
-                                     "files": changed, "backup": backup})
+                                     "files": changed, "file_versions": versions, "backup": backup})
     except Exception as exc:
         return {**info, "ok": False, "changed": changed, "dry_run": False,
                 "backup": backup, "msg": "状态迁移失败，清单未切换；原文件仍可用：%s"

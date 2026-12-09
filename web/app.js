@@ -270,6 +270,14 @@ async function loadDdThumbs(rootEl, paths, size) {
   try {
     const list = (paths || []).filter(Boolean);
     if (!list.length) return;
+    const res = await loadCoverUrls(list, "thumb");
+    if (res.ok) {
+      rootEl.querySelectorAll("img.dd-thumb").forEach((img) => {
+        const url = res.urls[img.dataset.path];
+        if (url) img.src = url;
+      });
+      return;
+    }
     const json = await api.call("get_covers", list, size || 96);
     const covers = JSON.parse(json || "{}");
     rootEl.querySelectorAll("img.dd-thumb").forEach((img) => {
@@ -308,7 +316,8 @@ const state = {
   models: [],
   display: [],
   mmChecked: new Set(),
-  coverCache: new Map(),   // 前端封面缓存（path → dataURI）：重绘时同步填充，删除/刷新不再闪屏
+  coverCache: new Map(),   // 旧 base64 封面兜底缓存（path → dataURI），端点不可用时才用
+  coverUrls: new Map(),    // 本机 /api/cover URL（path → http URL）：交给 WebView2 做跨启动 HTTP 缓存
   coverCacheMulti: new Map(), // 瀑布流轮播帧缓存（path → [[src,isVideo],...]，视频帧多一格首帧静图 [mp4Src,true,posterSrc]）：get_covers_multi 批量预取，不影响单图链路
   mmSel: new Set(),
   mmSort: { col: "name", rev: false },
@@ -1386,13 +1395,19 @@ async function loadDlThumbs(tasks) {
     const covers=typeof result==='string'?JSON.parse(result):result||{};
     const done=todo.filter(t=>!covers[t.id] && t.status==='done' && t.dest_dir);
     if(done.length){
-      const cached=JSON.parse(await api.call('get_covers',done.map(t=>t.dest_dir+'\\'+t.filename),512)||'{}');
-      done.forEach(t=>{const b=cached[t.dest_dir+'\\'+t.filename];if(b)covers[t.id]=b;});
+      const paths=done.map(t=>t.dest_dir+'\\'+t.filename);
+      const res=await loadCoverUrls(paths,'thumb');
+      if(res.ok){done.forEach(t=>{const u=res.urls[t.dest_dir+'\\'+t.filename];if(u)covers[t.id]=u;});}
+      else{
+        const cached=JSON.parse(await api.call('get_covers',paths,512)||'{}');
+        done.forEach(t=>{const b=cached[t.dest_dir+'\\'+t.filename];if(b)covers[t.id]=b;});
+      }
     }
     for(const task of todo)if(covers[task.id]){
-      state.dlThumbs[task.id]=covers[task.id];
+      const cover=String(covers[task.id]);
+      state.dlThumbs[task.id]=cover;
       const row=$('#dlTable tbody tr[data-task-id="'+CSS.escape(task.id)+'"]');
-      if(row){const img=document.createElement('img');img.className='thumb';img.alt='';img.src='data:image/jpeg;base64,'+covers[task.id];row.querySelector('.c-thumb').replaceChildren(img);}
+      if(row){const img=document.createElement('img');img.className='thumb';img.alt='';img.src=/^https?:/i.test(cover)?cover:'data:image/jpeg;base64,'+cover;row.querySelector('.c-thumb').replaceChildren(img);}
     }
   }catch(_){}finally{todo.forEach(t=>_dlThumbLoading.delete(t.id));}
 }
@@ -1832,34 +1847,127 @@ async function loadUpdThumbs() {
   const paths = imgs.map((i) => i.dataset.path).filter(Boolean);
   if (!paths.length) return;
   try {
-    const json = await api.call("get_covers", Array.from(new Set(paths)),256);
+    const res = await loadCoverUrls(Array.from(new Set(paths)), "thumb");
+    if (res.ok) {
+      imgs.forEach((i) => { const url = res.urls[i.dataset.path]; if (url) i.src = url; });
+      return;
+    }
+    const json = await api.call("get_covers", Array.from(new Set(paths)), 256);
     const covers = JSON.parse(json || "{}");
     imgs.forEach((i) => { const b = covers[i.dataset.path]; if (b) i.src = "data:image/jpeg;base64," + b; });
   } catch (e) { /* 缩略图失败不影响 */ }
 }
 
 function _applyCoverCache(root) {
-  // 重绘后立刻用缓存同步填充已加载过的封面（同一 JS 任务内完成 → 不闪屏）
+  // 重绘后立刻用已有 URL/base64 同步填充；URL 走 WebView2 缓存，不再把 68 MB 图片塞进 JS 堆。
   const scope = root || document;
   scope.querySelectorAll("img.thumb, img.ms-img").forEach((img) => {
     const p = img.dataset.path;
-    if (!p || !state.coverCache) return;
-    const du = state.coverCache.get(p);
-    if (du && !String(img.src || "").startsWith("data:")) {
-      img.src = du;
+    if (!p) return;
+    const url = state.coverUrls && state.coverUrls.get(p);
+    const old = state.coverCache && state.coverCache.get(p);
+    const next = url || old;
+    if (next && !String(img.src || "").startsWith("http") && !String(img.src || "").startsWith("data:")) {
+      img.src = next;
       const w = img.closest(".ms-img-wrap");
       if (w && w.dataset.ph === "loading") w.dataset.ph = "ok";
     }
   });
 }
 const mmMissingCovers=new Set(),mmCoverEdges=new Map(),mmCoverRevisions=new Map();
-function mmInvalidateCover(path){state.coverCache.delete(path);mmMissingCovers.delete(path);mmCoverEdges.delete(path);mmCoverRevisions.set(path,(mmCoverRevisions.get(path)||0)+1);}let mmThumbObserver=null,mmThumbQueue=new Map(),mmThumbNodes=new Map(),mmThumbBusy=false;
-function mmRequiredCoverEdge(){const zoom=Number(document.documentElement.style.zoom)||1,dpr=Math.max(1,devicePixelRatio||1),width=state.mmView==='list'?Math.max(1024,($('#mmTableWrap')?.clientWidth||1200)*.65):Number(state.cfg.masonry_card_width||320);return Math.min(1280,Math.max(320,Math.ceil(width*zoom*dpr/64)*64));}
-function mmApplyThumb(path,source,phase){for(const img of mmThumbNodes.get(path)||[]){if(!img.isConnected||img.dataset.coverNear!=='true')continue;const wrap=img.closest('.ms-img-wrap');if(source&&img.getAttribute('src')!==source){img.onload=()=>{if(img.naturalWidth&&img.naturalHeight)img.style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;if(wrap)wrap.dataset.ph='ok';};img.onerror=()=>{img.removeAttribute('src');mmInvalidateCover(path);if(wrap)wrap.dataset.ph='fail';};img.src=source;}if(wrap)wrap.dataset.ph=phase;}}
-function mmTrimCoverCache(){let bytes=0;for(const v of state.coverCache.values())bytes+=v.length*2;while(state.coverCache.size>mmPlan().cacheEntries||bytes>mmPlan().cacheMB*1024*1024){const key=state.coverCache.keys().next().value;if(key===undefined)break;bytes-=state.coverCache.get(key).length*2;state.coverCache.delete(key);mmCoverEdges.delete(key);}}
-async function mmPumpThumbs(){if(mmThumbBusy)return;mmThumbBusy=true;try{while(mmThumbQueue.size){if(!$('#page-models.active')||document.hidden){mmThumbQueue.clear();break;}const batch=[...mmThumbQueue.keys()].slice(0,4);batch.forEach(p=>mmThumbQueue.delete(p));const edge=mmRequiredCoverEdge(),missing=batch.filter(p=>(!state.coverCache.has(p)||(mmCoverEdges.get(p)||0)<edge)&&!mmMissingCovers.has(p));for(const p of batch)if(state.coverCache.has(p))mmApplyThumb(p,state.coverCache.get(p),'ok');if(missing.length){try{const revisions=new Map(missing.map(p=>[p,mmCoverRevisions.get(p)||0]));const raw=await api.call('get_covers',missing,edge),covers=typeof raw==='string'?JSON.parse(raw||'{}'):raw||{};for(const p of missing){if((mmCoverRevisions.get(p)||0)!==revisions.get(p))continue;if(covers[p]){const source='data:image/jpeg;base64,'+covers[p];state.coverCache.delete(p);state.coverCache.set(p,source);mmCoverEdges.set(p,edge);mmApplyThumb(p,source,'ok');}else{mmMissingCovers.add(p);mmApplyThumb(p,null,'none');}}mmTrimCoverCache();}catch(_){for(const p of missing)mmApplyThumb(p,null,'fail');}}await new Promise(r=>requestAnimationFrame(()=>setTimeout(r,0)));}}finally{mmThumbBusy=false;}}
+function mmCoverRole(){ return state.mmView==='masonry'||state.mmView==='grid' ? 'preview' : 'thumb'; }
+function mmRequiredCoverEdge(){ return mmCoverRole()==='preview'?512:256; } // 旧 base64 兜底口径；新端点只用固定角色尺寸
+let mmThumbObserver=null,mmThumbQueue=new Map(),mmThumbNodes=new Map(),mmThumbBusy=false;
+async function loadCoverUrls(paths, role){
+  const list=[...new Set((paths||[]).filter(Boolean))];
+  if(!list.length) return {ok:true, urls:{}};
+  const urls={};
+  for(let i=0;i<list.length;i+=200){
+    try{
+      const raw=await api.call('cover_urls', list.slice(i,i+200), role||'thumb');
+      const res=typeof raw==='string'?JSON.parse(raw||'{}'):(raw||{});
+      if(!res || res.ok!==true) return {ok:false, urls};
+      for(const [p,u] of Object.entries(res.urls||{})){
+        if(u && /^https?:\/\//i.test(String(u))){ state.coverUrls.set(p,u); urls[p]=u; }
+      }
+    }catch(_){ return {ok:false, urls}; }
+  }
+  return {ok:true, urls};
+}
+function mmInvalidateCover(path){
+  state.coverCache.delete(path);
+  state.coverUrls.delete(path);
+  mmMissingCovers.delete(path);
+  mmCoverEdges.delete(path);
+  mmThumbQueue.delete(path);
+  mmThumbNodes.delete(path);
+  mmCoverRevisions.set(path,(mmCoverRevisions.get(path)||0)+1);
+}
+function mmApplyThumb(path,source,phase){
+  const url=state.coverUrls.get(path);
+  if(url) source=url;
+  for(const img of mmThumbNodes.get(path)||[]){
+    if(!img.isConnected||img.dataset.coverNear!=='true')continue;
+    const wrap=img.closest('.ms-img-wrap');
+    if(source&&img.getAttribute('src')!==source){
+      img.onload=()=>{if(img.naturalWidth&&img.naturalHeight)img.style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;if(wrap)wrap.dataset.ph='ok';};
+      img.onerror=()=>{img.removeAttribute('src');mmInvalidateCover(path);if(wrap)wrap.dataset.ph='fail';};
+      img.src=source;
+    }
+    if(wrap)wrap.dataset.ph=phase;
+  }
+}
+function mmTrimCoverCache(){
+  let bytes=0;
+  for(const v of state.coverCache.values())bytes+=v.length*2;
+  while(state.coverCache.size>mmPlan().cacheEntries||bytes>mmPlan().cacheMB*1024*1024){
+    const key=state.coverCache.keys().next().value;if(key===undefined)break;
+    bytes-=state.coverCache.get(key).length*2;state.coverCache.delete(key);mmCoverEdges.delete(key);
+  }
+  while(state.coverUrls.size>8000){const key=state.coverUrls.keys().next().value;if(key===undefined)break;state.coverUrls.delete(key);}
+}
+async function mmPumpThumbs(){
+  if(mmThumbBusy)return;
+  mmThumbBusy=true;
+  try{
+    while(mmThumbQueue.size){
+      if(!$('#page-models.active')||document.hidden){mmThumbQueue.clear();break;}
+      const batch=[...mmThumbQueue.keys()].slice(0,16);
+      batch.forEach(p=>mmThumbQueue.delete(p));
+      const pending=batch.filter(p=>!state.coverUrls.has(p)&&!state.coverCache.has(p)&&!mmMissingCovers.has(p));
+      for(const p of batch)if(state.coverUrls.has(p))mmApplyThumb(p,state.coverUrls.get(p),'ok');
+      if(pending.length){
+        const revisions=new Map(pending.map(p=>[p,mmCoverRevisions.get(p)||0]));
+        const res=await loadCoverUrls(pending, mmCoverRole());
+        if(res.ok){
+          for(const p of pending){
+            if((mmCoverRevisions.get(p)||0)!==revisions.get(p))continue;
+            if(res.urls[p]){mmApplyThumb(p,res.urls[p],'ok');}
+            else{mmMissingCovers.add(p);mmApplyThumb(p,null,'none');}
+          }
+        }else{
+          // 桥端不可用：退回旧 base64 契约，不让封面功能整体消失。
+          try{
+            const edge=mmRequiredCoverEdge();
+            const raw=await api.call('get_covers',pending,edge);
+            const covers=typeof raw==='string'?JSON.parse(raw||'{}'):(raw||{});
+            for(const p of pending){
+              if((mmCoverRevisions.get(p)||0)!==revisions.get(p))continue;
+              if(covers[p]){
+                const src='data:image/jpeg;base64,'+covers[p];
+                state.coverCache.set(p,src);mmCoverEdges.set(p,edge);mmApplyThumb(p,src,'ok');
+              }else{mmMissingCovers.add(p);mmApplyThumb(p,null,'none');}
+            }
+            mmTrimCoverCache();
+          }catch(_){for(const p of pending)mmApplyThumb(p,null,'fail');}
+        }
+      }
+      await new Promise(r=>requestAnimationFrame(()=>setTimeout(r,0)));
+    }
+  }finally{mmThumbBusy=false;}
+}
 function mmObserveThumbs(scope){for(const img of scope.querySelectorAll('img.ms-img[data-path],img.thumb[data-path]')){img.loading='lazy';img.decoding='async';const path=img.dataset.path;if(!mmThumbNodes.has(path))mmThumbNodes.set(path,new Set());mmThumbNodes.get(path).add(img);mmThumbObserver.observe(img.closest('.ms-card,tr[data-path]')||img);}}
-function mmStartThumbs(scope){mmThumbObserver?.disconnect();mmThumbQueue.clear();mmThumbNodes=new Map();mmThumbObserver=new IntersectionObserver(entries=>{for(const e of entries)for(const img of e.target.matches('img')?[e.target]:e.target.querySelectorAll('img.ms-img[data-path],img.thumb[data-path]')){const path=img.dataset.path;img.dataset.coverNear=String(e.isIntersecting);if(!e.isIntersecting){if(mmKeepCoversInMemory())continue;if(!e.target.isConnected||!$('#page-models').classList.contains('active'))continue;if(img.naturalWidth&&img.naturalHeight)img.style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;img.removeAttribute('src');mmThumbQueue.delete(path);continue;}if(state.coverCache.has(path)){mmApplyThumb(path,state.coverCache.get(path),'ok');}if(!mmMissingCovers.has(path)&&(!state.coverCache.has(path)||(mmCoverEdges.get(path)||0)<mmRequiredCoverEdge()))mmThumbQueue.set(path,true);}mmPumpThumbs();},{rootMargin:'250px'});mmObserveThumbs(scope);}
+function mmStartThumbs(scope){mmThumbObserver?.disconnect();mmThumbQueue.clear();mmThumbNodes=new Map();mmThumbObserver=new IntersectionObserver(entries=>{for(const e of entries)for(const img of e.target.matches('img')?[e.target]:e.target.querySelectorAll('img.ms-img[data-path],img.thumb[data-path]')){const path=img.dataset.path;img.dataset.coverNear=String(e.isIntersecting);if(!e.isIntersecting){if(mmKeepCoversInMemory())continue;if(!e.target.isConnected||!$('#page-models').classList.contains('active'))continue;if(img.naturalWidth&&img.naturalHeight)img.style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;img.removeAttribute('src');mmThumbQueue.delete(path);continue;}if(state.coverUrls.has(path)){mmApplyThumb(path,state.coverUrls.get(path),'ok');}else if(state.coverCache.has(path)){mmApplyThumb(path,state.coverCache.get(path),'ok');}if(!mmMissingCovers.has(path)&&!state.coverUrls.has(path)&&!state.coverCache.has(path))mmThumbQueue.set(path,true);}mmPumpThumbs();},{rootMargin:'250px'});mmObserveThumbs(scope);}
 async function loadThumbs(start){if(!start)mmStartThumbs($('#mmTable'));}
 
 // ===== 全量封面预取 + 首次启动自动扫描 =====
@@ -1902,43 +2010,26 @@ async function mmPrefetchAllCovers(){
     setStatus(`性能档位「${mmPlanLabel()}」：封面仅在滚动到卡片时按需加载`);
     return { total: 0, skipped: "profile" };
   }
-  const edge = mmRequiredCoverEdge();
   const all = mmAllCoverPaths();
   if(!all.length) return { total: 0 };
-  const todo = all.filter(p => (!state.coverCache.has(p) || (mmCoverEdges.get(p) || 0) < edge) && !mmMissingCovers.has(p));
-  if(!todo.length){
-    setStatus(`封面已就绪：${all.length} 个模型`);
-    return { total: all.length, done: 0 };
-  }
-  const BATCH = plan.batch;
+  const role = mmCoverRole();
   let done = 0;
-  for(let i = 0; i < todo.length; i += BATCH){
-    if(token !== mmPrefetchToken) return { cancelled: true, done, total: todo.length };
-    if(document.hidden) return { paused: true, done, total: todo.length };
-    const batch = todo.slice(i, i + BATCH);
-    try{
-      const raw = await api.call('get_covers', batch, edge);
-      const covers = typeof raw === 'string' ? JSON.parse(raw || '{}') : (raw || {});
-      for(const p of batch){
-        if(covers[p]){
-          const src = 'data:image/jpeg;base64,' + covers[p];
-          state.coverCache.set(p, src);
-          mmCoverEdges.set(p, edge);
-          mmApplyThumb(p, src, 'ok');
-        }else{
-          mmMissingCovers.add(p);
-          mmApplyThumb(p, null, 'none');
-        }
-      }
-    }catch(_){ /* 单批失败不影响其它批 */ }
-    done = Math.min(i + batch.length, todo.length);
-    setStatus(`正在加载封面 ${done} / ${todo.length}（${mmPlanLabel()}）`);
-    await new Promise(r => setTimeout(r, plan.gap));
+  for(let i = 0; i < all.length; i += 200){
+    if(token !== mmPrefetchToken) return { cancelled: true, done, total: all.length };
+    if(document.hidden) return { paused: true, done, total: all.length };
+    const res = await loadCoverUrls(all.slice(i, i + 200), role);
+    if(!res.ok){
+      // 只登记本机 URL：桥端不可用时不做 640 张 base64 全量预取，让可见卡片走旧兜底。
+      setStatus(CFTI18n.t('models.cover.fallback'));
+      return { total: all.length, done, fallback: true };
+    }
+    done = Math.min(i + 200, all.length);
+    setStatus(CFTI18n.t('models.cover.indexing',{done,total:all.length,label:mmPlanLabel()}));
+    if(i + 200 < all.length) await new Promise(r => setTimeout(r, 0));
   }
-  mmTrimCoverCache();
+  for(const p of all) if(!state.coverUrls.has(p)) mmMissingCovers.add(p);
   _applyCoverCache(document);
-  const ok = all.length - mmMissingCovers.size;
-  setStatus(`封面加载完成：${ok} / ${all.length}`);
+  setStatus(CFTI18n.t('models.cover.ready',{count:all.length}));
   return { total: all.length, done };
 }
 
@@ -2308,10 +2399,10 @@ async function prefetchMultiForCards(cards) {
   need.forEach((p) => _multiTried.add(p));
   _multiPrefetching = true;
   try {
-    const raw = await api.call("get_covers_multi", need);
+    const raw = await api.call("get_covers_multi", need, 220, 3, true);
     const multi = (typeof raw === "string") ? JSON.parse(raw || "{}") : (raw || {});
     if (multi && typeof multi === "object") {
-      if (state.coverCacheMulti.size > 4000) { state.coverCacheMulti.clear(); _multiTried.clear(); }   // 两个集合必须一起清：只清缓存会让 _multiTried 把老路径永久挡在门外
+      while (state.coverCacheMulti.size > 4000) { const oldest = state.coverCacheMulti.keys().next().value; if (oldest === undefined) break; state.coverCacheMulti.delete(oldest); _multiTried.delete(oldest); }   // 逐项 LRU；整表 clear 会把正在显示/已失败的路径一起赶走
       for (const [p, list] of Object.entries(multi)) {
         if (!Array.isArray(list) || !list.length) continue;
         // 帧格式 [[src, isVideo], [mp4Src, true, posterSrc], ...]：src 为 dataURI（本地）或 https/file URL（远程/落盘视频），原样使用
@@ -3239,6 +3330,7 @@ function _updRowHtml(x) {
       (isUpd ? '<button class="btn btn-tiny upd-impact" data-path="' + esc(x.path) + '" data-vid="' + esc(sel) + '" data-tip="只读分析：引用次数、底模、目标目录与空间；不会下载或删除">影响</button>' : "") +
       ((!historical && !selIsCurrent && sel) ? '<button class="btn btn-tiny upd-go' + (isDown ? " is-down" : " btn-primary") + '" data-path="' + esc(x.path) + '" data-vid="' + esc(sel) + '" data-tip="' + actTip + '">' + actLabel + "</button>" : "") +
       (it.url ? '<a href="#" class="upd-site" data-url="' + esc(it.url) + '" data-tip="在浏览器打开 C 站页面"><img class="thumb upd-cov" data-path="' + esc(x.path) + '" alt=""/></a>' : "") +
+      (it.model_id ? '<button type="button" class="icon-btn upd-watch-add" aria-label="' + esc(_watchText("updates.watchSubscribe", "Subscribe to updates")) + '" title="' + esc(_watchText("updates.watchSubscribe", "Subscribe to updates")) + '" data-path="' + esc(x.path) + '">' + _icon('update') + '</button>' : "") +
       '<button type="button" class="icon-btn upd-detail" aria-label="查看模型信息" data-path="' + esc(x.path) + '">' + _icon('info') + '</button>' +
       '<button type="button" class="icon-btn upd-more" aria-label="更多模型操作" data-path="' + esc(x.path) + '" data-tip="更多：打开文件夹 / 复制路径 / 不再提醒">···</button>' +
     "</div></td></tr>";
@@ -3307,6 +3399,118 @@ function _updPagerHtml(pages, page) {
   return out.join("");
 }
 
+function _watchText(key, fallback, params) {
+  const value = window.CFTI18n && window.CFTI18n.t ? window.CFTI18n.t(key, params || {}) : key;
+  if (value && value !== key) return value;
+  let out = fallback || key;
+  for (const [name, text] of Object.entries(params || {})) {
+    out = String(out).replace(new RegExp("\\{" + name + "\\}", "g"), String(text));
+  }
+  return out;
+}
+
+async function renderUpdateWatch(force) {
+  const host = $("#updWatch");
+  if (!host) return;
+  if (force || !state.updateWatch) {
+    try { state.updateWatch = await api.call("model_watch_list"); }
+    catch (_) { state.updateWatch = { ok: false, subscriptions: [], total: 0, unread: 0 }; }
+  }
+  const data = state.updateWatch || {};
+  const subs = Array.isArray(data.subscriptions) ? data.subscriptions : [];
+  if (!data.enabled && !subs.length) {
+    host.classList.remove("is-on");
+    host.innerHTML = "";
+    return;
+  }
+  host.classList.add("is-on");
+  if (!subs.length) {
+    host.innerHTML = '<div class="upd-watch-head"><b>' +
+      esc(_watchText("updates.watchTitle", "Update subscriptions")) + "</b></div>" +
+      '<div class="upd-watch-sub">' + esc(_watchText("updates.watchEmpty",
+        "No subscriptions yet; use the bell on a model row. New versions notify only.")) + "</div>";
+    return;
+  }
+  const rows = [];
+  for (const sub of subs) {
+    const updates = Array.isArray(sub.updates) ? sub.updates : [];
+    const label = sub.name || sub.author || sub.model_id || sub.id;
+    const checked = sub.last_checked_at
+      ? new Date(Number(sub.last_checked_at) * 1000).toLocaleString()
+      : _watchText("updates.watchNever", "Never checked");
+    rows.push('<div class="upd-watch-row"><div class="upd-watch-main"><b>' + esc(label) +
+      "</b> <span class=\"upd-watch-sub\">" + esc(sub.kind === "author" ? sub.author : ("ID " + (sub.model_id || ""))) +
+      " · " + esc(checked) + (sub.stale ? " · " + esc(_watchText("updates.watchStale",
+        "Last check failed; showing previous results")) : "") + "</span>" +
+      (updates.length ? updates.map((update) =>
+        '<div style="margin-top:4px">' + esc(update.version_name || update.version_id || "") +
+        (update.published_at ? " · " + esc(String(update.published_at).slice(0, 10)) : "") +
+        (update.change_summary ? " · " + esc(update.change_summary) : "") +
+        '<div class="upd-watch-acts">' +
+        (sub.kind === "model" && sub.local_version_id !== update.version_id
+          ? '<button class="btn" data-watch-download="' + esc(sub.id) + '" data-watch-version="' +
+            esc(update.version_id) + '">' + esc(_watchText("updates.watchDownload", "Add to download queue")) + "</button>"
+          : "") +
+        '<button class="btn" data-watch-ignore="' + esc(sub.id) + '" data-watch-version="' +
+        esc(update.version_id) + '">' + esc(_watchText("updates.watchIgnore", "Ignore this version")) + "</button>" +
+        "</div></div>").join("") :
+        '<div class="upd-watch-sub" style="margin-top:4px">' +
+        esc(_watchText("updates.watchQuiet", "Subscribed, no new versions")) + "</div>") +
+      "</div><div class=\"upd-watch-acts\">" +
+      '<button class="btn" data-watch-check="' + esc(sub.id) + '">' +
+      esc(_watchText("updates.watchCheck", "Check")) + "</button>" +
+      '<button class="btn" data-watch-remove="' + esc(sub.id) + '">' +
+      esc(_watchText("updates.watchUnsubscribe", "Unsubscribe")) + "</button></div></div>");
+  }
+  host.innerHTML = '<div class="upd-watch-head"><b>' +
+    esc(_watchText("updates.watchTitle", "Update subscriptions")) + "</b>" +
+    '<span class="upd-watch-sub">' + esc(_watchText("updates.watchUnread",
+      "{count} unread updates", { count: Number(data.unread || 0) })) + "</span>" +
+    '<span class="upd-spacer"></span><button class="btn" data-watch-all="1">' +
+    esc(_watchText("updates.watchCheckAll", "Check all")) + "</button></div>" +
+    '<div class="upd-watch-list">' + rows.join("") + "</div>";
+  const refresh = async () => { await renderUpdateWatch(true); };
+  host.querySelectorAll("[data-watch-check]").forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const out = await api.call("model_watch_check", btn.dataset.watchCheck, true);
+      if (!out || out.ok === false) setStatus((out && out.msg) || _watchText("updates.watchFailed",
+        "Subscription failed: {msg}", { msg: "" }));
+      await refresh();
+    };
+  });
+  host.querySelectorAll("[data-watch-remove]").forEach((btn) => {
+    btn.onclick = async () => {
+      await api.call("model_watch_remove", btn.dataset.watchRemove);
+      await refresh();
+    };
+  });
+  host.querySelectorAll("[data-watch-ignore]").forEach((btn) => {
+    btn.onclick = async () => {
+      await api.call("model_watch_ignore", btn.dataset.watchIgnore, btn.dataset.watchVersion);
+      await refresh();
+    };
+  });
+  host.querySelectorAll("[data-watch-download]").forEach((btn) => {
+    btn.onclick = async () => {
+      const sub = subs.find((row) => String(row.id) === String(btn.dataset.watchDownload)) || {};
+      const path = sub.local_path || ((state.models || []).find((row) =>
+        String(row.modelId || "") === String(sub.model_id || "")) || {}).path || "";
+      if (!path) { setStatus(_watchText("updates.watchFailed", "Subscription failed: {msg}", { msg: "" })); return; }
+      const out = await api.call("mm_download_version", path, btn.dataset.watchVersion);
+      setStatus((out && out.msg) || "");
+      await refresh();
+    };
+  });
+  const all = host.querySelector("[data-watch-all]");
+  if (all) all.onclick = async () => {
+    all.disabled = true;
+    const out = await api.call("model_watch_check", "", true);
+    if (!out || out.ok === false) setStatus((out && out.msg) || "");
+    await refresh();
+  };
+}
+
 async function renderUpdatesPage() {
   const tbody = $("#updTbody");
   if (!tbody) return;
@@ -3366,6 +3570,7 @@ async function renderUpdatesPage() {
       if(!state.updProgress?.running&&row!==cursor)tbody.insertBefore(row,cursor);
       cursor=row.nextElementSibling;
     }
+  renderUpdateWatch();
   loadUpdThumbs();
     loadDdThumbs(tbody, pageRows.map((x) => x.path), 256);
   }
@@ -3502,6 +3707,13 @@ function _updBind(tbody) {
     if (a.dataset.url) api.call("open_url", a.dataset.url);
   }));
   tbody.querySelectorAll('.upd-detail').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();showModelDetail(b.dataset.path);}));
+  tbody.querySelectorAll('.upd-watch-add').forEach((b) => b.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const out = await api.call('model_watch_add', '', '', '', b.dataset.path);
+    if (!out || out.ok === false) setStatus((out && out.msg) || _watchText('updates.watchFailed', 'Subscription failed: {msg}', { msg: '' }));
+    else setStatus(_watchText('updates.watchAdded', 'Subscribed'));
+    await renderUpdateWatch(true);
+  }));
   tbody.querySelectorAll(".upd-more").forEach((b) => b.addEventListener("click", (e) => {
     e.stopPropagation();
     _updCtxMenu(b.dataset.path, b);

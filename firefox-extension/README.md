@@ -105,3 +105,11 @@ Firefox 版能做到的富化，全部走公开接口 + 匿名请求（浏览器
 
 `storage` 权限保存：上一批的提交结果与重复发送保护、“发送到 CFT 之后”的状态快照、信息补全的缓存、模型下载状态缓存（`cftModelStatusV1`，只含模型/版本 ID、状态与本地路径展示文本），以及页面历史（`cftPageHistoryV1`，只含 C 站模型页 URL/标题/访问时间）。`contextMenus` 提供右键“发送到 CFT”。
 只获取此浏览器可访问的标签，不能跨 Chrome / Firefox 枚举；隐私窗口须在浏览器中明确允许扩展访问。
+
+
+## 共享源码
+
+本目录中 `tabs-common.js`、`sidepanel.js`、`lib/enrich.js`、`lib/model-status.js`、
+`lib/page-deps.js`、`lib/tab-index.js`、`lib/tabrows.js` 由
+`python scripts/sync_extensions.py` 从 `chrome-extension/` 生成，`shared-files.json` 记录哈希；
+不要直接改这些副本。`background.js`、`popup.js`、`manifest.json` 是 Firefox 适配层。

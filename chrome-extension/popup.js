@@ -24,6 +24,7 @@ let pageHistory = [], historyLoading = false, checkingUpdates = false;
 // 下载状态：loaded=false 时“未知”筛选不生效、徽章不出现，避免把“还没查”画成“未下载”
 let dlMeta = { loaded: false, at: 0, offline: false, error: '', library: null, updates: null };
 let dlRefreshing = false, dlQueued = null, dlRetry = 0, lastTaskTerminalSig = '';
+let mediaCleanupState = { rows: [], bridge: null, loading: false, status: '', poll: null };
 // 连接探测结论：缓存没到期时不会再问桥，但桥已经连不上就得把「这是上次缓存」说出来
 let statusHealthOffline = false;
 // cftState.reason: connecting | ok | offline | not-cft | too-old —— 三种「不在线」要给用户不同动作
@@ -387,6 +388,16 @@ function updateButtons() {
     selectNot.disabled = lock || !MS || !dlMeta.loaded
       || !rows.some(r => MS.categoryOf(r.dl) === 'not');
   }
+  const mediaCleanupAuto = $('mediaCleanupAuto');
+  if (mediaCleanupAuto) mediaCleanupAuto.onchange = saveMediaCleanupPolicy;
+  const mediaCleanupRefresh = $('mediaCleanupRefresh');
+  if (mediaCleanupRefresh) mediaCleanupRefresh.onclick = refreshMediaCleanup;
+  const mediaCleanupPreview = $('mediaCleanupPreview');
+  if (mediaCleanupPreview) mediaCleanupPreview.onclick = previewMediaCleanup;
+  const mediaCleanupGo = $('mediaCleanupGo');
+  if (mediaCleanupGo) mediaCleanupGo.onclick = runMediaCleanup;
+  const mediaCleanupReopen = $('mediaCleanupReopen');
+  if (mediaCleanupReopen) mediaCleanupReopen.onclick = reopenMediaCleanup;
   const checkBtn = $('btnCheckUpdates');
   if (checkBtn) {
     checkBtn.disabled = lock || checkingUpdates || !MS || !dlMeta.loaded || !online
@@ -1677,6 +1688,230 @@ async function send(urls, pickedRows, opts) {
   catch(_){recordSubmission(urls.map(u=>({url:u,status:'offline',msg:'未收到扩展确认'})),pickedRows);$('feedback').textContent='未收到扩展确认，链接已保留；核对后可点「重新提交」，不会自动发送。';}
   finally{busy=false;updateButtons();}
 }
+async function loadMediaCleanupPolicy() {
+  const box = $('mediaCleanupAuto');
+  if (!box) return;
+  try {
+    const r = await fetch(BRIDGE + '/api/ext/tabs/policy', { cache: 'no-store' });
+    const d = await r.json();
+    if (d && d.ok && d.policy) {
+      box.checked = d.policy.auto_close === true;
+      box.disabled = !online;
+    } else {
+      box.disabled = true;
+    }
+  } catch (_) { box.disabled = true; }
+}
+
+async function saveMediaCleanupPolicy() {
+  const box = $('mediaCleanupAuto');
+  if (!box) return;
+  const status = $('mediaCleanupStatus');
+  mediaCleanupState.status = '正在保存自动清理策略…';
+  renderMediaCleanup();
+  try {
+    const r = await fetch(BRIDGE + '/api/ext/tabs/policy', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_close: box.checked }),
+    });
+    const d = await r.json();
+    if (!d || d.ok === false) throw new Error((d && d.msg) || '保存失败');
+    mediaCleanupState.status = box.checked
+      ? '自动清理已开启：下载账本确认后会延迟入队，安全阀照常生效。'
+      : '自动清理已关闭。';
+  } catch (e) {
+    box.checked = !box.checked;
+    mediaCleanupState.status = '自动清理策略保存失败：' + String((e && e.message) || e);
+  }
+  renderMediaCleanup();
+}
+
+async function refreshMediaCleanup() {
+  const panel = $('mediaCleanupPanel');
+  if (!panel || mediaCleanupState.loading) return;
+  mediaCleanupState.loading = true;
+  try {
+    const r = await fetch(BRIDGE + '/api/ext/tabs?limit=200&include_discarded=0', { cache: 'no-store' });
+    const d = await r.json();
+    mediaCleanupState.rows = Array.isArray(d.media) ? d.media : [];
+    mediaCleanupState.bridge = d.bridge && typeof d.bridge === 'object' ? d.bridge : null;
+    if (!mediaCleanupState.status) {
+      mediaCleanupState.status = d.stale ? '标签页索引未刷新：等扩展下一次心跳后再试。' : '';
+    }
+  } catch (_) {
+    mediaCleanupState.rows = [];
+    mediaCleanupState.bridge = null;
+    mediaCleanupState.status = '桌面端未连接：启动 CFT 后再刷新。';
+  } finally {
+    mediaCleanupState.loading = false;
+    renderMediaCleanup();
+  }
+}
+
+function renderMediaCleanup() {
+  const panel = $('mediaCleanupPanel');
+  if (!panel) return;
+  const rows = mediaCleanupState.rows || [];
+  const cleanable = rows.filter((row) => row && row.cleanable && !row.discarded);
+  panel.hidden = !rows.length;
+  const list = $('mediaCleanupList');
+  if (list) {
+    list.hidden = !rows.length;
+    if (rows.length) renderMediaCleanupRows(list, rows);
+  }
+  if (!rows.length) return;
+  const summary = $('mediaCleanupSummary');
+  const status = $('mediaCleanupStatus');
+  const preview = $('mediaCleanupPreview');
+  const go = $('mediaCleanupGo');
+  const supported = !!(mediaCleanupState.bridge && Array.isArray(mediaCleanupState.bridge.features)
+    && mediaCleanupState.bridge.features.includes('media_ledger'));
+  if (summary) {
+    summary.textContent = '媒体页 ' + rows.length + '：可清理 ' + cleanable.length
+      + '（已下载/已归档），未确认 ' + Math.max(0, rows.length - cleanable.length)
+      + (supported ? '' : ' · 桌面端过旧，缺少清理能力');
+  }
+  if (status) {
+    status.hidden = !mediaCleanupState.status;
+    status.textContent = mediaCleanupState.status || '';
+  }
+  const auto = $('mediaCleanupAuto');
+  if (auto) auto.disabled = !online || mediaCleanupState.loading;
+  const reopen = $('mediaCleanupReopen');
+  if (reopen) reopen.disabled = !online || mediaCleanupState.loading;
+  for (const button of [preview, go]) if (button) button.disabled = !online || mediaCleanupState.loading || !cleanable.length;
+}
+
+// 每行一枚状态徽章：绿色=已下载/已归档（可清理），灰色=未下载/未知（不清理）。
+// 徽章文案直接来自桥的账本事实，不在扩展里猜“大概下载过”。
+function mediaCleanupBadge(row) {
+  if (row.downloaded) return { text: '已下载', cls: 'dl-downloaded' };
+  if (row.archived) return { text: '已归档', cls: 'dl-downloaded' };
+  if (row.ledger_status === 'missing' || row.cleanable === false) return { text: '未下载', cls: 'dl-not_downloaded' };
+  return { text: '未知', cls: 'dl-unknown' };
+}
+
+function renderMediaCleanupRows(list, rows) {
+  list.replaceChildren();
+  for (const row of rows) {
+    if (!row || row.discarded) continue;
+    const line = document.createElement('div');
+    line.className = 'tab-row';
+    const text = document.createElement('span');
+    const name = document.createElement('strong');
+    name.textContent = row.title || row.url || ('媒体 ' + (row.imageId || row.postId || ''));
+    const badge = mediaCleanupBadge(row);
+    const mark = document.createElement('span');
+    mark.className = 'dl-state ' + badge.cls;
+    mark.textContent = badge.text;
+    name.append(mark);
+    const meta = document.createElement('small');
+    const kind = row.kind === 'video' ? '视频' : '图片';
+    const copies = Array.isArray(row.tabIds) ? row.tabIds.length : (row.tabId ? 1 : 0);
+    meta.textContent = kind + ' ' + (row.imageId || row.postId || '') + (copies > 1 ? ' · ' + copies + ' 个标签' : '');
+    text.append(name, meta);
+    line.append(text);
+    line.title = row.url || '';
+    list.append(line);
+  }
+}
+
+async function reopenMediaCleanup() {
+  if (!online) return;
+  mediaCleanupState.status = '正在请求重开最近关闭的页面…';
+  renderMediaCleanup();
+  try {
+    const r = await fetch(BRIDGE + '/api/ext/tabs/reopen', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ latest: true }),
+    });
+    const d = await r.json();
+    if (!r.ok || d.ok === false) throw new Error((d && d.msg) || ('HTTP ' + r.status));
+    mediaCleanupState.status = '已排队重开 ' + (d.queued || 1) + ' 个页面，浏览器下一次心跳执行。';
+    renderMediaCleanup();
+    setTimeout(refreshMediaCleanup, 2500);
+  } catch (e) {
+    mediaCleanupState.status = '重开失败：' + String((e && e.message) || e);
+    renderMediaCleanup();
+  }
+}
+
+async function mediaCleanupRequest(confirmClose) {
+  const rows = (mediaCleanupState.rows || []).filter((row) => row && row.cleanable && !row.discarded);
+  const ids = [];
+  for (const row of rows) {
+    const copyIds = Array.isArray(row.tabIds) && row.tabIds.length ? row.tabIds : [row.tabId];
+    for (const id of copyIds) if (Number.isInteger(id) && id > 0 && !ids.includes(id)) ids.push(id);
+  }
+  if (!ids.length) return null;
+  const body = { tab_ids: ids, confirm: confirmClose === true, require_downloaded: true,
+    include_copies: true, label: '扩展弹层清理已下载媒体页' };
+  const r = await fetch(BRIDGE + '/api/ext/tabs/cleanup', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  return r.json();
+}
+
+async function previewMediaCleanup() {
+  if (!online) return;
+  mediaCleanupState.status = '正在预览…';
+  renderMediaCleanup();
+  try {
+    const d = await mediaCleanupRequest(false);
+    if (!d || d.ok === false) throw new Error((d && d.msg) || '预览失败');
+    const reasons = (d.refused || []).map((item) => item.reason).filter(Boolean);
+    mediaCleanupState.status = '可关闭 ' + d.count + ' 个页面'
+      + (reasons.length ? '；拒绝原因：' + Array.from(new Set(reasons)).join('、') : '')
+      + '。确认后才会真正关闭。';
+  } catch (e) {
+    mediaCleanupState.status = '预览失败：' + String((e && e.message) || e);
+  }
+  renderMediaCleanup();
+}
+
+async function runMediaCleanup() {
+  if (!online) return;
+  const rows = (mediaCleanupState.rows || []).filter((row) => row && row.cleanable && !row.discarded);
+  if (!rows.length) return;
+  if (!confirm('将关闭 ' + rows.length + ' 个已下载/已归档媒体页；置顶、当前激活、正在播放或窗口最后一页会被安全阀跳过。继续吗？')) return;
+  mediaCleanupState.status = '正在创建清理会话…';
+  renderMediaCleanup();
+  try {
+    const d = await mediaCleanupRequest(true);
+    if (!d || d.ok === false) throw new Error((d && d.msg) || '创建会话失败');
+    const sid = d.session && d.session.id;
+    mediaCleanupState.status = '已入队 ' + d.count + ' 个页面' + (sid ? '（会话 ' + sid + '）' : '') + '，等待浏览器执行…';
+    renderMediaCleanup();
+    if (sid) pollMediaCleanup(sid);
+  } catch (e) {
+    mediaCleanupState.status = '清理失败：' + String((e && e.message) || e);
+    renderMediaCleanup();
+  }
+}
+
+async function pollMediaCleanup(sessionId) {
+  if (mediaCleanupState.poll) clearInterval(mediaCleanupState.poll);
+  let tries = 0;
+  mediaCleanupState.poll = setInterval(async () => {
+    tries += 1;
+    try {
+      const r = await fetch(BRIDGE + '/api/ext/tabs/cleanup?session_id=' + encodeURIComponent(sessionId), { cache: 'no-store' });
+      const d = await r.json();
+      const session = d.session || {};
+      if (session.total) {
+        mediaCleanupState.status = '清理进度：' + (session.done || 0) + '/' + session.total
+          + (session.state === 'done' ? '，已完成。' : '，浏览器下一次心跳继续。');
+        renderMediaCleanup();
+      }
+      if (session.state === 'done' || tries >= 30) {
+        clearInterval(mediaCleanupState.poll);
+        mediaCleanupState.poll = null;
+        await refreshMediaCleanup();
+      }
+    } catch (_) { /* 下一轮再试 */ }
+  }, 2000);
+}
+
 document.addEventListener('DOMContentLoaded',async()=>{
   // 刚在浏览器里重新加载过扩展（默认浏览器被重置那种）时，打开小窗/侧栏是最自然的回血时机。
   // 不等它：桌面端在线时几十毫秒就回来，卡住也不能拖慢界面首屏。
@@ -1706,6 +1941,8 @@ document.addEventListener('DOMContentLoaded',async()=>{
     renderDepPanel();
     if(active)loadArchiveStatus();
     await status();await refresh();await health();
+    await refreshMediaCleanup();
+    await loadMediaCleanupPolicy();
   }
   catch(_){$('feedback').textContent='扩展初始化失败，请重新加载';}
   startPolling();

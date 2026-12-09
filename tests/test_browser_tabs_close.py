@@ -57,6 +57,14 @@ class PlanCloseTests(unittest.TestCase):
         for url in bad:
             self.assertFalse(bb._tab_close_url_ok(url), url)
 
+    def test_media_rows_are_closable(self):
+        media = {"tabId": 21, "windowId": 7, "kind": "image", "imageId": "123",
+                 "title": "Image posted by A", "url": "https://civitai.red/images/123"}
+        plan = bb.plan_tab_close([21], self.rows + [media])
+        self.assertEqual(plan["count"], 1)
+        self.assertEqual(plan["will_close"][0]["kind"], "image")
+        self.assertEqual(plan["will_close"][0]["imageId"], "123")
+
     def test_duplicates_collapse(self):
         plan = bb.plan_tab_close([11, 11, "11"], self.rows)
         self.assertEqual([r["tabId"] for r in plan["will_close"]], [11])
@@ -76,8 +84,15 @@ class PlanCloseTests(unittest.TestCase):
 
 class CommandLifecycleTests(unittest.TestCase):
     def setUp(self):
-        with bb._TAB_CLOSE_LOCK:
-            bb._TAB_CLOSE.update({"seq": 0, "cmd": None})
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="cft-tab-close-")
+        self.path = str(Path(self.tmp) / "tab_cleanup.json")
+        bb.set_tab_cleanup_path(self.path)
+
+    def tearDown(self):
+        bb.set_tab_cleanup_path("")
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_take_once_then_record(self):
         cmd_id, _ = bb.queue_tab_close([{"tabId": 11, "modelId": "123", "title": "t"}])
@@ -87,11 +102,13 @@ class CommandLifecycleTests(unittest.TestCase):
         self.assertIsNone(bb.take_tab_close_command(), "同一指令只发一次")
         self.assertEqual(bb.tab_close_state(cmd_id)["command"]["state"], "sent")
         self.assertTrue(bb.record_tab_close_result(
-            {"id": cmd_id, "closed": [11], "skipped": [{"tabId": 12, "reason": "gone"}], "failed": []}))
+            {"id": cmd_id, "closed": [11], "skipped": [{"tabId": 12, "reason": "gone"}],
+             "failed": [], "opened": [7]}))
         state = bb.tab_close_state(cmd_id)["command"]
         self.assertEqual(state["state"], "done")
         self.assertEqual(state["result"]["closed"], [11])
         self.assertEqual(state["result"]["skipped"], [{"tabId": 12, "reason": "gone"}])
+        self.assertEqual(state["result"]["opened"], [7])
 
     def test_stale_result_is_ignored(self):
         cmd_id, _ = bb.queue_tab_close([{"tabId": 11}])
@@ -100,25 +117,39 @@ class CommandLifecycleTests(unittest.TestCase):
         self.assertFalse(bb.record_tab_close_result("nope"))
         self.assertIsNone(bb.tab_close_state(cmd_id)["command"]["result"])
 
-    def test_new_command_replaces_old(self):
+    def test_commands_are_persisted_in_order(self):
         old_id, _ = bb.queue_tab_close([{"tabId": 11}])
         new_id, _ = bb.queue_tab_close([{"tabId": 12}])
         self.assertNotEqual(old_id, new_id)
+        self.assertEqual(bb.take_tab_close_command()["tab_ids"], [11])
         self.assertEqual(bb.take_tab_close_command()["tab_ids"], [12])
-        self.assertIsNone(bb.tab_close_state(old_id)["command"])
+        self.assertEqual(bb.tab_close_state(old_id)["command"]["state"], "sent")
+        self.assertEqual(bb.tab_close_state(new_id)["command"]["state"], "sent")
 
     def test_expired_command_is_dropped(self):
         cmd_id, _ = bb.queue_tab_close([{"tabId": 11}])
-        with bb._TAB_CLOSE_LOCK:
-            bb._TAB_CLOSE["cmd"]["at"] = time.time() - bb.TAB_CLOSE_TTL_S - 1
+        import tab_cleanup
+        data = tab_cleanup.load(self.path)
+        data["queue"][0]["created_at"] = time.time() - tab_cleanup.QUEUE_TTL_S - 1
+        data["queue"][0]["not_before"] = data["queue"][0]["created_at"]
+        tab_cleanup.save(self.path, data)
         self.assertIsNone(bb.take_tab_close_command(), "过期指令不能再被取走")
-        self.assertIsNone(bb.tab_close_state()["command"])
+        self.assertEqual(bb.tab_close_state(cmd_id)["command"]["state"], "expired")
 
     def test_state_reports_unknown_without_command(self):
         self.assertIsNone(bb.tab_close_state()["command"])
         cmd_id, _ = bb.queue_tab_close([{"tabId": 11}])
         self.assertEqual(bb.tab_close_state(cmd_id)["command"]["state"], "pending")
         self.assertIsNone(bb.tab_close_state(cmd_id + 5)["command"])
+
+    def test_idempotency_key_returns_same_command(self):
+        import tab_cleanup
+        row = [{"tabId": 11, "modelId": "123"}]
+        first, created = tab_cleanup.enqueue(self.path, row, idempotency_key="same")
+        second, created2 = tab_cleanup.enqueue(self.path, row, idempotency_key="same")
+        self.assertTrue(created)
+        self.assertFalse(created2)
+        self.assertEqual(first["id"], second["id"])
 
 
 if __name__ == "__main__":

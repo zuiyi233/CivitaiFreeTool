@@ -1221,8 +1221,16 @@ async function runSingleImageCore(p) {
   }
   if (!buf) return { ok: false, msg: '图片下载失败: ' + ((lastErr && lastErr.message) || '未知错误') };
   const safeBase = U.safeFsName(base);
+  let savedWrite = null;
+  let savedSha256 = '';
   try {
-    await writeFileToBg('Images', safeBase + '.' + ext, arrayBufferToB64(buf));
+    if (globalThis.crypto && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      savedSha256 = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch (_) { /* 哈希是附加证据，失败不影响保存 */ }
+  try {
+    savedWrite = await writeFileToBg('Images', safeBase + '.' + ext, arrayBufferToB64(buf));
   } catch (e) {
     clog('error', '单图写盘失败', e, { imageId });
     return { ok: false, msg: '写盘失败: ' + ((e && e.message) || e) };
@@ -1249,6 +1257,15 @@ async function runSingleImageCore(p) {
   // （实测 chrome.tabs 为 undefined，直调在第一次上报就会抛 TypeError，见 sendContent 的注释），
   // 这里改为发消息给 bg 代查代发（契约 19）；bg 不可达时保存结果不受影响。
   if (savedStateOk) {
+    try {
+      await sendBg('recordMediaLedger', {
+        kind: 'image', imageId, url: String(p.pageUrl || ''), title: String(p.title || ''),
+        path: String((savedWrite && savedWrite.path) || ''), bytes: buf.byteLength,
+        sha256: savedSha256, status: 'downloaded',
+      });
+    } catch (e) {
+      clog('warn', '媒体下载账本上报失败(不影响保存结果)', e, { imageId });
+    }
     try {
       await sendBg('broadcastSavedImage', { imageId });
     } catch (e) {

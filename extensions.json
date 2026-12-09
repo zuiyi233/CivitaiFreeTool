@@ -1,0 +1,14 @@
+{
+  "source": "chrome-extension",
+  "target": "firefox-extension",
+  "shared": [
+    "sidepanel.js",
+    "tabs-common.js",
+    "lib/enrich.js",
+    "lib/model-status.js",
+    "lib/page-deps.js",
+    "lib/tab-index.js",
+    "lib/tabrows.js"
+  ],
+  "notes": "共享文件只改 chrome-extension，再运行 python scripts/sync_extensions.py；background/popup/manifest 是浏览器适配层，不参与字节同步。"
+}

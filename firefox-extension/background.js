@@ -10,6 +10,7 @@ const BRIDGE = 'http://127.0.0.1:47531';
 const TAB_INDEX_ALARM = 'cftTabIndex';
 const TAB_INDEX_DEBOUNCE_MS = 1200;
 const DEV_RELOAD_SEEN_KEY = 'cftDevReloadSeenV1';
+const BRIDGE_CAPS_KEY = 'cftBridgeCapsV1';
 
 // ---- 打开的模型页索引：只读上报给本机桥（契约见 docs/browser-tabs-bridge.md） ----
 let tabIndexTimer = null, tabIndexInFlight = false, tabIndexAgain = false;
@@ -40,6 +41,12 @@ async function pushTabIndex() {
         body: JSON.stringify(payload), signal: ctrl.signal,
       });
       const data = await res.json().catch(() => ({}));
+      try {
+        const caps = data && data.bridge;
+        await ext.storage.local.set({ [BRIDGE_CAPS_KEY]: caps && typeof caps === 'object'
+          ? { protocol: Number(caps.protocol) || 1, features: Array.isArray(caps.features) ? caps.features.slice(0, 32) : [] }
+          : { protocol: 1, features: [] } });
+      } catch (_) { /* 能力提示是增强项 */ }
       if (sentCloseResult && pendingCloseResult === sentCloseResult) pendingCloseResult = null;
       await maybeDevReload(data);
       await maybeCloseTabs(data);
@@ -76,13 +83,28 @@ async function maybeDevReload(data) {
   try { ext.runtime.reload(); } catch (_) {}
 }
 
-// 关闭标签页：桥在索引上报的响应里带 tab_close 指令（显式 tabId 白名单）。
-// 执行前逐个复核 URL 仍是 C 站站点；不在名单里的标签页一概不碰。
+// 关闭/重开标签页：桥在索引上报的响应里带显式指令；执行前再复核 URL 与安全阀。
 async function maybeCloseTabs(data) {
   const index = globalThis.CftTabIndex;
   const cmd = index && typeof index.parseCloseCommand === 'function' ? index.parseCloseCommand(data) : null;
   if (!cmd) return;
-  const result = { id: cmd.id, closed: [], skipped: [], failed: [] };
+  if (cmd.kind === 'reopen') {
+    const opened = [];
+    for (const row of cmd.rows || []) {
+      try {
+        const props = { url: row.url, active: false };
+        if (row.windowId) props.windowId = row.windowId;
+        const tab = await ext.tabs.create(props);
+        if (tab && Number.isInteger(tab.id)) opened.push(tab.id);
+      } catch (_) { /* 窗口已关/URL 被浏览器拒绝：不扩大影响范围 */ }
+    }
+    pendingCloseResult = { id: cmd.id, closed: [], skipped: [], failed: [], opened };
+    scheduleTabIndexPush(400);
+    return;
+  }
+  const result = { id: cmd.id, closed: [], skipped: [], failed: [], opened: [] };
+  const safety = Object.assign({skipPinned:true,skipActive:true,skipAudible:true,keepLastTab:true},
+    cmd.safety && typeof cmd.safety === 'object' ? cmd.safety : {});
   for (const tabId of cmd.tabIds) {
     let tab = null;
     try { tab = await ext.tabs.get(tabId); }
@@ -91,11 +113,22 @@ async function maybeCloseTabs(data) {
       result.skipped.push({ tabId, reason: 'not_civitai' });
       continue;
     }
+    if (!cmd.force) {
+      if (safety.skipPinned && tab.pinned) { result.skipped.push({ tabId, reason: 'pinned' }); continue; }
+      if (safety.skipActive && tab.active) { result.skipped.push({ tabId, reason: 'active' }); continue; }
+      if (safety.skipAudible && tab.audible) { result.skipped.push({ tabId, reason: 'audible' }); continue; }
+      if (safety.keepLastTab) {
+        try {
+          const siblings = await ext.tabs.query({ windowId: tab.windowId });
+          if ((siblings || []).length <= 1) { result.skipped.push({ tabId, reason: 'last_tab' }); continue; }
+        } catch (_) { /* 查询失败不阻断；继续走 remove */ }
+      }
+    }
     try { await ext.tabs.remove(tabId); result.closed.push(tabId); }
     catch (_) { result.failed.push({ tabId, reason: 'remove_failed' }); }
   }
   pendingCloseResult = result;
-  scheduleTabIndexPush(400);   // 立刻回传回执 + 新索引
+  scheduleTabIndexPush(400);
 }
 
 // ---- 免点击自动显示下载状态（与 Chrome 版共用同一份 lib/model-status.js） ----

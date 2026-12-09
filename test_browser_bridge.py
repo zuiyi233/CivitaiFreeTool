@@ -185,11 +185,21 @@ class TabIndexBridgeTest(unittest.TestCase):
 
     def setUp(self):
         boot_bridge()
+        import tempfile
+        self._tmp = tempfile.mkdtemp(prefix="cft-bridge-tab-")
+        self._cleanup_path = os.path.join(self._tmp, "tab_cleanup.json")
+        browser_bridge.set_tab_cleanup_path(self._cleanup_path)
         with browser_bridge._TAB_INDEX_LOCK:
             browser_bridge._TAB_INDEX.update(
-                {"at": 0.0, "source": "", "ext_version": "", "counts": {}, "rows": []})
+                {"at": 0.0, "source": "", "ext_version": "", "protocol": 1, "features": [],
+                 "counts": {}, "rows": [], "media_rows": []})
         with browser_bridge._EXT_DEV_LOCK:
             browser_bridge._EXT_DEV.update({"reload_at": 0.0, "pushed_at": 0.0})
+
+    def tearDown(self):
+        browser_bridge.set_tab_cleanup_path("")
+        import shutil
+        shutil.rmtree(self._tmp, ignore_errors=True)
 
     @staticmethod
     def _payload():
@@ -237,6 +247,185 @@ class TabIndexBridgeTest(unittest.TestCase):
         self.assertEqual(row["modelId"], "1264662")
         self.assertEqual(row["versionId"], "3351608")
         self.assertTrue(row["pinned"])
+
+    def test_media_pages_are_indexed_and_closable(self):
+        payload = self._payload()
+        payload["media"] = [
+            {"tabId": 21, "windowId": 7, "kind": "image", "imageId": "123",
+             "title": "Image posted by A", "url": "https://civitai.red/images/123?token=SECRET"},
+            {"tabId": 22, "windowId": 7, "kind": "post", "postId": "456",
+             "title": "Post by B", "url": "https://www.civitai.com/posts/456"},
+            {"tabId": 23, "windowId": 7, "kind": "image", "url": "https://image.civitai.com/x.png"},
+        ]
+        st, d = req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(d["accepted"], 2)
+        self.assertEqual(d["media_accepted"], 2)
+        self.assertEqual(d["rejected"], 4)
+
+        st, d = req("/api/ext/tabs?include_discarded=1&q=posted")
+        self.assertEqual(st, 200)
+        self.assertEqual(d["media_total"], 1)
+        image = d["media"][0]
+        self.assertEqual(image["kind"], "image")
+        self.assertEqual(image["imageId"], "123")
+        self.assertEqual(image["url"], "https://civitai.red/images/123")
+        self.assertNotIn("SECRET", json.dumps(d))
+        self.assertEqual(d["counts"]["images"], 1)
+        self.assertEqual(d["counts"]["posts"], 1)
+
+        snap = browser_bridge.tab_index_snapshot()
+        plan = browser_bridge.plan_tab_close([21, 22], snap["rows"] + snap["media_rows"])
+        self.assertEqual([row["tabId"] for row in plan["will_close"]], [21, 22])
+        self.assertEqual(plan["will_close"][0]["kind"], "image")
+        self.assertEqual(plan["will_close"][1]["kind"], "post")
+
+    def test_media_ledger_status_and_guarded_close(self):
+        payload = self._payload()
+        payload["media"] = [
+            {"tabId": 21, "windowId": 7, "kind": "image", "imageId": "123",
+             "title": "Image posted by A", "url": "https://civitai.red/images/123"},
+            {"tabId": 22, "windowId": 7, "kind": "image", "imageId": "999",
+             "title": "Image posted by B", "url": "https://civitai.red/images/999"},
+        ]
+        st, d = req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(d["bridge"]["protocol"], browser_bridge.TAB_PROTOCOL_VERSION)
+        self.assertIn("media_ledger", d["bridge"]["features"])
+
+        st, d = req("/api/ext/media/ledger", "POST", {"items": [
+            {"kind": "image", "id": "123", "url": "https://civitai.red/images/123",
+             "path": "C:/archive/civitai_image_123.jpg", "bytes": 42, "status": "downloaded"},
+        ]}, origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(d["accepted"], 1)
+        st, d = req("/api/ext/media/status", "POST", {"items": [
+            {"kind": "image", "id": "123"}, {"kind": "image", "id": "999"}]})
+        self.assertEqual(st, 200)
+        self.assertTrue(d["items"][0]["cleanable"])
+        self.assertFalse(d["items"][1]["cleanable"])
+
+        st, d = req("/api/ext/tabs?q=123")
+        self.assertTrue(d["media"][0]["downloaded"])
+        self.assertTrue(d["media"][0]["cleanable"])
+        self.assertNotIn("C:/archive", json.dumps(d))
+
+        st, d = req("/api/ext/tabs/close", "POST",
+                    {"tab_ids": [21], "confirm": True, "require_downloaded": True},
+                    origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(d["queued"], 1)
+        cmd_id = d["command_id"]
+        st, d = req("/api/ext/tabs/close", "POST",
+                    {"tab_ids": [22], "confirm": True, "require_downloaded": True},
+                    origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(d["count"], 0)
+        self.assertEqual(d["refused"][0]["reason"], "not_downloaded")
+        st, d = req("/api/ext/tabs/close?command_id=%d" % cmd_id)
+        self.assertEqual(d["command"]["state"], "pending")
+
+    def test_cleanup_session_and_reopen(self):
+        payload = self._payload()
+        payload["media"] = [
+            {"tabId": 21, "windowId": 7, "kind": "image", "imageId": "123",
+             "title": "Image posted by A", "url": "https://civitai.red/images/123"},
+        ]
+        req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        req("/api/ext/media/ledger", "POST", {"items": [
+            {"kind": "image", "id": "123", "url": "https://civitai.red/images/123",
+             "status": "archived"},
+        ]}, origin="chrome-extension://abc")
+        st, d = req("/api/ext/tabs/cleanup", "POST",
+                    {"kinds": ["image"], "confirm": True, "label": "test"}, origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertTrue(d["session"]["id"])
+        self.assertEqual(d["session"]["total"], 1)
+        self.assertEqual(len(d["command_ids"]), 1)
+        sid = d["session"]["id"]
+        st, d = req("/api/ext/tabs/cleanup?session_id=" + sid)
+        self.assertEqual(st, 200, d)
+        self.assertEqual(d["session"]["id"], sid)
+
+    def test_auto_close_on_ledger_when_enabled(self):
+        payload = self._payload()
+        payload["media"] = [
+            {"tabId": 21, "windowId": 7, "kind": "image", "imageId": "123",
+             "title": "Image posted by A", "url": "https://civitai.red/images/123"},
+        ]
+        req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        old = browser_bridge._api
+        class _Cfg:
+            cfg = {"tab_cleanup_auto_close": True, "tab_cleanup_auto_close_grace_s": 0,
+                   "tab_cleanup_require_ledger": True}
+        browser_bridge._api = _Cfg()
+        try:
+            st, d = req("/api/ext/media/ledger", "POST", {"items": [
+                {"kind": "image", "id": "123", "url": "https://civitai.red/images/123",
+                 "status": "downloaded"},
+            ]}, origin="chrome-extension://abc")
+            self.assertEqual(st, 200, d)
+            self.assertTrue(d.get("auto_close"))
+            cmd = browser_bridge.take_tab_close_command()
+            self.assertIsNotNone(cmd)
+            self.assertEqual(cmd["tab_ids"], [21])
+        finally:
+            browser_bridge._api = old
+
+    def test_reopen_after_close(self):
+        payload = self._payload()
+        payload["media"] = [
+            {"tabId": 21, "windowId": 7, "kind": "image", "imageId": "123",
+             "title": "Image posted by A", "url": "https://civitai.red/images/123"},
+        ]
+        req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        req("/api/ext/media/ledger", "POST", {"items": [
+            {"kind": "image", "id": "123", "url": "https://civitai.red/images/123"}]},
+            origin="chrome-extension://abc")
+        st, d = req("/api/ext/tabs/close", "POST",
+                    {"tab_ids": [21], "confirm": True, "require_downloaded": True},
+                    origin="chrome-extension://abc")
+        cmd_id = d["command_id"]
+        st, d = req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        self.assertEqual(d["tab_close"]["id"], cmd_id)
+        payload["command_result"] = {"id": cmd_id, "closed": [21]}
+        st, d = req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        self.assertTrue(d["ok"], d)
+        st, d = req("/api/ext/tabs/reopen", "POST", {"latest": True},
+                    origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertTrue(d["command_id"])
+        payload.pop("command_result", None)
+        st, d = req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        self.assertIn("tab_reopen", d)
+        self.assertEqual(d["tab_reopen"]["rows"][0]["url"], "https://civitai.red/images/123")
+
+    def test_policy_endpoint_writes_only_allowed_keys(self):
+        class _Api:
+            def __init__(self):
+                self.cfg = {}
+                self.saved = []
+            def save_config(self, patch):
+                self.cfg.update(patch)
+                self.saved.append(dict(patch))
+                return True
+        api = _Api()
+        old = browser_bridge._api
+        browser_bridge._api = api
+        try:
+            st, d = req("/api/ext/tabs/policy")
+            self.assertEqual(st, 200)
+            self.assertFalse(d["policy"]["auto_close"])
+            st, d = req("/api/ext/tabs/policy", "POST",
+                        {"auto_close": True, "grace_s": 5, "skip_pinned": False},
+                        origin="chrome-extension://abc")
+            self.assertEqual(st, 200, d)
+            self.assertTrue(api.saved[0]["tab_cleanup_auto_close"])
+            self.assertEqual(api.saved[0]["tab_cleanup_auto_close_grace_s"], 5)
+            self.assertFalse(api.saved[0]["tab_cleanup_skip_pinned"])
+            self.assertNotIn("api_key", api.saved[0])
+        finally:
+            browser_bridge._api = old
 
     def test_discarded_and_window_filters(self):
         req("/api/ext/tabs", "POST", self._payload(), origin="chrome-extension://abc")
@@ -1601,3 +1790,84 @@ class AutomationApiTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class _BatchApi:
+    def __init__(self):
+        self.batches = {}
+
+    def dl_submit_urls(self, urls, dest_subdir="", allow_paid=False, batch_id="",
+                       rate_per_s=None, label=""):
+        bid = batch_id or "b1"
+        self.batches[bid] = {"id": bid, "total": len(urls), "ok": len(urls),
+                             "state": "queued", "items": [{"url": u, "state": "queued"} for u in urls]}
+        return {"ok": True, "batch_id": bid, "accepted": len(urls), "queued": len(urls),
+                "rejected": [], "batch": self.batches[bid]}
+
+    def download_batch_state(self, batch_id="", limit=500):
+        batch = self.batches.get(batch_id)
+        return {"ok": True, "batch": batch} if batch else {"ok": False, "msg": "批次不存在"}
+
+
+class BatchBridgeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        boot_bridge()
+        cls._prev = browser_bridge._api
+        cls.api = _BatchApi()
+        browser_bridge.set_api(cls.api)
+
+    @classmethod
+    def tearDownClass(cls):
+        browser_bridge._api = cls._prev
+
+    def test_post_batch_and_read_state(self):
+        st, d = req("/api/download/batch", "POST",
+                    {"urls": ["https://civitai.red/models/1", "https://civitai.red/models/2"],
+                     "batch_id": "b-test", "rate_per_s": 10})
+        self.assertEqual(st, 200, d)
+        self.assertEqual(d["batch_id"], "b-test")
+        st, d = req("/api/download/batch?batch_id=b-test")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(d["batch"]["total"], 2)
+
+    def test_post_batch_rejects_empty(self):
+        st, d = req("/api/download/batch", "POST", {"urls": []})
+        self.assertEqual(st, 400)
+        self.assertFalse(d["ok"])
+
+
+class _AssetApi:
+    def asset_states(self, kind="", query="", status="", limit=50):
+        return {"ok": True, "total": 1, "items": [{"key": "model:1:2", "status": "present_unverified"}]}
+
+    def asset_reconcile(self, preview=False):
+        return {"ok": True, "preview": bool(preview), "total": 1}
+
+
+class AssetBridgeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        boot_bridge()
+        cls._prev = browser_bridge._api
+        browser_bridge.set_api(_AssetApi())
+
+    @classmethod
+    def tearDownClass(cls):
+        browser_bridge._api = cls._prev
+
+    def test_get_assets(self):
+        st, d = req("/api/assets?kind=model")
+        self.assertEqual(st, 200)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["items"][0]["status"], "present_unverified")
+
+    def test_reconcile_preview(self):
+        st, d = req("/api/assets/reconcile", "POST", {"preview": True})
+        self.assertEqual(st, 200)
+        self.assertTrue(d["preview"])
+
+    def test_extension_cannot_trigger_reconcile(self):
+        st, d = req("/api/assets/reconcile", "POST", {"preview": True},
+                    origin="chrome-extension://cljlgpakghbofcdjbimchcmefdfnfdii")
+        self.assertEqual(st, 403)
