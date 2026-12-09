@@ -31,6 +31,19 @@ class DownloadActionsTests(unittest.TestCase):
   self.assertEqual([call.args[0] for call in a.history_retry.call_args_list],['a','b'])
  def test_history_retry_many_requires_ids(self):
   a=self.api();self.assertFalse(a.history_retry_many([])['ok']);self.assertFalse(a.history_retry_many('a')['ok'])
+ def test_history_pages_and_searches_server_side(self):
+  a=self.api();a._history_migration_started=True;rows=[
+   {'id':'1','filename':'alpha.safetensors','status':'error','dest_dir':'X','modelName':'Alpha','error':'HTTP 500'},
+   {'id':'2','filename':'beta.safetensors','status':'done','dest_dir':'X','modelName':'Beta','error':''},
+   {'id':'3','filename':'gamma.safetensors','status':'canceled','dest_dir':'X','modelName':'Gamma','error':''}]
+  a.dl=SimpleNamespace(tasks=[],_active_ids=set(),get_history=lambda:rows,persistence_error='')
+  page=a.get_download_history(page=1,page_size=2)
+  self.assertEqual((len(page['items']),page['total'],page['all_total'],page['pages'],page['paged']),(2,3,3,2,True))
+  self.assertEqual([r['id'] for r in a.get_download_history(page=2,page_size=2)['items']],['3'])
+  self.assertEqual([r['id'] for r in a.get_download_history(page=1,page_size=2,q='beta')['items']],['2'])
+  self.assertEqual([r['id'] for r in a.get_download_history(page=1,page_size=2,q='失败')['items']],['1'])
+  legacy=a.get_download_history()
+  self.assertEqual(len(legacy['items']),3);self.assertFalse(legacy['paged'])
  def test_legacy_without_identity_never_guesses(self):
   a=self.api();import threading
   a.dl=SimpleNamespace(_lock=threading.Lock(),tasks=[],get_history=lambda:[{'id':'old','status':'error'}]);self.assertFalse(a.history_retry('old')['ok'])

@@ -3625,10 +3625,34 @@ class Api:
                 if info.get("meta",{}).get("info") or model_manager.find_info_file(path):
                     self._cache_history_task(SimpleNamespace(id=row["id"],filename=row["filename"],dest_dir=os.path.dirname(path),info=info))
 
-    def get_download_history(self):
+    def get_download_history(self, page=None, page_size=100, q=""):
         pending={t.id for t in getattr(self.dl,"tasks",[]) if t.status in (downloader.ST_PENDING,downloader.ST_DOWNLOADING,downloader.ST_RETRYING,downloader.ST_PAUSED)}
         active=getattr(self.dl,"_active_ids",set());pending.update(active if isinstance(active,set) else [])
-        items = [row for row in self.dl.get_history() if row.get("id") not in pending]
+        all_items = [row for row in self.dl.get_history() if row.get("id") not in pending]
+        all_total = len(all_items)
+        query = str(q or "").strip().lower()
+        if query:
+            labels = {"done": "已完成", "error": "失败", "canceled": "已取消"}
+            items = [row for row in all_items if query in " ".join(
+                str(part or "").lower() for part in (
+                    row.get("filename"), row.get("modelName"), row.get("dest_dir"),
+                    labels.get(row.get("status"), ""), row.get("status"), row.get("error")))]
+        else:
+            items = all_items
+        total = len(items)
+        try:
+            page_num = max(1, int(page or 1))
+        except (TypeError, ValueError, OverflowError):
+            page_num = 1
+        try:
+            size = max(1, min(200, int(page_size or 100)))
+        except (TypeError, ValueError, OverflowError):
+            size = 100
+        pages = max(1, (total + size - 1) // size)
+        page_num = min(page_num, pages)
+        if page is not None:
+            start = (page_num - 1) * size
+            items = items[start:start + size]
         if not getattr(self, "_history_migration_started", False) and not getattr(self,"_storage_migrating",False):
             self._history_migration_started = True
             self._history_migration_running = True
@@ -3640,7 +3664,9 @@ class Api:
             row["cached_thumb"] = os.path.isfile(thumb)
             try:row["thumb_revision"]=os.stat(thumb).st_mtime_ns
             except OSError:row["thumb_revision"]=0
-        return {"items": items, "error": self.dl.persistence_error}
+        return {"items": items, "total": total, "all_total": all_total,
+                "page": page_num, "page_size": size, "pages": pages,
+                "paged": page is not None, "error": self.dl.persistence_error}
 
     def dl_failure_report(self, limit=100):
         """只读下载失败诊断：归类历史错误并给出建议；不重试、不改任务、不联网。"""

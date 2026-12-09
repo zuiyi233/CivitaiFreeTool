@@ -79,6 +79,11 @@ const WORKBENCH_SETTING_HELP = {
 let settingsCategory = "general";
 let historyItems = [];
 let historyPage = 1;
+let historyTotal = 0;
+let historyAllTotal = 0;
+let historyPages = 1;
+let historyServerPaged = false;
+let historySearchTimer = 0;
 let historyRequest = 0;
 let historyRetryableIds = [];
 let historyRenderSignature="";
@@ -394,10 +399,24 @@ function markSettingsDirty() {
 
 async function refreshDownloadHistory() {
   const request = ++historyRequest;
+  const page = Math.max(1, historyPage);
+  const query = ($("#dlHistorySearch")?.value || "").trim();
   try {
-    const response = await api.call("get_download_history");
+    const response = await api.call("get_download_history", page, 100, query);
     if (request !== historyRequest) return;
     historyItems = Array.isArray(response) ? response : (response && response.items) || [];
+    historyServerPaged = !!(response && response.paged === true);
+    if (historyServerPaged) {
+      historyTotal = Number(response.total) || 0;
+      historyAllTotal = Number(response.all_total) || historyTotal;
+      historyPages = Math.max(1, Number(response.pages) || 1);
+      historyPage = Math.max(1, Math.min(historyPages, Number(response.page) || page));
+    } else {
+      historyTotal = historyItems.length;
+      historyAllTotal = historyItems.length;
+      historyPages = Math.max(1, Math.ceil(historyTotal / 100));
+      historyPage = Math.max(1, Math.min(historyPages, page));
+    }
     const error = $("#dlHistoryError");
     error.textContent = response?.error || "";
     error.hidden = !error.textContent;
@@ -417,14 +436,14 @@ function renderDownloadHistory() {
   const status = {done:"已完成", error:"失败", canceled:"已取消"};
   const visibleHistory=historyItems.filter(row=>window.CFTDownloadPresentation?.includeHistory(row)!==false);
   const rows = visibleHistory.filter(row => [row.filename, row.modelName, row.dest_dir, status[row.status], row.error].join(" ").toLowerCase().includes(q));
-  const pages = Math.max(1, Math.ceil(rows.length / 100));
+  const pages = historyServerPaged ? Math.max(1, historyPages) : Math.max(1, Math.ceil(rows.length / 100));
   historyPage = Math.max(1, Math.min(historyPage, pages));
-  const signature=JSON.stringify([historyPage,q,rows,!!window.CFTDownloadPresentation,document.documentElement.dataset.endfield==='true',window.CFTDownloadPresentation?.groupSignature()]);
+  const signature=JSON.stringify([historyPage,q,rows,historyServerPaged,historyTotal,historyAllTotal,pages,!!window.CFTDownloadPresentation,document.documentElement.dataset.endfield==='true',window.CFTDownloadPresentation?.groupSignature()]);
   if(signature===historyRenderSignature&&$("#dlHistoryTable tbody").children.length)return;
   historyRenderSignature=signature;
   const renderHistoryRow = row =>
     '<tr data-history-id="' + esc(row.id) + '" data-ef-complete="'+String(row.status==='done'&&row.verification_status!=='mismatch'&&!/SHA256 校验失败/.test(row.error||''))+'" data-history-group="'+esc(window.CFTDownloadPresentation?.groupKey(row).key||'legacy')+'"'+(window.CFTDownloadPresentation?.isGroupCollapsed(window.CFTDownloadPresentation.groupKey(row).key)?' hidden':'')+'><td class="c-file" title="' + esc(row.filename) + '"><div class="history-thumb" data-history-thumb="' + esc(row.id) + '">' + _icon('image') + '</div><div class="history-file-copy"><div class="history-file-name">' + esc(row.filename) + '</div><div class="history-file-meta"><div class="file-subpath" title="' + esc(row.dest_dir) + '">' + esc(row.dest_dir || "") + '</div>' + (row.modelName ? '<div class="history-model">' + esc(row.modelName) + '</div>' : "") + '</div></div></td><td><span class="history-result ' + esc(row.status) + '">' + esc(row.verification_status==='mismatch' || /SHA256 校验失败/.test(row.error||'') ? (row.manual_binding ? '已关联 · 校验不一致' : '已下载 · 校验不一致') : status[row.status] || row.status) + '</span>' + (row.error || row.partial_cleanup_error ? '<div class="history-error" title="' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '">' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '</div>' : "") + '</td><td>' + fmtSize(row.total || row.downloaded) + '</td><td>' + (row.finished_at ? fmtTime(row.finished_at) : '时间未记录') + '</td><td>' + (row.status !== 'done' ? '<button class="btn btn-tiny primary" data-i18n="downloads.retry" data-history-retry="' + esc(row.id) + '">' + _icon('refresh') + esc(CFTI18n.t('downloads.retry')) + '</button>' + (row.model_url ? '<button class="btn btn-tiny" data-history-site="' + esc(row.id) + '">' + _icon('external') + '打开 C 站</button>' : '') : '<button class="btn btn-tiny" data-history-open="' + esc(row.id) + '"' + (row.dest_dir ? "" : " disabled") + '>' + _icon("folder") + '打开目录</button><button class="btn btn-tiny" data-history-save="' + esc(row.id) + '"' + (row.file_exists === false || row.status !== 'done' ? ' disabled' : '') + '>' + _icon('folder') + '保存到…</button><button class="btn btn-tiny" data-history-site="' + esc(row.id) + '"' + (row.model_url ? '' : ' disabled') + '>' + _icon('external') + '打开 C 站</button><button class="btn btn-tiny" data-history-info="' + esc(row.id) + '">' + _icon('info') + '模型信息</button>') + '<button class="btn btn-tiny" data-history-del="' + esc(row.id) + '" title="只删除记录与缩略图缓存，不删除模型文件">' + _icon('trash') + '删除</button></td></tr>';
-  const pageRows=rows.slice((historyPage-1)*100,historyPage*100);
+  const pageRows=historyServerPaged ? rows : rows.slice((historyPage-1)*100,historyPage*100);
   historyRetryableIds = pageRows.filter(row => row.status === "error" || row.status === "canceled").map(row => row.id);
   const retryFailed = $("#dlHistoryRetryFailed");
   if (retryFailed) {
@@ -495,8 +514,8 @@ function renderDownloadHistory() {
       }
     }
   })();
-  $("#dlHistoryCount").textContent = rows.length + " / " + historyItems.length + " 条记录";
-  $("#dlHistoryTab").dataset.count = visibleHistory.length;
+  $("#dlHistoryCount").textContent = (historyServerPaged ? historyTotal : rows.length) + " / " + (historyServerPaged ? historyAllTotal : historyItems.length) + " 条记录";
+  $("#dlHistoryTab").dataset.count = historyServerPaged ? historyAllTotal : visibleHistory.length;
   $("#historyPage").textContent = historyPage + " / " + pages;
   $("#historyPrev").disabled = historyPage === 1;
   $("#historyNext").disabled = historyPage >= pages;
@@ -696,7 +715,12 @@ function initializeWorkbench() {
       if (history) refreshDownloadHistory();
     });
   });
-  $("#dlHistorySearch").addEventListener("input", () => {historyPage = 1; renderDownloadHistory();});
+  $("#dlHistorySearch").addEventListener("input", () => {
+    historyPage = 1;
+    renderDownloadHistory();
+    clearTimeout(historySearchTimer);
+    historySearchTimer = setTimeout(refreshDownloadHistory, 180);
+  });
   $("#dlHistoryRefresh").addEventListener("click", refreshDownloadHistory);
   $("#dlFailureBtn").addEventListener("click", () => {
     if (window.CftDlFailure && typeof window.CftDlFailure.open === "function") window.CftDlFailure.open();
@@ -730,8 +754,16 @@ function initializeWorkbench() {
       e.target.id === "dlQueueTab" ? $("#dlHistoryTab") : $("#dlQueueTab");
     next.click(); next.focus();
   });
-  $("#historyPrev").addEventListener("click", () => {historyPage--;renderDownloadHistory();});
-  $("#historyNext").addEventListener("click", () => {historyPage++;renderDownloadHistory();});
+  $("#historyPrev").addEventListener("click", () => {
+    historyPage = Math.max(1, historyPage - 1);
+    if (!historyServerPaged) renderDownloadHistory();
+    refreshDownloadHistory();
+  });
+  $("#historyNext").addEventListener("click", () => {
+    historyPage = Math.min(historyPages, historyPage + 1);
+    if (!historyServerPaged) renderDownloadHistory();
+    refreshDownloadHistory();
+  });
   $('#dlHistoryTable').addEventListener('dblclick',async e=>{
     if(e.target.closest('button,a,input,select'))return;
     const row=e.target.closest('[data-history-id]');if(!row)return;
@@ -772,8 +804,8 @@ function initializeWorkbench() {
     } catch(e) { setStatus("历史操作失败，请重试"); }
   });
   $("#dlHistoryClear").addEventListener("click", async () => {
-    if (!historyItems.length) { setStatus("下载历史已经是空的"); return; }
-    if (!(await confirmBox("清空全部 " + historyItems.length + " 条下载历史？\n\n只删除记录与缩略图缓存，模型文件不会被删除。"))) return;
+    if (!historyAllTotal) { setStatus("下载历史已经是空的"); return; }
+    if (!(await confirmBox("清空全部 " + historyAllTotal + " 条下载历史？\n\n只删除记录与缩略图缓存，模型文件不会被删除。"))) return;
     const result = await api.call("remove_download_history", null, null, true);
     setStatus(result?.msg || "下载历史已清空");
     historyThumbCache.clear();

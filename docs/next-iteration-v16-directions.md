@@ -59,6 +59,16 @@
 
 第三批复跑 `python -m pytest tests test_browser_bridge.py -q`：**2669 passed / 3 skipped / 485 subtests**；`test_download_actions.cjs` 两个主题通过，`test_i18n_catalog.cjs` 十语言 593 键通过。
 
+## 第四批（本轮）
+
+1. **下载历史服务端分页/搜索**：`get_download_history(page, page_size, q)` 只返回当前 100 条并附带 `total/all_total/pages/paged`；无参数调用保持旧的全量契约，扩展/自动化不受影响。
+2. **前端消费分页结果**：历史打开、翻页、搜索优先走服务端；旧 fixture/无分页响应自动回退到现有的客户端切页，避免测试与旧桥行为断裂；搜索 180 ms 防抖，空查询立即恢复。
+3. **计数与清空口径**：历史数量、删除确认和标签计数改用服务端 `all_total`；有搜索时显示“筛选总数 / 全部总数”，不会把“当前 100 条”误当成全部 718 条。
+
+实机（718 条历史）：打开历史首屏 **411 ms**，翻到第 2 页 **659 ms**，每次只请求 `page=1/2、page_size=100`，不再拉 1 MB 全量；搜索 `失败` 时服务端返回 **154** 条匹配，页面只渲染 100 条。
+
+第四批复跑 `python -m pytest tests test_browser_bridge.py -q`：**2670 passed / 3 skipped / 485 subtests**；`test_download_actions.cjs` 两个主题通过，`test_ui_preferences` 的历史分页/搜索/封面/打开目录断言通过（后面仍有一个先于本批存在的 9≠7 旧断言）。
+
 下一步仍应围绕下面 10 个方向，而不是继续加新页面。
 
 ## 优先级
