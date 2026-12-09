@@ -117,6 +117,7 @@ html:not([data-endfield=true]) body #dlQueuePanel > .table-wrap > table > thead 
 html body #dlInfo:empty { display: none; }
 .history-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
 .history-toolbar .input { flex: 1; min-width: 160px; }
+#dlHistoryRetryFailed .history-retry-count:not(:empty) { margin-left: 3px; padding-left: 6px; border-left: 1px solid currentColor; font-variant-numeric: tabular-nums; }
 #dlHistoryCount, .history-pagination { color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1)); }
 .history-pagination { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 14px; }
 .history-model { color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); margin-top: 4px; }

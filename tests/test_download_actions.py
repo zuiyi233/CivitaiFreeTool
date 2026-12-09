@@ -20,7 +20,17 @@ class DownloadActionsTests(unittest.TestCase):
   a.dl=SimpleNamespace(_lock=threading.Lock(),tasks=[],get_history=lambda:[{'id':'f','status':'error','model_id':1,'version_id':2,'file_id':3,'dest_dir':'X:/models'}])
   v={'id':2};f={'id':3};a.api=Mock();a.api.get_model_version.return_value=v;a.api.model_files.return_value=[f];a._enqueue_one=Mock(return_value={'ok':True})
   self.assertTrue(a.history_retry('f')['ok']);self.assertEqual(a._enqueue_one.call_args.args[3:],(v,f,1))
+  self.assertEqual(a._enqueue_one.call_args.kwargs.get('_task_id'),'f')
   a.api.model_files.return_value=[{'id':4}];a._enqueue_one.reset_mock();self.assertFalse(a.history_retry('f')['ok']);a._enqueue_one.assert_not_called()
+ def test_history_retry_many_dedupes_and_reports_skips(self):
+  a=self.api();a.dl=SimpleNamespace(get_history=lambda:[
+   {'id':'a','status':'error'},{'id':'b','status':'canceled'},{'id':'done','status':'done'}])
+  a.history_retry=Mock(side_effect=[{'ok':True},{'ok':False,'msg':'原文件不可用'}])
+  out=a.history_retry_many(['a','b','a','done','missing'])
+  self.assertTrue(out['ok']);self.assertEqual((out['queued'],out['failed'],out['skipped']),(1,1,2))
+  self.assertEqual([call.args[0] for call in a.history_retry.call_args_list],['a','b'])
+ def test_history_retry_many_requires_ids(self):
+  a=self.api();self.assertFalse(a.history_retry_many([])['ok']);self.assertFalse(a.history_retry_many('a')['ok'])
  def test_legacy_without_identity_never_guesses(self):
   a=self.api();import threading
   a.dl=SimpleNamespace(_lock=threading.Lock(),tasks=[],get_history=lambda:[{'id':'old','status':'error'}]);self.assertFalse(a.history_retry('old')['ok'])

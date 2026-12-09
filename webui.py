@@ -3803,9 +3803,47 @@ class Api:
                 matches = [f for f in files if digest and str((f.get("hashes") or {}).get("SHA256") or "").lower() == digest]
                 file = matches[0] if len(matches) == 1 else None
             if not file: return {"ok":False,"msg":"原文件已不可用，未改为下载其他文件"}
-            return self._enqueue_one(self._site_url(model_id, version_id), row.get("dest_dir"), True, version, file, model_id)
+            return self._enqueue_one(self._site_url(model_id, version_id), row.get("dest_dir"), True,
+                                     version, file, model_id, batch_id=row.get("batch_id") or "",
+                                     _task_id=row.get("id"))
         except Exception as e:
             return {"ok":False,"msg":str(e)[:200]}
+
+    def history_retry_many(self, ids=None):
+        """重试一组历史失败/取消记录；只接受能准确定位原文件的项。"""
+        if not isinstance(ids, (list, tuple)):
+            return {"ok": False, "queued": 0, "failed": 0, "skipped": 0,
+                    "msg": "ids 必须是数组"}
+        wanted, seen = [], set()
+        for raw in ids:
+            key = str(raw or "").strip()
+            if key and key not in seen:
+                seen.add(key)
+                wanted.append(key)
+            if len(wanted) >= 200:
+                break
+        if not wanted:
+            return {"ok": False, "queued": 0, "failed": 0, "skipped": 0,
+                    "msg": "没有可重试的历史记录"}
+        rows = {str(row.get("id") or ""): row for row in self.dl.get_history()}
+        queued, failed, skipped = 0, 0, 0
+        results = []
+        for key in wanted:
+            row = rows.get(key)
+            if not row or row.get("status") not in (downloader.ST_ERROR, downloader.ST_CANCELED):
+                skipped += 1
+                results.append({"id": key, "ok": False, "skipped": True,
+                                "msg": "记录不是失败或取消状态"})
+                continue
+            result = self.history_retry(key)
+            if result.get("ok"):
+                queued += 1
+                results.append({"id": key, "ok": True, "msg": result.get("msg") or ""})
+            else:
+                failed += 1
+                results.append({"id": key, "ok": False, "msg": result.get("msg") or ""})
+        return {"ok": bool(queued), "queued": queued, "failed": failed,
+                "skipped": skipped, "items": results}
 
     def history_move_to(self, task_id, dest_dir):
         row = next((r for r in self.dl.get_history() if r["id"] == task_id), None)
@@ -5788,7 +5826,7 @@ class Api:
                 "name": str((m.get("name") if isinstance(m, dict) else "") or v.get("name") or "")}
 
     @requires_civitai_key("dict")
-    def _enqueue_one(self, url, dest_dir=None, skip_if_exists=False, _version=None, _file=None, _model_id=None, dest_subdir="", allow_route=True, allow_paid=False, _model_obj=None, batch_id=""):
+    def _enqueue_one(self, url, dest_dir=None, skip_if_exists=False, _version=None, _file=None, _model_id=None, dest_subdir="", allow_route=True, allow_paid=False, _model_obj=None, batch_id="", _task_id=None):
         """同步解析单条 URL 并入队。返回 item dict：{url, ok, msg, task_id?}
 
         dest_subdir 非空时落盘到归档根下该子目录（逃逸校验复用 _safe_archive_path），为空保持下载目录。
@@ -5995,6 +6033,10 @@ class Api:
             task = downloader.DownloadTask(
                 url=dl_url, dest_dir=dest_dir, filename=base_name + src_ext,
                 expected_sha256=hashes.get("SHA256") or "", info=info)
+            if _task_id:
+                # 历史重试复用原记录 ID：失败行在任务重新活跃时自动从历史隐藏，
+                # 完成/再次失败会覆盖同一条记录，不会留下“旧失败 + 新任务”两份。
+                task.id = str(_task_id)
             if size_known and size_bytes:
                 task.total = int(size_bytes)
             self._prefetch_task_cover(task)

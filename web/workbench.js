@@ -80,6 +80,7 @@ let settingsCategory = "general";
 let historyItems = [];
 let historyPage = 1;
 let historyRequest = 0;
+let historyRetryableIds = [];
 let historyRenderSignature="";
 const historyThumbCache=new Map(),historyThumbRequests=new Map();
 
@@ -423,7 +424,15 @@ function renderDownloadHistory() {
   historyRenderSignature=signature;
   const renderHistoryRow = row =>
     '<tr data-history-id="' + esc(row.id) + '" data-ef-complete="'+String(row.status==='done'&&row.verification_status!=='mismatch'&&!/SHA256 校验失败/.test(row.error||''))+'" data-history-group="'+esc(window.CFTDownloadPresentation?.groupKey(row).key||'legacy')+'"'+(window.CFTDownloadPresentation?.isGroupCollapsed(window.CFTDownloadPresentation.groupKey(row).key)?' hidden':'')+'><td class="c-file" title="' + esc(row.filename) + '"><div class="history-thumb" data-history-thumb="' + esc(row.id) + '">' + _icon('image') + '</div><div class="history-file-copy"><div class="history-file-name">' + esc(row.filename) + '</div><div class="history-file-meta"><div class="file-subpath" title="' + esc(row.dest_dir) + '">' + esc(row.dest_dir || "") + '</div>' + (row.modelName ? '<div class="history-model">' + esc(row.modelName) + '</div>' : "") + '</div></div></td><td><span class="history-result ' + esc(row.status) + '">' + esc(row.verification_status==='mismatch' || /SHA256 校验失败/.test(row.error||'') ? (row.manual_binding ? '已关联 · 校验不一致' : '已下载 · 校验不一致') : status[row.status] || row.status) + '</span>' + (row.error || row.partial_cleanup_error ? '<div class="history-error" title="' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '">' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '</div>' : "") + '</td><td>' + fmtSize(row.total || row.downloaded) + '</td><td>' + (row.finished_at ? fmtTime(row.finished_at) : '时间未记录') + '</td><td>' + (row.status !== 'done' ? '<button class="btn btn-tiny primary" data-i18n="downloads.retry" data-history-retry="' + esc(row.id) + '">' + _icon('refresh') + esc(CFTI18n.t('downloads.retry')) + '</button>' + (row.model_url ? '<button class="btn btn-tiny" data-history-site="' + esc(row.id) + '">' + _icon('external') + '打开 C 站</button>' : '') : '<button class="btn btn-tiny" data-history-open="' + esc(row.id) + '"' + (row.dest_dir ? "" : " disabled") + '>' + _icon("folder") + '打开目录</button><button class="btn btn-tiny" data-history-save="' + esc(row.id) + '"' + (row.file_exists === false || row.status !== 'done' ? ' disabled' : '') + '>' + _icon('folder') + '保存到…</button><button class="btn btn-tiny" data-history-site="' + esc(row.id) + '"' + (row.model_url ? '' : ' disabled') + '>' + _icon('external') + '打开 C 站</button><button class="btn btn-tiny" data-history-info="' + esc(row.id) + '">' + _icon('info') + '模型信息</button>') + '<button class="btn btn-tiny" data-history-del="' + esc(row.id) + '" title="只删除记录与缩略图缓存，不删除模型文件">' + _icon('trash') + '删除</button></td></tr>';
-  const pageRows=rows.slice((historyPage-1)*100,historyPage*100);let historyHtml='';
+  const pageRows=rows.slice((historyPage-1)*100,historyPage*100);
+  historyRetryableIds = pageRows.filter(row => row.status === "error" || row.status === "canceled").map(row => row.id);
+  const retryFailed = $("#dlHistoryRetryFailed");
+  if (retryFailed) {
+    retryFailed.disabled = !historyRetryableIds.length;
+    const retryCount = $("#dlHistoryRetryCount");
+    if (retryCount) retryCount.textContent = historyRetryableIds.length ? String(historyRetryableIds.length) : "";
+  }
+  let historyHtml='';
   if(document.documentElement.dataset.endfield==='true'&&window.CFTDownloadPresentation){
     const batches=new Map();for(const row of pageRows){const meta=CFTDownloadPresentation.groupKey(row);if(!batches.has(meta.key))batches.set(meta.key,{meta,items:[]});batches.get(meta.key).items.push(row);}
     const batchOrder=new Map(),days=new Map();
@@ -692,6 +701,27 @@ function initializeWorkbench() {
   $("#dlFailureBtn").addEventListener("click", () => {
     if (window.CftDlFailure && typeof window.CftDlFailure.open === "function") window.CftDlFailure.open();
     else setStatus("失败诊断脚本未加载，请刷新页面");
+  });
+  $("#dlHistoryRetryFailed")?.addEventListener("click", async () => {
+    const ids = historyRetryableIds.slice();
+    if (!ids.length) return;
+    const button = $("#dlHistoryRetryFailed");
+    button.disabled = true;
+    try {
+      const result = await api.call("history_retry_many", ids);
+      const queued = Number(result?.queued) || 0;
+      const failed = Number(result?.failed) || 0;
+      if (queued) setStatus(failed
+        ? CFTI18n.t("downloads.retryManyPartial", { done: queued, failed })
+        : CFTI18n.t("downloads.retryManyDone", { count: queued }));
+      else setStatus(result?.msg || CFTI18n.t("common.failed"));
+      await dlRefresh();
+      await refreshDownloadHistory();
+    } catch (e) {
+      setStatus(CFTI18n.t("common.failed") + ": " + String(e && e.message ? e.message : e));
+    } finally {
+      if (document.body.contains(button)) button.disabled = false;
+    }
   });
   $(".download-tabs").addEventListener("keydown", e => {
     if (e.target.getAttribute("role") !== "tab" || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
