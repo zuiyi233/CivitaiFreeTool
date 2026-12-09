@@ -863,10 +863,14 @@ class MediaLibrary(object):
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         sql = "SELECT %s FROM items%s ORDER BY %s LIMIT ? OFFSET ?" % (_ITEM_COLUMNS, clause, order)
         fts_only = self._fts_count_sql(where, params) is not None
+        ids_sql = None
         if fts_only:
-            sql = ("SELECT %s FROM items m JOIN items_fts f ON m.id = f.rowid "
-                   "WHERE f.items_fts MATCH ? AND m.missing_since IS NULL "
-                   "ORDER BY %s LIMIT ? OFFSET ?" % (_ITEM_COLUMNS, order))
+            # 先只排序命中行的 id，再回表取这 120 行的完整列。直接 JOIN FTS 虚表会让
+            # SQLite 在临时 B 树里搬整行数据；100k 合成库实测从 0.49 s 降到 0.2 s 级。
+            ids_sql = ("WITH f AS (SELECT rowid FROM items_fts WHERE items_fts MATCH ?) "
+                       "SELECT m.id FROM items m JOIN f ON m.id = f.rowid "
+                       "WHERE m.missing_since IS NULL "
+                       "ORDER BY %s LIMIT ? OFFSET ?" % order)
         with self._db() as conn:
             try:
                 fts_count = self._fts_count_sql(where, params)
@@ -874,7 +878,11 @@ class MediaLibrary(object):
                     total = conn.execute(fts_count[0], fts_count[1]).fetchone()[0]
                 else:
                     total = conn.execute("SELECT COUNT(*) FROM items" + clause, params).fetchone()[0]
-                rows = conn.execute(sql, list(params) + [limit, offset]).fetchall()
+                if ids_sql is not None:
+                    ids = [row[0] for row in conn.execute(ids_sql, list(params) + [limit, offset]).fetchall()]
+                    rows = self._rows_for_ids(conn, ids)
+                else:
+                    rows = conn.execute(sql, list(params) + [limit, offset]).fetchall()
             except sqlite3.OperationalError:
                 # FTS MATCH 语法/表异常 → 整条查询按 LIKE 重建（降级路径必须走得通）
                 self._fts_ok = False
@@ -885,6 +893,14 @@ class MediaLibrary(object):
                 rows = conn.execute(sql, list(params) + [limit, offset]).fetchall()
             items = self._attach_tags(conn, rows, group_by)
         return {"items": items, "total": int(total)}
+
+    def _rows_for_ids(self, conn, ids):
+        """按 id 顺序回表取完整列；用于关键词搜索先排序 id、再取一页。"""
+        if not ids:
+            return []
+        sql = "SELECT %s FROM items WHERE id IN (%s)" % (_ITEM_COLUMNS, _placeholders(ids))
+        by_id = {row["id"]: row for row in conn.execute(sql, ids)}
+        return [by_id[item_id] for item_id in ids if item_id in by_id]
 
     def _fts_count_sql(self, where, params):
         """纯关键词查询的总数直接从 FTS 表数，避免外部内容表的 COUNT 全扫。"""

@@ -323,7 +323,7 @@ async function migrateStorageFromSettings() {
       result=await api.call('migrate_data_storage',directory,true);
     }
     $('#storageResult').textContent=result?.msg || '数据迁移没有返回结果';
-    if(result?.ok){await refreshStorageInfo();await refreshDownloadHistory();}
+    if(result?.ok){await refreshStorageInfo();await refreshDownloadHistoryIfVisible();}
   }catch(e){$('#storageResult').textContent='迁移失败；请检查目录权限，原数据仍保留。';}
   finally{button.disabled=false;document.body.classList.remove('storage-busy');}
 }
@@ -407,6 +407,10 @@ async function refreshDownloadHistory() {
     error.textContent = "下载历史读取失败，请点击刷新重试。"; error.hidden = false;
   }
 }
+function refreshDownloadHistoryIfVisible() {
+  const panel = $("#dlHistoryPanel");
+  return panel && !panel.hidden ? refreshDownloadHistory() : Promise.resolve();
+}
 function renderDownloadHistory() {
   const q = ($("#dlHistorySearch").value || "").trim().toLowerCase();
   const status = {done:"已完成", error:"失败", canceled:"已取消"};
@@ -455,9 +459,11 @@ function renderDownloadHistory() {
         if (historyThumbCache.size >= 200) historyThumbCache.clear();
         historyThumbCache.set(entry.key, b64);
       }
-    } else if (thumbNeed.length) {
-      // 旧桌面端没有批量方法时退回单条，不因为升级差一个版本就看不到封面。
-      await Promise.all(thumbNeed.map(async (entry) => {
+    }
+    const missingThumbnails = thumbNeed.filter(entry => !historyThumbCache.has(entry.key));
+    if (missingThumbnails.length) {
+      // 旧桌面端没有批量方法或批量结果缺项时退回单条，不因为升级差一个版本就看不到封面。
+      await Promise.all(missingThumbnails.map(async (entry) => {
         try {
           let task = historyThumbRequests.get(entry.key);
           if (!task) {
@@ -488,7 +494,7 @@ function renderDownloadHistory() {
 }
 function updateDownloadQueueCount() {
   $("#dlQueueTab").dataset.count = state.dlPresentedCount??state.dlTasks?.length??0;
-  if ($("#page-dlmanager").classList.contains("active")&&!$("#dlHistoryPanel").hidden) refreshDownloadHistory();
+  // 轮询只更新队列计数；历史页由打开/手动刷新/历史操作触发，避免每秒重拉 1 MB。
 }
 
 const WORKBENCH_ICON_IDS = {

@@ -64,7 +64,7 @@
  const completionTiming={blue:650,gold:900,check:780,hold:220,leave:420};
  const staged=['flood','gold','check','hold','leaving','archiving'];
  const done=t=>t.status==='done'&&!t.hash_mismatch&&t.verification_status!=='mismatch';
- function refreshViews(){if(typeof dlRefresh==='function')dlRefresh();if(typeof refreshDownloadHistory==='function')refreshDownloadHistory();}
+ function refreshViews(){if(typeof dlRefresh==='function')dlRefresh();if(typeof refreshDownloadHistoryIfVisible==='function')refreshDownloadHistoryIfVisible();}
  function cancelTimers(r){for(const id of r.timers||[])clearTimeout(id);r.timers=[];}
  async function archive(id,r){
   if(records.get(id)!==r||r.status!=='done'||r.requested)return;r.requested=true;r.phase='archiving';refreshViews();

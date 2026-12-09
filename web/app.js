@@ -362,7 +362,11 @@ function switchPage(name) {
   if (name === "reference") refScanIfNeeded();
   if (name === "download") refreshDlTarget();
   if (name === "updates") renderUpdatesPage();
-  if (name === "dlmanager") { if (typeof refreshDownloadHistory === "function") refreshDownloadHistory(); if (typeof dlRefresh === "function") dlRefresh(); }
+  if (name === "dlmanager") {
+    // 队列页不预取全量历史：1 MB 的历史 JSON 只在用户真的点开「历史」页时再读。
+    if (typeof refreshDownloadHistoryIfVisible === "function") refreshDownloadHistoryIfVisible();
+    if (typeof dlRefresh === "function") dlRefresh();
+  }
   window.dispatchEvent(new CustomEvent("cft:page-changed",{detail:{page:name}}));
 }
 let navWheelDelta=0,navWheelLast=0,navWheelDirection=0,navWheelEventAt=0;
@@ -1598,7 +1602,7 @@ async function bindDownloadInfo(taskId) {
   accepted.root.remove();
   const result = await api.call('bind_download_metadata',taskId,report.actual_sha256,true);
   setStatus(result?.msg||'关联失败');
-  await dlRefresh();await refreshDownloadHistory();
+  await dlRefresh();await refreshDownloadHistoryIfVisible();
   if(result?.ok)mmScan();
 }
 
@@ -1625,7 +1629,7 @@ $("#dlTable tbody").addEventListener("click", async (e) => {
     e.stopPropagation();
     const result = await api.call("archive_download_task", archive.dataset.archiveTask);
     setStatus(result?.msg || "已移入历史");
-    await dlRefresh(); await refreshDownloadHistory(); return;
+    await dlRefresh(); await refreshDownloadHistoryIfVisible(); return;
   }
   // 「保存到」列：给这一个任务单独选文件夹（应用内文件夹树，不用系统弹窗）
   const destCell = e.target.closest(".cell-dest");
@@ -1699,7 +1703,7 @@ $("#dlRemoveCompleted")?.addEventListener("click", async () => {
     const result=await api.call("dl_action","remove_completed",null,null);
     if(result===false){setStatus("移除失败：下载记录保存失败，请检查程序目录写入权限");return;}
     setStatus("已从任务列表移除 "+done+" 个已完成项；历史与模型文件保留");
-    await dlRefresh();await refreshDownloadHistory();
+    await dlRefresh();await refreshDownloadHistoryIfVisible();
   }catch(e){setStatus("移除失败："+(e&&e.message?e.message:"请稍后重试"));}
 });
 // Download context actions target the right-clicked task ID, never the previous selection.
@@ -1740,7 +1744,7 @@ $("#ctxMenu").addEventListener("click", async (e) => {
   } else if (act === "dl_remove") {
     if(!(await confirmBox("移除此任务："+t.filename+"？未完成的 .part 会在写入停止后清理；已完成模型与历史保留。")))return;
     const result=await api.call("remove_download_task",t.id);
-    setStatus(result?.msg||"任务已移除");await dlRefresh();await refreshDownloadHistory();
+    setStatus(result?.msg||"任务已移除");await dlRefresh();await refreshDownloadHistoryIfVisible();
   } else if (act === "dl_copy") {
     await window.__copyText(t.filename);
     setStatus("文件名已复制: " + t.filename);

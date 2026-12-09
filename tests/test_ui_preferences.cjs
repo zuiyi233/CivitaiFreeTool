@@ -194,7 +194,7 @@ function ok(name) { passed++; console.log('OK ' + name); }
     await page.evaluate(()=>{
       const row=window.fixtureHistory.find(r=>r.id==='history-4');
       Object.assign(row,{file_exists:true,file_path:'D:\\AI\\models\\Moved\\history_004.safetensors',dest_dir:'D:\\AI\\models\\Moved',model_url:'https://civitai.com/models/123',cached_thumb:true});
-      renderDownloadHistory();
+      return refreshDownloadHistory();
     });
     await page.locator('[data-history-thumb] img').waitFor(); ok('历史封面来自独立缓存 API');
     await page.locator('[data-history-open]').click();

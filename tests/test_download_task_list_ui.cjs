@@ -39,6 +39,15 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
    };
    window.confirmBox=async()=>true;
   });
+  await page.waitForTimeout(200);
+  assert.equal(await page.evaluate(()=>fixtureCalls.some(c=>c.method==='get_download_history')),false);
+  await page.locator('#dlHistoryTab').click();
+  await page.waitForFunction(()=>fixtureCalls.some(c=>c.method==='get_download_history'));
+  const historyCalls = await page.evaluate(()=>fixtureCalls.filter(c=>c.method==='get_download_history').length);
+  await page.waitForTimeout(1500);
+  assert.equal(await page.evaluate(()=>fixtureCalls.filter(c=>c.method==='get_download_history').length),historyCalls);
+  ok('队列页不预取下载历史，历史页打开后轮询不重拉');
+  await page.locator('#dlQueueTab').click();
   await page.evaluate(()=>dlRefresh());
   await page.waitForFunction(()=>document.querySelectorAll('#dlTable tbody tr[data-task-id]').length===5);
   const order=()=>page.evaluate(()=>[...document.querySelectorAll('#dlTable tbody tr[data-task-id]')].map(r=>r.dataset.taskId));
