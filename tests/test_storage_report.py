@@ -182,11 +182,11 @@ class StorageReportApiTests(unittest.TestCase):
             item.stop()
         self.tmp.cleanup()
 
-    def call(self, include_usage=True, db_exists=True):
+    def call(self, include_usage=True, db_exists=True, refresh=False):
         db = self.db if db_exists else os.path.join(self.data, "missing.db")
         with patch.object(media_library, "db_path", return_value=db), \
                 patch.object(media_library, "root_id", return_value="rid"):
-            return json.loads(self.api.storage_report(include_usage))
+            return json.loads(self.api.storage_report(include_usage, refresh))
 
     def test_report_sections_and_read_only(self):
         before = sorted(os.listdir(self.data))
@@ -208,6 +208,15 @@ class StorageReportApiTests(unittest.TestCase):
         self.assertEqual(raw["largest"][0]["size"], 1000)
         self.assertEqual(sorted(os.listdir(self.data)), before)
         self.assertEqual(sorted(os.listdir(self.recovery)), before_recovery)
+
+    def test_repeated_report_is_cached_and_refresh_forces_recompute(self):
+        first = self.call()
+        with patch.object(storage_report, "walk_usage", wraps=storage_report.walk_usage) as walk:
+            cached = self.call()
+            self.assertEqual(walk.call_count, 0)
+            self.call(refresh=True)
+            self.assertGreater(walk.call_count, 0)
+        self.assertEqual(first, cached)
 
     def test_without_media_or_usage(self):
         raw = self.call(include_usage=False, db_exists=False)

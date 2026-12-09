@@ -209,6 +209,34 @@ class DownloadHistoryTests(unittest.TestCase):
         self.assertEqual(api.get_tasks()[0]["id"], task.id)
         self.assertEqual(api.get_download_history()["items"][0]["id"], task.id)
 
+    def test_task_updates_are_incremental_and_have_tombstones(self):
+        import webui
+        api = webui.Api.__new__(webui.Api)
+        api.dl = self.dl
+        api._asset_sync_tasks = lambda rows: None
+        first = self.task("first.safetensors")
+        second = self.task("second.safetensors")
+        self.dl.add_task(first)
+        self.dl.add_task(second)
+        full = api.get_task_updates(0)
+        self.assertTrue(full["reset"])
+        self.assertEqual(full["total"], 2)
+        self.assertEqual(len(full["updated"]), 2)
+        revision = full["revision"]
+        self.finish(first)
+        changed = api.get_task_updates(revision)
+        self.assertFalse(changed["reset"])
+        self.assertEqual([row["id"] for row in changed["updated"]], [first.id])
+        self.assertEqual(changed["removed"], [])
+        revision = changed["revision"]
+        self.dl.remove_task(second)
+        removed = api.get_task_updates(revision)
+        self.assertIn(second.id, removed["removed"])
+        self.assertNotIn(second.id, [row["id"] for row in removed["updated"]])
+        reset = api.get_task_updates(removed["revision"] + 100)
+        self.assertTrue(reset["reset"])
+        self.assertEqual(reset["total"], 1)
+
     def test_web_api_exposes_hash_verdict(self):
         import webui
         task = downloader.DownloadTask("https://example.invalid/download?signature=fixture",

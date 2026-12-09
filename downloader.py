@@ -186,6 +186,11 @@ class Downloader:
         # 已删除历史记录的墓碑：拦住 in-flight 的 _notify 在 pop 之后把同一行写回来。
         # OrderedDict 当有界有序集合用（只留最近 2000 个 id）。
         self._dropped_history = OrderedDict()
+        # 任务增量同步：每次可见变化只递增 revision；前端按 revision 拉差量，不再每秒搬全表。
+        # 从 1 开始：恢复的旧任务自身 revision=0，首屏拿到 1 后下一次 since=1 不会又触发全表。
+        # _removed_tasks 是给已从队列消失的任务留的墓碑（只留最近 2000 个 id）。
+        self._revision = 1
+        self._removed_tasks = OrderedDict()
         self.persistence_error = ""
 
     # ---------- 任务管理 ----------
@@ -228,6 +233,8 @@ class Downloader:
                 if cleanup_partial: self._cleanup_removed_part(task)
                 self._pause_events.pop(task.id, None)
                 self._cancel_events.pop(task.id, None)
+            self._next_revision_locked()
+            self._tombstone_locked(task.id)
         self._notify(task)
         return {'ok': True, 'msg': '任务已移除；写入停止后清理未完成 .part，模型及历史保留' if active else
                 ('任务已移除；' + task.partial_cleanup_error if task.partial_cleanup_error else '任务已移除，未完成 .part 已清理或不存在；模型及历史保留')}
@@ -289,6 +296,10 @@ class Downloader:
                 self._dropped_history[key] = None   # 拦住 in-flight 的 _notify 把记录写回
                 self._dropped_history.move_to_end(key)
                 removed.append(key)
+            if dropped_tasks:
+                self._next_revision_locked()
+                for key in dropped_tasks:
+                    self._tombstone_locked(key)
             self._trim_dropped_history()
         # save_tasks 会自己取 _lock（普通 Lock，不可重入），必须在锁外调用
         if removed:
@@ -302,6 +313,47 @@ class Downloader:
         """墓碑集合只防在途 _notify，留最近 2000 个足够，不随使用无限增长。"""
         while len(self._dropped_history) > 2000:
             self._dropped_history.popitem(last=False)
+
+    def _next_revision_locked(self):
+        """调用方须持有 _lock。revision 只增不减，客户端用它判断「有没有新变化」。"""
+        self._revision = int(getattr(self, "_revision", 0)) + 1
+        return self._revision
+
+    def _tombstone_locked(self, task_id):
+        """调用方须持有 _lock；记录已移除任务，增量同步才能通知客户端删行。"""
+        key = str(task_id or "")
+        if not key:
+            return
+        if not hasattr(self, "_removed_tasks"):
+            self._removed_tasks = OrderedDict()
+        self._removed_tasks[key] = self._revision
+        self._removed_tasks.move_to_end(key)
+        while len(self._removed_tasks) > 2000:
+            self._removed_tasks.popitem(last=False)
+
+    def task_updates_since(self, since=0):
+        """返回 revision 之后的变更任务与删除墓碑；调用方负责把任务转成展示行。
+
+        `since<=0` 或客户端 revision 比服务端还新（桌面端重启过）时 reset=True，返回全表。
+        这里只读内存，不碰磁盘；活动任务的进度变化也会在 `_notify` 时推进 revision。
+        """
+        try:
+            since = int(since or 0)
+        except (TypeError, ValueError, OverflowError):
+            since = 0
+        with self._lock:
+            revision = int(getattr(self, "_revision", 0))
+            reset = since <= 0 or since > revision
+            if reset:
+                updated = list(self.tasks)
+                removed = []
+            else:
+                updated = [t for t in self.tasks
+                           if int(getattr(t, "_revision", 0) or 0) > since]
+                removed = [key for key, rev in self._removed_tasks.items() if rev > since]
+            return {"revision": revision, "reset": reset,
+                    "updated": updated, "removed": removed,
+                    "total": len(self.tasks)}
 
     def _cleanup_removed_part(self, task):
         """Called under _lock after the writer closes. Only unlink this task's owned .part.
@@ -597,11 +649,16 @@ class Downloader:
         self.save_tasks()
         with self._lock:
             keep = [t for t in self.tasks if t.status in (ST_PENDING, ST_DOWNLOADING, ST_RETRYING, ST_PAUSED)]
+            removed = []
             for t in self.tasks:
                 if t not in keep:
+                    removed.append(t.id)
                     self._pause_events.pop(t.id, None)
                     self._cancel_events.pop(t.id, None)
             self.tasks = keep
+            self._next_revision_locked()
+            for identity in removed:
+                self._tombstone_locked(identity)
         self.save_tasks()
 
     def clear_completed(self):
@@ -610,7 +667,12 @@ class Downloader:
         with self._lock:
             done={t.id for t in self.tasks if t.status==ST_DONE}
             self.tasks=[t for t in self.tasks if t.id not in done]
-            for identity in done:self._pause_events.pop(identity,None);self._cancel_events.pop(identity,None)
+            for identity in done:
+                self._pause_events.pop(identity,None)
+                self._cancel_events.pop(identity,None)
+            self._next_revision_locked()
+            for identity in done:
+                self._tombstone_locked(identity)
         return self.save_tasks()
 
     def _request_persist(self):
@@ -1168,6 +1230,7 @@ class Downloader:
             task.finished_at = task.updated_at
         task._last_notified_status = task.status
         with self._lock:
+            task._revision = self._next_revision_locked()
             self._record_history(task)
         if task.status != ST_DOWNLOADING or time.monotonic() - self._last_persist >= 5:
             self._request_persist()

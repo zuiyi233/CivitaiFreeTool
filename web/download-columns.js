@@ -88,7 +88,7 @@ bindPersistedTableColumns('rpTable',[44,380,260,160,260,130],[0],'cft-columns-rp
   if(source===target){dlDragging=false;body.querySelectorAll('.dl-drop-target').forEach(r=>r.classList.remove('dl-drop-target'));return;}
   const bounds=row.getBoundingClientRect(),after=e.clientY>bounds.top+bounds.height/2;
   const ids=[...body.querySelectorAll('tr[data-task-id]')].map(r=>r.dataset.taskId).filter(id=>id!==source);const index=ids.indexOf(target);if(index>=0)ids.splice(index+(after?1:0),0,source);else ids.push(source);
-  try{const r=await api.call('set_download_order',ids);setStatus(r?.msg||'队列顺序已更新');}catch(_){setStatus('排序失败，请刷新后重试');}finally{dlDragging=false;body.querySelectorAll('.dl-drop-target').forEach(r=>r.classList.remove('dl-drop-target'));dlRefresh();}
+  try{const r=await api.call('set_download_order',ids);setStatus(r?.msg||'队列顺序已更新');}catch(_){setStatus('排序失败，请刷新后重试');}finally{dlDragging=false;body.querySelectorAll('.dl-drop-target').forEach(r=>r.classList.remove('dl-drop-target'));dlRefresh(true);}
  });
  body.addEventListener('dragend',()=>{dragged='';dlDragging=false;body.querySelectorAll('.dl-drop-target').forEach(r=>r.classList.remove('dl-drop-target'));});
 })();

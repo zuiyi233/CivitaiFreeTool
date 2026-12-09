@@ -432,19 +432,54 @@ function renderDownloadHistory() {
   }else historyHtml=pageRows.map(renderHistoryRow).join('');
   $("#dlHistoryTable tbody").innerHTML = historyHtml ||
     '<tr><td colspan="5" class="history-empty">' + (q ? '没有匹配的历史记录' : '暂无下载历史。完成、失败、取消的任务会自动保留；收起队列不会删除它们。') + '</td></tr>';
-  $("#dlHistoryTable").querySelectorAll("[data-history-thumb]").forEach(async cell => {
+  const thumbCells = [], thumbNeed = [];
+  for (const cell of $("#dlHistoryTable").querySelectorAll("[data-history-thumb]")) {
     const item = historyItems.find(row => row.id === cell.dataset.historyThumb);
-    if (!item?.cached_thumb) return;
-    try {
-      const key=item.id+":"+(item.thumb_revision||0);
-      let b64=historyThumbCache.get(key);
-      if(!b64){
-        if(!historyThumbRequests.has(key))historyThumbRequests.set(key,api.call("get_history_thumbnail",item.id));
-        try{b64=await historyThumbRequests.get(key);if(b64){if(historyThumbCache.size>=200)historyThumbCache.clear();historyThumbCache.set(key,b64);}}finally{historyThumbRequests.delete(key);}
+    if (!item?.cached_thumb) continue;
+    const key = item.id + ":" + (item.thumb_revision || 0);
+    const entry = { cell, item, key };
+    thumbCells.push(entry);
+    if (!historyThumbCache.get(key)) thumbNeed.push(entry);
+  }
+  if (thumbCells.length) (async () => {
+    let batch = null;
+    if (thumbNeed.length) {
+      try {
+        batch = await api.call("get_history_thumbnails", thumbNeed.map(x => x.item.id));
+      } catch (_) { batch = null; }
+    }
+    if (batch && typeof batch === "object") {
+      for (const entry of thumbNeed) {
+        const b64 = batch[entry.item.id];
+        if (!b64) continue;
+        if (historyThumbCache.size >= 200) historyThumbCache.clear();
+        historyThumbCache.set(entry.key, b64);
       }
-      if (b64 && cell.isConnected) cell.innerHTML = '<img alt="历史封面" loading="lazy" decoding="async" src="data:image/jpeg;base64,' + b64 + '"/>';
-    } catch (e) {}
-  });
+    } else if (thumbNeed.length) {
+      // 旧桌面端没有批量方法时退回单条，不因为升级差一个版本就看不到封面。
+      await Promise.all(thumbNeed.map(async (entry) => {
+        try {
+          let task = historyThumbRequests.get(entry.key);
+          if (!task) {
+            task = api.call("get_history_thumbnail", entry.item.id);
+            historyThumbRequests.set(entry.key, task);
+          }
+          const b64 = await task;
+          if (b64) {
+            if (historyThumbCache.size >= 200) historyThumbCache.clear();
+            historyThumbCache.set(entry.key, b64);
+          }
+        } catch (_) {}
+        finally { historyThumbRequests.delete(entry.key); }
+      }));
+    }
+    for (const entry of thumbCells) {
+      const b64 = historyThumbCache.get(entry.key);
+      if (b64 && entry.cell.isConnected) {
+        entry.cell.innerHTML = '<img alt="历史封面" loading="lazy" decoding="async" src="data:image/jpeg;base64,' + b64 + '"/>';
+      }
+    }
+  })();
   $("#dlHistoryCount").textContent = rows.length + " / " + historyItems.length + " 条记录";
   $("#dlHistoryTab").dataset.count = visibleHistory.length;
   $("#historyPage").textContent = historyPage + " / " + pages;

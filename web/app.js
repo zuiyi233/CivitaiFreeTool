@@ -1295,14 +1295,58 @@ function dlToggleSort(key) {
   dlRefresh();
 }
 let dlDragging=false,dlRefreshRequest=0,dlRenderSig="";
-async function dlRefresh() {
+// 下载页轮询：首屏全量一次，之后只拉 revision 之后的差量；页面不在前台/隐藏时完全不动。
+// 旧桌面端没有 get_task_updates 时自动退回 get_tasks，扩展/桥的旧调用方不受影响。
+let dlRevision=0, dlFullLoaded=false, dlDeltaMode=null;
+async function dlFetchTasks(forceFull=false) {
+  if (forceFull) { dlFullLoaded=false; }
+  if (!dlFullLoaded || dlDeltaMode === false) {
+    if (dlDeltaMode !== false) {
+      try {
+        const delta = await api.call("get_task_updates", 0);
+        if (delta && delta.ok === true && Array.isArray(delta.updated)) {
+          state.dlTasks = delta.updated;
+          dlRevision = Number(delta.revision) || 0;
+          dlDeltaMode = true; dlFullLoaded = true;
+          return;
+        }
+      } catch (_) { dlDeltaMode = false; }
+    }
+    state.dlTasks = (await api.call("get_tasks")) || [];
+    dlRevision = 0; dlFullLoaded = true;
+    return;
+  }
+  let delta;
+  try {
+    delta = await api.call("get_task_updates", dlRevision);
+    if (!delta || delta.ok !== true) throw Error("task updates");
+  } catch (_) {
+    dlDeltaMode = false; dlFullLoaded = false;
+    state.dlTasks = (await api.call("get_tasks")) || [];
+    dlRevision = 0; dlFullLoaded = true;
+    return;
+  }
+  if (delta.reset) {
+    state.dlTasks = Array.isArray(delta.updated) ? delta.updated : [];
+  } else {
+    const byId = new Map((state.dlTasks || []).map((t) => [String(t.id), t]));
+    for (const row of delta.updated || []) byId.set(String(row.id), row);
+    for (const id of delta.removed || []) byId.delete(String(id));
+    state.dlTasks = Array.from(byId.values());
+  }
+  dlRevision = Number(delta.revision) || dlRevision;
+}
+async function dlRefresh(forceFull=false) {
   if(dlDragging)return;
+  if(document.hidden)return;
+  const pageActiveNow=!!document.getElementById("page-dlmanager")?.classList.contains("active");
+  if(!forceFull && !pageActiveNow)return;
   pollCfgRev();
   try {
     const request=++dlRefreshRequest;
-    const tasks = await api.call("get_tasks");
+    await dlFetchTasks(forceFull);
     if(request!==dlRefreshRequest||dlDragging)return;
-    state.dlTasks = tasks || [];
+    const tasks = state.dlTasks || [];
     const hasErrors=state.dlTasks.some(t=>t.error||(t.postprocess_errors||[]).length)?"true":"false";
     if($("#dlTable").dataset.hasErrors!==hasErrors)$("#dlTable").dataset.hasErrors=hasErrors;
     const removeCompleted=$("#dlRemoveCompleted");
@@ -1382,6 +1426,12 @@ async function dlRefresh() {
     // 下载完成 → 询问移动分类（ask_move_after_download 开启且本次会话未询问过）
     maybeAskMove(tasks || []);
   } catch (e) { /* 未就绪 */ }
+}
+let dlPollTimer=0;
+async function dlPollLoop() {
+  try { await dlRefresh(); } catch (_) { /* 未就绪 */ }
+  const busy=(state.dlTasks||[]).some(t=>["pending","downloading","retrying"].includes(t.status));
+  dlPollTimer=setTimeout(dlPollLoop, busy?1000:5000);
 }
 
 // 下载管理列表缩略图：按文件名缓存，已加载的不重复请求（get_covers 传模型文件路径自动找同目录封面）
@@ -1705,9 +1755,53 @@ $("#ctxMenu").addEventListener("click", async (e) => {
 });
 
 // ================= 模型管理 =================
+async function mmApplyScanRows(rows, scanState) {
+  state.models = Array.isArray(rows) ? rows : [];
+  // 保留用户的排序与筛选（删除/刷新后不再重置）；勾选只清掉已不存在的模型
+  try {
+    const alive = new Set(state.models.map((r) => r.path));
+    for (const set of [state.mmChecked, state.mmSel]) for (const p of set) if (!alive.has(p)) set.delete(p);
+  } catch (e) { state.mmChecked.clear(); }
+  try {
+    const u = await api.call("get_model_updates");   // 缓存的更新检测结果 → 卡片
+    if (u && u.items) { if (typeof applyUpdatePayload === "function") applyUpdatePayload(u); else applyUpdatesToRows(u.items); }
+  } catch (e) { /* 忽略 */ }
+  applyMmFilter();
+  try{mmPrefetchAllCovers();}catch(_){}
+  const s = scanState || {};
+  const badRoots = Array.isArray(s.roots) ? s.roots.filter((r) => r && r.status !== "ok") : [];
+  if (badRoots.length) {
+    const shown = badRoots.slice(0, 3).map((r) => r.path + "（" + (r.error || "不可达") + "）").join("；");
+    setStatus("⚠ 以下模型目录不可达：" + shown + (badRoots.length > 3 ? " 等 " + badRoots.length + " 个" : ""));
+  } else {
+    setStatus(s.msg || "扫描完成：" + state.models.length + " 个模型");
+  }
+  $("#mmCount").textContent = state.models.length + " 个";
+}
+async function mmLoadScanRows() {
+  if (state.models.length) return true;
+  try {
+    const s = await api.call("get_scan_state");
+    if (!s || s.running || !s.total) return false;
+    const rows = JSON.parse((await api.call("get_scan_rows")) || "[]");
+    if (!Array.isArray(rows) || !rows.length) return false;
+    await mmApplyScanRows(rows, s);
+    return true;
+  } catch (_) { return false; }
+}
 async function mmScanIfNeeded() {
   if ($("#mmScan").disabled) return;
-  if (!state.models.length) { mmScan(); return; }
+  if (!state.models.length) {
+    // 后端有上次扫描快照：先把列表画出来，再按脏位在后台校准，别让首屏等一次全量 walk。
+    if (await mmLoadScanRows()) {
+      try {
+        const s = await api.call("get_scan_state");
+        if (s && s.dirty && !s.running) mmScan();
+      } catch (_) { /* 后台校准失败不影响已显示的列表 */ }
+      return;
+    }
+    mmScan(); return;
+  }
   // 下载/移动完成后列表不再与磁盘一致：进入模型页自动补扫一次（脏位由后端扫描成功清零）
   try {
     const s = await api.call("get_scan_state");
@@ -1733,39 +1827,16 @@ function pollMmScan() {
       const s = await api.call("get_scan_state");
       if (!s) throw Error("scan state");
       if (s.running) { if (s.msg) setStatus(s.msg); continue; }
-      let loaded = false;
       try {
         const rows=JSON.parse((await api.call("get_scan_rows")) || "[]");
         if(!Array.isArray(rows))throw Error('scan rows');
-        state.models = rows;
-        loaded = true;
-        const cfg=await api.call("get_config");if(cfg?.model_favorites)state.cfg.model_favorites=cfg.model_favorites;
+        await mmApplyScanRows(rows, s);
+        try{const cfg=await api.call("get_config");if(cfg?.model_favorites)state.cfg.model_favorites=cfg.model_favorites;}catch(_){}
       } catch (e) {
         state.models = [];
         setStatus("模型列表加载失败：" + ((e && e.message) || e) + "（可重试；持续失败请到设置页打开日志文件夹）");
+        if (s.msg) setStatus(s.msg);
       }
-      // 保留用户的排序与筛选（删除/刷新后不再重置）；勾选只清掉已不存在的模型
-      try {
-        const alive = new Set(state.models.map((r) => r.path));
-        for (const set of [state.mmChecked, state.mmSel]) for (const p of set) if (!alive.has(p)) set.delete(p);
-      } catch (e) { state.mmChecked.clear(); }
-      try {
-        const u = await api.call("get_model_updates");   // 缓存的更新检测结果 → 卡片
-        if (u && u.items) { if (typeof applyUpdatePayload === "function") applyUpdatePayload(u); else applyUpdatesToRows(u.items); }
-      } catch (e) { /* 忽略 */ }
-      applyMmFilter();
-      try{mmPrefetchAllCovers();}catch(_){}
-      if (loaded) {
-        // 局域网增强：扫描根状态上报——不可达目录明确警告，不用"0 个模型"误导
-        const badRoots = Array.isArray(s.roots) ? s.roots.filter((r) => r && r.status !== "ok") : [];
-        if (badRoots.length) {
-          const shown = badRoots.slice(0, 3).map((r) => r.path + "（" + (r.error || "不可达") + "）").join("；");
-          setStatus("⚠ 以下模型目录不可达：" + shown + (badRoots.length > 3 ? " 等 " + badRoots.length + " 个" : ""));
-        } else {
-          setStatus(s.msg || "扫描完成：" + state.models.length + " 个模型");
-        }
-        $("#mmCount").textContent = state.models.length + " 个";
-      } else if (s.msg) setStatus(s.msg);
       break;
     }
   }catch(e){setStatus('读取扫描结果失败，请重试');}finally{mmScanPolling=false;}})();
@@ -6585,7 +6656,7 @@ async function init() {
   buildSettingsForm();
   addUrlRow();
   dlRefresh();
-  setInterval(dlRefresh, 1000);
+  dlPollLoop();
   setInterval(updateDlScheduleHint, 30000);
   setInterval(rpRefresh, 2000);
   setStatus("就绪");

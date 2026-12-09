@@ -22,6 +22,12 @@ import webview
 
 APP_VERSION = "2.13.6"
 
+# 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
+# 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
+MODEL_SCAN_CACHE_NAME = "model_scan_cache.json"
+MODEL_SCAN_CACHE_VERSION = 1
+MAX_MODEL_SCAN_CACHE_BYTES = 64 * 1024 * 1024
+
 from functools import wraps
 
 # ===== 封面路径索引：模型路径 -> 封面路径（落盘复用，避免每次 15 次文件探测）=====
@@ -1363,6 +1369,7 @@ class Api:
         self._dep_req_at = 0.0
         self._model_inventory = None
         self._model_scan_cache = {}
+        self._storage_report_cache = {}
         # 封面缩略图缓存：{(path, source, mtime_ns, size, edge[, seq]): JPEG bytes}
         # 内存只放原始字节；返回旧 RPC 契约时再按调用方需要编码，避免每次命中都重新 base64。
         self._cover_cache = {}
@@ -1416,6 +1423,10 @@ class Api:
         self._status_hist_meta = {}
         self._status_scan_started_at = 0.0
         self.mm_scan_state = {"running": False, "rows": [], "msg": ""}
+        try:
+            self._load_model_scan_snapshot()
+        except Exception:
+            pass
         self.rp_rows = []
         self._rp_launch_lock = threading.RLock()
         self._rp_state = {"running": False, "paused": False, "done": 0, "total": 0}
@@ -2476,8 +2487,21 @@ class Api:
             return {"ok": False, "msg": "存储位置巡检失败: %s" % e, "items": [], "groups": [],
                     "duplicate_paths": [], "same_volume": [], "unconfigured": [], "warnings": []}
 
-    def storage_report(self, include_usage=True):
-        """只读存储占用报告：模型/媒体/缓存/状态/备份 + Top 文件 + 未使用估算。"""
+    def storage_report(self, include_usage=True, refresh=False):
+        """只读存储占用报告：模型/媒体/缓存/状态/备份 + Top 文件 + 未使用估算。
+
+        缓存 30 秒：统计 1.3TB 模型根和缩略图目录是重 I/O，页面重复打开不该每次重走。
+        `refresh=True` 可强制重算（存储中心/设置页的刷新按钮用）。
+        """
+        cache = getattr(self, "_storage_report_cache", None)
+        if cache is None:
+            self._storage_report_cache = cache = {}
+        cache_key = bool(include_usage)
+        now = time.monotonic()
+        if not refresh:
+            entry = cache.get(cache_key)
+            if entry and now - entry[0] < 30.0:
+                return entry[1]
         try:
             import collections
             import app_state
@@ -2624,7 +2648,7 @@ class Api:
             total_bytes = sum(section.get("bytes", 0) for section in sections.values())
             for source in (caches.get("warnings") or []):
                 warnings.append(str(source))
-            return json.dumps({
+            result = json.dumps({
                 "ok": True, "generated_at": int(time.time()),
                 "totals": {"bytes": total_bytes,
                            "models": model_bytes, "media": int(media.get("bytes") or 0),
@@ -2633,6 +2657,8 @@ class Api:
                 "sections": sections, "largest": largest, "unused": unused,
                 "warnings": list(dict.fromkeys(warnings)),
             }, ensure_ascii=False)
+            self._storage_report_cache[cache_key] = (time.monotonic(), result)
+            return result
         except Exception as e:
             return json.dumps({"ok": False, "msg": "存储报告生成失败：%s" % str(e)[:200]},
                               ensure_ascii=False)
@@ -3195,47 +3221,71 @@ class Api:
         except Exception:
             pass
 
+    def _task_row(self, t):
+        """单个任务的展示行（get_tasks / 增量同步共用，避免两套字段漂移）。"""
+        import download_binding
+        remaining = max(0, int(t.total or 0) - int(t.downloaded or 0))
+        speed = max(0.0, float(t.speed or 0))
+        eta_s = int(math.ceil(remaining / speed)) if t.status == "downloading" and speed > 0 and remaining > 0 else None
+        return {
+            "id": t.id, "task_id": t.id,
+            "job_id": str((t.info or {}).get("job_id") or ""),
+            "filename": t.filename, "status": t.status,
+            "progress": t.progress, "speed": t.speed, "eta_s": eta_s,
+            "downloaded": t.downloaded, "total": t.total,
+            "error": t.error, "dest_dir": t.dest_dir,
+            # 分流任务的 dest_dir 在「下载开始那一刻」才写入，列表要先看到落点与原因
+            "routed_dir": (t.info or {}).get("routed_dir", ""),
+            "route_reason": (t.info or {}).get("route_reason", ""),
+            "hash_mismatch": t.status == downloader.ST_ERROR and "SHA256 校验失败" in t.error,
+            # 完整性校验结果要能直接被 AI 读到：只有 hash_mismatch 分不清「校验通过」与「没校验」
+            "expected_sha256": t.expected_sha256,
+            "actual_sha256": t.actual_sha256,
+            "verification_status": t.verification_status,
+            "manual_binding": download_binding.binding_matches(t),
+            "url": (t.info or {}).get("url", ""),
+            "model_id": str((t.info or {}).get("model_id") or ""),
+            "version_id": str((t.info or {}).get("version_id") or ""),
+            "modelName": (t.info or {}).get("modelName", ""),
+            "versionName": (t.info or {}).get("versionName", ""),
+            # 收尾（元数据/封面/视频/旧版清理）失败留痕：列表要能提示「下完了但库不完整」
+            "postprocess_errors": list((t.info or {}).get("postprocess_errors") or []),
+            "postprocess": (t.info or {}).get("postprocess"),
+            "postprocess_repair": (t.info or {}).get("postprocess_repair"),
+            # 落点在模型管理/ComfyUI 之外：下载成功但新模型可能看不见（只提示，不自动搬）
+            "visibility_warning": (t.info or {}).get("visibility_warning", ""),
+            "created_at": t.created_at, "finished_at": t.finished_at,
+            "batch_id": getattr(t, "batch_id", ""), "batch_started_at": getattr(t, "batch_started_at", None),
+        }
+
     def get_tasks(self):
         """精简任务列表（不含 meta/info 大对象）"""
-        import download_binding
         with self.dl._lock:
-            out = []
-            for t in self.dl.tasks:
-                remaining = max(0, int(t.total or 0) - int(t.downloaded or 0))
-                speed = max(0.0, float(t.speed or 0))
-                eta_s = int(math.ceil(remaining / speed)) if t.status == "downloading" and speed > 0 and remaining > 0 else None
-                out.append({
-                    "id": t.id, "task_id": t.id,
-                    "job_id": str((t.info or {}).get("job_id") or ""),
-                    "filename": t.filename, "status": t.status,
-                    "progress": t.progress, "speed": t.speed, "eta_s": eta_s,
-                    "downloaded": t.downloaded, "total": t.total,
-                    "error": t.error, "dest_dir": t.dest_dir,
-                    # 分流任务的 dest_dir 在「下载开始那一刻」才写入，列表要先看到落点与原因
-                    "routed_dir": (t.info or {}).get("routed_dir", ""),
-                    "route_reason": (t.info or {}).get("route_reason", ""),
-                    "hash_mismatch": t.status == downloader.ST_ERROR and "SHA256 校验失败" in t.error,
-                    # 完整性校验结果要能直接被 AI 读到：只有 hash_mismatch 分不清「校验通过」与「没校验」
-                    "expected_sha256": t.expected_sha256,
-                    "actual_sha256": t.actual_sha256,
-                    "verification_status": t.verification_status,
-                    "manual_binding": download_binding.binding_matches(t),
-                    "url": (t.info or {}).get("url", ""),
-                    "model_id": str((t.info or {}).get("model_id") or ""),
-                    "version_id": str((t.info or {}).get("version_id") or ""),
-                    "modelName": (t.info or {}).get("modelName", ""),
-                    "versionName": (t.info or {}).get("versionName", ""),
-                    # 收尾（元数据/封面/视频/旧版清理）失败留痕：列表要能提示「下完了但库不完整」
-                    "postprocess_errors": list((t.info or {}).get("postprocess_errors") or []),
-                    "postprocess": (t.info or {}).get("postprocess"),
-                    "postprocess_repair": (t.info or {}).get("postprocess_repair"),
-                    # 落点在模型管理/ComfyUI 之外：下载成功但新模型可能看不见（只提示，不自动搬）
-                    "visibility_warning": (t.info or {}).get("visibility_warning", ""),
-                    "created_at": t.created_at, "finished_at": t.finished_at,
-                    "batch_id": getattr(t,"batch_id",""), "batch_started_at": getattr(t,"batch_started_at",None),
-                })
+            out = [self._task_row(t) for t in self.dl.tasks]
         self._asset_sync_tasks(out)
         return out
+
+    def get_task_updates(self, since=0):
+        """下载页轮询用的差量：只返回 revision 之后变化的任务与已删除 id。
+
+        全表由 get_tasks 提供；这里不改变旧接口，旧桌面端/扩展仍可继续用 get_tasks。
+        since<=0 或客户端 revision 超前时 reset=True，updated 为全表。
+        """
+        try:
+            since = int(since or 0)
+        except (TypeError, ValueError, OverflowError):
+            since = 0
+        snapshot = self.dl.task_updates_since(since)
+        updated = [self._task_row(t) for t in (snapshot.get("updated") or [])]
+        removed = [str(item) for item in (snapshot.get("removed") or [])]
+        if updated:
+            self._asset_sync_tasks(updated)
+        return {"ok": True,
+                "revision": int(snapshot.get("revision") or 0),
+                "reset": bool(snapshot.get("reset")),
+                "updated": updated,
+                "removed": removed,
+                "total": int(snapshot.get("total") or 0)}
 
     def download_task_action(self, task_id, action="cancel", confirm=False):
         """扩展/桌面的统一任务动作：cancel、retry、pause、resume。
@@ -3671,6 +3721,36 @@ class Api:
         try:
             with open(self._history_asset(task_id, ".jpg"), "rb") as f: return base64.b64encode(f.read()).decode()
         except OSError: return ""
+
+    def get_history_thumbnails(self, task_ids=None):
+        """批量历史缩略图：下载历史页一次取回可见行，避免 100 个单条 RPC。
+
+        只返回确实存在于历史记录中的 id；不存在/无缩略图/读取失败都省略，调用方按缺省占位。
+        """
+        import base64
+        if not isinstance(task_ids, (list, tuple)):
+            return {}
+        wanted, seen = [], set()
+        for raw in task_ids:
+            key = str(raw or "").strip()
+            if key and key not in seen:
+                seen.add(key)
+                wanted.append(key)
+            if len(wanted) >= 200:
+                break
+        known = {str(row.get("id") or "") for row in self.dl.get_history()}
+        out = {}
+        for key in wanted:
+            if key not in known:
+                continue
+            try:
+                with open(self._history_asset(key, ".jpg"), "rb") as fh:
+                    payload = fh.read(2 * 1024 * 1024 + 1)
+                if payload and len(payload) <= 2 * 1024 * 1024:
+                    out[key] = base64.b64encode(payload).decode()
+            except OSError:
+                continue
+        return out
 
     def get_history_detail(self, task_id):
         row = next((r for r in self.dl.get_history() if r["id"] == task_id), None)
@@ -4174,6 +4254,8 @@ class Api:
                     return
                 self._model_index_sync()
                 _cover_index_save()
+                self._save_model_scan_snapshot()
+                self._storage_report_cache = {}
                 self.mm_scan_state["msg"] = "扫描完成：%d 个模型（共 %d 个）" % (len(self.mm_scan_state['rows']), len(rows))
                 try:
                     self._automation_fire("scan.finished",
@@ -4196,6 +4278,82 @@ class Api:
         threading.Thread(target=work, daemon=True).start()
         return {"started": True, "queued": scan_queued, "job_id": scan_job,
                 "msg": "已排队，前面任务完成后开始扫描" if scan_queued else ""}
+
+    def _model_scan_cache_path(self):
+        return os.path.join(config.APP_DIR, MODEL_SCAN_CACHE_NAME)
+
+    def _model_scan_roots_key(self):
+        return [os.path.normcase(os.path.abspath(str(item))) for item in self._models_roots()]
+
+    def _load_model_scan_snapshot(self):
+        """启动时载入上次扫描行；先展示，脏位让模型页随后后台校准。
+
+        只接受同一组模型根的快照；根变化、文件损坏、版本不符一律忽略，绝不让缓存
+        替代真实扫描结果。缓存行里的 info 来自本地 sidecar，不包含凭据。
+        """
+        path = self._model_scan_cache_path()
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) > MAX_MODEL_SCAN_CACHE_BYTES:
+                return False
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError, TypeError):
+            return False
+        if not isinstance(data, dict) or data.get("version") != MODEL_SCAN_CACHE_VERSION:
+            return False
+        roots = data.get("roots")
+        if not isinstance(roots, list) or [str(item) for item in roots] != self._model_scan_roots_key():
+            return False
+        items = data.get("items")
+        if not isinstance(items, list) or not items:
+            return False
+        cache, rows = {}, []
+        for item in items:
+            if not isinstance(item, list) or len(item) != 2:
+                continue
+            signature, row = item
+            if not isinstance(signature, list) or not isinstance(row, dict):
+                continue
+            model_path = str(row.get("path") or "")
+            if not model_path:
+                continue
+            cache[model_path] = (tuple(signature), row)
+            rows.append(row)
+        if not rows:
+            return False
+        self._model_scan_cache = cache
+        self._model_inventory = rows
+        self._apply_model_visibility()
+        self._mm_dirty = True
+        self.mm_scan_state["msg"] = "已载入上次扫描结果，后台校准中"
+        return True
+
+    def _save_model_scan_snapshot(self):
+        """扫描成功后原子落盘；失败只影响下次启动速度，不影响本次扫描结果。"""
+        if getattr(self, "dl", None) is None:
+            return False   # 测试/轻量 API 替身没有完整实例，不往仓库目录写快照
+        try:
+            cache = getattr(self, "_model_scan_cache", None)
+            if not isinstance(cache, dict) or not cache:
+                return False
+            items = []
+            for _path, entry in cache.items():
+                if not isinstance(entry, tuple) or len(entry) != 2:
+                    continue
+                signature, row = entry
+                if not isinstance(row, dict):
+                    continue
+                items.append([list(signature), row])
+            if not items:
+                return False
+            return config._save_json_atomic(self._model_scan_cache_path(), {
+                "version": MODEL_SCAN_CACHE_VERSION,
+                "saved_at": int(time.time()),
+                "roots": self._model_scan_roots_key(),
+                "items": items,
+            })
+        except Exception:
+            return False
 
     def _apply_model_visibility(self):
         source = getattr(self, '_model_inventory', None)

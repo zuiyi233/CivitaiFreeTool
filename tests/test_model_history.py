@@ -120,6 +120,14 @@ class ModelHistoryTests(unittest.TestCase):
         with self.api.dl._lock:self.api.dl.history[self.task.id]['status']=downloader.ST_ERROR
         self.assertFalse(self.api.history_move_to(self.task.id,str(self.root))['ok'])
 
+    def test_batch_history_thumbnails_matches_single_lookup(self):
+        self.api._cache_history_task(self.task)
+        single = self.api.get_history_thumbnail(self.task.id)
+        batch = self.api.get_history_thumbnails([self.task.id, self.task.id, "missing"])
+        self.assertTrue(single)
+        self.assertEqual(batch.get(self.task.id), single)
+        self.assertNotIn("missing", batch)
+
     def test_safe_id_asset_cannot_escape_cache_directory(self):
         asset=Path(self.api._history_asset('../../outside','.jpg'));self.assertEqual(asset.parent,self.root/'history_assets')
 

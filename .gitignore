@@ -29,6 +29,12 @@ update_journal.json
 update_journal.json.bak
 model_hash_index.json
 model_hash_index.json.bak
+model_index.sqlite3
+model_scan_cache.json
+model_scan_cache.json.bak
+state_schema.json
+app_trash.json
+operation_journal.json
 
 # ===== 构建产物 =====
 build/
