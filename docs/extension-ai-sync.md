@@ -39,12 +39,21 @@
 4. **真实失败诊断**：任务页新增第三个「下载任务」导航页与「失败诊断」按钮；调用桌面 `dl_failure_report`，直接使用下载历史里的真实错误分类（429/403/磁盘/网络/哈希等），展示计数、脱敏错误和建议，只读、不重试、不删除记录。筛选/排序持久化，搜索词不持久化。
 5. **真实扩展加载回归**：已用 `CFT_EXT_REAL=1` 在临时有头 Chromium 跑通 7 项 CSP/侧栏/离线队列/徽章验收；证据渲染器与任务行按钮、资产体检按钮在文件原点 + 假桥集成测试中通过。安装版 2.13.6 + 真扩展（有头 Chromium）已实际点开真实任务证据，并读取资产体检：2020 条 / 1109 已校验 / 887 存在未校验 / 12 缺失 / 12 失败 / 3 重复。
 
+### 资源库与 AI 摘要（第四页）
+
+- Chrome 弹层/侧栏与 Firefox 弹层/侧栏新增「资源库」第四导航页；打开时只读调用本机 `get_scan_rows`，按最近更新时间排序，默认渲染前 100 条，搜索名称/类型/底模/触发词/路径，类型下拉过滤；显示真实数量、空态和读取失败态。
+- 每行「AI 摘要」按需调用本机 `POST /api/automation/tool` 的 `cft_describe_model`（`limit_images:2`、`include_prompts:true`）；摘要过滤掉 `#N D:\...` 示例媒体路径，只展示模型名、类型、底模、触发词等元数据。请求只在本机回环桥内发生，不调用外部 LLM、不使用 Civitai API Key、不上传模型文件。
+- 「打开目录」复用既有 `/api/reveal` 已登记路径校验；「C 站」只对新标签页打开 `https://` 链接。资源库不扫描、不移动、不删除文件。
+- 任务页新增只读 `download_queue_stats` 摘要：活动下载、下载线程、活跃连接、自动调优文件×连接与上限；只展示，不控制队列。
+
 ## 仍未完成
 
 6. **发布包**：本次没有改扩展版本号，也没有重打 `发布/v2.13.6/CivitaiFreeTool-ChromeExtension.zip` / Firefox ZIP；需要发布批次统一升 patch 与重建清单。
 7. **Firefox 能力差异**：仍无归档、页面胶囊、`sidePanel`；证据按钮与共享 renderer 已有，但不能把 Chrome 专属能力写进 Firefox 承诺。
 8. **AI 事件**：作业账本和资产账本尚未新增 SSE/webhook 事件类型（当前仍 21 事件）。如果要让 Agent 订阅“资产状态变化”，需要先定义生产者与去重/重放语义，不能只加契约条目。
 9. **真实 CFT 证据深链**：已在临时有头 Chromium + 安装版 2.13.6 里点开真实任务证据，并读取真实失败诊断（154 条：131 请求过多 / 20 无权限 / 3 需登录或 Key）；发布前仍建议用正式扩展包再点一次。
+10. **扩展本地化**：资源库和队列统计文案仍为简体中文，与扩展现状一致；尚未引入十语言词条目录，正式发布前需按 `docs/UI-LANGUAGE-SPEC.md` 补齐，或明确只承诺 zh-CN。
+11. **资源库规模**：当前只读全量 `get_scan_rows` 后在前端筛选、最多渲染 100 条；939 条实测可用，10k 级需要服务端分页/虚拟滚动，不能把本次实现当成 100k 资源库验收。
 
 ## 验证记录
 
@@ -55,6 +64,8 @@
 - `CFT_EXT_REAL=1 node tests/test_extension_real_load.cjs`：7 项通过（真 `chrome-extension://` 原点、CSP、侧栏标记、离线队列、徽章、重复注入）。
 - 安装版 `/api/automation/tools?profile=all` 返回 44；`cft_asset_audit` 返回 2020/914；`cft_download_evidence` 真实历史返回 `done/verified`；`cft_asset_sync` 未确认返回 409 `need_confirm`。
 - `tests/test_extension_layout.cjs`：420px 首屏、筛选抽屉/清空、筛选持久化、第三导航页、320px 侧栏通过；`tests/test_extension_evidence.cjs` 增加任务页/真实失败诊断假桥用例。
+- `node tests/test_extension_library.cjs`：四个 HTML 的资源库标记、3 条假数据、搜索/类型筛选、AI 摘要请求与本地示例路径过滤、读取失败恢复、任务队列统计、320px 无横向滚动、亮/暗主题通过。
+- 安装版 2.13.6 + 真扩展（有头 Chromium）资源库实读 939 个模型，默认渲染前 100；真实第一行 `cft_describe_model` 返回模型元数据，320px 无横向滚动。
 - 安装版真实失败诊断：154 条失败（131 请求过多、20 无权限、3 需登录/Key）；仅展示前 5 条，不重试、不删除记录。
 - 同步重建并安装 `CivitaiFreeToolMCP.exe`（SHA256 `9e942e47…`，`--selftest` core 32 tools）与 `CivitaiFreeToolCLI.exe`（SHA256 `df8b4bad…`，44 tools / 21 events）；旧版备份为 `.bak-pre-ai-tools-20261210`。
 

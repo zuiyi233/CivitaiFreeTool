@@ -1146,20 +1146,212 @@ async function refresh() {
     refreshStatuses({});
   }catch(_){$('feedback').textContent='读取标签页失败，请重新加载扩展';enriching=false;}
 }
+const LIBRARY_RENDER_LIMIT = 100;
+let libState = { loaded: false, loading: false, rows: [], error: '', query: '', type: '' };
+const libraryTypeOf = row => String((row && (row.type_filter || row.type)) || '未知');
+const libraryTitleOf = row => String((row && (row.civitai_name || row.name || row.path)) || '未命名模型');
+function librarySizeOf(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(n / 1024)) + ' KB';
+}
+function libraryMatches(row, query, type) {
+  if (type && libraryTypeOf(row) !== type) return false;
+  if (!query) return true;
+  const words = Array.isArray(row.trainedWords) ? row.trainedWords.join(' ') : '';
+  return [row.name, row.civitai_name, row.path, row.base, row.author, words, libraryTypeOf(row)]
+    .filter(Boolean).join(' ').toLowerCase().includes(query);
+}
+function libraryFiltered() {
+  const query = libState.query.trim().toLowerCase();
+  return libState.rows.filter(row => libraryMatches(row, query, libState.type));
+}
+function syncLibraryTypes() {
+  const select = $('libraryType');
+  if (!select) return;
+  const previous = libState.type;
+  const types = Array.from(new Set(libState.rows.map(libraryTypeOf).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+  select.replaceChildren();
+  const all = document.createElement('option');
+  all.value = ''; all.textContent = '全部类型'; select.append(all);
+  for (const type of types) {
+    const option = document.createElement('option');
+    option.value = type; option.textContent = type; select.append(option);
+  }
+  if (!types.includes(previous)) libState.type = '';
+  select.value = libState.type;
+}
+function libraryRowElement(row) {
+  const item = document.createElement('div'); item.className = 'lib-item'; item.dataset.path = String(row.path || '');
+  const main = document.createElement('div'); main.className = 'lib-main';
+  const title = document.createElement('strong'); title.textContent = libraryTitleOf(row);
+  const meta = document.createElement('small');
+  meta.textContent = [libraryTypeOf(row), row.base ? '底模 ' + row.base : '', librarySizeOf(row.size), row.ver ? '版本 ' + row.ver : '']
+    .filter(Boolean).join(' · ');
+  const path = document.createElement('small'); path.className = 'lib-path'; path.textContent = String(row.path || ''); path.title = path.textContent;
+  main.append(title, meta, path);
+  const words = Array.isArray(row.trainedWords) ? row.trainedWords.filter(Boolean).slice(0, 4) : [];
+  if (words.length) {
+    const line = document.createElement('small'); line.className = 'lib-words';
+    line.textContent = '触发词：' + words.join(', ');
+    line.title = row.trainedWords.join(', ');
+    main.append(line);
+  }
+  const actions = document.createElement('div'); actions.className = 'lib-actions';
+  const ai = document.createElement('button'); ai.type = 'button'; ai.className = 'quiet lib-action'; ai.dataset.libAction = 'ai'; ai.textContent = 'AI 摘要';
+  ai.title = '调用本机 CFT 的 cft_describe_model 工具，生成只读模型摘要；不上传模型文件';
+  ai.addEventListener('click', () => showLibraryAi(row.path, ai));
+  actions.append(ai);
+  const folder = document.createElement('button'); folder.type = 'button'; folder.className = 'quiet lib-action'; folder.dataset.libAction = 'folder'; folder.textContent = '打开目录';
+  folder.title = '在文件管理器中定位这个本地模型；桌面端只接受已登记路径';
+  folder.addEventListener('click', async () => {
+    folder.disabled = true;
+    const result = await revealPath(row.path);
+    $('feedback').textContent = result.ok ? '已在文件管理器中打开：' + (result.path || row.path) : (result.msg || '打开目录失败');
+    folder.disabled = false;
+  });
+  actions.append(folder);
+  if (row.url && /^https:\/\//i.test(String(row.url))) {
+    const site = document.createElement('button'); site.type = 'button'; site.className = 'quiet lib-action'; site.dataset.libAction = 'site'; site.textContent = 'C 站';
+    site.title = '在新标签页打开这个模型的 C 站页面';
+    site.addEventListener('click', async () => {
+      try { await ext.tabs.create({ url: String(row.url) }); }
+      catch (error) { $('feedback').textContent = '打开 C 站失败：' + String((error && error.message) || error); }
+    });
+    actions.append(site);
+  }
+  item.append(main, actions);
+  return item;
+}
+function renderLibrary() {
+  const list = $('libraryList'), summary = $('librarySummary'), empty = $('libraryEmpty'), count = $('libraryCount');
+  if (!list) return;
+  if (count) { count.textContent = String(libState.rows.length); count.hidden = !libState.rows.length; }
+  if (libState.loading) {
+    if (summary) summary.textContent = '正在读取 CFT 的本地模型索引…';
+    if (!libState.rows.length) list.replaceChildren();
+    if (empty) empty.hidden = true;
+    return;
+  }
+  if (libState.error) {
+    if (summary) summary.textContent = libState.error;
+    if (!libState.rows.length) list.replaceChildren();
+    if (empty) empty.hidden = true;
+    return;
+  }
+  if (!libState.rows.length) {
+    if (summary) summary.textContent = 'CFT 的模型索引为空；先运行扫描或点「刷新」。';
+    list.replaceChildren();
+    if (empty) empty.hidden = false;
+    return;
+  }
+  const visible = libraryFiltered();
+  const shown = visible.slice(0, LIBRARY_RENDER_LIMIT);
+  if (summary) {
+    summary.textContent = `索引 ${libState.rows.length} 个模型 · 匹配 ${visible.length} 个` +
+      (visible.length > shown.length ? ` · 显示前 ${shown.length}` : '') + ' · 按最近更新排序';
+  }
+  list.replaceChildren(...shown.map(libraryRowElement));
+  if (empty) empty.hidden = visible.length > 0;
+}
+async function loadLibrary(force) {
+  if (libState.loading) return;
+  if (libState.loaded && !force) { syncLibraryTypes(); renderLibrary(); return; }
+  libState.loading = true;
+  libState.error = '';
+  renderLibrary();
+  try {
+    const response = await rpc('get_scan_rows', [], 20000);
+    if (!response.ok) {
+      libState.error = '资源库读取失败：' + (response.error || 'CFT 未应答') + '；可稍后点「刷新」重试。';
+      return;
+    }
+    let payload = response.result;
+    if (typeof payload === 'string') {
+      try { payload = JSON.parse(payload); }
+      catch (_) { throw new Error('CFT 返回的模型索引不是有效 JSON'); }
+    }
+    if (payload && !Array.isArray(payload) && Array.isArray(payload.rows)) payload = payload.rows;
+    if (!Array.isArray(payload)) throw new Error('CFT 返回的模型索引格式异常');
+    libState.rows = payload.filter(row => row && row.path).sort((a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0));
+    libState.loaded = true;
+    syncLibraryTypes();
+  } catch (error) {
+    libState.error = '资源库读取失败：' + String((error && error.message) || error);
+  } finally {
+    libState.loading = false;
+    renderLibrary();
+  }
+}
+async function automationTool(name, args, timeoutMs) {
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), timeoutMs || 20000);
+  try {
+    const response = await fetch(BRIDGE + '/api/automation/tool', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, arguments: args || {} }), signal: ctrl.signal,
+    });
+    if (!response.ok) return { ok: false, error: 'CFT 返回 HTTP ' + response.status };
+    const data = await response.json().catch(() => null);
+    if (!data || typeof data !== 'object') return { ok: false, error: 'CFT 应答格式异常' };
+    if (data.ok === false) return { ok: false, error: String(data.error || data.msg || '工具执行失败') };
+    return { ok: true, data };
+  } catch (_) {
+    return { ok: false, error: 'AI 摘要请求失败：CFT 未应答' };
+  } finally { clearTimeout(timer); }
+}
+function libraryAiTextOf(data, blocks) {
+  const content = (blocks || []).join('\n');
+  const lines = content.split('\n').filter(line => !/^#\d+\s+(?:[A-Za-z]:[\\/]|file:\/\/|\/)/i.test(line.trim()));
+  if (lines.some(line => line.trim())) return lines.join('\n').trim();
+  const info = data && typeof data === 'object' ? data : {};
+  const summary = [];
+  if (info.model) summary.push('模型: ' + info.model);
+  const kind = [info.type, info.base_model ? '底模: ' + info.base_model : ''].filter(Boolean).join(' · ');
+  if (kind) summary.push('类型: ' + kind);
+  if (Array.isArray(info.trigger_words) && info.trigger_words.length) summary.push('触发词: ' + info.trigger_words.join(', '));
+  return summary.length ? summary.join('\n') : '工具已完成，但没有返回文本摘要。';
+}
+async function showLibraryAi(path, button) {
+  const panel = $('libraryAiPanel'), text = $('libraryAiText'), status = $('libraryAiStatus');
+  if (!panel || !text || !path) return;
+  panel.hidden = false;
+  text.textContent = '正在请求 CFT 的 AI 模型摘要…';
+  if (status) status.textContent = '来源：本机 CFT 的 cft_describe_model 工具 · 只读 · 不上传模型文件';
+  if (button) button.disabled = true;
+  try {
+    const response = await automationTool('cft_describe_model', { path, limit_images: 2, include_prompts: true });
+    if (!response.ok) { text.textContent = response.error; return; }
+    const blocks = Array.isArray(response.data.content)
+      ? response.data.content.filter(block => block && block.type === 'text' && block.text).map(block => String(block.text))
+      : [];
+    text.textContent = libraryAiTextOf(response.data.data, blocks);
+    if (status) status.textContent = '来源：本机 CFT 的 cft_describe_model 工具 · 只读 · 不上传模型文件';
+    panel.scrollIntoView({ block: 'nearest' });
+  } catch (error) {
+    text.textContent = 'AI 摘要失败：' + String((error && error.message) || error);
+  } finally {
+    if (button && button.isConnected) button.disabled = false;
+  }
+}
 function taskPanelVisible() {
-  return viewMode === 'tasks' || (taskState.items || []).length > 0;
+  return viewMode === 'tasks' || (viewMode !== 'library' && (taskState.items || []).length > 0);
 }
 function setMode(next) {
-  viewMode = ['current', 'batch', 'tasks'].includes(next) ? next : 'current';
+  viewMode = ['current', 'batch', 'tasks', 'library'].includes(next) ? next : 'current';
   if ($('currentPanel')) $('currentPanel').hidden = viewMode !== 'current';
   if ($('batchPanel')) $('batchPanel').hidden = viewMode !== 'batch';
   if ($('taskPanel')) $('taskPanel').hidden = !taskPanelVisible();
+  if ($('libraryPanel')) $('libraryPanel').hidden = viewMode !== 'library';
   if (viewMode === 'tasks') {
     const empty = $('taskEmpty'), clear = $('clearTasks'), list = taskState.items || [];
     if (empty) empty.hidden = list.length > 0;
     if (clear) clear.hidden = !list.length;
+    loadTaskQueueStats();
   }
-  for (const [id, on] of [['modeBatch', viewMode === 'batch'], ['modeCurrent', viewMode === 'current'], ['modeTasks', viewMode === 'tasks']]) {
+  if (viewMode === 'library') loadLibrary();
+  for (const [id, on] of [['modeBatch', viewMode === 'batch'], ['modeCurrent', viewMode === 'current'], ['modeTasks', viewMode === 'tasks'], ['modeLibrary', viewMode === 'library']]) {
     const el = $(id); if (!el) continue;
     el.classList.toggle('active', on); el.setAttribute('aria-pressed', String(on));
   }
@@ -1351,6 +1543,28 @@ function cftOfItem(item, list, state) {
   if (item.cft && item.cft.phase === 'library') return item.cft;
   if (p && p.ok) return { phase: 'queued', terminal: false, text: 'CFT 已解析并回报入队：' + (p.msg || '已加入队列'), waiting: true };
   return { phase: 'waiting', terminal: false, text: 'CFT 的下载队列里还没有这个模型的任务：可能仍在等文件选择（多文件版本要在软件里挑），或提交还没落到软件', waiting: true };
+}
+function renderTaskQueueStats(stats) {
+  const el = $('taskQueueStats');
+  if (!el) return;
+  if (!stats || typeof stats !== 'object') { el.hidden = true; return; }
+  const tune = stats.auto_tune || {};
+  const active = Number(stats.active_downloads) || 0;
+  const workers = Number(stats.download_workers) || 0;
+  const connections = Number(stats.connections_active) || 0;
+  const files = Number(stats.max_files) || 0;
+  const perFile = Number(stats.connections_per_file) || 0;
+  const auto = tune.enabled
+    ? `自动调优 ${Number(tune.files) || 0} 文件 × ${Number(tune.connections) || 0} 连接`
+    : '自动调优已关';
+  el.textContent = `CFT 队列：活动下载 ${active} · 下载线程 ${workers} · 活跃连接 ${connections} · ${auto}` +
+    (files ? ` · 上限 ${files} 文件 × ${perFile} 连接/文件` : '');
+  el.hidden = false;
+}
+async function loadTaskQueueStats() {
+  if (!online) { renderTaskQueueStats(null); return; }
+  const response = await rpc('download_queue_stats', [], 10000);
+  renderTaskQueueStats(response.ok ? response.result : null);
 }
 function summarizeTasks(list, queried, queryError) {
   const el = $('taskSummary'); if (!el) return;
@@ -1584,7 +1798,9 @@ async function pollTasks() {
   const list = taskState.items || [];
   if (!list.length) return;
   if (!online) { renderTasks(); return; }
-  const [tasksRes, parseRes] = await Promise.all([rpc('get_tasks', []), rpc('get_parse_state', [])]);
+  const [tasksRes, parseRes, queueRes] = await Promise.all([
+    rpc('get_tasks', []), rpc('get_parse_state', []), rpc('download_queue_stats', [], 10000),
+  ]);
   if (!tasksRes.ok && !parseRes.ok) {
     taskError = (tasksRes.error || parseRes.error || '');
     renderTasks();
@@ -1593,6 +1809,7 @@ async function pollTasks() {
   taskError = '';
   const taskList = Array.isArray(tasksRes.result) ? tasksRes.result : [];
   const parseState = (parseRes.ok && parseRes.result && typeof parseRes.result === 'object') ? parseRes.result : null;
+  if (queueRes.ok) renderTaskQueueStats(queueRes.result);
   taskQueriedAt = Date.now();
   for (const it of list) {
     const next = cftOfItem(it, taskList, parseState);
@@ -1648,6 +1865,11 @@ function stopPolling() {
 
 $('clearResults').onclick=async()=>{if(!confirm('清除扩展提交记录后，这些页面可再次发送。请先核对 CFT，避免重复任务；不会删除 CFT 中的下载记录。'))return;try{const r=await ext.runtime.sendMessage({type:'cft-batch-clear'});if(r.ok){renderJob(null);$('feedback').textContent='扩展提交记录已清除；CFT 中的任务未改动';}else $('feedback').textContent=r.msg;}catch(_){$('feedback').textContent='清除失败，请重试';}};
 $('modeCurrent').onclick=()=>setMode('current');$('modeBatch').onclick=()=>setMode('batch');$('modeTasks')?.addEventListener('click',()=>setMode('tasks'));
+$('modeLibrary')?.addEventListener('click',()=>setMode('library'));
+$('libraryRefresh')?.addEventListener('click',()=>loadLibrary(true));
+$('librarySearch')?.addEventListener('input',()=>{libState.query=$('librarySearch').value||'';renderLibrary();});
+$('libraryType')?.addEventListener('change',()=>{libState.type=$('libraryType').value||'';renderLibrary();});
+$('libraryAiClose')?.addEventListener('click',()=>{const panel=$('libraryAiPanel');if(panel)panel.hidden=true;});
 if ($('depCheck')) $('depCheck').onclick = checkPageDependencies;
 if ($('depSend')) $('depSend').onclick = sendPageDependencies;
 if ($('depList')) $('depList').addEventListener('change', (e) => {
@@ -1711,7 +1933,7 @@ const taskRefresh = $('taskRefresh');
 $('assetHealthBtn')?.addEventListener('click', checkAssetHealth);
 $('taskDiagnosis')?.addEventListener('click', loadFailureDiagnosis);
 $('diagnosisClose')?.addEventListener('click', () => { const panel = $('diagnosisPanel'); if (panel) panel.hidden = true; });
-if (taskRefresh) taskRefresh.onclick = () => { taskState.items.forEach(it => { if (it.cft && !it.cft.terminal) it.cft = null; }); renderTasks(); pollTasks(); refreshStatuses({ force: true }); };
+if (taskRefresh) taskRefresh.onclick = () => { taskState.items.forEach(it => { if (it.cft && !it.cft.terminal) it.cft = null; }); renderTasks(); loadTaskQueueStats(); pollTasks(); refreshStatuses({ force: true }); };
 const clearTasksBtn = $('clearTasks');
 if (clearTasksBtn) clearTasksBtn.onclick = async () => { await clearTasks(); stopTaskPolling(); $('feedback').textContent = '已清除扩展里的下载状态跟踪；CFT 中的任务与文件没有改动。'; };
 $('selectAll').onchange=()=>{for(const r of visibleRows().filter(r=>!blocked().has(r.key))){if($('selectAll').checked)selected.add(r.key);else selected.delete(r.key);}render();};

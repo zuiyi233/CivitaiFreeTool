@@ -55,7 +55,7 @@ function mockInit() {
   for (const dir of ["chrome-extension", "firefox-extension"]) {
     for (const file of ["popup.html", "sidepanel.html"]) {
       const html = fs.readFileSync(path.join(dir, file), "utf8");
-      for (const marker of ["id=\"filterPanel\"", "class=\"batch-action-bar\"", "class=\"asset-strip\"", "id=\"aboutPanel\"", "id=\"taskHelp\"", "id=\"modeTasks\"", "id=\"taskEmpty\""]) {
+      for (const marker of ["id=\"filterPanel\"", "class=\"batch-action-bar\"", "class=\"asset-strip\"", "id=\"aboutPanel\"", "id=\"taskHelp\"", "id=\"modeTasks\"", "id=\"taskEmpty\"", "id=\"modeLibrary\"", "id=\"libraryPanel\"", "id=\"libraryAiPanel\""]) {
         assert(html.includes(marker), dir + "/" + file + " missing layout marker " + marker);
       }
     }

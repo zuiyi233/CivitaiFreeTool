@@ -2,7 +2,7 @@
 <html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><link rel="stylesheet" href="popup.css"/></head>
 <body><main class="card">
 <header><img src="icons/icon32.png" alt=""/><div><strong>CivitaiFreeTool</strong><small>一键发送 · 标签页批量下载 · 一键归档</small></div><span id="connection" role="status">连接中…</span><button id="openSidePanel" class="quiet" type="button" title="在侧边栏打开常驻工作台" hidden>侧栏</button></header>
-<nav aria-label="发送模式"><button id="modeCurrent" class="active" aria-pressed="true">当前页面</button><button id="modeBatch" aria-pressed="false">批量标签页</button><button id="modeTasks" aria-pressed="false">下载任务<span id="modeTaskCount" class="nav-count" hidden></span></button></nav>
+<nav aria-label="发送模式"><button id="modeCurrent" class="active" aria-pressed="true">当前页面</button><button id="modeBatch" aria-pressed="false">批量标签页</button><button id="modeTasks" aria-pressed="false">下载任务<span id="modeTaskCount" class="nav-count" hidden></span></button><button id="modeLibrary" aria-pressed="false">资源库</button></nav>
 <p id="sendHint" class="muted" hidden></p>
 <section id="currentPanel"><h2 id="modelName">正在读取…</h2><p id="modelUrl" class="muted"></p><p id="sideLocal" class="muted" data-state="unknown" aria-live="polite" hidden></p><button id="sendCurrent" class="primary" disabled>发送当前页到 CFT</button>
 <button id="btnArchive" class="primary" disabled>🗂 一键归档到本地</button><p id="archiveNote" class="muted" hidden></p><p id="archiveStatus" class="muted" hidden></p>
@@ -51,6 +51,7 @@
 <div class="tools"><h3>下载任务 <span id="taskCount" class="count-pill" hidden></span></h3><div class="task-head-actions"><button id="taskDiagnosis" class="quiet" type="button" disabled title="只读汇总下载历史里的真实失败原因与建议；不重试、不删除记录">失败诊断</button><button id="taskRefresh">查询最新状态</button></div></div>
 <details class="panel-help" id="taskHelp"><summary>状态说明</summary><p class="muted" id="taskHint">「已提交」只代表扩展把链接交给了 CFT，解析与下载都发生在软件里；下面这几行才是 CFT 的实际状态，只有显示「已完成」才算下到本地。</p></details>
 <p class="muted" id="taskSummary"></p>
+<p class="muted" id="taskQueueStats" hidden></p>
 <p class="muted task-empty" id="taskEmpty" hidden>还没有发送任务。先去「当前页面」或「批量标签页」发送，任务状态会保存在扩展里；CFT 只负责实际下载。</p>
 <div id="taskList"></div>
 <div id="taskEvidence" aria-label="下载证据"></div>
@@ -61,6 +62,18 @@
 <p class="muted" id="diagnosisWarnings" hidden></p>
 </section>
 <button id="clearTasks" class="quiet">清除下载状态跟踪（不影响 CFT 里的任务）</button>
+</section>
+<section id="libraryPanel" hidden aria-label="本地资源库">
+<div class="tools"><h3>本地资源库 <span id="libraryCount" class="count-pill" hidden></span></h3><button id="libraryRefresh" class="quiet" type="button">刷新</button></div>
+<div class="library-tools"><input id="librarySearch" type="search" placeholder="搜索名称、类型、底模、触发词或路径" aria-label="搜索本地模型"/><select id="libraryType" aria-label="按模型类型筛选"><option value="">全部类型</option></select></div>
+<p id="librarySummary" class="muted">打开资源库时读取 CFT 的本地模型索引；只读，不扫描、不移动文件。</p>
+<div id="libraryList"></div>
+<p id="libraryEmpty" class="muted" hidden>没有匹配的本地模型。可以点「刷新」重新读取 CFT 的模型索引。</p>
+<section id="libraryAiPanel" hidden aria-label="AI 模型摘要">
+<div class="tools"><h3>AI 模型摘要</h3><button id="libraryAiClose" class="quiet" type="button">收起</button></div>
+<pre id="libraryAiText"></pre>
+<p id="libraryAiStatus" class="muted"></p>
+</section>
 </section>
 <section id="offlineQueue" hidden aria-label="离线待确认">
 <div class="tools"><h3>离线待确认</h3><span id="offlineCount" class="muted"></span></div>
