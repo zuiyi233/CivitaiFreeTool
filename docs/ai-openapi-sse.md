@@ -20,7 +20,7 @@
 
 MCP 继续作为 Agent 的首选入口，不替代、不改协议。新增两条 **同一契约的旁路投影**：
 
-1. **OpenAPI 3.1**：把 33 个工具生成为可被 Dify、n8n、LangChain、Open WebUI、自研 Agent
+1. **OpenAPI 3.1**：把 44 个工具生成为可被 Dify、n8n、LangChain、Open WebUI、自研 Agent
    直接导入的 HTTP 操作。解决「支持函数调用、但不支持 MCP」的平台接入问题。
 2. **SSE 事件流**：新增 `GET /api/automation/events/stream`，在任务完成/失败、扫描结束、
    弹层出现、配置变化时主动推送。解决「AI 只能每秒轮询」的问题。
@@ -332,7 +332,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
   客户端不必去猜请求体上限。
 - `capabilities_payload()` 增加 `caps.openapi` / `caps.sse` / `caps.events` / `caps.transports`
   的具体 URL 模板。
-- 工具定义数量随契约更新（当前 33 个）。
+- 工具定义数量随契约更新（当前 44 个）。
 
 `automation_state()`：
 
@@ -454,7 +454,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
 - 修改：`ai_contract.py`（事件目录/caps）、`automation_api.py`（路由/清单）、
   `browser_bridge.py`（SSE 传输/状态字段/8MB 路径）、`docs/ai-integration.md`、
   `docs/automation-api.md`、`docs/releases/*`、`skills/civitai-free-tool/references/recipes.md`。
-- 不改：`downloader.py` 的任务状态机、MCP 工具执行链、现有 33 个工具的定义。
+- 不改：`downloader.py` 的任务状态机、MCP 工具执行链、现有 44 个工具的定义。
 
 ## 11. 风险与取舍
 
@@ -471,7 +471,7 @@ library_scan = api.lib_scan_state()    # 轻量，无行数据
 ## 12. 默认决策（可调整）
 
 1. **不做 token**：本期沿用本机信任；如果要把自动化面给非本机 Agent 用，先暂停并单独设计鉴权。
-2. **默认 `profile=text`**：避免纯文本模型一导入就看到 33 个工具；vision/admin 显式选择。
+2. **默认 `profile=text`**：避免纯文本模型一导入就看到 44 个工具；vision/admin 显式选择。
 3. **默认发 `state.snapshot`**：AI 一连上就有基线，减少一次 `/state` 调用。
 4. **默认不推送 `api.call`**：避免客户端看到自己的调用回声；`types=all` 才包含。
 5. **事件源用 1 秒快照差分**：先保证不侵入下载器；延迟不够再升级为显式 publish。

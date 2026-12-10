@@ -599,3 +599,41 @@ html[data-native-material=true] body #libLoading .lib-skeleton {background:color
 html[data-native-material=true] body #libTagPop {background:color-mix(in srgb,var(--surface) 92%,transparent) !important;}
 /* 收起导航的窄屏（与上面 760px 断点同值）：统计条横向可滚，不撑破网格。 */
 @media(max-width:760px) { html body #libStatsBar { max-width: 100%; overflow-x: auto; } }
+
+/* 下载证据：只读时间线。宽屏双列摘要，窄窗单列。 */
+.evidence-dialog { width: min(720px, calc(100vw - 32px)); max-height: min(82vh, 860px); overflow: auto; }
+.evidence-hint { margin: 2px 0 14px; color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1)); line-height: 1.7; }
+.evidence-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 20px; padding: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.evidence-kv { min-width: 0; }
+.evidence-kv span { display: block; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); margin-bottom: 3px; }
+.evidence-kv b { display: block; color: var(--text); font-size: calc(12px * var(--type-scale, 1)); font-weight: 500; line-height: 1.55; overflow-wrap: anywhere; }
+.evidence-section { margin: 18px 0 10px; font-size: calc(12px * var(--type-scale, 1)); color: var(--text); }
+.evidence-timeline { border-left: 1px solid var(--border); margin-left: 6px; padding-left: 16px; }
+.evidence-event { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.evidence-event:last-child { border-bottom: 0; }
+.evidence-event time { color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); white-space: nowrap; }
+.evidence-event b { display: block; font-size: calc(12px * var(--type-scale, 1)); font-weight: 500; }
+.evidence-event small { display: block; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); margin-top: 2px; }
+.evidence-event p { margin: 4px 0 0; color: var(--danger); font-size: calc(11px * var(--type-scale, 1)); line-height: 1.55; overflow-wrap: anywhere; }
+.evidence-empty { color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1)); }
+@media (max-width: 620px) { .evidence-summary { grid-template-columns: 1fr; } .evidence-event { grid-template-columns: 1fr; gap: 3px; } }
+
+/* 资产体检：只读汇总，沿用证据弹窗的视觉语言 */
+.asset-audit-dialog { width: min(760px, calc(100vw - 32px)); }
+.audit-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.audit-stat b { font-size: calc(18px * var(--type-scale, 1)); font-variant-numeric: tabular-nums; }
+.audit-body { margin-top: 4px; }
+.audit-section-title { display: flex; align-items: center; gap: 8px; }
+.audit-count { display: inline-flex; min-width: 20px; height: 20px; padding: 0 6px; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: 10px; color: var(--text-dim); font-size: calc(10px * var(--type-scale, 1)); font-weight: 500; }
+.audit-list { display: grid; gap: 8px; }
+.audit-item { min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.audit-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.audit-head b { min-width: 0; overflow-wrap: anywhere; font-size: calc(12px * var(--type-scale, 1)); font-weight: 500; }
+.audit-badge { flex: none; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); }
+.audit-path { display: block; margin-top: 4px; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); line-height: 1.55; overflow-wrap: anywhere; }
+.audit-meta { display: block; margin-top: 3px; color: var(--text-dim); font-size: calc(10px * var(--type-scale, 1)); }
+.audit-note { margin: 5px 0 0; color: var(--danger); font-size: calc(11px * var(--type-scale, 1)); line-height: 1.5; overflow-wrap: anywhere; }
+.audit-healthy { margin: 18px 0 4px; padding: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1)); }
+@media (max-width: 620px) { .audit-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.audit-sync-note { margin: 18px 0 6px; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); line-height: 1.6; }
+.audit-sync-note.is-ok { color: var(--accent); }

@@ -23,7 +23,7 @@ class AiToolsTest(unittest.TestCase):
         st, out = ai_tools.execute_tool("cft_capabilities", {}, None, {"version": "2.7.0"}, FakeDispatch())
         self.assertEqual(st, 200)
         self.assertTrue(out["data"]["mcp"]["stdio"])
-        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 30)
+        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 32)
 
     def test_capabilities_reports_extension_and_mcp_http(self):
         def ext():
@@ -678,6 +678,46 @@ class AiToolsTest(unittest.TestCase):
             "cft_model_dossier", {"path": "D:/m/a.safetensors"}, api, {}, FakeDispatch())
         self.assertEqual(st, 200, out)
         self.assertEqual(out["data"]["model"]["path"], "D:/m/a.safetensors")
+
+    def test_download_evidence_and_asset_ledger_tools(self):
+        class FakeApi:
+            def __init__(self):
+                self.evidence = []
+                self.audits = []
+                self.syncs = []
+
+            def download_evidence(self, task_id, limit=100):
+                self.evidence.append((task_id, limit))
+                return {"ok": True, "task_id": task_id, "job": {"status": "downloading"},
+                        "events": [], "asset": {"status": "present_unverified"}}
+
+            def asset_audit(self, limit=20):
+                self.audits.append(limit)
+                return {"ok": True, "total": 2, "problem_total": 0}
+
+            def asset_sync(self, limit=50):
+                self.syncs.append(limit)
+                return {"ok": True, "persisted": True, "total": 2}
+
+        api = FakeApi()
+        st, out = ai_tools.execute_tool(
+            "cft_download_evidence", {"task_id": "t1", "limit": 7}, api, {}, FakeDispatch())
+        self.assertEqual(st, 200, out)
+        self.assertEqual(api.evidence, [("t1", 7)])
+        self.assertEqual(out["next_actions"][0]["tool"], "cft_list_tasks")
+        st, out = ai_tools.execute_tool("cft_download_evidence", {}, api, {}, FakeDispatch())
+        self.assertEqual(st, 400)
+        st, out = ai_tools.execute_tool("cft_asset_audit", {"limit": 9}, api, {}, FakeDispatch())
+        self.assertEqual(st, 200, out)
+        self.assertEqual(api.audits, [9])
+        st, out = ai_tools.execute_tool("cft_asset_sync", {}, api, {}, FakeDispatch())
+        self.assertEqual(st, 409)
+        self.assertTrue(out["need_confirm"])
+        self.assertEqual(api.syncs, [])
+        st, out = ai_tools.execute_tool(
+            "cft_asset_sync", {"limit": 6, "confirm": True}, api, {}, FakeDispatch())
+        self.assertEqual(st, 200, out)
+        self.assertEqual(api.syncs, [6])
 
 
 if __name__ == "__main__":

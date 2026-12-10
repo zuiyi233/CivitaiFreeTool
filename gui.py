@@ -15,6 +15,7 @@ import civitai_api
 import config
 import downloader
 import frameless
+import job_engine
 import model_manager
 import posix_compat
 import reverse_parse
@@ -80,7 +81,13 @@ class CivitaiFreeGUI(tk.Tk):
             self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
         )
         self.ui_q = queue.Queue()
-        self.dl = downloader.Downloader(self.cfg, on_update=self._on_dl_update)
+        try:
+            self.job_engine = job_engine.JobEngine(
+                os.path.join(config.APP_DIR, "job_engine.sqlite3"))
+        except Exception:
+            self.job_engine = None
+        self.dl = downloader.Downloader(self.cfg, on_update=self._on_dl_update,
+                                        job_engine=self.job_engine)
         self.model_rows = []          # 模型管理列表数据
         self.rp_rows = []             # 反向解析列表数据
         self._thumbs = {}             # iid -> PhotoImage（缩略图引用，防 GC）

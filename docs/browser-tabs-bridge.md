@@ -1,5 +1,15 @@
 # 浏览器标签页索引桥（Open model tabs index）
 
+## 通用桥能力发现
+
+`GET /api/health` 新增独立的 `bridge` 对象（与 `tab_cleanup` 分开）：
+
+```json
+{"protocol": 1, "features": ["download_evidence", "asset_audit", "asset_sync", "asset_state"], "app_version": "2.13.6"}
+```
+
+扩展可用它判断 `download_evidence` / `asset_audit` 是否可用；旧桌面端没有 `bridge` 对象时按旧版处理（允许尝试，失败后提示升级，不伪装成成功）。
+
 ## 目标
 
 让本地 Agent / 脚本在**不模拟键鼠、不打开扩展弹窗**的前提下，查询已打开的 Civitai

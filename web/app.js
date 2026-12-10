@@ -433,6 +433,222 @@ $("#btnClearUrls").addEventListener("click", () => {
   $("#urlRows").innerHTML = "";
   addUrlRow();
 });
+function evidenceStatusLabel(status) {
+  const key = {
+    queued: "statusQueued", running: "statusRunning", waiting_retry: "statusWaitingRetry",
+    paused: "statusPaused", done: "statusDone", failed: "statusFailed",
+    cancelled: "statusCancelled", interrupted: "statusInterrupted"
+  }[status];
+  return key ? CFTI18n.t("downloads." + key) : String(status || "-");
+}
+function evidenceVerificationLabel(status) {
+  const key = { verified: "verifyVerified", mismatch: "verifyMismatch", unverified: "verifyUnverified" }[status];
+  return key ? CFTI18n.t("downloads." + key) : String(status || "-");
+}
+function evidenceAssetLabel(status) {
+  const key = {
+    verified: "verifyVerified", present_unverified: "assetPresentUnverified",
+    archived: "assetArchived", downloading: "assetDownloading", queued: "assetQueued",
+    skipped_paid: "assetSkippedPaid", failed: "assetFailed", missing: "assetMissing",
+    unknown: "assetUnknown"
+  }[status];
+  return key ? CFTI18n.t("downloads." + key) : String(status || "-");
+}
+function evidenceEventLabel(event) {
+  const key = {
+    created: "eventCreated", download_queued: "eventQueued", download_running: "eventRunning",
+    download_waiting_retry: "eventWaitingRetry", download_paused: "eventPaused",
+    download_done: "eventDone", download_failed: "eventFailed",
+    download_cancelled: "eventCancelled", download_interrupted: "eventInterrupted",
+    import_queued: "eventQueued", import_running: "eventRunning",
+    import_waiting_retry: "eventWaitingRetry", import_paused: "eventPaused",
+    import_done: "eventDone", import_failed: "eventFailed",
+    import_cancelled: "eventCancelled", import_interrupted: "eventInterrupted",
+    orphaned: "eventInterrupted", lease_expired: "eventInterrupted",
+    history_import: "eventHistoryImport", progress: "eventProgress"
+  }[event];
+  return key ? CFTI18n.t("downloads." + key) : CFTI18n.t("downloads.evidenceEventOther", { event: event || "-" });
+}
+async function showDownloadEvidence(taskId) {
+  let data;
+  try {
+    data = await api.call("download_evidence", taskId, 200);
+  } catch (_) {
+    showToast(CFTI18n.t("downloads.evidenceUnavailable"));
+    return;
+  }
+  if (!data || !data.ok) {
+    showToast(CFTI18n.t("downloads.evidenceUnavailable"));
+    return;
+  }
+  const job = data.job || {};
+  const events = Array.isArray(data.events) ? data.events : [];
+  const payload = job.payload || {};
+  const result = job.result || {};
+  const path = result.path || [payload.dest_dir, payload.filename].filter(Boolean).join("\\");
+  const rows = [
+    [CFTI18n.t("downloads.evidenceFile"), payload.filename || job.label || "-"],
+    [CFTI18n.t("downloads.evidenceStatus"), evidenceStatusLabel(job.status)],
+    [CFTI18n.t("downloads.evidenceProgress"), fmtSize(job.done) + " / " + fmtSize(job.total)],
+    [CFTI18n.t("downloads.evidenceAttempts"), String(job.attempts || 0)],
+    [CFTI18n.t("downloads.evidenceUpdated"), fmtTime(job.updated_at || job.finished_at)],
+    [CFTI18n.t("downloads.evidencePath"), path || "-"],
+    [CFTI18n.t("downloads.evidenceSha"), result.sha256 || "-"],
+    [CFTI18n.t("downloads.evidenceVerification"), evidenceVerificationLabel(result.verification)],
+  ];
+  if (job.error) rows.push([CFTI18n.t("downloads.evidenceError"), job.error]);
+  if (data.asset && data.asset.status) rows.push([CFTI18n.t("downloads.evidenceAssetStatus"), evidenceAssetLabel(data.asset.status)]);
+  const summary = rows.map(([label, value]) =>
+    '<div class="evidence-kv"><span>' + esc(label) + '</span><b title="' + esc(value) + '">' + esc(value) + '</b></div>').join("");
+  const timeline = events.length ? events.map((event) => {
+    const dataText = event.data && (event.data.error || event.data.message);
+    const move = event.from_status && event.to_status && event.from_status !== event.to_status
+      ? '<small>' + esc(evidenceStatusLabel(event.from_status)) + ' → ' + esc(evidenceStatusLabel(event.to_status)) + '</small>' : "";
+    return '<div class="evidence-event"><time>' + esc(fmtTime(event.at)) + '</time><div><b>' +
+      esc(evidenceEventLabel(event.event)) + '</b>' + move +
+      (dataText ? '<p>' + esc(dataText) + '</p>' : '') + '</div></div>';
+  }).join("") : '<p class="evidence-empty">' + esc(CFTI18n.t("downloads.evidenceEmpty")) + '</p>';
+  const mask = document.createElement("div");
+  mask.className = "rd-mask";
+  const dlg = document.createElement("div");
+  dlg.className = "rename-dialog evidence-dialog";
+  dlg.setAttribute("role", "dialog");
+  dlg.setAttribute("aria-modal", "true");
+  dlg.setAttribute("aria-labelledby", "evidenceTitle");
+  dlg.innerHTML =
+    '<div class="rd-title" id="evidenceTitle">' + esc(CFTI18n.t("downloads.evidenceTitle")) + '</div>' +
+    '<p class="evidence-hint">' + esc(CFTI18n.t("downloads.evidenceHint")) + '</p>' +
+    '<div class="evidence-summary">' + summary + '</div>' +
+    '<h4 class="evidence-section">' + esc(CFTI18n.t("downloads.evidenceTimeline")) + '</h4>' +
+    '<div class="evidence-timeline">' + timeline + '</div>' +
+    '<div class="rd-actions"><button class="btn btn-primary" id="evidenceClose">' +
+    esc(CFTI18n.t("downloads.evidenceClose")) + '</button></div>';
+  document.body.appendChild(mask);
+  document.body.appendChild(dlg);
+  mask.dataset.aiOverlay = "1";
+  const close = () => {
+    document.removeEventListener("keydown", onKey);
+    removeAppDialog(mask);
+    removeAppDialog(dlg);
+  };
+  const onKey = (event) => { if (event.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+  mask.addEventListener("click", close);
+  dlg.querySelector("#evidenceClose").addEventListener("click", close);
+  dlg.querySelector("#evidenceClose").focus();
+}
+
+function auditItemRow(item) {
+  const title = item.title || item.filename || item.key || "-";
+  const meta = [item.kind, item.size ? fmtSize(item.size) : "", item.updated_at ? fmtTime(item.updated_at) : ""]
+    .filter(Boolean).join(" · ");
+  return '<div class="audit-item"><div class="audit-head"><b title="' + esc(title) + '">' + esc(title) +
+    '</b><span class="audit-badge">' + esc(evidenceAssetLabel(item.status)) + '</span></div>' +
+    '<code class="audit-path">' + esc(item.path || "-") + '</code>' +
+    (meta ? '<small class="audit-meta">' + esc(meta) + '</small>' : '') +
+    (item.note ? '<p class="audit-note">' + esc(item.note) + '</p>' : '') + '</div>';
+}
+
+function auditSection(title, group) {
+  const count = Number(group && group.count) || 0;
+  if (!count) return "";
+  const items = (group.items || []).map(auditItemRow).join("");
+  return '<h4 class="evidence-section audit-section-title">' + esc(title) +
+    '<span class="audit-count">' + count + '</span></h4>' +
+    (items ? '<div class="audit-list">' + items + '</div>' : '');
+}
+
+async function showAssetAudit() {
+  let data;
+  try {
+    data = await api.call("asset_audit", 50);
+  } catch (_) {
+    showToast(CFTI18n.t("downloads.assetAuditUnavailable"));
+    return;
+  }
+  if (!data || !data.ok) {
+    showToast(CFTI18n.t("downloads.assetAuditUnavailable"));
+    return;
+  }
+  const summary = data.summary || {};
+  const problems = data.problems || {};
+  const duplicates = data.duplicates || {};
+  const problemTotal = Number(data.problem_total) || 0;
+  const cards = [
+    [CFTI18n.t("downloads.assetAuditTotal"), summary.total || 0],
+    [CFTI18n.t("downloads.assetAuditVerified"), summary.verified || 0],
+    [CFTI18n.t("downloads.assetAuditPresent"), summary.present || 0],
+    [CFTI18n.t("downloads.assetAuditProblems"), problemTotal],
+  ].map(([label, value]) => '<div class="evidence-kv audit-stat"><span>' + esc(label) +
+    '</span><b>' + esc(String(value)) + '</b></div>').join("");
+  const sections = [
+    auditSection(CFTI18n.t("downloads.assetMissing"), problems.missing),
+    auditSection(CFTI18n.t("downloads.assetPresentUnverified"), problems.present_unverified),
+    auditSection(CFTI18n.t("downloads.assetFailed"), problems.failed),
+    auditSection(CFTI18n.t("downloads.assetUnknown"), problems.unknown),
+  ].filter(Boolean).join("");
+  const groups = Array.isArray(duplicates.groups) ? duplicates.groups : [];
+  const duplicateSection = groups.length ? '<h4 class="evidence-section audit-section-title">' +
+    esc(CFTI18n.t("downloads.assetAuditDuplicates")) + '<span class="audit-count">' +
+    Number(duplicates.count || 0) + '</span></h4><div class="audit-list">' + groups.map((group) => {
+      const paths = (group.items || []).map((item) => '<code class="audit-path">' + esc(item.path || "-") +
+        '</code>').join("");
+      return '<div class="audit-item"><div class="audit-head"><b>' +
+        esc(CFTI18n.t("downloads.assetAuditDuplicateCount", { count: group.count || 0 })) +
+        '</b></div><code class="audit-path">' + esc(group.sha256 || "-") + '</code>' + paths + '</div>';
+    }).join("") + '</div>' : "";
+  const body = problemTotal ? (sections + duplicateSection) :
+    '<p class="audit-healthy">' + esc(CFTI18n.t("downloads.assetAuditHealthy")) + '</p>';
+  const mask = document.createElement("div");
+  mask.className = "rd-mask";
+  const dlg = document.createElement("div");
+  dlg.className = "rename-dialog evidence-dialog asset-audit-dialog";
+  dlg.setAttribute("role", "dialog");
+  dlg.setAttribute("aria-modal", "true");
+  dlg.setAttribute("aria-labelledby", "assetAuditTitle");
+  dlg.innerHTML =
+    '<div class="rd-title" id="assetAuditTitle">' + esc(CFTI18n.t("downloads.assetAuditTitle")) + '</div>' +
+    '<p class="evidence-hint">' + esc(CFTI18n.t("downloads.assetAuditHint")) + '</p>' +
+    '<div class="evidence-summary audit-summary">' + cards + '</div>' +
+    '<div class="audit-body">' + body + '</div>' +
+    '<p class="audit-sync-note" id="assetAuditSyncNote">' + esc(CFTI18n.t("downloads.assetSyncNote")) + '</p>' +
+    '<div class="rd-actions"><button class="btn" id="assetAuditSync">' +
+    esc(CFTI18n.t("downloads.assetSync")) + '</button><button class="btn btn-primary" id="assetAuditClose">' +
+    esc(CFTI18n.t("downloads.evidenceClose")) + '</button></div>';
+  document.body.appendChild(mask);
+  document.body.appendChild(dlg);
+  mask.dataset.aiOverlay = "1";
+  const close = () => {
+    document.removeEventListener("keydown", onKey);
+    removeAppDialog(mask);
+    removeAppDialog(dlg);
+  };
+  const onKey = (event) => { if (event.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+  mask.addEventListener("click", close);
+  dlg.querySelector("#assetAuditClose").addEventListener("click", close);
+  const sync = dlg.querySelector("#assetAuditSync");
+  sync.addEventListener("click", async () => {
+    if (sync.disabled) return;
+    const label = sync.textContent;
+    sync.disabled = true;
+    sync.textContent = CFTI18n.t("downloads.assetSyncWorking");
+    try {
+      const result = await api.call("asset_sync", 50);
+      if (!result || !result.ok || result.persisted !== true) throw new Error("sync");
+      const note = dlg.querySelector("#assetAuditSyncNote");
+      note.textContent = CFTI18n.t("downloads.assetSyncDone", { count: result.total || 0 });
+      note.classList.add("is-ok");
+      sync.textContent = label;
+    } catch (_) {
+      sync.disabled = false;
+      sync.textContent = label;
+      showToast(CFTI18n.t("downloads.assetSyncFailed"));
+    }
+  });
+  dlg.querySelector("#assetAuditClose").focus();
+}
+
 // 批量下载跳转提示：告诉用户任务已排队，等待即可（4 秒自动关闭，也可点按钮）
 function showDlNotice() {
   const mask = document.createElement("div");
@@ -1415,7 +1631,7 @@ async function dlRefresh(forceFull=false) {
         '<td class="dl-check-col"><span class="dl-check-controls"><button type="button" class="dl-drag-handle" draggable="true" aria-label="拖动调整下载顺序" data-tip="拖动排序：前面的等待任务优先，不中断当前下载">'+ '<svg class="ic dl-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.7"/><circle cx="16" cy="6" r="1.7"/><circle cx="8" cy="12" r="1.7"/><circle cx="16" cy="12" r="1.7"/><circle cx="8" cy="18" r="1.7"/><circle cx="16" cy="18" r="1.7"/></svg>' +'</button>'+(endfield?'':'<input type="checkbox" class="dl-task-check" aria-label="选择下载任务 ' + esc(t.filename) + '"'+(selPaths.has(t.id)?' checked':'')+'/>')+'</span></td>' + "<td class='c-thumb'>" + thumb + "</td><td class='c-file'><div>" + esc(t.filename) + "</div>" +
         (effFull ? '<div class="file-subpath" title="' + esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + '">' +
           esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + "</div>" : "") +
-        "</td>" + destCell + "<td class='dl-task-status' data-ef-state='" + esc(t.hash_mismatch ? "error" : t.status) + "'>" + esc(st) + ppBadge + visBadge + (t.hash_mismatch && !t.manual_binding ? '<button type="button" class="btn btn-tiny" data-bind-download="' + esc(t.id) + '" data-tip="仅关联已保存的 C站信息，不修改文件、不代表通过校验">' + _icon('file') + '关联模型信息</button>' : '') + (["done", "error", "canceled"].includes(t.status) ? '<button class="btn btn-tiny task-archive" data-archive-task="' + esc(t.id) + '">' + _icon("clock") + '移入历史</button>' : "") + "</td><td>" + esc(prog) + "</td>" +
+        "</td>" + destCell + "<td class='dl-task-status' data-ef-state='" + esc(t.hash_mismatch ? "error" : t.status) + "'>" + esc(st) + ppBadge + visBadge + (t.hash_mismatch && !t.manual_binding ? '<button type="button" class="btn btn-tiny" data-bind-download="' + esc(t.id) + '" data-tip="仅关联已保存的 C站信息，不修改文件、不代表通过校验">' + _icon('file') + '关联模型信息</button>' : '') + (["done", "error", "canceled"].includes(t.status) ? '<button class="btn btn-tiny task-archive" data-archive-task="' + esc(t.id) + '">' + _icon("clock") + '移入历史</button>' : "") + '<button type="button" class="btn btn-tiny task-evidence" data-dl-evidence="' + esc(t.id) + '" title="' + esc(_tr("downloads.evidenceHint")) + '">' + _icon("info") + esc(_tr("downloads.evidence")) + '</button>' + "</td><td>" + esc(prog) + "</td>" +
         "<td>" + esc(speed) + "</td><td>" + esc(size) + "</td>" + errCell + "</tr>";
     }).join("");
     syncDownloadRows(tbody,rowsHtml);
@@ -1607,6 +1823,12 @@ async function bindDownloadInfo(taskId) {
 }
 
 $("#dlTable tbody").addEventListener("click", async (e) => {
+  const evidence = e.target.closest("[data-dl-evidence]");
+  if (evidence) {
+    e.stopPropagation();
+    await showDownloadEvidence(evidence.dataset.dlEvidence);
+    return;
+  }
   const repairPost = e.target.closest("[data-repair-postprocess]");
   if (repairPost) {
     e.stopPropagation();

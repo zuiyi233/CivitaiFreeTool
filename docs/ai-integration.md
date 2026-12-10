@@ -1,6 +1,6 @@
 # AI 接入契约（MCP / Skill / HTTP）
 
-> 状态：契约仍是单一事实源：**33 工具 / 21 事件**；MCP / OpenAPI / SSE / Skill / HTTP 自 v2.7.0，
+> 状态：契约仍是单一事实源：**44 工具 / 21 事件**；MCP / OpenAPI / SSE / Skill / HTTP 自 v2.7.0，
 > CLI 与出站 webhook 自 v2.8.0。唯一事实源是 `ai_contract.py`；本文解释结构与边界，不重复维护工具表。
 
 ## 1. 角色
@@ -39,7 +39,7 @@ CLI 与 webhook 的完整契约（命令、退出码、SSE 重连、HMAC、重�
 
 `ai_contract.py` 定义：
 
-- `TOOLS`：33 个工具，按 `core` / `vision` / `admin` 分组。
+- `TOOLS`：44 个工具，按 `core` / `vision` / `admin` 分组。
 - `PROFILES`：`text = core`、`vision = core+vision`、`admin = core+admin`、`all`。
 - `TOOLSETS`：MCP 侧车用 `--toolsets` 选择；默认只开 `core`。
 - JSON Schema：所有工具参数都在契约里，HTTP 与 MCP 共用。
@@ -60,14 +60,16 @@ CLI 与 webhook 的完整契约（命令、退出码、SSE 重连、HMAC、重�
 
 ## 3. 工具面
 
-### core（22，纯文本安全）
+### core（32，纯文本安全）
 
 `cft_capabilities`、`cft_get_state`、`cft_search_models`、`cft_resolve_model`、
 `cft_download_model`、`cft_list_tasks`、`cft_control_tasks`、`cft_answer_file_choice`、
 `cft_dismiss_ui`、`cft_verify_model`、`cft_repair_model`、`cft_list_models`、
 `cft_manage_library`、`cft_browse_gallery`、`cft_annotate_gallery`、`cft_analyze_workflow`、
-`cft_workflow_library`、`cft_download_preflight`、`cft_global_search`、`cft_describe_model`、
-`cft_diagnostics`、`cft_browser_tabs`。
+`cft_workflow_library`、`cft_download_preflight`、`cft_global_search`、`cft_save_reference_image`、
+`cft_search_reference`、`cft_comfy_lora_catalog`、`cft_comfy_lora_run`、`cft_diagnostics`、
+`cft_model_toolbox`、`cft_model_toolbox_apply`、`cft_storage_center`、`cft_model_dossier`、
+`cft_download_evidence`、`cft_asset_audit`、`cft_browser_tabs`、`cft_describe_model`。
 
 三个本地能力工具都是只读：`cft_workflow_library` 复用工作流库的 5 分钟缓存与节点检查，
 `cft_download_preflight` 只读版本元数据与磁盘剩余空间（不建任务/目录），`cft_global_search`
@@ -85,14 +87,18 @@ API Key 提示 / 反向解析教程 / 确认框 / 下载文件选择 / 下载完
 `cft_view_model`、`cft_view_gallery`、`cft_view_workflow`、`cft_contact_sheet`、
 `cft_inspect_image`。
 
-### admin（6，显式开启）
+### admin（7，显式开启）
 
 `cft_manage_files`、`cft_configure`、`cft_history`、`cft_app_state`、`cft_migrate_storage`、
-`cft_delete_gallery`。
+`cft_delete_gallery`、`cft_asset_sync`。
 
 `cft_app_state` 的 `audit` 只读；`backup` 默认脱敏且不覆盖已有 ZIP；`restore` 必须
 `confirm=true`，未确认时只返回预览并报 `destructive_requires_confirm`。恢复先写恢复前备份，
 默认保留本机当前密钥，不碰模型与媒体文件，响应不回显任何密钥值。
+
+`cft_asset_sync` 只写派生的 `asset_state.json`，把任务/历史/模型索引/媒体账本归并成资产投影；
+它不删除、不移动、不重命名用户文件，但会写应用状态，所以要求 `confirm=true`。只读体检用
+`cft_asset_audit`，单条作业时间线用 `cft_download_evidence`。
 
 ## 4. 统一结果包
 

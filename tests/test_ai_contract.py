@@ -11,7 +11,8 @@ class ContractTest(unittest.TestCase):
         # 传输层只能投影契约，不能顺手加工具/事件；数字变化必须显式改这里。
         # 2026-11-13：35 → 37（用户批准扩容 cft_comfy_lora_catalog / cft_comfy_lora_run）。
         # 2026-12-08：37 → 41（模型工具箱只读/确认执行、存储中心只读、模型档案）。
-        self.assertEqual(len(ai_contract.TOOLS), 41)
+        # 2026-12-10：41 → 44（下载证据、资产体检、显式资产账本同步）。
+        self.assertEqual(len(ai_contract.TOOLS), 44)
         self.assertEqual(len(ai_contract.EVENTS), 21)
         self.assertEqual(len(ai_contract.DOMAIN_EVENT_TYPES), 20)
 
@@ -49,10 +50,10 @@ class ContractTest(unittest.TestCase):
             json.dumps(tool["inputSchema"])
 
     def test_profiles_are_ordered_and_expected_sizes(self):
-        self.assertEqual(len(ai_contract.tools_for_profile("text")), 30)
-        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 35)
-        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 36)
-        self.assertEqual(len(ai_contract.tools_for_profile("all")), 41)
+        self.assertEqual(len(ai_contract.tools_for_profile("text")), 32)
+        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 37)
+        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 39)
+        self.assertEqual(len(ai_contract.tools_for_profile("all")), 44)
         self.assertEqual(ai_contract.tools_for_profile("nope")[0]["toolset"], "core")
 
     def test_destructive_tools_are_marked(self):
@@ -60,6 +61,11 @@ class ContractTest(unittest.TestCase):
                      "cft_manage_library"):
             self.assertTrue(ai_contract.TOOLS[name]["annotations"]["destructiveHint"], name)
         self.assertFalse(ai_contract.TOOLS["cft_get_state"]["annotations"]["destructiveHint"])
+        self.assertTrue(ai_contract.TOOLS["cft_download_evidence"]["annotations"]["readOnlyHint"])
+        self.assertTrue(ai_contract.TOOLS["cft_asset_audit"]["annotations"]["readOnlyHint"])
+        self.assertFalse(ai_contract.TOOLS["cft_asset_sync"]["annotations"]["readOnlyHint"])
+        self.assertFalse(ai_contract.TOOLS["cft_asset_sync"]["annotations"]["destructiveHint"])
+        self.assertEqual(ai_contract.TOOLS["cft_asset_sync"]["toolset"], "admin")
 
     def test_local_capability_tools_are_pinned(self):
         core = [name for name in ("cft_workflow_library", "cft_download_preflight",

@@ -21,7 +21,7 @@
 
 | 能力 | 现状 | 位置 |
 | --- | --- | --- |
-| MCP 工具面 | 已存在 33 个工具（core 22 / vision 5 / admin 6），stdio + Streamable HTTP + Bearer | `ai_contract.py`、`mcp_server.py` |
+| MCP 工具面 | 已存在 44 个工具（core 32 / vision 5 / admin 7），stdio + Streamable HTTP + Bearer | `ai_contract.py`、`mcp_server.py` |
 | 已打开标签页 | 扩展只读上报，`cft_browser_tabs` 可搜索；HTTP-only 已验证 | `browser_bridge.py`、`lib/tab-index.js` |
 | 下载分流 | 按 Civitai 类型 → ComfyUI 核心目录；不存在的类型目录绝不新建；失败回落 | `model_routing.py`、`webui._route_dest_dir` |
 | 落点元数据 | 任务/历史已有 `routed_dir`、`route_reason`、`route_source` | `downloader.py`、`webui.py` |

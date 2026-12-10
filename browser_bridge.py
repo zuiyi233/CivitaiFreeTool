@@ -664,6 +664,8 @@ TAB_INDEX_VERSION = 1
 TAB_PROTOCOL_VERSION = 2
 TAB_FEATURES = ("media", "media_ledger", "close", "close_queue", "audit",
                 "sessions", "reopen", "safety", "asset_state", "batch_download")
+BRIDGE_PROTOCOL_VERSION = 1
+BRIDGE_FEATURES = ("download_evidence", "asset_audit", "asset_sync", "asset_state")
 TAB_CLEANUP_FILE = "tab_cleanup.json"
 ASSET_STATE_FILE = "asset_state.json"
 TAB_INDEX_MAX_BYTES = 512 * 1024
@@ -693,6 +695,12 @@ _EXT_DEV_LOCK = threading.Lock()
 def tab_capabilities():
     """桥对扩展声明的能力；旧桌面端没有这个对象，新扩展应明确提示升级。"""
     return {"protocol": TAB_PROTOCOL_VERSION, "features": list(TAB_FEATURES),
+            "app_version": _version}
+
+
+def bridge_capabilities():
+    """通用桥能力（与标签页清理分开）；旧桌面端没有这个对象，扩展应允许尝试并处理旧版错误。"""
+    return {"protocol": BRIDGE_PROTOCOL_VERSION, "features": list(BRIDGE_FEATURES),
             "app_version": _version}
 
 
@@ -1570,6 +1578,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             d = {"ok": True, "app": "CivitaiFreeTool", "version": _version,
              "tab_cleanup": tab_capabilities(),
+             "bridge": bridge_capabilities(),
              "secrets": {"protected": bool(_secret_protected())}}
             try:
                 d.update(_ui_state)          # mode / window / pid：看门狗与诊断用
@@ -2884,6 +2893,12 @@ class _Handler(BaseHTTPRequestHandler):
         缩略图带 {"body": bytes} 时走二进制响应。RPC 目标不存在＝桌面端还没就绪，回 500。"""
         name = self._REFERENCE_ENDPOINTS.get((method, urlsplit(self.path).path))
         if name is None:
+            if method == "POST":
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    length = 0
+                self._drain_rejected_body(length, 64 * 1024)
             return self._json(404, {"ok": False, "msg": "Not Found"}, origin)
         api = _api
         fn = getattr(api, name, None) if api is not None else None

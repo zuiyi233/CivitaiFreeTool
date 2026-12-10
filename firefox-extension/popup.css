@@ -128,3 +128,21 @@ body.side-panel #sideLocal[data-state="unknown"]{color:var(--dim)}
   body.side-panel .filters select{flex:1 1 100%;max-width:100%}
   body.side-panel #tabList{max-height:calc(100vh - 340px)}
 }
+
+/* 下载证据：任务面板内的只读作业账本快照（独立宿主，刷新任务列表不丢） */
+.task-evidence{margin-top:8px;padding:8px 9px;border:1px solid var(--line);border-radius:8px;background:var(--soft);font-size:11px;line-height:1.5;min-width:0}
+.task-evidence .te-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px}
+.task-evidence .te-head strong{font-size:11px;font-weight:600}
+.task-evidence .te-close{border:0;background:transparent;color:var(--dim);font-size:10px;padding:0;text-decoration:underline;cursor:pointer}
+.task-evidence .te-row{display:grid;grid-template-columns:46px minmax(0,1fr);gap:6px;padding:2px 0}
+.task-evidence .te-row span{color:var(--dim)}
+.task-evidence .te-row b{font-weight:500;overflow-wrap:anywhere}
+.task-evidence .te-row.te-mono b{font-family:ui-monospace,Consolas,monospace;font-size:10px}
+.task-evidence .te-row.te-error b{color:#c23d50}
+.task-evidence .te-row.te-advice b{color:var(--accent);font-weight:600}
+.task-evidence .te-events{margin-top:5px;padding-top:5px;border-top:1px solid var(--line)}
+.task-evidence .te-event{display:grid;grid-template-columns:58px minmax(0,1fr);gap:6px;padding:2px 0;overflow-wrap:anywhere}
+.task-evidence .te-event time{color:var(--dim);font-size:10px;white-space:nowrap}
+.task-evidence .te-event small{grid-column:2;color:#c23d50;font-size:10px;overflow-wrap:anywhere}
+.task-evidence .te-empty{margin:0;color:var(--dim)}
+.task-evidence.te-error{color:#c23d50}

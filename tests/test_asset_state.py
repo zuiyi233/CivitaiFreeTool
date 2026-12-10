@@ -97,6 +97,42 @@ class AssetStateTest(unittest.TestCase):
         self.assertIn("image:9", mapping)
 
 
+class AssetAuditTest(unittest.TestCase):
+    def test_audit_groups_problems_and_duplicate_sha(self):
+        records = {
+            "missing-a": {"key": "missing-a", "status": "missing", "path": "C:/gone/a", "title": "A"},
+            "missing-b": {"key": "missing-b", "status": "missing", "path": "C:/gone/b", "title": "B"},
+            "failed": {"key": "failed", "status": "failed", "path": "C:/gone/c", "note": "HTTP 429"},
+            "unverified": {"key": "unverified", "status": "present_unverified", "path": "C:/ok/c",
+                           "present": True},
+            "verified-1": {"key": "verified-1", "status": "verified", "path": "C:/ok/one",
+                           "present": True, "sha256": "A" * 64},
+            "verified-2": {"key": "verified-2", "status": "verified", "path": "C:/ok/two",
+                           "present": True, "sha256": "a" * 64},
+            "active": {"key": "active", "status": "downloading", "path": ""},
+        }
+        out = asset_state.audit(records, limit=1)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["health"], "attention")
+        self.assertEqual(out["total"], 7)
+        self.assertEqual(out["problems"]["missing"]["count"], 2)
+        self.assertEqual(len(out["problems"]["missing"]["items"]), 1)
+        self.assertEqual(out["problems"]["failed"]["count"], 1)
+        self.assertEqual(out["problems"]["present_unverified"]["count"], 1)
+        self.assertEqual(out["duplicates"]["count"], 1)
+        self.assertEqual(out["duplicates"]["group_total"], 1)
+        self.assertEqual(out["duplicates"]["groups"][0]["count"], 2)
+        self.assertEqual(out["problem_total"], 5)
+        self.assertEqual(out["active"], 1)
+        self.assertEqual(out["limit"], 1)
+
+    def test_empty_library_is_healthy(self):
+        out = asset_state.audit({})
+        self.assertEqual(out["health"], "ok")
+        self.assertEqual(out["problem_total"], 0)
+        self.assertEqual(out["total"], 0)
+
+
 class CloseProofTest(unittest.TestCase):
     def test_model_close_requires_asset_proof(self):
         row = {"tabId": 5, "windowId": 1, "kind": "model", "modelId": "11", "versionId": "22",
@@ -146,3 +182,13 @@ class AssetApiTest(unittest.TestCase):
             self.assertEqual(got["items"][0]["status"], "verified")
             mapping = api.asset_status_map()
             self.assertIn("model:1:2", mapping)
+            audit = api.asset_audit()
+            self.assertEqual(audit["total"], 1)
+            self.assertEqual(audit["health"], "ok")
+            self.assertEqual(audit["summary"]["counts"]["verified"], 1)
+            self.assertFalse(audit["persisted"])
+            synced = api.asset_sync()
+            self.assertTrue(synced["persisted"])
+            self.assertEqual(synced["total"], 1)
+            self.assertGreaterEqual(synced["added"], 0)
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "asset_state.json")))

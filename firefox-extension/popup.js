@@ -30,6 +30,7 @@ let dlRefreshing = false, dlQueued = null, dlRetry = 0, lastTaskTerminalSig = ''
 let statusHealthOffline = false;
 // cftState.reason: connecting | ok | offline | not-cft | too-old —— 三种「不在线」要给用户不同动作
 let cftState = {ok:false, reason:'connecting', version:''};
+let bridgeFeatures = null;
 const blockedSet = j => new Set([...(j?.completedKeys || []),...(j?.items || []).filter(r => ['sent','sending','waiting','uncertain'].includes(r.status)).map(r => r.key)]);
 const blocked = () => blockedSet(job);
 const STATUS_TEXT = {waiting:'等待提交',sending:'正在提交',sent:'已提交',failed:'未提交',uncertain:'待核对'};
@@ -696,9 +697,10 @@ function showConnection() {
 async function health() {
   const c = new AbortController(), timer = setTimeout(() => c.abort(), 2500);
   let st = {ok: false, reason: 'offline', version: ''};
+  let json = null;
   try {
     const r = await fetch(BRIDGE + '/api/health', {signal: c.signal});
-    const json = r.ok ? await r.json().catch(() => null) : null;
+    json = r.ok ? await r.json().catch(() => null) : null;
     st = typeof CT.cftHealth === 'function' ? CT.cftHealth(json, CT.MIN_CFT_BRIDGE_VERSION)
       : (json && json.ok === true ? {ok: true, reason: 'ok', version: String(json.version || '')} : {ok: false, reason: 'offline', version: ''});
   } catch (_) { st = {ok: false, reason: 'offline', version: ''}; }
@@ -707,10 +709,59 @@ async function health() {
   const wasOnline = online;
   online = st.reason === 'ok' || st.reason === 'too-old';
   statusHealthOffline = !online;
+  try {
+    bridgeFeatures = json && json.bridge && Array.isArray(json.bridge.features)
+      ? new Set(json.bridge.features) : null;
+  } catch (_) { bridgeFeatures = null; }
   cftState = st;
-  showConnection(); updateButtons(); renderTasks(); renderDlSummary();
+  showConnection(); updateButtons(); renderTasks(); renderDlSummary(); refreshAssetHealthButton();
   if (online && !wasOnline) pollTasks();
 }
+function assetAuditSupported() {
+  return !bridgeFeatures || bridgeFeatures.has('asset_audit');
+}
+function refreshAssetHealthButton() {
+  const button = $('assetHealthBtn');
+  if (!button) return;
+  const supported = assetAuditSupported();
+  button.disabled = !online || !supported;
+  button.title = !supported
+    ? '当前 CFT 不支持资产体检；需要 2.13.6 及以上'
+    : '只读汇总本机资产：缺失、失败、存在未校验、同 SHA256 重复；不删除/移动文件';
+}
+async function checkAssetHealth() {
+  const button = $('assetHealthBtn'), out = $('assetHealthSummary');
+  if (!button || !out || button.disabled) return;
+  button.disabled = true;
+  out.hidden = false;
+  out.textContent = '正在读取资产体检…';
+  try {
+    const result = await rpc('asset_audit', [1], 20000);
+    if (!result.ok || !result.result || result.result.ok === false) {
+      const reason = result.error || (result.result && result.result.msg) || '需要 CFT 2.13.6+';
+      out.textContent = '资产体检不可用：' + reason;
+      return;
+    }
+    const data = result.result;
+    const summary = data.summary || {};
+    const counts = summary.counts || {};
+    const duplicates = data.duplicates || {};
+    out.textContent = [
+      '资产 ' + (summary.total || 0),
+      '已校验 ' + (summary.verified || 0),
+      '存在未校验 ' + (counts.present_unverified || 0),
+      '缺失 ' + (counts.missing || 0),
+      '失败 ' + (counts.failed || 0),
+      '重复 ' + (duplicates.count || 0),
+    ].join(' · ');
+    out.title = '问题项 ' + (data.problem_total || 0) + '；只读，不会删除或移动文件';
+  } catch (error) {
+    out.textContent = '资产体检失败：' + String((error && error.message) || error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // 刷新保留用户的勾选决定：已决定过（选中或取消）的 key 原样保留，新出现的页默认选中，已关闭的页丢弃
 function applyRows(next) {
   rows = next;
@@ -1160,8 +1211,8 @@ async function clearTasks() {
   await storeSet(TASK_KEY, taskState);
   renderTasks();
 }
-async function rpc(method, args) {
-  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 6000);
+async function rpc(method, args, timeoutMs) {
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), timeoutMs || 6000);
   try {
     const r = await fetch(BRIDGE + '/api/rpc', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1295,7 +1346,7 @@ function renderTasks() {
   if (!panel) return;
   panel.hidden = !list.length;
   renderOfflineQueue();
-  if (!list.length) { $('taskList') && $('taskList').replaceChildren(); summarizeTasks(list, 0, ''); return; }
+  if (!list.length) { $('taskList') && $('taskList').replaceChildren(); $('taskEvidence') && $('taskEvidence').replaceChildren(); summarizeTasks(list, 0, ''); return; }
   const box = $('taskList'); if (!box) return;
   box.replaceChildren();
   for (const it of list) {
@@ -1333,6 +1384,15 @@ function renderTasks() {
         catch (e) { $('feedback').textContent = '打开 CFT 失败：' + String((e && e.message) || e); }
       });
       grow.append(openTask);
+      if (globalThis.CftEvidence) {
+        const evidence = document.createElement('button');
+        evidence.className = 'quiet'; evidence.type = 'button'; evidence.textContent = '证据';
+        evidence.title = '查看这条下载的作业账本、校验与恢复时间线（只读；不会重试或改文件）';
+        evidence.addEventListener('click', () => {
+          globalThis.CftEvidence.toggle(evidence, cft.task_id, rpc, $('taskEvidence') || grow);
+        });
+        grow.append(evidence);
+      }
     }
     if (cft.dest_dir) {
       const open = document.createElement('button');
@@ -1508,6 +1568,7 @@ try {
   }
 } catch (_) {}
 const taskRefresh = $('taskRefresh');
+$('assetHealthBtn')?.addEventListener('click', checkAssetHealth);
 if (taskRefresh) taskRefresh.onclick = () => { taskState.items.forEach(it => { if (it.cft && !it.cft.terminal) it.cft = null; }); renderTasks(); pollTasks(); refreshStatuses({ force: true }); };
 const clearTasksBtn = $('clearTasks');
 if (clearTasksBtn) clearTasksBtn.onclick = async () => { await clearTasks(); stopTaskPolling(); $('feedback').textContent = '已清除扩展里的下载状态跟踪；CFT 中的任务与文件没有改动。'; };

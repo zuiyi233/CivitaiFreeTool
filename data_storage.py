@@ -17,7 +17,9 @@ JSON_NAMES = ('user_config.json','download_tasks.json','download_history.json','
               'operation_journal.json','saved_searches.json','recent_searches.json',
               'comfy_install_journal.json','app_trash.json','state_schema.json',
               'storage_history.json')
-DATA_NAMES = tuple(name+suffix for name in JSON_NAMES for suffix in ('','.bak')) + ('history_assets','detail_thumb_cache','gallery_cache','error.log')
+DATA_NAMES = tuple(name+suffix for name in JSON_NAMES for suffix in ('','.bak')) + (
+    'history_assets','detail_thumb_cache','gallery_cache','error.log',
+    'job_engine.sqlite3','job_engine.sqlite3-wal','job_engine.sqlite3-shm')
 
 def global_record_path():
     return Path(os.environ.get('LOCALAPPDATA') or (Path.home()/'.local/share'))/'CivitaiFreeToolWeb'/RECORD_NAME

@@ -14,6 +14,7 @@ import urllib.request
 import weakref
 from collections import OrderedDict
 
+import asset_state
 import civitai_api
 import config
 import download_schedule
@@ -126,10 +127,13 @@ class DownloadTask:
 class Downloader:
     _instances = weakref.WeakSet()
 
-    def __init__(self, cfg, on_update=None):
+    def __init__(self, cfg, on_update=None, job_engine=None):
         Downloader._instances.add(self)
         self.cfg = cfg
         self.on_update = on_update          # callable(task)
+        self.job_engine = job_engine        # optional durable ledger; never required for IO
+        self.job_engine_error = ""
+        self._job_seen = {}                 # task id -> (status, monotonic time)
         self.tasks = []                     # list[DownloadTask]
         self._lock = threading.Lock()
         self._queue = queue.Queue()
@@ -806,6 +810,8 @@ class Downloader:
             return
         self._loaded = True
         seen = {t.id for t in self.tasks}
+        active = []
+        dirty = False
         for d in config.load_tasks():
             if not isinstance(d, dict) or not d.get("filename"):
                 continue
@@ -817,21 +823,48 @@ class Downloader:
                 continue
             seen.add(t.id)
             self._hydrate_task_info(t)
-            if t.status in (ST_DOWNLOADING, ST_RETRYING) or (not resume and t.status == ST_PENDING):
+            if t.status in (ST_DOWNLOADING, ST_RETRYING):
+                # 上次进程在下载/退避中退出：恢复为可续传任务，而不是悄悄停成暂停。
+                # 用户主动暂停的任务仍是 paused，不会被这里唤醒。
+                if resume:
+                    t.status = ST_PENDING
+                    t.error = ""
+                else:
+                    t.status = ST_PAUSED
+                dirty = True
+            elif not resume and t.status == ST_PENDING:
                 t.status = ST_PAUSED
+                dirty = True
             with self._lock:
                 self.tasks.append(t)
                 self._pause_events[t.id] = threading.Event()
                 self._cancel_events[t.id] = threading.Event()
+                if t.status in (ST_DONE, ST_ERROR, ST_CANCELED) and t.id not in self.history:
+                    self._record_history(t)
+                    dirty = True
+            # 只同步活跃任务：700 条历史如果逐条开 SQLite 事务，会把启动拖到几十秒。
+            # 已完成任务在结束当时已经记过账；旧历史不需要在启动路径上补写。
+            if t.status in (ST_PENDING, ST_DOWNLOADING, ST_RETRYING, ST_PAUSED):
+                active.append(t)
             if t.status == ST_PENDING:
                 self._queue.put(t)
-        self._finish_pending_partial_cleanup()
-        self.save_tasks()
+        self._import_active_jobs(active)
+        if self._finish_pending_partial_cleanup():
+            dirty = True
+        self._reconcile_jobs()
+        if dirty:
+            # 首次迁移很大任务表时，同步重写 10k 任务+历史会把首屏拖慢；
+            # 小表立即落盘保证重启语义，大表交给合并落盘线程。
+            if len(self.tasks) <= 2000:
+                self.save_tasks()
+            else:
+                self._request_persist()
         if resume:
             self._ensure_workers()
 
     def _finish_pending_partial_cleanup(self):
         """Resume only explicitly recorded removals, never sweep old canceled/history files."""
+        changed = 0
         with self._lock:
             for row in self.history.values():
                 if row.get('partial_cleanup_pending') is not True or not row.get('removed_partial_path'):
@@ -841,6 +874,8 @@ class Downloader:
                 self._cleanup_removed_part(task)
                 row['partial_cleanup_pending'] = False
                 row['partial_cleanup_error'] = task.partial_cleanup_error
+                changed += 1
+        return changed
 
     def _record_history(self, task):
         """调用时必须持有 _lock；不保存签名下载 URL 或大型元数据。"""
@@ -1234,11 +1269,170 @@ class Downloader:
             self._record_history(task)
         if task.status != ST_DOWNLOADING or time.monotonic() - self._last_persist >= 5:
             self._request_persist()
+        self._sync_job(task)
         if self.on_update:
             try:
                 self.on_update(task)
             except Exception:
                 pass
+
+    @staticmethod
+    def _job_url(url):
+        """账本不保存签名查询串；只留可审计的资源地址。"""
+        return str(url or "").split("#", 1)[0].split("?", 1)[0][:2000]
+
+    def _job_payload(self, task):
+        info = task.info if isinstance(task.info, dict) else {}
+        return {
+            "url": self._job_url(task.url),
+            "filename": str(task.filename or ""),
+            "dest_dir": str(task.dest_dir or ""),
+            "expected_sha256": str(task.expected_sha256 or ""),
+            "batch_id": str(task.batch_id or ""),
+            "model_id": str(info.get("model_id") or ""),
+            "version_id": str(info.get("version_id") or ""),
+            "file_id": str(info.get("fileId") or ""),
+        }
+
+    def _job_result(self, task):
+        path = os.path.join(task.dest_dir, task.filename)
+        size = 0
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            pass
+        return {"path": path, "size": size,
+                "sha256": str(task.actual_sha256 or ""),
+                "verification": str(task.verification_status or "unverified")}
+
+    @staticmethod
+    def _job_status(status):
+        return {
+            ST_PENDING: "queued",
+            ST_DOWNLOADING: "running",
+            ST_RETRYING: "waiting_retry",
+            ST_PAUSED: "paused",
+            ST_DONE: "done",
+            ST_ERROR: "failed",
+            ST_CANCELED: "cancelled",
+        }.get(status, "queued")
+
+    def _sync_job(self, task, force=False):
+        """把下载任务的最新状态投影到持久账本；账本故障不能中断下载。"""
+        if self.job_engine is None:
+            return
+        status = self._job_status(task.status)
+        now = time.monotonic()
+        seen = self._job_seen.get(task.id)
+        changed = seen is None or seen[0] != status
+        if not force and not changed and now - (seen[1] if seen else 0.0) < 2.0:
+            return
+        try:
+            current = self.job_engine.get(task.id)
+            if current is None:
+                current = self.job_engine.create(
+                    "download", task.filename, total=task.total, done=task.downloaded,
+                    payload=self._job_payload(task), idempotency_key="download:" + task.id,
+                    status=status, job_id=task.id,
+                    error=task.error if status == "failed" else "",
+                    result=self._job_result(task) if status == "done" else None)
+            elif current.get("status") != status:
+                current = self.job_engine.transition(
+                    task.id, status, event="download_" + status,
+                    expected_status=current.get("status"),
+                    error=task.error if status == "failed" else "",
+                    result=self._job_result(task) if status == "done" else None,
+                    total=task.total, done=task.downloaded)
+            self.job_engine.update_progress(task.id, task.downloaded, task.total)
+            self.job_engine_error = ""
+            self._job_seen[task.id] = (status, now)
+        except Exception as exc:
+            # 账本是证据层，不是下载锁；写失败时保留可读错误，下载继续。
+            self.job_engine_error = str(exc)[:300]
+
+    def _import_active_jobs(self, tasks):
+        if self.job_engine is None or not tasks:
+            return
+        items = []
+        for task in tasks:
+            status = self._job_status(task.status)
+            items.append({
+                "id": task.id, "kind": "download", "label": task.filename,
+                "status": status, "total": task.total, "done": task.downloaded,
+                "payload": self._job_payload(task),
+                "error": task.error if status == "failed" else "",
+                "result": self._job_result(task) if status == "done" else {},
+            })
+        try:
+            self.job_engine.import_snapshots(items)
+            self.job_engine_error = ""
+        except Exception as exc:
+            self.job_engine_error = str(exc)[:300]
+        now = time.monotonic()
+        for task in tasks:
+            self._job_seen[task.id] = (self._job_status(task.status), now)
+
+    def job_evidence(self, task_id, limit=100):
+        """返回单个下载的账本快照与时间线；旧历史首次查看时补录一次。"""
+        task_id = str(task_id or "").strip()
+        if self.job_engine is None:
+            return {"ok": False, "code": "unavailable", "task_id": task_id,
+                    "msg": "作业账本未就绪"}
+        if not task_id:
+            return {"ok": False, "code": "invalid", "task_id": "", "msg": "缺少任务 ID"}
+        try:
+            job = self.job_engine.get(task_id)
+        except Exception as exc:
+            return {"ok": False, "code": "error", "task_id": task_id,
+                    "msg": str(exc)[:200]}
+        task = next((item for item in self.tasks if str(item.id) == task_id), None)
+        row = self.history.get(task_id)
+        imported = False
+        if job is None:
+            candidate = task
+            if candidate is None and isinstance(row, dict):
+                try:
+                    candidate = DownloadTask.from_dict(row)
+                    candidate.id = task_id
+                except (TypeError, ValueError):
+                    candidate = None
+            if candidate is not None:
+                self._sync_job(candidate, force=True)
+                job = self.job_engine.get(task_id)
+                imported = job is not None
+        if job is None:
+            return {"ok": False, "code": "not_found", "task_id": task_id,
+                    "msg": "没有找到这条下载证据"}
+        if imported:
+            try:
+                self.job_engine.note(task_id, "history_import", {"source": "history"})
+            except Exception:
+                pass
+        try:
+            events = self.job_engine.events(task_id, limit)
+        except Exception as exc:
+            return {"ok": False, "code": "error", "task_id": task_id,
+                    "msg": str(exc)[:200]}
+        asset = None
+        try:
+            if task is not None:
+                asset = asset_state.from_task(task.to_dict())
+            elif isinstance(row, dict):
+                asset = asset_state.from_history(row)
+        except Exception:
+            asset = None
+        return {"ok": True, "task_id": task_id, "job": job, "events": events,
+                "asset": asset}
+
+    def _reconcile_jobs(self):
+        if self.job_engine is None:
+            return 0
+        try:
+            return self.job_engine.mark_orphans(
+                [task.id for task in self.tasks], kind="download")
+        except Exception as exc:
+            self.job_engine_error = str(exc)[:300]
+            return 0
 
     def _resolve_dest(self, task):
         """决定任务落地目录，优先级从高到低：
@@ -1333,6 +1527,44 @@ class Downloader:
                     self._active_ids.discard(task.id)
                 if getattr(task,'_removed',False):self._notify(task)
 
+    def _recover_existing_final(self, task):
+        """重启后先认领已落盘的完整文件，避免把已经下完的文件重下一遍。
+
+        只在有期望 SHA256 时执行；校验失败就明确报冲突，绝不覆盖用户文件。
+        """
+        expected = str(task.expected_sha256 or "").strip().lower()
+        dest = os.path.join(task.dest_dir, task.filename)
+        if not expected or not os.path.isfile(dest):
+            return False
+        try:
+            size = os.path.getsize(dest)
+        except OSError:
+            return False
+        digest = hashlib.sha256()
+        try:
+            with open(dest, "rb") as fh:
+                for block in iter(lambda: fh.read(CHUNK), b""):
+                    digest.update(block)
+        except OSError:
+            return False
+        task.actual_sha256 = digest.hexdigest()
+        if task.actual_sha256 == expected:
+            task.downloaded = task.total = size
+            task.progress = 100.0
+            task.speed = 0.0
+            task.verification_status = "verified"
+            task.error = ""
+            task.status = ST_DONE
+            self._notify(task)
+            return True
+        task.verification_status = "mismatch"
+        task.status = ST_ERROR
+        task.speed = 0.0
+        task.error = ("目标已存在同名文件，但 SHA256 与预期不一致；未覆盖。"
+                      "请删除/改名目标文件，或更换保存位置后重试。")
+        self._notify(task)
+        return True
+
     def _download_impl(self, task):
         """带退避自动重试的下载包装。
 
@@ -1340,6 +1572,8 @@ class Downloader:
         （SSL EOF / 连接超时），单次失败就报错会白扔掉已经下好的几百 MB。
         每次重试都由 _download_once 从 .part 现有大小续传（Range），不重下。
         """
+        if task.dest_dir and self._recover_existing_final(task):
+            return
         problem = self._dest_problem(task)
         if problem:
             task.status = ST_ERROR

@@ -603,6 +603,27 @@ def _build_tools():
         })))
 
     add(_tool(
+        "cft_download_evidence", "Download evidence",
+        "Read the durable job ledger and asset proof for one download task or history id: "
+        "status transitions, attempts, recovery, final path, SHA256, verification and current "
+        "asset state. Read-only; it never retries, deletes or moves files. Requires CFT 2.13.6+.",
+        "core", "download_evidence", annotations=_READ,
+        input_schema=_obj({
+            "task_id": _str("Download task id or history id.", min_length=1, max_length=200),
+            "limit": _int("Maximum timeline events.", 100, 1, 500),
+        }, required=["task_id"])))
+
+    add(_tool(
+        "cft_asset_audit", "Asset ledger audit (read-only)",
+        "Library-wide asset audit: total/verified/present counts, missing/failed/present_unverified "
+        "groups and duplicate SHA256 paths. Read-only; it does not write the ledger or delete/move "
+        "files. Requires CFT 2.13.6+.",
+        "core", "asset_audit", annotations=_READ,
+        input_schema=_obj({
+            "limit": _int("Maximum rows per problem group and duplicate group.", 20, 1, 200),
+        })))
+
+    add(_tool(
         "cft_model_dossier", "Model dossier",
         "只读模型档案：名称/类型/底模/路径/C 站 ID、同模型版本谱系、触发词与标签、"
         "资源库/工作流使用样本、风险与缺件提示。不返回模型字节，也不修改任何文件。",
@@ -748,6 +769,17 @@ def _build_tools():
             "detail": _bool("Return raw history rows.", False),
             "preview": _bool("Only report what would be removed.", False),
         }, required=["action"])))
+
+    add(_tool(
+        "cft_asset_sync", "Sync asset ledger",
+        "Merge current tasks, history, model rows and media ledger into the derived asset_state "
+        "ledger. This updates only derived state; it never deletes, moves or renames user files. "
+        "Requires explicit user confirmation and CFT 2.13.6+.",
+        "admin", "asset_sync", annotations=_WRITE_IDEM,
+        input_schema=_obj({
+            "limit": _int("Maximum rows per audit group in the returned report.", 50, 1, 200),
+            "confirm": _bool("User confirmed writing the derived asset ledger.", False),
+        })))
 
     add(_tool(
         "cft_app_state", "Audit, back up or restore app state",
@@ -1077,8 +1109,9 @@ routes them into ComfyUI folders, manages the local model library, and indexes C
 ## Recipes
 - URL download: resolve → check `exists` → download(wait=true, verify=true) → verify.
 - Search and choose: search → show candidates → resolve chosen version → download.
-- Failed download: list task → verify → repair missing stages → verify again.
-- Library audit: list models → verify/dedupe/check-updates (read-only) → propose actions.
+- Failed download: list task → download_evidence → verify → repair missing stages → verify again.
+- Library audit: asset_audit (read-only) → propose actions; only after approval, asset_sync writes the derived ledger.
+- Recovery check: download_evidence shows job transitions and current asset proof; never infer success from a task row alone.
 - Gallery metadata: browse gallery → inspect prompts → annotate only after user approval.
 """
 

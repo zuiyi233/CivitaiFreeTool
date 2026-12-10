@@ -450,7 +450,7 @@ class SseTransportTest(unittest.TestCase):
     def test_openapi_and_per_tool_alias_over_http(self):
         st, doc = self.json_call("/api/automation/openapi.json?profile=text")
         self.assertEqual(st, 200, doc)
-        self.assertEqual(len(doc["paths"]), 30)  # AI 契约 37→41 后自动化端点 +4（工具箱/存储/档案）
+        self.assertEqual(len(doc["paths"]), 32)  # AI 契约 41→44 后自动化端点 +3（证据/资产体检）
         st, body = self.json_call("/api/automation/tool/cft_capabilities", "POST", {})
         self.assertEqual(st, 200, body)
         self.assertTrue(body["ok"])

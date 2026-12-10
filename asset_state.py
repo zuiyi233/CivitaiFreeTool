@@ -340,6 +340,77 @@ def summarize(records):
             "total": sum(counts.values())}
 
 
+_AUDIT_STATUSES = ("missing", "failed", "present_unverified", "unknown")
+
+
+def _audit_item(item):
+    return {key: item.get(key) for key in
+            ("key", "kind", "status", "title", "filename", "path", "size", "sha256",
+             "expected_sha256", "modelId", "versionId", "fileId", "pageId", "taskId",
+             "note", "updated_at")}
+
+
+def _audit_limit(limit):
+    try:
+        return max(1, min(200, int(limit)))
+    except (TypeError, ValueError):
+        return 20
+
+
+def audit(records, limit=20):
+    """库级只读体检：按状态分组，并找出同一 SHA256 落在多个路径的疑似副本。
+
+    不删文件、不改记录；调用方负责决定如何修复。
+    """
+    records = records if isinstance(records, dict) else {}
+    summary = summarize(records)
+    limit = _audit_limit(limit)
+    groups = {status: [] for status in _AUDIT_STATUSES}
+    active = 0
+    by_sha = {}
+    for item in records.values():
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "unknown")
+        if status in groups:
+            groups[status].append(item)
+        if status in ("queued", "downloading"):
+            active += 1
+        sha = str(item.get("sha256") or "").strip().lower()
+        path = item.get("path") or item.get("key") or ""
+        if sha and item.get("present") and path:
+            by_sha.setdefault(sha, {}).setdefault(_norm(path), item)
+    problems = {}
+    for status in _AUDIT_STATUSES:
+        rows = sorted(groups[status], key=lambda item: (item.get("updated_at") or 0, item.get("key") or ""),
+                      reverse=True)
+        problems[status] = {"count": len(rows), "items": [_audit_item(item) for item in rows[:limit]]}
+    duplicate_groups = []
+    duplicate_extra = 0
+    for sha, paths in by_sha.items():
+        if len(paths) < 2:
+            continue
+        rows = list(paths.values())
+        duplicate_extra += len(rows) - 1
+        duplicate_groups.append({"sha256": sha, "count": len(rows),
+                                 "items": [_audit_item(item) for item in rows[:limit]]})
+    duplicate_groups.sort(key=lambda group: (-group["count"], group["sha256"]))
+    problem_total = sum(problems[status]["count"] for status in _AUDIT_STATUSES) + duplicate_extra
+    return {
+        "ok": True,
+        "checked_at": _now(),
+        "total": summary["total"],
+        "health": "attention" if problem_total else "ok",
+        "summary": summary,
+        "problems": problems,
+        "problem_total": problem_total,
+        "duplicates": {"count": duplicate_extra, "group_total": len(duplicate_groups),
+                       "groups": duplicate_groups[:limit]},
+        "active": active,
+        "limit": limit,
+    }
+
+
 def find(path, kind="", query="", status="", limit=50):
     data = load(path)
     records = list((data.get("records") or {}).values())

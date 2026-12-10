@@ -1464,6 +1464,49 @@ def execute_tool(name, arguments, api, ctx, dispatch_fn):
                                                body={"config": cfg}), t0)
             return _err(name, 400, {"msg": "action 必须是 get|set"}, t0)
 
+        if handler == "download_evidence":
+            task_id = str(args.get("task_id") or "").strip()
+            if not task_id:
+                return _err(name, 400, {"msg": "task_id 不能为空",
+                                        "hint": "先用 cft_list_tasks 或 cft_history list 找到任务 ID"}, t0)
+            data, failure = _api_json(api, "download_evidence", task_id,
+                                      _arg_int(args.get("limit"), 100))
+            if failure:
+                return _err(name, 503, failure, t0)
+            if data.get("ok") is False:
+                code = str(data.get("code") or "error")
+                status = 404 if code == "not_found" else 503 if code == "unavailable" else 500
+                return _err(name, status, data, t0)
+            job = data.get("job") if isinstance(data.get("job"), dict) else {}
+            next_actions = []
+            if job.get("status") not in ("done", "error", "canceled"):
+                next_actions = _zip_next("cft_list_tasks", {"ids": [task_id], "wait": True},
+                                         "下载仍在进行，继续等待任务终态")
+            return _ok(name, data, next_actions=next_actions, t0=t0)
+
+        if handler == "asset_audit":
+            data, failure = _api_json(api, "asset_audit", _arg_int(args.get("limit"), 20))
+            if failure:
+                return _err(name, 503, failure, t0)
+            if data.get("ok") is False:
+                return _err(name, 500, data, t0)
+            return _ok(name, data, t0=t0)
+
+        if handler == "asset_sync":
+            if not args.get("confirm"):
+                return _err(name, 409, {
+                    "code": "destructive_requires_confirm",
+                    "msg": "同步资产账本会写派生状态，需要用户确认后传 confirm=true",
+                    "need_confirm": True,
+                    "hint": "只写 asset_state 投影；不删除、不移动、不重命名用户文件",
+                }, t0)
+            data, failure = _api_json(api, "asset_sync", _arg_int(args.get("limit"), 50))
+            if failure:
+                return _err(name, 503, failure, t0)
+            if data.get("ok") is False or data.get("persisted") is not True:
+                return _err(name, 500, data, t0)
+            return _ok(name, data, t0=t0)
+
         if handler == "history":
             action = str(args.get("action") or "list")
             if action == "list":

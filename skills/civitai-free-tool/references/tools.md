@@ -8,7 +8,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 - Contract API: `1.0`
 - MCP server: `civitai-free-tool` `1.0.0`
 - Minimum app version: `2.7.0`
-- Tools: **41** (core 30, vision 5, admin 6)
+- Tools: **44** (core 32, vision 5, admin 7)
 - Toolsets are opt-in: `core` is the default; multimodal hosts add `vision`; `admin` is explicit only.
 - Profiles: text=core, vision=core+vision, admin=core+admin, all=core+vision+admin.
 - `additionalProperties: false` on every schema: unknown arguments are rejected.
@@ -48,11 +48,13 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_search_reference` | core | read · idem · local | text |
 | `cft_comfy_lora_catalog` | core | read · idem · net | text |
 | `cft_comfy_lora_run` | core | write · net | text |
+| `cft_diagnostics` | core | read · idem · local | text |
 | `cft_model_toolbox` | core | read · idem · local | text |
 | `cft_model_toolbox_apply` | core | write · local | text |
 | `cft_storage_center` | core | read · idem · local | text |
+| `cft_download_evidence` | core | read · idem · local | text |
+| `cft_asset_audit` | core | read · idem · local | text |
 | `cft_model_dossier` | core | read · idem · local | text |
-| `cft_diagnostics` | core | read · idem · local | text |
 | `cft_browser_tabs` | core | read · idem · local | text |
 | `cft_describe_model` | core | read · idem · local | text |
 | `cft_view_model` | vision | read · idem · local | mixed |
@@ -63,11 +65,12 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_manage_files` | admin | write · local | text |
 | `cft_configure` | admin | write · local | text |
 | `cft_history` | admin | write · local | text |
+| `cft_asset_sync` | admin | write · idem · local | text |
 | `cft_app_state` | admin | write · local | text |
 | `cft_migrate_storage` | admin | write · destructive · local | text |
 | `cft_delete_gallery` | admin | write · destructive · local | text |
 
-## core (26 tools)
+## core (32 tools)
 
 Text-only tools (no image bytes). A text-only host can complete the download, verify, repair, library and gallery-metadata workflows with these.
 
@@ -416,56 +419,6 @@ Read-only search over saved reference images (saved by cft_save_reference_image 
 | `seed` | integer | no | 采样种子；缺省随机; min: 0; max: 9007199254740991 |
 | `timeout_s` | integer | no | 等待出图的预算秒数；超时返回 prompt_id 供续查; default: 300; min: 10; max: 1800 |
 
-Each `loras` entry is an object with required `name` plus optional `sm` (model strength; default 1.0, min -10, max 10) and `sc` (CLIP strength; defaults to `sm`).
-
-### `cft_model_toolbox`
-
-模型工具箱只读计划：补全目标、风险扫描、同名冲突、版本谱系、冷热分层、兼容矩阵、模型包导出与两模型对比。只返回计划/统计，不写盘；要执行补全或应用规则请用 cft_model_toolbox_apply（必须 confirm=true）。
-
-- Safety: read · idem · local
-- Returns: text
-
-| Parameter | Type | Required | Notes |
-| --- | --- | --- | --- |
-| `action` | string | no | 只读动作; enum: "status", "risk_scan", "conflicts_plan", "enrich_targets", "lineage", "cold", "compat", "compare", "identify", "pack_export", "rules_load", "rules_plan"; default: "status" |
-| `payload` | object | no | 动作参数：paths / path_a / path_b / rules / limit 等，按动作取用 |
-
-### `cft_model_toolbox_apply`
-
-执行模型工具箱里允许的写操作（补全元数据、应用整理规则、导入模型包）。必须先拿到用户确认再传 confirm=true；未确认返回 need_confirm，不执行。
-
-- Safety: write · local
-- Returns: text
-
-| Parameter | Type | Required | Notes |
-| --- | --- | --- | --- |
-| `action` | string | yes | 可执行动作; enum: "enrich_start", "rules_save", "rules_apply", "pack_import"; minLength: 1 |
-| `payload` | object | no | 动作参数：paths / rules / zip_path / confirm 等 |
-| `confirm` | boolean | no | 用户已确认执行；false 或缺省时返回 need_confirm |
-
-### `cft_storage_center`
-
-存储中心只读视图：多根目录占用、最大文件、重复浪费、低盘预警、跨目录迁移计划与模型索引统计/搜索。action=move_plan 只生成计划；move_apply/index_rebuild 等写操作不在此工具开放。
-
-- Safety: read · idem · local
-- Returns: text
-
-| Parameter | Type | Required | Notes |
-| --- | --- | --- | --- |
-| `action` | string | no | 只读动作; enum: "status", "index_stats", "index_search", "move_plan"; default: "status" |
-| `payload` | object | no | 参数：query / filters / limit / offset / src / dst 等 |
-
-### `cft_model_dossier`
-
-只读模型档案：名称/类型/底模/路径/C 站 ID、同模型版本谱系、触发词与标签、资源库/工作流使用样本、风险与缺件提示。不返回模型字节，也不修改任何文件。
-
-- Safety: read · idem · local
-- Returns: text
-
-| Parameter | Type | Required | Notes |
-| --- | --- | --- | --- |
-| `path` | string | yes | 模型绝对路径; minLength: 1 |
-
 ### `cft_diagnostics`
 
 Read error events, automation call events, connectivity, storage and browser-extension status. storage also lists ComfyUI models-root candidates (suggested_root) when routing is off. Use when a download fails, lands outside a model root, or the app looks unreachable.
@@ -477,6 +430,77 @@ Read error events, automation call events, connectivity, storage and browser-ext
 | --- | --- | --- | --- |
 | `source` | string | no | Source; enum: "logs", "events", "connectivity", "storage", "extension", "all" |
 | `tail` | integer | no | Log tail lines; default: 80; min: 1; max: 500 |
+
+### `cft_model_toolbox`
+
+模型工具箱只读计划：补全目标、风险扫描、同名冲突、版本谱系、冷热分层、兼容矩阵、模型包导出与两模型对比。只返回计划/统计，不写盘；要执行补全或应用规则请用 cft_model_toolbox_apply（必须 confirm=true）。
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `action` | string | no | 只读动作; enum: "status", "risk_scan", "conflicts_plan", "enrich_targets", "lineage", "cold", "compat", "compare", "identify", "pack_export", "rules_load", "rules_plan"; default: "status" |
+| `payload` | object | no | 动作参数：paths / path_a / path_b / rules / limit 等，按动作取用; free-form object |
+
+### `cft_model_toolbox_apply`
+
+执行模型工具箱里允许的写操作（补全元数据、应用整理规则、导入模型包）。必须先拿到用户确认再传 confirm=true；未确认返回 need_confirm，不执行。
+
+- Safety: write · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `action` | string | yes | 可执行动作; enum: "enrich_start", "rules_save", "rules_apply", "pack_import"; minLength: 1 |
+| `payload` | object | no | 动作参数：paths / rules / zip_path / confirm 等; free-form object |
+| `confirm` | boolean | no | 用户已确认执行；false 或缺省时返回 need_confirm; default: false |
+
+### `cft_storage_center`
+
+存储中心只读视图：多根目录占用、最大文件、重复浪费、低盘预警、跨目录迁移计划与模型索引统计/搜索。action=move_plan 只生成计划；move_apply/index_rebuild 等写操作不在此工具开放。
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `action` | string | no | 只读动作; enum: "status", "index_stats", "index_search", "move_plan"; default: "status" |
+| `payload` | object | no | 参数：query / filters / limit / offset / src / dst 等; free-form object |
+
+### `cft_download_evidence`
+
+Read the durable job ledger and asset proof for one download task or history id: status transitions, attempts, recovery, final path, SHA256, verification and current asset state. Read-only; it never retries, deletes or moves files. Requires CFT 2.13.6+.
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `task_id` | string | yes | Download task id or history id; minLength: 1; maxLength: 200 |
+| `limit` | integer | no | Maximum timeline events; default: 100; min: 1; max: 500 |
+
+### `cft_asset_audit`
+
+Library-wide asset audit: total/verified/present counts, missing/failed/present_unverified groups and duplicate SHA256 paths. Read-only; it does not write the ledger or delete/move files. Requires CFT 2.13.6+.
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `limit` | integer | no | Maximum rows per problem group and duplicate group; default: 20; min: 1; max: 200 |
+
+### `cft_model_dossier`
+
+只读模型档案：名称/类型/底模/路径/C 站 ID、同模型版本谱系、触发词与标签、资源库/工作流使用样本、风险与缺件提示。不返回模型字节，也不修改任何文件。
+
+- Safety: read · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `path` | string | yes | 模型绝对路径; minLength: 1 |
 
 ### `cft_browser_tabs`
 
@@ -587,7 +611,7 @@ Inspect a local image path or base64 image upload: dimensions, format, embedded 
 | `delivery` | string | no | inline or paths; enum: "inline", "paths"; default: "inline" |
 | `include_image` | boolean | no | Include a preview image; default: true |
 
-## admin (6 tools)
+## admin (7 tools)
 
 Administrative tools. Enable explicitly; never default to `admin`.
 
@@ -637,6 +661,18 @@ List, remove or clear download history records. This never deletes model files; 
 | `status` | string | no | Status filter |
 | `detail` | boolean | no | Return raw history rows; default: false |
 | `preview` | boolean | no | Only report what would be removed; default: false |
+
+### `cft_asset_sync`
+
+Merge current tasks, history, model rows and media ledger into the derived asset_state ledger. This updates only derived state; it never deletes, moves or renames user files. Requires explicit user confirmation and CFT 2.13.6+.
+
+- Safety: write · idem · local
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `limit` | integer | no | Maximum rows per audit group in the returned report; default: 50; min: 1; max: 200 |
+| `confirm` | boolean | no | User confirmed writing the derived asset ledger; default: false |
 
 ### `cft_app_state`
 

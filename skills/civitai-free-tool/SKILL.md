@@ -44,7 +44,7 @@ description: "Control the local CivitaiFreeTool desktop app via MCP; search, dow
 
 ## 2. 文本模型（text-only）
 
-- 只启用/使用 `core`（19 个工具）。`cft_describe_model` 在 core 里，只返回文本、绝无图片字节。**绝不请求 inline 图片**，不调用 `cft_view_model`、`cft_view_gallery`、`cft_view_workflow`、`cft_contact_sheet`、`cft_inspect_image`。
+- 只启用/使用 `core`（32 个工具）。`cft_describe_model` 在 core 里，只返回文本、绝无图片字节。**绝不请求 inline 图片**，不调用 `cft_view_model`、`cft_view_gallery`、`cft_view_workflow`、`cft_contact_sheet`、`cft_inspect_image`。
 - 看图需求改为文本：`cft_describe_model`（封面/示例图路径、提示词、缺失 sidecar 说明）、`cft_browse_gallery`（元数据行）、`cft_analyze_workflow`（`include_image=false`，返回提示词/模型/参数/本地匹配）。
 - 保持 payload 小：`limit`、`fields`、`compact=true`；不要 `full=true`。
 
@@ -89,7 +89,7 @@ description: "Control the local CivitaiFreeTool desktop app via MCP; search, dow
 
 | 需要 | 读 |
 | --- | --- |
-| 35 个工具的参数/安全注解/返回类型 | [references/tools.md](references/tools.md) |
+| 44 个工具的参数/安全注解/返回类型 | [references/tools.md](references/tools.md) |
 | 端到端调用序列与预期结果 | [references/recipes.md](references/recipes.md) |
 | OpenAPI 导入、每工具别名、SSE 订阅与重连 | [references/recipes.md](references/recipes.md) §8 |
 | CLI 子命令/退出码、webhook 配置/签名/测试 | [references/recipes.md](references/recipes.md) §9；[docs/ai-cli-webhook.md](../../docs/ai-cli-webhook.md) |
@@ -104,5 +104,5 @@ description: "Control the local CivitaiFreeTool desktop app via MCP; search, dow
 
 - 只操作本机 app；不暴露 47531/47532，不转发端口，不做公网代理。
 - 不伪造图片、提示词、哈希、下载完成、任务状态；工具没返回就说明没拿到。
-- 41 个 `cft_*` 工具只覆盖 Civitai 与本机 ComfyUI；HuggingFace 链接走桌面端自身流程，不要编造 `cft_*` HF 调用。
+- 44 个 `cft_*` 工具只覆盖 Civitai 与本机 ComfyUI；HuggingFace 链接走桌面端自身流程，不要编造 `cft_*` HF 调用。
 - 只读默认；`admin` 工具集显式开启；不确定时先问用户。

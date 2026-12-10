@@ -113,6 +113,9 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(d["ok"])
         self.assertEqual(d["version"], "test")
+        self.assertEqual(d["bridge"]["protocol"], browser_bridge.BRIDGE_PROTOCOL_VERSION)
+        self.assertIn("download_evidence", d["bridge"]["features"])
+        self.assertIn("asset_audit", d["bridge"]["features"])
 
     def test_ext_download_model_url(self):
         st, d = req("/api/download", "POST", {"url": "https://civitai.red/models/1290339/miaomiao-blocks"},

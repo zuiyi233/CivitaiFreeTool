@@ -273,6 +273,7 @@ import config
 import cover_cache
 import downloader
 import example_media
+import job_engine
 import ext_state
 import model_dispositions
 import model_dossier
@@ -1321,7 +1322,14 @@ class Api:
         from system_proxy import enable_detected_proxy
         if enable_detected_proxy(self.cfg):config.save(self.cfg)
         self.api = self._new_api()
-        self.dl = downloader.Downloader(self.cfg, on_update=self._on_dl_update)
+        try:
+            self.job_engine = job_engine.JobEngine(
+                os.path.join(config.APP_DIR, "job_engine.sqlite3"))
+        except Exception as exc:
+            self.job_engine = None
+            self.job_engine_error = str(exc)[:300]
+        self.dl = downloader.Downloader(self.cfg, on_update=self._on_dl_update,
+                                        job_engine=self.job_engine)
         # 批量入队与下载线程解耦：桥/扩展一次提交几百条 URL 时，不能每条起一个线程。
         self._enqueue_queue = queue.Queue(maxsize=2000)
         self._enqueue_workers = []
@@ -3196,6 +3204,28 @@ class Api:
         return asset_state.reconcile(self._asset_state_path(), tasks=tasks, history=history,
                                      models=models, media_ledger=ledger, preview=preview is True)
 
+    def _asset_report(self, limit=20, persist=False):
+        latest = self.asset_reconcile(preview=not persist)
+        report = asset_state.audit(latest.get("records") or {}, limit=limit)
+        report.update({
+            "records_total": latest.get("total", 0),
+            "persisted": bool(persist),
+            "added": latest.get("added", 0),
+            "updated": latest.get("updated", 0),
+        })
+        return report
+
+    def asset_audit(self, limit=20):
+        """库级资产体检：只读汇总，不写资产账本，也不移动/删除文件。"""
+        return self._asset_report(limit=limit, persist=False)
+
+    def asset_sync(self, limit=20):
+        """把当前任务/历史/模型行/媒体账本归并结果写入派生资产账本。
+
+        只更新 ledger，不删除、不移动、不重命名任何用户文件；修复动作仍留给后续显式流程。
+        """
+        return self._asset_report(limit=limit, persist=True)
+
     def asset_states(self, kind="", query="", status="", limit=50):
         path = self._asset_state_path()
         if not os.path.isfile(path):
@@ -3257,6 +3287,18 @@ class Api:
             "created_at": t.created_at, "finished_at": t.finished_at,
             "batch_id": getattr(t, "batch_id", ""), "batch_started_at": getattr(t, "batch_started_at", None),
         }
+
+    def download_evidence(self, task_id, limit=100):
+        """只读：某条下载的作业账本与状态时间线。"""
+        try:
+            limit = max(1, min(500, int(limit or 100)))
+        except (TypeError, ValueError, OverflowError):
+            limit = 100
+        dl = getattr(self, "dl", None)
+        if dl is None:
+            return {"ok": False, "code": "unavailable", "task_id": str(task_id or ""),
+                    "msg": "下载器未就绪"}
+        return dl.job_evidence(task_id, limit)
 
     def get_tasks(self):
         """精简任务列表（不含 meta/info 大对象）"""

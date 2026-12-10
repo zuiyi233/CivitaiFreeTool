@@ -442,7 +442,7 @@ function renderDownloadHistory() {
   if(signature===historyRenderSignature&&$("#dlHistoryTable tbody").children.length)return;
   historyRenderSignature=signature;
   const renderHistoryRow = row =>
-    '<tr data-history-id="' + esc(row.id) + '" data-ef-complete="'+String(row.status==='done'&&row.verification_status!=='mismatch'&&!/SHA256 校验失败/.test(row.error||''))+'" data-history-group="'+esc(window.CFTDownloadPresentation?.groupKey(row).key||'legacy')+'"'+(window.CFTDownloadPresentation?.isGroupCollapsed(window.CFTDownloadPresentation.groupKey(row).key)?' hidden':'')+'><td class="c-file" title="' + esc(row.filename) + '"><div class="history-thumb" data-history-thumb="' + esc(row.id) + '">' + _icon('image') + '</div><div class="history-file-copy"><div class="history-file-name">' + esc(row.filename) + '</div><div class="history-file-meta"><div class="file-subpath" title="' + esc(row.dest_dir) + '">' + esc(row.dest_dir || "") + '</div>' + (row.modelName ? '<div class="history-model">' + esc(row.modelName) + '</div>' : "") + '</div></div></td><td><span class="history-result ' + esc(row.status) + '">' + esc(row.verification_status==='mismatch' || /SHA256 校验失败/.test(row.error||'') ? (row.manual_binding ? '已关联 · 校验不一致' : '已下载 · 校验不一致') : status[row.status] || row.status) + '</span>' + (row.error || row.partial_cleanup_error ? '<div class="history-error" title="' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '">' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '</div>' : "") + '</td><td>' + fmtSize(row.total || row.downloaded) + '</td><td>' + (row.finished_at ? fmtTime(row.finished_at) : '时间未记录') + '</td><td>' + (row.status !== 'done' ? '<button class="btn btn-tiny primary" data-i18n="downloads.retry" data-history-retry="' + esc(row.id) + '">' + _icon('refresh') + esc(CFTI18n.t('downloads.retry')) + '</button>' + (row.model_url ? '<button class="btn btn-tiny" data-history-site="' + esc(row.id) + '">' + _icon('external') + '打开 C 站</button>' : '') : '<button class="btn btn-tiny" data-history-open="' + esc(row.id) + '"' + (row.dest_dir ? "" : " disabled") + '>' + _icon("folder") + '打开目录</button><button class="btn btn-tiny" data-history-save="' + esc(row.id) + '"' + (row.file_exists === false || row.status !== 'done' ? ' disabled' : '') + '>' + _icon('folder') + '保存到…</button><button class="btn btn-tiny" data-history-site="' + esc(row.id) + '"' + (row.model_url ? '' : ' disabled') + '>' + _icon('external') + '打开 C 站</button><button class="btn btn-tiny" data-history-info="' + esc(row.id) + '">' + _icon('info') + '模型信息</button>') + '<button class="btn btn-tiny" data-history-del="' + esc(row.id) + '" title="只删除记录与缩略图缓存，不删除模型文件">' + _icon('trash') + '删除</button></td></tr>';
+    '<tr data-history-id="' + esc(row.id) + '" data-ef-complete="'+String(row.status==='done'&&row.verification_status!=='mismatch'&&!/SHA256 校验失败/.test(row.error||''))+'" data-history-group="'+esc(window.CFTDownloadPresentation?.groupKey(row).key||'legacy')+'"'+(window.CFTDownloadPresentation?.isGroupCollapsed(window.CFTDownloadPresentation.groupKey(row).key)?' hidden':'')+'><td class="c-file" title="' + esc(row.filename) + '"><div class="history-thumb" data-history-thumb="' + esc(row.id) + '">' + _icon('image') + '</div><div class="history-file-copy"><div class="history-file-name">' + esc(row.filename) + '</div><div class="history-file-meta"><div class="file-subpath" title="' + esc(row.dest_dir) + '">' + esc(row.dest_dir || "") + '</div>' + (row.modelName ? '<div class="history-model">' + esc(row.modelName) + '</div>' : "") + '</div></div></td><td><span class="history-result ' + esc(row.status) + '">' + esc(row.verification_status==='mismatch' || /SHA256 校验失败/.test(row.error||'') ? (row.manual_binding ? '已关联 · 校验不一致' : '已下载 · 校验不一致') : status[row.status] || row.status) + '</span>' + (row.error || row.partial_cleanup_error ? '<div class="history-error" title="' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '">' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '</div>' : "") + '</td><td>' + fmtSize(row.total || row.downloaded) + '</td><td>' + (row.finished_at ? fmtTime(row.finished_at) : '时间未记录') + '</td><td>' + (row.status !== 'done' ? '<button class="btn btn-tiny primary" data-i18n="downloads.retry" data-history-retry="' + esc(row.id) + '">' + _icon('refresh') + esc(CFTI18n.t('downloads.retry')) + '</button>' + (row.model_url ? '<button class="btn btn-tiny" data-history-site="' + esc(row.id) + '">' + _icon('external') + '打开 C 站</button>' : '') : '<button class="btn btn-tiny" data-history-open="' + esc(row.id) + '"' + (row.dest_dir ? "" : " disabled") + '>' + _icon("folder") + '打开目录</button><button class="btn btn-tiny" data-history-save="' + esc(row.id) + '"' + (row.file_exists === false || row.status !== 'done' ? ' disabled' : '') + '>' + _icon('folder') + '保存到…</button><button class="btn btn-tiny" data-history-site="' + esc(row.id) + '"' + (row.model_url ? '' : ' disabled') + '>' + _icon('external') + '打开 C 站</button><button class="btn btn-tiny" data-history-info="' + esc(row.id) + '">' + _icon('info') + '模型信息</button>') + '<button class="btn btn-tiny" data-history-evidence="' + esc(row.id) + '" title="' + esc(CFTI18n.t("downloads.evidenceHint")) + '">' + _icon('info') + esc(CFTI18n.t("downloads.evidence")) + '</button><button class="btn btn-tiny" data-history-del="' + esc(row.id) + '" title="只删除记录与缩略图缓存，不删除模型文件">' + _icon('trash') + '删除</button></td></tr>';
   const pageRows=historyServerPaged ? rows : rows.slice((historyPage-1)*100,historyPage*100);
   historyRetryableIds = pageRows.filter(row => row.status === "error" || row.status === "canceled").map(row => row.id);
   const retryFailed = $("#dlHistoryRetryFailed");
@@ -726,6 +726,17 @@ function initializeWorkbench() {
     if (window.CftDlFailure && typeof window.CftDlFailure.open === "function") window.CftDlFailure.open();
     else setStatus("失败诊断脚本未加载，请刷新页面");
   });
+  $("#dlAssetAudit")?.addEventListener("click", async () => {
+    const button = $("#dlAssetAudit");
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      if (typeof showAssetAudit === "function") await showAssetAudit();
+      else showToast(CFTI18n.t("downloads.assetAuditUnavailable"));
+    } finally {
+      button.disabled = false;
+    }
+  });
   $("#dlHistoryRetryFailed")?.addEventListener("click", async () => {
     const ids = historyRetryableIds.slice();
     if (!ids.length) return;
@@ -771,15 +782,17 @@ function initializeWorkbench() {
     await openHistoryModel(item);
   });
   $("#dlHistoryTable").addEventListener("click", async e => {
-    const button = e.target.closest("[data-history-retry], [data-history-open], [data-history-save], [data-history-site], [data-history-info], [data-history-del]");
+    const button = e.target.closest("[data-history-retry], [data-history-open], [data-history-save], [data-history-site], [data-history-info], [data-history-evidence], [data-history-del]");
     if (!button) return;
-    const id = button.dataset.historyRetry || button.dataset.historyOpen || button.dataset.historySave || button.dataset.historySite || button.dataset.historyInfo || button.dataset.historyDel;
+    const id = button.dataset.historyRetry || button.dataset.historyOpen || button.dataset.historySave || button.dataset.historySite || button.dataset.historyInfo || button.dataset.historyEvidence || button.dataset.historyDel;
     const item = historyItems.find(row => row.id === id);
     if (!item) return;
     try {
       if (button.hasAttribute("data-history-retry")) {
         button.disabled=true;
         try {const result=await api.call("history_retry",id);setStatus(result?.msg||"重试失败");if(result?.ok){await dlRefresh();await refreshDownloadHistory();}}finally{button.disabled=false;}
+      } else if (button.hasAttribute("data-history-evidence")) {
+        await showDownloadEvidence(id);
       } else if (button.hasAttribute("data-history-del")) {
         if (!(await confirmBox("删除这条下载历史记录？\n" + item.filename +
             "\n\n只删除记录和缩略图缓存，模型文件不会被删除；该任务也会从下载列表移除。"))) return;

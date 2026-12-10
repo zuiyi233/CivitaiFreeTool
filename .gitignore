@@ -35,6 +35,9 @@ model_scan_cache.json.bak
 state_schema.json
 app_trash.json
 operation_journal.json
+job_engine.sqlite3
+job_engine.sqlite3-wal
+job_engine.sqlite3-shm
 
 # ===== 构建产物 =====
 build/

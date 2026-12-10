@@ -32,7 +32,10 @@
   只读查询。桥响应会去掉 `path` / `sha256` / `expected_sha256`，避免把本机绝对路径交给扩展或网页。
 - `POST /api/assets/reconcile` body `{"preview": true}`
   从当前任务/历史/模型行/媒体账本重新归并。`preview=true` 只返回结果，不写盘；扩展来源 403。
-- 桌面端内部对应 `Api.asset_reconcile()` / `Api.asset_states()` / `Api.asset_status_map()`。
+- `POST /api/rpc` `asset_audit(limit)`：库级只读体检；返回缺失/失败/存在未校验/未知分组、同 SHA256 多路径副本。不写盘。
+- `POST /api/rpc` `asset_sync(limit)`：显式把当前归并结果写入派生 `asset_state.json`；只写账本，不删除/移动用户文件。
+- 桌面端内部对应 `Api.asset_reconcile()` / `Api.asset_states()` / `Api.asset_status_map()` / `Api.asset_audit()` / `Api.asset_sync()`。
+- AI 契约对应 `cft_asset_audit`（只读）、`cft_asset_sync`（admin，需 `confirm=true`）；单条作业证据用 `cft_download_evidence`。
 
 ## 与标签页清理的关系
 
