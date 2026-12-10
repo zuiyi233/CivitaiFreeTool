@@ -165,6 +165,51 @@ function remoteBadges(page, selector, from, to) {
       await page.close();
       ok('模型列表：滚动到新卡片后补查并补贴，远处卡片不保留徽章');
     }
+
+    {
+      const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+      const errors = pageErrors(page);
+      const cards = Array.from({ length: 30 }, (_, i) => {
+        const id = i + 1;
+        return '<article class="card" style="height:240px;border:1px solid #ccc">'
+          + '<a href="https://civitai.com/models/' + id + '">model ' + id + '</a></article>';
+      }).join('');
+      await page.route('https://civitai.com/**', (route) => route.fulfill({
+        status: 200, contentType: 'text/html', body: '<!doctype html><body style="margin:0">' + cards + '</body>',
+      }));
+      await page.addInitScript(() => {
+        window.IntersectionObserver = class {
+          constructor() {}
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        };
+      });
+      await page.addInitScript(installChromeMock);
+      await page.goto('https://civitai.com/models');
+      await page.addScriptTag({ content: read('chrome-extension/lib/model-status.js') });
+      await page.addScriptTag({ content: read('chrome-extension/content/list-status.js') });
+      await page.waitForFunction(() => document.querySelectorAll('.cft-list-status').length >= 1);
+      await page.waitForTimeout(500);
+      const before = await page.evaluate(() => ({
+        badges: document.querySelectorAll('.cft-list-status').length,
+        queries: window.__sent.filter((m) => m && m.type === 'modelStatusQuery').length,
+      }));
+      assert(before.badges >= 1 && before.badges < 20, '观察器不回告时仍应按几何位置贴首屏徽章，实际 ' + before.badges);
+      assert(before.queries >= 1, '几何兜底也应查询首屏卡片');
+      assert.equal(await remoteBadges(page, '.card'), 0, '几何兜底不应给视口外卡片贴徽章');
+      await page.evaluate(() => window.scrollTo(0, 6800));
+      await page.waitForFunction(() => !!document.querySelectorAll('.card')[29].querySelector('.cft-list-status'), null, { timeout: 5000 });
+      const after = await page.evaluate(() => ({
+        target: !!document.querySelectorAll('.card')[29].querySelector('.cft-list-status'),
+        badges: document.querySelectorAll('.cft-list-status').length,
+      }));
+      assert.equal(after.target, true, '观察器不回告时，滚动后也应由几何兜底补挂徽章');
+      assert(after.badges >= 1, '几何兜底应至少保留一枚徽章');
+      assert.equal(errors.length, 0, '几何兜底脚本错误：' + errors.join('\n'));
+      await page.close();
+      ok('模型列表：IntersectionObserver 不回告时，几何兜底仍贴首屏并在滚动后补贴');
+    }
   } finally {
     await browser.close();
   }

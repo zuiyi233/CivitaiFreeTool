@@ -14,6 +14,7 @@
   var SCAN_DEBOUNCE_MS = 300;
   var ROUTE_CHECK_MS = 1000;
   var VIEW_MARGIN = '320px 0px';
+  var VIEW_MARGIN_PX = 320;
   var QUERY_REPEAT_MS = 15000;
   var QUERY_NEW_KEYS_MS = 1200;
 
@@ -108,6 +109,18 @@
     for (var i = 0; i < anchors.length; i++) observeCard(anchors[i].card);
   }
 
+  // IntersectionObserver 在 C 站的内滚动容器/虚拟列表里可能没有把首屏卡片
+  // 标成 nearCards；用真实几何位置兜底，避免整页徽章被误判为"视口外"而全部跳过。
+  function nearCard(card) {
+    if (!card) return false;
+    if (nearCards && nearCards.has(card)) return true;
+    try {
+      var r = card.getBoundingClientRect();
+      var h = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+      return !!r && r.width > 0 && r.height > 0 && r.bottom >= -VIEW_MARGIN_PX && r.top <= h + VIEW_MARGIN_PX;
+    } catch (_) { return false; }
+  }
+
   function loadCache() {
     if (!MS) return Promise.resolve(null);
     if (cachePromise) return cachePromise;
@@ -151,7 +164,7 @@
 
   function render(card, entry) {
     if (!card || !MS) return;
-    if (nearCards && !nearCards.has(card)) { removeBadge(card); return; }
+    if (!nearCard(card)) { removeBadge(card); return; }
     var lab = MS.labelOf(entry, { offline: !!(entry && entry.offline) });
     // unknown 不贴：还没查到不是结论；缓存里明确未知时也不占卡片位置
     if (!entry || !lab || lab.state === 'unknown') { removeBadge(card); return; }
@@ -252,10 +265,9 @@
     var cache = await loadCache();
     var now = Date.now();
     var entries = {}, unique = {}, missing = [];
-    var gated = !!nearCards;
     for (var i = 0; i < anchors.length; i++) {
       // 长列表里视口外的卡片不查也不贴；滚动到附近时由观察者再触发扫描
-      if (gated && !nearCards.has(anchors[i].card)) continue;
+      if (!nearCard(anchors[i].card)) continue;
       var key = anchors[i].info.key;
       if (!entries[key]) {
         var e = MS ? entryOf(cache, anchors[i].info) : null;
@@ -307,6 +319,10 @@
     scanTimer = setTimeout(function () { scanTimer = 0; void scan(); }, SCAN_DEBOUNCE_MS);
   }
 
+  function viewportChanged() {
+    if (armed) scheduleScan();
+  }
+
   function arm() {
     if (armed || !isTarget()) return;
     armed = true;
@@ -315,12 +331,20 @@
       observer = new MutationObserver(scheduleScan);
       observer.observe(document.body, { childList: true, subtree: true });
     } catch (e) { warn('observe failed', e); }
+    try {
+      document.addEventListener('scroll', viewportChanged, { capture: true, passive: true });
+      window.addEventListener('resize', viewportChanged, { passive: true });
+    } catch (_) {}
     scheduleScan();
   }
 
   function disarm() {
     armed = false;
     if (observer) { try { observer.disconnect(); } catch (_) {} observer = null; }
+    try {
+      document.removeEventListener('scroll', viewportChanged, true);
+      window.removeEventListener('resize', viewportChanged);
+    } catch (_) {}
     clearAll();
     resetCardObserver();
     if (queryRetryTimer) { clearTimeout(queryRetryTimer); queryRetryTimer = 0; queryRetryAt = 0; }

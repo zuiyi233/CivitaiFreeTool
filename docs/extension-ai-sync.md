@@ -66,6 +66,8 @@
 - `tests/test_extension_layout.cjs`：420px 首屏、筛选抽屉/清空、筛选持久化、第三导航页、320px 侧栏通过；`tests/test_extension_evidence.cjs` 增加任务页/真实失败诊断假桥用例。
 - `node tests/test_extension_library.cjs`：四个 HTML 的资源库标记、3 条假数据、搜索/类型筛选、AI 摘要请求与本地示例路径过滤、读取失败恢复、任务队列统计、320px 无横向滚动、亮/暗主题通过。
 - 安装版 2.13.6 + 真扩展（有头 Chromium）资源库实读 939 个模型，默认渲染前 100；真实第一行 `cft_describe_model` 返回模型元数据，320px 无横向滚动。
+- `node tests/test_content_viewport_gate.cjs`：新增「IntersectionObserver 不回告」回归；模型列表首屏与滚动后都由卡片几何位置兜底，仍只贴视口附近、远处零徽章零查询。
+- 2026-12-10 修复 C 站列表状态徽章视口闸门：IntersectionObserver 不再是唯一判据，按 `getBoundingClientRect` 兜底并监听滚动/窗口缩放；解决内滚动容器或虚拟列表里可视卡片被误判为视口外、徽章不显示或被提前移除的问题。
 - 安装版真实失败诊断：154 条失败（131 请求过多、20 无权限、3 需登录/Key）；仅展示前 5 条，不重试、不删除记录。
 - 同步重建并安装 `CivitaiFreeToolMCP.exe`（SHA256 `9e942e47…`，`--selftest` core 32 tools）与 `CivitaiFreeToolCLI.exe`（SHA256 `df8b4bad…`，44 tools / 21 events）；旧版备份为 `.bak-pre-ai-tools-20261210`。
 
