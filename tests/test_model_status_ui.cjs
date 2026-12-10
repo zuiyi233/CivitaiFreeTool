@@ -238,6 +238,7 @@ const statusContentInit = () => {
       assert(badges.some((t) => t.includes('已下载')) && badges.some((t) => t.includes('有更新'))
         && badges.some((t) => t.includes('未下载')), badges.join(','));
       await page.locator('#modeBatch').click();
+      await page.locator('#filterPanel > summary').click();
       await page.selectOption('#fDl', 'downloaded');
       await page.waitForFunction(() => document.querySelectorAll('.tab-row').length === 1);
       assert((await page.textContent('.tab-row')).includes('Alpha'), '按「已下载」筛选只剩 Alpha');
@@ -410,11 +411,16 @@ const statusContentInit = () => {
       assert.equal(scansC, scansB, '扫描没有收敛：第二个 1.2s 又多扫了 ' + (scansC - scansB) + ' 次');
       // storage 变更只重绘、不再打桥
       await page.evaluate(() => {
-        // 真实 chrome.storage 会先落新值再广播；假环境要把 store 与事件一起更新
-        window.__store.cftModelStatusV1 = { version: 1, savedAt: Date.now(), entries: {
-          'version:3003': { key: 'version:3003', modelId: '303', versionId: '3003', state: 'downloaded',
-            checkedAt: Date.now(), local: { version_id: 3003, version_name: 'v1', exists: true } },
-        } };
+        // 真实 chrome.storage 的 newValue 是整份缓存；只塞一个 key 会把其它模型当成缺失重查
+        window.__store.cftModelStatusV1.entries['version:3003'] = {
+          key: 'version:3003', modelId: '303', versionId: '3003', state: 'downloaded',
+          checkedAt: Date.now(), local: { version_id: 3003, version_name: 'v1', exists: true },
+        };
+        // 初次查询的 model:101 也应像真实后台一样回写缓存，否则下一轮会把它当成缺失重查
+        window.__store.cftModelStatusV1.entries['model:101'] = {
+          key: 'model:101', modelId: '101', versionId: '', state: 'not_downloaded', checkedAt: Date.now(),
+        };
+        window.__store.cftModelStatusV1.savedAt = Date.now();
         window.__storageListener({ cftModelStatusV1: { newValue: window.__store.cftModelStatusV1 } }, 'local');
       });
       await page.waitForFunction(() => document.querySelector('#c303 .cft-list-status')?.textContent.includes('已下载'));

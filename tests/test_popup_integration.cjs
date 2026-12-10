@@ -269,6 +269,7 @@ const fetcherPlan = (statuses, docs) => async (url) => {
     assert.equal(await page.locator('.tab-row').count(), 3, '列表只该有 3 行模型页：github/图片页/CDN/列表页都不进列表');
     assert.equal(await page.locator('#tabList .empty').count(), 0);
     await page.waitForFunction(() => document.querySelector('.tab-row small').textContent.includes('SDXL'));
+    await page.locator('#filterPanel > summary').click();
     const b1rows = await rows(page);
     assert(b1rows[0].includes('Alpha LoRA') && b1rows[0].includes('146.5 MB'), b1rows[0]);
     assert(b1rows[0].includes('Lora') && b1rows[0].includes('ID 101'), b1rows[0]);

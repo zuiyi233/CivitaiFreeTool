@@ -629,6 +629,7 @@
       chip.textContent = '… 查询下载状态';
       chip.title = '查询这个模型在本机的下载状态';
       chip.addEventListener('click', function () {
+        try { requestStatus('force'); } catch (e) { warn('status refresh on click failed', e); }
         try {
           if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
             showToast('侧栏打开失败：扩展上下文不可用', true);

@@ -173,6 +173,7 @@ const assert = require("node:assert/strict");
     await popupPage.waitForSelector("#taskPanel:not([hidden])", { timeout: 15000 });
     const taskRow = popupPage.locator("#taskList .task-item").first();
     assert((await taskRow.innerText()).includes("Demo Model"));
+    assert.equal(await popupPage.textContent("#taskCount"), "1", "task panel should show its count");
     const evidenceButton = taskRow.getByRole("button", { name: "证据", exact: true });
     assert.equal(await evidenceButton.count(), 1, "task row evidence button missing");
     await evidenceButton.click();

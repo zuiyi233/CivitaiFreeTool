@@ -562,6 +562,7 @@ function render() {
   }
   renderSummaries(shown.length);
   updateCurrentMeta();
+  updateFilterSummary();
   seenListSig = listSignature();
   syncSelection();
 }
@@ -624,6 +625,21 @@ function renderDlSummary() {
   el.textContent = text;
 }
 function renderListIfChanged() { if (listSignature() !== seenListSig) render(); else syncSelection(); }
+function activeFilterCount() {
+  const ids = ['fType', 'fBase', 'fState', 'fSub', 'fDl'];
+  let count = ids.filter(id => $(id) && $(id).value).length;
+  if ($('sort') && $('sort').value && $('sort').value !== 'tab') count++;
+  return count;
+}
+function updateFilterSummary() {
+  const el = $('filterState');
+  if (!el) return;
+  const count = activeFilterCount();
+  el.textContent = count ? '已启用 ' + count + ' 项' : '全部';
+  el.classList.toggle('active', count > 0);
+  const clear = $('clearFilters');
+  if (clear) clear.disabled = count === 0;
+}
 function syncSelection() {
   const enabled = visibleRows().filter(r => !blocked().has(r.key)), count=enabled.filter(r=>selected.has(r.key)).length;
   $('selectAll').checked = enabled.length > 0 && count===enabled.length;$('selectAll').indeterminate=count>0&&count<enabled.length;$('selectAll').disabled=!enabled.length||!!job?.running;
@@ -1344,6 +1360,8 @@ function renderOfflineQueue() {
 function renderTasks() {
   const panel = $('taskPanel'), list = taskState.items || [];
   if (!panel) return;
+  const count = $('taskCount');
+  if (count) { count.textContent = String(list.length); count.hidden = !list.length; }
   panel.hidden = !list.length;
   renderOfflineQueue();
   if (!list.length) { $('taskList') && $('taskList').replaceChildren(); $('taskEvidence') && $('taskEvidence').replaceChildren(); summarizeTasks(list, 0, ''); return; }
@@ -1541,6 +1559,13 @@ if ($('depBatchList')) $('depBatchList').addEventListener('change', (e) => {
 });
 $('scope').onchange=refresh;$('refresh').onclick=()=>{refresh();health();};$('search').oninput=render;
 for (const id of ['fType', 'fBase', 'fState', 'fSub', 'fDl', 'sort']) { const el = $(id); if (el) el.onchange = render; }
+const clearFiltersBtn = $('clearFilters');
+if (clearFiltersBtn) clearFiltersBtn.onclick = () => {
+  for (const id of ['fType', 'fBase', 'fState', 'fSub', 'fDl']) { const el = $(id); if (el) el.value = ''; }
+  if ($('sort')) $('sort').value = 'tab';
+  render();
+  $('feedback').textContent = '已清空筛选项与排序；搜索关键词保留，可在上方搜索框单独清除。';
+};
 const selectUndownloadedBtn = $('selectUndownloaded');
 if (selectUndownloadedBtn) selectUndownloadedBtn.onclick = () => {
   if (!MS || !dlMeta.loaded) { $('feedback').textContent = '下载状态还在查询，请稍候再点「只选未下载」'; return; }

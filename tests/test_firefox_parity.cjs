@@ -280,15 +280,15 @@ function popupWorld(opt = {}) {
 
 (async () => {
   // ============ 1. 共用的纯逻辑模块必须与 chrome 版逐字节相同 ============
-  for (const rel of ['tabs-common.js', 'lib/tabrows.js', 'lib/enrich.js', 'lib/model-status.js', 'lib/tab-index.js', 'lib/page-deps.js']) {
+  for (const rel of ['tabs-common.js', 'lib/tabrows.js', 'lib/enrich.js', 'lib/evidence.js', 'lib/model-status.js', 'lib/tab-index.js', 'lib/page-deps.js']) {
     const a = read('chrome-extension/' + rel), b = read('firefox-extension/' + rel);
     assert.equal(b.length, a.length, rel + ' 字节数不同');
     assert.equal(Buffer.compare(a, b), 0, rel + ' 与 chrome 版不是逐字节相同（两份分叉就是下一个 bug 的来源）');
   }
-  ok('firefox-extension 的 tabs-common.js / lib/tabrows.js / lib/enrich.js / lib/model-status.js / lib/tab-index.js / lib/page-deps.js 与 chrome 版逐字节相同');
+  ok('firefox-extension 的 tabs-common.js / lib/tabrows.js / lib/enrich.js / lib/evidence.js / lib/model-status.js / lib/tab-index.js / lib/page-deps.js 与 chrome 版逐字节相同');
   // Firefox 侧不该把归档链路那套（civitai-api/pageFetch/util）拖进来：能力集不同，拖进来就是假功能
-  same(fs.readdirSync(path.join(root, 'firefox-extension', 'lib')).filter(f=>f.endsWith('.js')).sort(), ['enrich.js', 'model-status.js', 'page-deps.js', 'tab-index.js', 'tabrows.js'],
-    'firefox-extension/lib 只该有这五个共用运行模块');
+  same(fs.readdirSync(path.join(root, 'firefox-extension', 'lib')).filter(f=>f.endsWith('.js')).sort(), ['enrich.js', 'evidence.js', 'model-status.js', 'page-deps.js', 'tab-index.js', 'tabrows.js'],
+    'firefox-extension/lib 只该有这六个共用运行模块');
   for (const f of ['content', 'offscreen', 'sidepanel']) {
     assert(!fs.existsSync(path.join(root, 'firefox-extension', f)), 'Firefox 侧不该有 ' + f + ' 目录');
   }
@@ -349,8 +349,8 @@ function popupWorld(opt = {}) {
   same(jsIds.filter((i) => !htmlIds.has(i)), [], 'popup.js 引用的控件都在 popup.html 里（共 ' + jsIds.length + ' 个）');
 
   // ============ 3. 弹层跑通：筛选 / 汇总 / 富化徽章 ============
-  same(popupWorld().scriptSrcs, ['tabs-common.js', 'lib/page-deps.js', 'lib/tabrows.js', 'lib/enrich.js', 'lib/model-status.js', 'popup.js'],
-    'popup.html 的加载顺序必须是 tabs-common → lib/page-deps → lib/tabrows → lib/enrich → lib/model-status → popup');
+  same(popupWorld().scriptSrcs, ['tabs-common.js', 'lib/page-deps.js', 'lib/tabrows.js', 'lib/enrich.js', 'lib/model-status.js', 'lib/evidence.js', 'popup.js'],
+    'popup.html 的加载顺序必须是 tabs-common → lib/page-deps → lib/tabrows → lib/enrich → lib/model-status → lib/evidence → popup');
 
   const w = popupWorld({ apiStatus: { 101: 401, 303: 429 } });   // 101 匿名被拒、303 限流、202/404 正常
   w.document.fire('DOMContentLoaded');
@@ -1153,6 +1153,7 @@ function popupWorld(opt = {}) {
       assert(badges.some((t) => t.includes('已下载')) && badges.some((t) => t.includes('有更新'))
         && badges.some((t) => t.includes('未下载')), '下载状态徽章：' + badges.join(','));
       await page.locator('#modeBatch').click();   // 下载筛选控件在批量面板里
+      await page.locator('#filterPanel > summary').click();
       await page.selectOption('#fDl', 'downloaded');
       await page.waitForFunction(() => document.querySelectorAll('.tab-row').length === 1);
       assert((await page.textContent('.tab-row')).includes('Alpha'), '按「已下载」筛选只剩 Alpha');
