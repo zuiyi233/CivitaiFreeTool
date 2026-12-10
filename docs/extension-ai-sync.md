@@ -36,14 +36,15 @@
 1. **扩展内资产体检摘要**：批量标签页面板新增只读「资产体检」按钮，调用 `asset_audit(limit=1)`，只显示总数、已校验、存在未校验、缺失、失败、重复六项；不拉 900 条明细，不删除/移动文件。`/api/health.bridge.features` 不含 `asset_audit` 时按钮禁用并提示升级；旧桌面端没有 `bridge` 对象时允许尝试、失败如实提示。
 2. **失败诊断建议**：共享证据渲染器新增 `diagnose`，按限流 / 鉴权 / 磁盘 / 权限 / 网络代理 / 校验不一致 / 文件缺失分类给出只读建议；任务行证据面板新增「建议」行，原始错误仍保留。
 3. **协议能力发现**：`GET /api/health` 新增独立 `bridge` 对象（`protocol=1`，features `download_evidence` / `asset_audit` / `asset_sync` / `asset_state`），与 `tab_cleanup` 分开；扩展读取 feature 决定资产体检是否可用。
-4. **真实扩展加载回归**：已用 `CFT_EXT_REAL=1` 在临时有头 Chromium 跑通 7 项 CSP/侧栏/离线队列/徽章验收；证据渲染器与任务行按钮、资产体检按钮在文件原点 + 假桥集成测试中通过。安装版 2.13.6 + 真扩展（有头 Chromium）已实际点开真实任务证据，并读取资产体检：2020 条 / 1109 已校验 / 887 存在未校验 / 12 缺失 / 12 失败 / 3 重复。
+4. **真实失败诊断**：任务页新增第三个「下载任务」导航页与「失败诊断」按钮；调用桌面 `dl_failure_report`，直接使用下载历史里的真实错误分类（429/403/磁盘/网络/哈希等），展示计数、脱敏错误和建议，只读、不重试、不删除记录。筛选/排序持久化，搜索词不持久化。
+5. **真实扩展加载回归**：已用 `CFT_EXT_REAL=1` 在临时有头 Chromium 跑通 7 项 CSP/侧栏/离线队列/徽章验收；证据渲染器与任务行按钮、资产体检按钮在文件原点 + 假桥集成测试中通过。安装版 2.13.6 + 真扩展（有头 Chromium）已实际点开真实任务证据，并读取资产体检：2020 条 / 1109 已校验 / 887 存在未校验 / 12 缺失 / 12 失败 / 3 重复。
 
 ## 仍未完成
 
-5. **发布包**：本次没有改扩展版本号，也没有重打 `发布/v2.13.6/CivitaiFreeTool-ChromeExtension.zip` / Firefox ZIP；需要发布批次统一升 patch 与重建清单。
-6. **Firefox 能力差异**：仍无归档、页面胶囊、`sidePanel`；证据按钮与共享 renderer 已有，但不能把 Chrome 专属能力写进 Firefox 承诺。
-7. **AI 事件**：作业账本和资产账本尚未新增 SSE/webhook 事件类型（当前仍 21 事件）。如果要让 Agent 订阅“资产状态变化”，需要先定义生产者与去重/重放语义，不能只加契约条目。
-8. **真实 CFT 证据深链**：真实扩展页面连真实 CFT 点开证据仍建议在下一轮发布验收里补一次；当前是假桥 DOM 集成 + 真实扩展加载分开验证。
+6. **发布包**：本次没有改扩展版本号，也没有重打 `发布/v2.13.6/CivitaiFreeTool-ChromeExtension.zip` / Firefox ZIP；需要发布批次统一升 patch 与重建清单。
+7. **Firefox 能力差异**：仍无归档、页面胶囊、`sidePanel`；证据按钮与共享 renderer 已有，但不能把 Chrome 专属能力写进 Firefox 承诺。
+8. **AI 事件**：作业账本和资产账本尚未新增 SSE/webhook 事件类型（当前仍 21 事件）。如果要让 Agent 订阅“资产状态变化”，需要先定义生产者与去重/重放语义，不能只加契约条目。
+9. **真实 CFT 证据深链**：已在临时有头 Chromium + 安装版 2.13.6 里点开真实任务证据，并读取真实失败诊断（154 条：131 请求过多 / 20 无权限 / 3 需登录或 Key）；发布前仍建议用正式扩展包再点一次。
 
 ## 验证记录
 
@@ -53,6 +54,8 @@
 - `node tests/test_extension_evidence.cjs`：共享 renderer、成功/失败/关闭、popup 任务行集成通过。
 - `CFT_EXT_REAL=1 node tests/test_extension_real_load.cjs`：7 项通过（真 `chrome-extension://` 原点、CSP、侧栏标记、离线队列、徽章、重复注入）。
 - 安装版 `/api/automation/tools?profile=all` 返回 44；`cft_asset_audit` 返回 2020/914；`cft_download_evidence` 真实历史返回 `done/verified`；`cft_asset_sync` 未确认返回 409 `need_confirm`。
+- `tests/test_extension_layout.cjs`：420px 首屏、筛选抽屉/清空、筛选持久化、第三导航页、320px 侧栏通过；`tests/test_extension_evidence.cjs` 增加任务页/真实失败诊断假桥用例。
+- 安装版真实失败诊断：154 条失败（131 请求过多、20 无权限、3 需登录/Key）；仅展示前 5 条，不重试、不删除记录。
 - 同步重建并安装 `CivitaiFreeToolMCP.exe`（SHA256 `9e942e47…`，`--selftest` core 32 tools）与 `CivitaiFreeToolCLI.exe`（SHA256 `df8b4bad…`，44 tools / 21 events）；旧版备份为 `.bak-pre-ai-tools-20261210`。
 
 ## 边界

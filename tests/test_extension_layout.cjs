@@ -12,8 +12,15 @@ function mockInit() {
   window.chrome = {
     runtime: { id: "test", getManifest: () => ({ version: "2.8.4" }), sendMessage: noop,
       getURL: (value) => value, onMessage: event(), onInstalled: event(), onStartup: event(), lastError: null },
-    storage: { local: { get: async () => store, set: async (value) => Object.assign(store, value),
-      remove: async (key) => { delete store[key]; } } },
+    storage: { local: {
+      get: (key, cb) => {
+        const value = key ? { [key]: store[key] } : { ...store };
+        if (typeof cb === "function") { cb(value); return; }
+        return value;
+      },
+      set: (value, cb) => { Object.assign(store, value); if (typeof cb === "function") cb(); return Promise.resolve(); },
+      remove: async (key) => { delete store[key]; },
+    } },
     tabs: { query: async () => [], create: noop, sendMessage: noop, onCreated: event(),
       onUpdated: event(), onRemoved: event(), onActivated: event(), onMoved: event() },
     action: { setBadgeText: noop, setTitle: noop, setBadgeBackgroundColor: noop, onClicked: event() },
@@ -48,7 +55,7 @@ function mockInit() {
   for (const dir of ["chrome-extension", "firefox-extension"]) {
     for (const file of ["popup.html", "sidepanel.html"]) {
       const html = fs.readFileSync(path.join(dir, file), "utf8");
-      for (const marker of ["id=\"filterPanel\"", "class=\"batch-action-bar\"", "class=\"asset-strip\"", "id=\"aboutPanel\"", "id=\"taskHelp\""]) {
+      for (const marker of ["id=\"filterPanel\"", "class=\"batch-action-bar\"", "class=\"asset-strip\"", "id=\"aboutPanel\"", "id=\"taskHelp\"", "id=\"modeTasks\"", "id=\"taskEmpty\""]) {
         assert(html.includes(marker), dir + "/" + file + " missing layout marker " + marker);
       }
     }
@@ -93,6 +100,23 @@ function mockInit() {
     assert(initial.overflow <= 0 && initial.bodyOverflow <= 0, "420px popup must not scroll horizontally: " + JSON.stringify(initial));
     assert.equal(initial.scrollHeight, initial.viewport, "empty popup should not need a scrollbar");
 
+    await page.click("#modeTasks");
+    await page.waitForSelector("#taskPanel:not([hidden])", { timeout: 15000 });
+    const taskView = await page.evaluate(() => ({
+      batchHidden: document.getElementById("batchPanel").hidden,
+      currentHidden: document.getElementById("currentPanel").hidden,
+      taskHidden: document.getElementById("taskPanel").hidden,
+      emptyVisible: !document.getElementById("taskEmpty").hidden,
+      active: document.getElementById("modeTasks").getAttribute("aria-pressed"),
+    }));
+    assert.equal(taskView.batchHidden, true);
+    assert.equal(taskView.currentHidden, true);
+    assert.equal(taskView.taskHidden, false);
+    assert.equal(taskView.emptyVisible, true);
+    assert.equal(taskView.active, "true");
+    await page.click("#modeBatch");
+    await page.waitForSelector("#batchPanel:not([hidden])", { timeout: 15000 });
+
     await page.click("#filterPanel > summary");
     await page.selectOption("#fDl", "not");
     await page.waitForFunction(() => document.getElementById("filterState").textContent.includes("已启用 1 项"));
@@ -103,6 +127,20 @@ function mockInit() {
     }));
     assert.equal(drawer.open, false);
     assert(drawer.text.includes("已启用 1 项"), "filter drawer summary must keep the active count");
+    const savedFilter = await page.evaluate(async () => {
+      const raw = await new Promise((resolve) => chrome.storage.local.get("cftExtFiltersV1", resolve));
+      return raw && raw.cftExtFiltersV1 && raw.cftExtFiltersV1.values;
+    });
+    assert.equal(savedFilter.fDl, "not", "filter changes must be persisted");
+
+    await page.evaluate(async () => {
+      await new Promise((resolve) => chrome.storage.local.set({ cftExtFiltersV1: {
+        version: 1, values: { fDl: "downloaded" },
+      } }, resolve));
+      await loadFilters();
+    });
+    assert.equal(await page.evaluate(() => document.getElementById("fDl").value), "downloaded");
+    assert((await page.textContent("#filterState")).includes("已启用 1 项"));
 
     await page.click("#filterPanel > summary");
     assert.equal(await page.locator("#clearFilters").isDisabled(), false, "active filters should enable reset");
@@ -110,6 +148,11 @@ function mockInit() {
     await page.waitForFunction(() => document.getElementById("filterState").textContent === "全部");
     assert.equal(await page.evaluate(() => document.getElementById("fDl").value), "");
     assert.equal(await page.locator("#clearFilters").isDisabled(), true);
+    const cleared = await page.evaluate(async () => {
+      const raw = await new Promise((resolve) => chrome.storage.local.get("cftExtFiltersV1", resolve));
+      return raw && raw.cftExtFiltersV1 && raw.cftExtFiltersV1.values;
+    });
+    assert.equal(cleared.fDl, "");
 
     const lightBg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--bg").trim());
     await page.emulateMedia({ colorScheme: "dark" });

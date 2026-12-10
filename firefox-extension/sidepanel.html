@@ -2,7 +2,7 @@
 <html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><link rel="stylesheet" href="popup.css"/></head>
 <body><main class="card">
 <header><img src="icons/icon32.png" alt=""/><div><strong>CivitaiFreeTool</strong><small>一键发送 · 标签页批量下载 · 一键归档</small></div><span id="connection" role="status">连接中…</span><button id="openSidePanel" class="quiet" type="button" title="在侧边栏打开常驻工作台" hidden>侧栏</button></header>
-<nav aria-label="发送模式"><button id="modeCurrent" class="active" aria-pressed="true">当前页面</button><button id="modeBatch" aria-pressed="false">批量标签页</button></nav>
+<nav aria-label="发送模式"><button id="modeCurrent" class="active" aria-pressed="true">当前页面</button><button id="modeBatch" aria-pressed="false">批量标签页</button><button id="modeTasks" aria-pressed="false">下载任务<span id="modeTaskCount" class="nav-count" hidden></span></button></nav>
 <p id="sendHint" class="muted" hidden></p>
 <section id="currentPanel"><h2 id="modelName">正在读取…</h2><p id="modelUrl" class="muted"></p><p id="sideLocal" class="muted" data-state="unknown" aria-live="polite" hidden></p><button id="sendCurrent" class="primary" disabled>发送当前页到 CFT</button>
 <button id="btnArchive" class="primary" disabled>🗂 一键归档到本地</button><p id="archiveNote" class="muted" hidden></p><p id="archiveStatus" class="muted" hidden></p>
@@ -39,12 +39,19 @@
 <div class="tools" id="updateBar" hidden><button id="btnSendUpdates" class="primary" disabled>⬆ 下载选中项的新版</button></div>
 <div class="batch-action-bar"><button id="sendBatch" class="primary" disabled>发送选中到 CFT</button><button id="btnArchiveBatch" class="primary" disabled>🗂 批量归档选中</button></div>
 <div id="archBatchPanel" hidden><p id="archPhase" class="muted"></p><p id="archProgress" class="muted"></p><p id="archCounts" class="muted"></p><div id="archAuto" class="muted"></div><div id="archErrors" class="muted"></div><button id="btnArchCancel" hidden>取消批量归档（已入队的模型文件不会撤回）</button></div></section>
-<section id="taskPanel" hidden aria-label="发送到 CFT 之后的状态">
-<div class="tools"><h3>发送到 CFT 之后 <span id="taskCount" class="count-pill" hidden></span></h3><button id="taskRefresh">查询最新状态</button></div>
+<section id="taskPanel" hidden aria-label="下载任务状态">
+<div class="tools"><h3>下载任务 <span id="taskCount" class="count-pill" hidden></span></h3><div class="task-head-actions"><button id="taskDiagnosis" class="quiet" type="button" disabled title="只读汇总下载历史里的真实失败原因与建议；不重试、不删除记录">失败诊断</button><button id="taskRefresh">查询最新状态</button></div></div>
 <details class="panel-help" id="taskHelp"><summary>状态说明</summary><p class="muted" id="taskHint">「已提交」只代表扩展把链接交给了 CFT，解析与下载都发生在软件里；下面这几行才是 CFT 的实际状态，只有显示「已完成」才算下到本地。</p></details>
 <p class="muted" id="taskSummary"></p>
+<p class="muted task-empty" id="taskEmpty" hidden>还没有发送任务。先去「当前页面」或「批量标签页」发送，任务状态会保存在扩展里；CFT 只负责实际下载。</p>
 <div id="taskList"></div>
 <div id="taskEvidence" aria-label="下载证据"></div>
+<section id="diagnosisPanel" hidden aria-label="下载失败诊断">
+<div class="tools"><h3>失败诊断</h3><button id="diagnosisClose" class="quiet" type="button">收起</button></div>
+<div class="muted" id="diagnosisSummary"></div>
+<div id="diagnosisList"></div>
+<p class="muted" id="diagnosisWarnings" hidden></p>
+</section>
 <button id="clearTasks" class="quiet">清除下载状态跟踪（不影响 CFT 里的任务）</button>
 </section>
 <p id="feedback" role="status" aria-live="polite"></p><details id="results" hidden><summary id="resultSummary"></summary><div id="resultList"></div></details>

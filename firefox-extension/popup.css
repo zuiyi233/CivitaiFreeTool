@@ -186,3 +186,21 @@ body.side-panel #sideLocal[data-state="unknown"]{color:var(--dim)}
 .filter-actions{display:flex;justify-content:flex-end;margin:2px 0 4px}
 .filter-actions #clearFilters{padding:2px 0;margin:0;text-decoration:none;color:var(--accent)}
 .filter-actions #clearFilters:disabled{color:var(--dim);text-decoration:none}
+
+/* ---- 下载任务第三页 / 真实失败诊断 ---- */
+.nav-count{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:4px;border:1px solid var(--line);border-radius:999px;background:var(--card);color:var(--accent);font-size:10px;font-weight:600;vertical-align:middle}
+.task-head-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.task-head-actions #taskDiagnosis{margin:0;padding:2px 0;text-decoration:none;color:var(--accent)}
+.task-head-actions #taskDiagnosis:disabled{color:var(--dim);text-decoration:none}
+.task-empty{margin:7px 0;padding:9px 10px;border:1px dashed var(--line);border-radius:8px;line-height:1.45}
+#diagnosisPanel{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
+#diagnosisPanel h3{font-size:13px;margin:0}
+#diagnosisSummary{line-height:1.45}
+.diag-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}
+.diag-chip{padding:2px 7px;border:1px solid var(--line);border-radius:999px;background:var(--soft);color:var(--accent);font-size:10px;line-height:1.5}
+.diag-chip.http_429,.diag-chip.network{border-color:#b26a0055;color:#b26a00;background:transparent}
+.diag-item{margin:6px 0;padding:7px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);font-size:11px;line-height:1.45}
+.diag-item strong{display:block;overflow-wrap:anywhere}
+.diag-item small{display:block;margin-top:2px;color:var(--dim);font-size:10px;overflow-wrap:anywhere}
+.diag-item p{margin:4px 0 0;color:var(--text);overflow-wrap:anywhere}
+#diagnosisWarnings{margin:6px 0 0;color:#b26a00}

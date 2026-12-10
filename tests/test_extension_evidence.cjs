@@ -160,6 +160,11 @@ const assert = require("node:assert/strict");
             body = { ok: true, result: { ok: true, summary: { total: 2020, verified: 1109,
                 counts: { present_unverified: 887, missing: 12, failed: 12 } },
               problem_total: 914, duplicates: { count: 3, group_total: 2 } } };
+          } else if (request.method === "dl_failure_report") {
+            body = { ok: true, result: { ok: true, failures: [{
+              id: "t1", filename: "demo.safetensors", category: "http_429", label: "请求过多",
+              error: "HTTP 429: Too Many Requests", suggestion: "等待一段时间再重试，避免并发。",
+            }], summary: { http_429: 1 }, totals: { failures: 1, analyzed: 1 }, warnings: [] } };
           } else if (request.method === "get_tasks") {
             body = { ok: true, result: [] };
           } else if (request.method === "get_parse_state") {
@@ -186,6 +191,22 @@ const assert = require("node:assert/strict");
       "background task refresh must not wipe the open evidence panel");
     assert(evidenceText.includes("已校验"));
     assert(evidenceText.includes("完成并校验"));
+
+    await popupPage.click("#modeTasks");
+    assert.equal(await popupPage.evaluate(() => document.getElementById("batchPanel").hidden), true);
+    assert.equal(await popupPage.evaluate(() => document.getElementById("taskPanel").hidden), false);
+    assert.equal(await popupPage.getAttribute("#modeTasks", "aria-pressed"), "true");
+    assert.equal(await popupPage.textContent("#modeTaskCount"), "1");
+    await popupPage.waitForSelector("#taskDiagnosis:not([disabled])", { timeout: 15000 });
+    await popupPage.click("#taskDiagnosis");
+    await popupPage.waitForSelector("#diagnosisPanel:not([hidden])", { timeout: 15000 });
+    const diagnosisText = await popupPage.locator("#diagnosisPanel").innerText();
+    assert(diagnosisText.includes("请求过多"), diagnosisText);
+    assert(diagnosisText.includes("HTTP 429"), diagnosisText);
+    assert(diagnosisText.includes("等待一段时间"), diagnosisText);
+    await popupPage.click("#diagnosisClose");
+    assert.equal(await popupPage.evaluate(() => document.getElementById("diagnosisPanel").hidden), true);
+
     await popupPage.click("#modeBatch");
     await popupPage.waitForSelector("#assetHealthBtn:not([disabled])", { timeout: 15000 });
     await popupPage.click("#assetHealthBtn");

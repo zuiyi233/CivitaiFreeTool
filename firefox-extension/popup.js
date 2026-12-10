@@ -12,7 +12,9 @@ const ENRICH = (globalThis.CFT && globalThis.CFT.enrich) || {};
 const MS = (globalThis.CFT && globalThis.CFT.modelStatus) || null;
 const PD = globalThis.CftPageDeps || {};
 const BRIDGE = 'http://127.0.0.1:47531';
-const TASK_KEY = 'cftExtTasks';   // 「发送到 CFT 之后」的跟踪快照：必须过 storage，小窗关掉再开还在
+const TASK_KEY = 'cftExtTasks';   // 「下载任务」的跟踪快照：必须过 storage，小窗关掉再开还在
+const FILTER_KEY = 'cftExtFiltersV1';   // 只持久化筛选/排序，不持久化搜索词
+const FILTER_IDS = ['fType', 'fBase', 'fState', 'fSub', 'fDl', 'sort'];
 const HISTORY_KEY = 'cftPageHistoryV1';   // 页面级历史：只看过哪些模型页，与下载历史无关
 let tabs = [], rows = [], selected = new Set(), seenKeys = new Set(), firstRows = true, active = null, job = null, online = false, busy = false, refreshSerial = 0;
 let currentPage = null, currentTitle = '';
@@ -22,6 +24,8 @@ let depBatchState = { active: false, loading: false, sending: false, sent: false
   data: null, refs: [], items: [], warnings: [], status: '', selected: new Set() };
 let built = { rows: [], others: [], summary: null }, enrichSummary = null, enriching = false;
 let taskState = { at: 0, items: [] };
+let viewMode = 'current';
+let savedFilters = null;
 let pageHistory = [], historyLoading = false, checkingUpdates = false;
 // 下载状态（Firefox 无 content script：只在弹层显示，不再给标签页设徽章）
 let dlMeta = { loaded: false, at: 0, offline: false, error: '', library: null, updates: null };
@@ -388,6 +392,8 @@ function updateButtons() {
     selectNot.disabled = lock || !MS || !dlMeta.loaded
       || !rows.some(r => MS.categoryOf(r.dl) === 'not');
   }
+  const diagnosisBtn = $('taskDiagnosis');
+  if (diagnosisBtn) diagnosisBtn.disabled = !online;
   const checkBtn = $('btnCheckUpdates');
   if (checkBtn) {
     checkBtn.disabled = lock || checkingUpdates || !MS || !dlMeta.loaded || !online
@@ -631,6 +637,30 @@ function activeFilterCount() {
   if ($('sort') && $('sort').value && $('sort').value !== 'tab') count++;
   return count;
 }
+function applyFilterSelect(id, value) {
+  const el = $(id);
+  if (!el) return;
+  const wanted = String(value == null ? (id === 'sort' ? 'tab' : '') : value);
+  const options = Array.from(el.options || []);
+  el.value = options.some(option => option.value === wanted) ? wanted : (id === 'sort' ? 'tab' : '');
+}
+function readFilterValues() {
+  const values = {};
+  for (const id of FILTER_IDS) values[id] = $(id) ? $(id).value : '';
+  return values;
+}
+function saveFilters() {
+  savedFilters = readFilterValues();
+  storeSet(FILTER_KEY, { version: 1, savedAt: Date.now(), values: savedFilters });
+}
+async function loadFilters() {
+  try {
+    const saved = await storeGet(FILTER_KEY);
+    if (saved && saved.version === 1 && saved.values && typeof saved.values === 'object') savedFilters = { ...saved.values };
+  } catch (_) { savedFilters = null; }
+  for (const id of ['fState', 'fSub', 'fDl', 'sort']) applyFilterSelect(id, savedFilters && savedFilters[id]);
+  updateFilterSummary();
+}
 function updateFilterSummary() {
   const el = $('filterState');
   if (!el) return;
@@ -656,7 +686,8 @@ function syncFilterOptions() {
     all.textContent = id === 'fType' ? '全部类型' : '全部底模';
     el.append(all);
     for (const v of values) { const o = document.createElement('option'); o.value = v; o.textContent = v; el.append(o); }
-    el.value = values.indexOf(keep) >= 0 ? keep : '';
+    const wanted = savedFilters && typeof savedFilters[id] === 'string' ? savedFilters[id] : keep;
+    el.value = values.indexOf(wanted) >= 0 ? wanted : '';
     el.disabled = !values.length;
   }
 }
@@ -1115,9 +1146,23 @@ async function refresh() {
     refreshStatuses({});
   }catch(_){$('feedback').textContent='读取标签页失败，请重新加载扩展';enriching=false;}
 }
-function mode(batch) {
-  $('currentPanel').hidden=batch;$('batchPanel').hidden=!batch;
-  for (const [id,on] of [['modeBatch',batch],['modeCurrent',!batch]]) {$(id).classList.toggle('active',on);$(id).setAttribute('aria-pressed',String(on));}
+function taskPanelVisible() {
+  return viewMode === 'tasks' || (taskState.items || []).length > 0;
+}
+function setMode(next) {
+  viewMode = ['current', 'batch', 'tasks'].includes(next) ? next : 'current';
+  if ($('currentPanel')) $('currentPanel').hidden = viewMode !== 'current';
+  if ($('batchPanel')) $('batchPanel').hidden = viewMode !== 'batch';
+  if ($('taskPanel')) $('taskPanel').hidden = !taskPanelVisible();
+  if (viewMode === 'tasks') {
+    const empty = $('taskEmpty'), clear = $('clearTasks'), list = taskState.items || [];
+    if (empty) empty.hidden = list.length > 0;
+    if (clear) clear.hidden = !list.length;
+  }
+  for (const [id, on] of [['modeBatch', viewMode === 'batch'], ['modeCurrent', viewMode === 'current'], ['modeTasks', viewMode === 'tasks']]) {
+    const el = $(id); if (!el) continue;
+    el.classList.toggle('active', on); el.setAttribute('aria-pressed', String(on));
+  }
 }
 // 结果面板签名：job id + 是否在跑 + 每项状态。只有面板内容真变了才重建它的 DOM
 function panelSignature(j) {
@@ -1357,12 +1402,80 @@ function renderOfflineQueue() {
   }
 }
 
+let diagnosisLoading = false;
+async function loadFailureDiagnosis() {
+  const panel = $('diagnosisPanel'), summary = $('diagnosisSummary'), list = $('diagnosisList'), warnings = $('diagnosisWarnings');
+  if (!panel || !summary || !list || diagnosisLoading) return;
+  if (!online) {
+    panel.hidden = false; summary.textContent = 'CFT 未连接，无法读取真实失败历史。';
+    list.replaceChildren(); if (warnings) warnings.hidden = true;
+    return;
+  }
+  diagnosisLoading = true;
+  panel.hidden = false;
+  summary.textContent = '正在读取失败历史…';
+  list.replaceChildren();
+  if (warnings) warnings.hidden = true;
+  try {
+    const result = await rpc('dl_failure_report', [100], 20000);
+    if (!result.ok || !result.result || result.result.ok === false) {
+      summary.textContent = '失败诊断不可用：' + (result.error || (result.result && result.result.msg) || '需要 CFT 2.13.6+');
+      return;
+    }
+    const data = result.result;
+    const failures = Array.isArray(data.failures) ? data.failures : [];
+    const totals = data.totals || {};
+    const labels = {};
+    for (const failure of failures) labels[failure.category] = failure.label || failure.category;
+    const shown = Math.min(failures.length, 5);
+    summary.textContent = failures.length
+      ? `最近失败 ${totals.failures || failures.length} 条 · 本次分析 ${totals.analyzed || failures.length} 条 · 展示前 ${shown} 条 · 只读`
+      : '最近没有可归类的下载失败。';
+    const chips = document.createElement('div');
+    chips.className = 'diag-chips';
+    const counts = data.summary || {};
+    for (const [category, count] of Object.entries(counts).filter(([, value]) => Number(value) > 0).sort((a, b) => Number(b[1]) - Number(a[1]))) {
+      const chip = document.createElement('span');
+      chip.className = 'diag-chip ' + category;
+      chip.textContent = (labels[category] || category) + ' ' + count;
+      chips.append(chip);
+    }
+    if (chips.children.length) summary.append(chips);
+    for (const failure of failures.slice(0, 5)) {
+      const item = document.createElement('div');
+      item.className = 'diag-item';
+      const title = document.createElement('strong');
+      title.textContent = (failure.label || failure.category || '未分类') + ' · ' + (failure.filename || failure.id || '');
+      const error = document.createElement('small');
+      error.textContent = failure.error || '（无错误文本）';
+      const suggestion = document.createElement('p');
+      suggestion.textContent = failure.suggestion || failure.cause || '';
+      item.append(title, error, suggestion);
+      list.append(item);
+    }
+    if (warnings) {
+      const text = Array.isArray(data.warnings) ? data.warnings.filter(Boolean).join(' · ') : '';
+      warnings.hidden = !text;
+      warnings.textContent = text;
+    }
+  } catch (error) {
+    summary.textContent = '失败诊断读取失败：' + String((error && error.message) || error);
+  } finally {
+    diagnosisLoading = false;
+  }
+}
 function renderTasks() {
   const panel = $('taskPanel'), list = taskState.items || [];
   if (!panel) return;
   const count = $('taskCount');
   if (count) { count.textContent = String(list.length); count.hidden = !list.length; }
-  panel.hidden = !list.length;
+  const modeCount = $('modeTaskCount');
+  if (modeCount) { modeCount.textContent = String(list.length); modeCount.hidden = !list.length; }
+  const empty = $('taskEmpty');
+  if (empty) empty.hidden = list.length > 0;
+  const clear = $('clearTasks');
+  if (clear) clear.hidden = !list.length;
+  panel.hidden = !taskPanelVisible();
   renderOfflineQueue();
   if (!list.length) { $('taskList') && $('taskList').replaceChildren(); $('taskEvidence') && $('taskEvidence').replaceChildren(); summarizeTasks(list, 0, ''); return; }
   const box = $('taskList'); if (!box) return;
@@ -1534,7 +1647,7 @@ function stopPolling() {
 }
 
 $('clearResults').onclick=async()=>{if(!confirm('清除扩展提交记录后，这些页面可再次发送。请先核对 CFT，避免重复任务；不会删除 CFT 中的下载记录。'))return;try{const r=await ext.runtime.sendMessage({type:'cft-batch-clear'});if(r.ok){renderJob(null);$('feedback').textContent='扩展提交记录已清除；CFT 中的任务未改动';}else $('feedback').textContent=r.msg;}catch(_){$('feedback').textContent='清除失败，请重试';}};
-$('modeCurrent').onclick=()=>mode(false);$('modeBatch').onclick=()=>mode(true);
+$('modeCurrent').onclick=()=>setMode('current');$('modeBatch').onclick=()=>setMode('batch');$('modeTasks')?.addEventListener('click',()=>setMode('tasks'));
 if ($('depCheck')) $('depCheck').onclick = checkPageDependencies;
 if ($('depSend')) $('depSend').onclick = sendPageDependencies;
 if ($('depList')) $('depList').addEventListener('change', (e) => {
@@ -1558,11 +1671,13 @@ if ($('depBatchList')) $('depBatchList').addEventListener('change', (e) => {
   renderDepBatchPanel();
 });
 $('scope').onchange=refresh;$('refresh').onclick=()=>{refresh();health();};$('search').oninput=render;
-for (const id of ['fType', 'fBase', 'fState', 'fSub', 'fDl', 'sort']) { const el = $(id); if (el) el.onchange = render; }
+const onFilterChange = () => { saveFilters(); render(); };
+for (const id of FILTER_IDS) { const el = $(id); if (el) el.onchange = onFilterChange; }
 const clearFiltersBtn = $('clearFilters');
 if (clearFiltersBtn) clearFiltersBtn.onclick = () => {
   for (const id of ['fType', 'fBase', 'fState', 'fSub', 'fDl']) { const el = $(id); if (el) el.value = ''; }
   if ($('sort')) $('sort').value = 'tab';
+  saveFilters();
   render();
   $('feedback').textContent = '已清空筛选项与排序；搜索关键词保留，可在上方搜索框单独清除。';
 };
@@ -1594,6 +1709,8 @@ try {
 } catch (_) {}
 const taskRefresh = $('taskRefresh');
 $('assetHealthBtn')?.addEventListener('click', checkAssetHealth);
+$('taskDiagnosis')?.addEventListener('click', loadFailureDiagnosis);
+$('diagnosisClose')?.addEventListener('click', () => { const panel = $('diagnosisPanel'); if (panel) panel.hidden = true; });
 if (taskRefresh) taskRefresh.onclick = () => { taskState.items.forEach(it => { if (it.cft && !it.cft.terminal) it.cft = null; }); renderTasks(); pollTasks(); refreshStatuses({ force: true }); };
 const clearTasksBtn = $('clearTasks');
 if (clearTasksBtn) clearTasksBtn.onclick = async () => { await clearTasks(); stopTaskPolling(); $('feedback').textContent = '已清除扩展里的下载状态跟踪；CFT 中的任务与文件没有改动。'; };
@@ -1641,16 +1758,17 @@ document.addEventListener('DOMContentLoaded',async()=>{
       $('modelName').textContent = currentPage.kind === 'image'
         ? ('Civitai 图片 #' + currentPage.imageId) : (PD.cleanTitle(tab.title) || ('Civitai 模型 #' + currentPage.modelId));
       $('modelUrl').textContent = currentPage.url;
-      mode(false);
+      setMode('current');
     } else {
       $('modelName').textContent = '当前页面不是 C 站模型页';
       $('modelUrl').textContent = '可以切换到“批量标签页”，发送其它已打开的模型页。';
-      mode(true);
+      setMode('batch');
     }
     renderDepPanel();
+    await loadFilters();
     await status();await refresh();await health();
   }
-  catch(_){$('feedback').textContent='扩展初始化失败，请重新加载';}
+  catch(e){console.error('CFT 扩展初始化失败', e);$('feedback').textContent='扩展初始化失败，请重新加载';}
   startPolling();
   if ((taskState.items || []).length) pollTasks();
 });
