@@ -523,7 +523,6 @@ async function repairLoraRefs() {
     app.graph.setDirtyCanvas(true, true);
     toast(`已按对照名修复 ${fixed.length} 个 LoRA 引用（未保存，确认后自行保存工作流）`,
       fixed.slice(0, 4).join("；") + (fixed.length > 4 ? " …" : ""));
-    scheduleWorkflowCheck(300);
   } else if (res.ambiguous.length) {
     toast("有引用对应多个本地文件，未改动", res.ambiguous.slice(0, 4).map(x => x.ref).join("；"));
   } else if (res.missing.length) {
@@ -533,96 +532,8 @@ async function repairLoraRefs() {
   }
 }
 
-// ===== 工作流体检横幅（v0.7.0）=====
-// 加载工作流后自动体检 lora_name：能按对照名修的、命中多个文件的、本地确实没有的分开报；
-// 「按对照名修复」复用上面的显式修复，不静默改节点。横幅按「当前名单」去重，改名后才重报。
-let wfBanner = null;
-let wfSig = "";
-let wfDismissed = "";
-let wfTimer = 0;
-
-function hideWorkflowBanner() {
-  if (wfBanner) { wfBanner.remove(); wfBanner = null; }
-}
-
-function showWorkflowBanner(res) {
-  const sig = JSON.stringify([res.fixable.map(x => x.ref), res.ambiguous.map(x => x.ref), res.missing]);
-  if (!res.fixable.length && !res.ambiguous.length && !res.missing.length) {
-    wfSig = "";
-    hideWorkflowBanner();
-    return;
-  }
-  if (sig === wfSig && wfBanner) return;
-  wfSig = sig;
-  if (sig === wfDismissed) { hideWorkflowBanner(); return; }
-  hideWorkflowBanner();
-  const parts = [];
-  if (res.fixable.length) parts.push(`${res.fixable.length} 个可按对照名修复`);
-  if (res.ambiguous.length) parts.push(`${res.ambiguous.length} 个对应多个本地文件`);
-  if (res.missing.length) parts.push(`${res.missing.length} 个本地缺失`);
-  const box = document.createElement("div");
-  box.className = "cft-wf-banner";
-  box.innerHTML = `<span class="dot"></span>
-    <span class="txt">CFT：<b>${parts.join(" · ")}</b>（LoRA 引用）</span>
-    ${res.fixable.length ? '<button class="fix">按对照名修复</button>' : ""}
-    <button class="copy">复制名单</button>
-    <button class="x" title="本次先不看（工作流再变会重新提示）">✕</button>`;
-  document.body.appendChild(box);
-  wfBanner = box;
-  const fix = box.querySelector(".fix");
-  if (fix) fix.addEventListener("click", () => { repairLoraRefs().catch(e => console.error("[cft-lora-picker]", e)); });
-  box.querySelector(".copy").addEventListener("click", () => {
-    const lines = []
-      .concat(res.fixable.map(x => `${x.ref} → ${x.to}`))
-      .concat(res.ambiguous.map(x => `${x.ref} → ${x.hits.join(" / ")}`))
-      .concat(res.missing);
-    navigator.clipboard?.writeText(lines.join("\n"))
-      .then(() => toast("已复制 LoRA 引用名单", `${lines.length} 行`, "success"))
-      .catch(() => toast("复制失败", "浏览器剪贴板不可用", "warn"));
-  });
-  box.querySelector(".x").addEventListener("click", () => { wfDismissed = sig; hideWorkflowBanner(); });
-}
-
-async function checkWorkflowRefs() {
-  try {
-    const nodes = app.graph?._nodes || [];
-    if (!nodes.some(n => (n?.widgets || []).some(w => w?.name === "lora_name"))) {
-      hideWorkflowBanner();
-      return;
-    }
-    const d = await ensurePickerData();
-    const items = d?.items || [];
-    if (!items.length) return;
-    showWorkflowBanner(analyzeLoraRefs(nodes, items));
-  } catch (e) {
-    console.error("[cft-lora-picker] 工作流体检失败", e);
-  }
-}
-
-function scheduleWorkflowCheck(delay = 600) {
-  clearTimeout(wfTimer);
-  wfTimer = setTimeout(checkWorkflowRefs, delay);
-}
-
 app.registerExtension({
   name: "CFT.LoraStack",
-  async setup() {
-    try {
-      if (typeof app.loadGraphData === "function" && !app.__cftGraphHooked) {
-        app.__cftGraphHooked = true;
-        const orig = app.loadGraphData.bind(app);
-        app.loadGraphData = async function (...args) {
-          const r = await orig(...args);
-          scheduleWorkflowCheck(900);
-          return r;
-        };
-      }
-    } catch (e) { console.error("[cft-lora-picker] 工作流加载钩子安装失败", e); }
-    scheduleWorkflowCheck(1200);
-    setInterval(() => {
-      if (document.visibilityState === "visible") scheduleWorkflowCheck(0);
-    }, 15000);
-  },
   beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name === "LoraLoader") {
       // 展开为标准链的回退入口：只对带 cft_expanded 标记的节点追加菜单项

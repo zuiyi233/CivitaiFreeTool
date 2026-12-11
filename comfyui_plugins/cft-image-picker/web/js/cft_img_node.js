@@ -126,9 +126,67 @@ function setupNode(node) {
       `${sel.label} → 节点 #${node.id}`);
   }
 
+  // 校验选择：拿最新绝对路径 + 存在性；失败返回原因，不写节点
+  async function resolveSel(sel) {
+    let resp;
+    try {
+      resp = await fetch("/cftimg/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ src: sel.src, id: sel.id, path: sel.path }),
+      }).then(r => r.json());
+    } catch (e) {
+      return { ok: false, msg: String(e) };
+    }
+    if (!resp?.ok) return { ok: false, msg: resp?.msg || "resolve 不可用" };
+    if (!resp.exists) {
+      return { ok: false, msg: (resp.reason === "not_in_library"
+        ? (sel.src === "media" ? "该文件已不在媒体库（可能被移动/删除）。" : "该图已从参考图库删除。") : "")
+        + (resp.path ? `路径：${resp.path}` : "路径未知") };
+    }
+    return { ok: true, moved: !!resp.moved,
+             ref: { src: sel.src, id: sel.id, path: resp.path, label: sel.label } };
+  }
+
+  // 批量插入：每张图一个 CftLoadImage 节点，摆在本节点右侧；单张失败不影响其它张
+  async function applyMany(list) {
+    const done = [], failed = [];
+    for (const sel of list || []) {
+      const r = await resolveSel(sel);
+      if (r.ok) done.push(r.ref);
+      else failed.push(`${sel.label || sel.id}：${r.msg}`);
+    }
+    if (!done.length) {
+      toast("没有可插入的图片", failed.slice(0, 3).join("；") || "全部校验失败", "error");
+      return;
+    }
+    const LG = globalThis.LiteGraph;
+    if (!LG || typeof LG.createNode !== "function") {
+      toast("无法创建节点", "LiteGraph 不可用（前端版本不支持）", "error");
+      return;
+    }
+    let created = 0;
+    done.forEach((ref, i) => {
+      const n = LG.createNode("CftLoadImage");
+      if (!n) return;
+      n.pos = [node.pos[0] + 340 + (i % 3) * 320, node.pos[1] - 80 + Math.floor(i / 3) * 250];
+      app.graph.add(n);
+      const w = (n.widgets || []).find(x => x.name === "img_ref");
+      if (w) w.value = JSON.stringify(ref);
+      created++;
+    });
+    if (!created) { toast("没有插入任何节点", "CftLoadImage 节点类型不可用", "error"); return; }
+    app.graph.setDirtyCanvas(true, true);
+    toast(`已插入 ${created} 个图像选择节点`,
+      failed.length ? `${failed.length} 张未插入：${failed.slice(0, 2).join("；")}` : (done[0].label || ""));
+  }
+
   function open() {
-    openImgPicker({ current: internal && internal.path ? internal : null, onApply: (sel) => apply(sel) })
-      .catch(e => console.error("[cft-image-picker]", e));
+    openImgPicker({
+      current: internal && internal.path ? internal : null,
+      onApply: (sel) => apply(sel),
+      onApplyMany: (list) => applyMany(list),
+    }).catch(e => console.error("[cft-image-picker]", e));
   }
 
   w.render = render;   // onConfigure（工作流加载）后补渲染用

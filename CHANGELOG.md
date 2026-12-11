@@ -25,6 +25,12 @@
   新增 `/cft/translate`，详情页「译」按需显示机器翻译（不写盘）。
 - cft-image-picker v0.3.0：详情侧栏提示词/负面提示词旁新增「译」，经 `/cftimg/translate`
   显示机器翻译，提示词原文与工作流不变。
+- cft-lora-picker v0.8.0：工作流体检扩到全类型（checkpoint / LoRA / VAE / UNet / CLIP / CLIP Vision /
+  ControlNet / 放大 / Style / GLIGEN / 超网络 / PhotoMaker），面板逐条给类型与节点号；缺失项可搜
+  C 站候选（版本 + 文件 + 体积）并加入桌面端下载队列（新路由 `/cft/check`、`/cft/deps/search`、
+  `/cft/deps/download`；服务端 `model_health.py` 复用 `.cft.json` 对照名与 LoRA 富索引）。
+- cft-image-picker v0.4.0：选择器方向键网格导航、`/` 聚焦搜索、「按最近使用」排序、
+  卡片「＋」批量选择与「插入 N 个节点」（每张图一个 CftLoadImage，右侧排布）。
 - cft-lora-picker v0.7.0：工作流体检横幅（加载即检查 `lora_name`，分开报可修复 / 多义 / 缺失，
   一键复用对照名修复，不静默改节点）；节点 chips 加序号、拖拽排序、Alt+↑/↓ 重排与
   键盘操作（↑↓ 移动 / Space 停用 / Delete 移除 / Enter 打开选择器）；选择器支持方向键

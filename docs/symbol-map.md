@@ -37,7 +37,7 @@ python scripts/symbol-map.py --audit    # 候选符号排名，给人工挑选�
 | 指标 | 数量 |
 | --- | --- |
 | Python 产品文件（定义域） | 111 |
-| Python 引用方文件（含 tests/scripts/skills） | 334 |
+| Python 引用方文件（含 tests/scripts/skills） | 335 |
 | JS 文件（TypeScript AST） | 106 |
 | CSS / HTML 文件 | 53 / 8 |
 | 模块级符号总数 | 2599 |
