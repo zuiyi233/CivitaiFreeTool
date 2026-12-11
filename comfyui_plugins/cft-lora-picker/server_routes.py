@@ -23,7 +23,7 @@ import urllib.request
 from aiohttp import web
 from server import PromptServer
 
-from . import desktop_bridge, scanner
+from . import desktop_bridge, model_health, scanner
 
 _THUMB_W = 440
 _WIDTH_RE = re.compile(r"/(?:width|original=true)[^/]*/")
@@ -293,6 +293,72 @@ async def _handle_translate(request):
     return web.json_response({"ok": True, "items": data})
 
 
+_MAX_CHECK_REFS = 300
+
+
+async def _json_body(request):
+    try:
+        body = json.loads((await request.read()).decode("utf-8", "replace") or "{}")
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+async def _handle_check(request):
+    """POST /cft/check {refs:[{type,name}]}：工作流模型引用体检（只读，不写盘）。
+
+    返回每条引用的 status：ok / alias（唯一对照名命中，带 to）/ ambiguous（带 hits）/ missing。
+    索引按类型缓存 60s，侧车变更最多延迟一个 TTL。"""
+    body = await _json_body(request)
+    refs = (body or {}).get("refs")
+    if not isinstance(refs, list):
+        return web.json_response({"ok": False, "msg": "refs 需为数组"}, status=400)
+    if len(refs) > _MAX_CHECK_REFS:
+        return web.json_response(
+            {"ok": False, "msg": "单次最多 %d 条引用" % _MAX_CHECK_REFS}, status=400)
+    cleaned = [{"type": str(r.get("type") or "")[:60], "name": str(r.get("name") or "")[:400]}
+               for r in refs if isinstance(r, dict)]
+    loop = asyncio.get_running_loop()
+    results = await loop.run_in_executor(None, model_health.resolve_many, cleaned)
+    return web.json_response({"ok": True, "results": results})
+
+
+async def _handle_deps_search(request):
+    """POST /cft/deps/search {query,limit,nsfw,types}：经桌面端搜 C 站候选（只读，不入队）。"""
+    body = await _json_body(request)
+    if body is None:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    query = str(body.get("query") or "").strip()[:300]
+    if not query:
+        return web.json_response({"ok": False, "msg": "搜索词为空"}, status=400)
+    try:
+        limit = max(1, min(20, int(body.get("limit") or 8)))
+    except (TypeError, ValueError):
+        limit = 8
+    cursor = str(body.get("cursor") or "").strip()[:40]
+    loop = asyncio.get_running_loop()
+    ok, data = await loop.run_in_executor(
+        None, desktop_bridge.search_candidates, query, limit,
+        bool(body.get("nsfw")), str(body.get("types") or ""), cursor)
+    if not ok:
+        return web.json_response({"ok": False, "desktop": False, "msg": data})
+    return web.json_response(data)
+
+
+async def _handle_deps_download(request):
+    """POST /cft/deps/download {items:[{model_id,version_id,file_ids}]}：显式加入桌面端下载队列。"""
+    body = await _json_body(request)
+    items = (body or {}).get("items")
+    if not isinstance(items, list) or not items:
+        return web.json_response({"ok": False, "msg": "items 需为非空数组"}, status=400)
+    loop = asyncio.get_running_loop()
+    ok, data = await loop.run_in_executor(
+        None, desktop_bridge.download_dependencies, items[:50])
+    if not ok:
+        return web.json_response({"ok": False, "desktop": False, "msg": data})
+    return web.json_response(data)
+
+
 async def _handle_reveal(request):
     try:
         body = json.loads((await request.read()).decode("utf-8", "replace") or "{}")
@@ -313,4 +379,8 @@ def register_routes():
     routes.get("/cft/detail")(_handle_detail)
     routes.post("/cft/reveal")(_handle_reveal)
     routes.post("/cft/translate")(_handle_translate)
-    print("[cft-lora-picker] 路由已注册：/cft/loras /cft/preview /cft/detail /cft/reveal /cft/translate")
+    routes.post("/cft/check")(_handle_check)
+    routes.post("/cft/deps/search")(_handle_deps_search)
+    routes.post("/cft/deps/download")(_handle_deps_download)
+    print("[cft-lora-picker] 路由已注册：/cft/loras /cft/preview /cft/detail /cft/reveal "
+          "/cft/translate /cft/check /cft/deps/search /cft/deps/download")

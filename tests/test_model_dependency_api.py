@@ -68,6 +68,16 @@ class SearchTests(unittest.TestCase):
                      "type": "Model", "primary": True, "hashes": {"SHA256": "CD" * 32}},
                     {"id": 4, "name": "training.zip", "sizeKB": 99, "type": "Training Data"},
                 ],
+                "images": [
+                    {"type": "image", "nsfwLevel": 1, "width": 2698, "height": 1158,
+                     "url": "https://image.civitai.com/u1/original=true/1917130.jpeg"},
+                    {"type": "video", "nsfwLevel": 1,
+                     "url": "https://image.civitai.com/u1/original=true/1917131.mp4"},
+                    {"type": "image", "nsfwLevel": 4, "width": 800, "height": 1200,
+                     "url": "https://image.civitai.com/u1/width=450/1917132.jpeg"},
+                    {"type": "image", "url": "https://image.civitai.com/u1/original=true/1917133.jpeg"},
+                    {"type": "image", "url": "https://image.civitai.com/u1/original=true/1917134.jpeg"},
+                ],
             }],
         }], "metadata": {"totalItems": 1}}
 
@@ -85,6 +95,43 @@ class SearchTests(unittest.TestCase):
         self.assertEqual([f["name"] for f in version["files"]], ["watercolor.safetensors"])
         self.assertEqual(version["file_count"], 1)
         self.assertEqual(out["items"][0]["stats"], {"downloads": 12, "thumbs_up": 3})
+
+    def test_candidate_images_are_thumbnailed_and_capped(self):
+        a = make_api()
+        a.api._get.return_value = self.sample()
+        out = json.loads(a.search_model_candidates("watercolor"))
+        images = out["items"][0]["versions"][0]["images"]
+        self.assertEqual(len(images), 3)                     # 视频跳过 + 上限 3 张
+        self.assertEqual(images[0]["thumb"],
+                         "https://image.civitai.com/u1/width=160,optimized=true/1917130.jpeg")
+        self.assertEqual(images[1]["thumb"],
+                         "https://image.civitai.com/u1/width=160,optimized=true/1917132.jpeg")
+        self.assertEqual(images[0]["nsfw_level"], 1)
+        self.assertEqual(images[0]["url"], "https://image.civitai.com/u1/original=true/1917130.jpeg")
+
+    def test_thumb_url_refuses_unrewritable_urls(self):
+        self.assertEqual(webui.Api._candidate_thumb("https://example.com/a/b.jpeg"), "")
+        self.assertEqual(webui.Api._candidate_thumb("https://image.civitai.com/u1/1917130.jpeg"), "")
+        self.assertEqual(webui.Api._candidate_thumb(""), "")
+        self.assertEqual(webui.Api._candidate_thumb(
+            "https://image.civitai.com/u1/original=true/1.jpeg?x=1", 96),
+            "https://image.civitai.com/u1/width=96,optimized=true/1.jpeg")
+
+    def test_cursor_is_passed_through_and_next_cursor_returned(self):
+        a = make_api()
+        data = self.sample()
+        data["metadata"] = {"nextCursor": "20"}
+        a.api._get.return_value = data
+        out = json.loads(a.search_model_candidates("watercolor", cursor="20"))
+        self.assertEqual(a.api._get.call_args.args[1]["cursor"], "20")
+        self.assertEqual(out["next_cursor"], "20")
+
+    def test_no_cursor_param_and_empty_next_cursor(self):
+        a = make_api()
+        a.api._get.return_value = self.sample()
+        out = json.loads(a.search_model_candidates("watercolor"))
+        self.assertNotIn("cursor", a.api._get.call_args.args[1])
+        self.assertEqual(out["next_cursor"], "")
 
     def test_empty_query_is_rejected_without_network(self):
         a = make_api()

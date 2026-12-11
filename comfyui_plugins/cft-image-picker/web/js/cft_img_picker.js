@@ -22,6 +22,30 @@ import { clampPanelSize, computePanelPosition, clampCtxMenu, hasRevealPath, copy
 let LIB_CACHE = null;       // 侧栏要用的条目缓存（按 src+id 索引）
 const LORA_NAMES_TTL = 600000;
 
+// 「最近使用」：只记 src:id，用于排序；不写盘、不影响图片本身
+const RECENT_KEY = "cftip_recent";
+let RECENT = loadRecent();
+function loadRecent() {
+  try {
+    const v = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    return Array.isArray(v) ? v.filter(x => typeof x === "string") : [];
+  } catch { return []; }
+}
+function rememberRecent(key) {
+  const text = String(key || "");
+  if (!text) return;
+  RECENT = [text].concat(RECENT.filter(k => k !== text)).slice(0, 200);
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(RECENT)); } catch { }
+}
+function recentRank(it) {
+  const idx = RECENT.indexOf(`${it.src}:${it.image_id}`);
+  return idx < 0 ? Number.MAX_SAFE_INTEGER : idx;
+}
+function sortRecent(items) {
+  return (items || []).slice().sort((a, b) => recentRank(a) - recentRank(b)
+    || String(a.label || a.filename || "").localeCompare(String(b.label || b.filename || "")));
+}
+
 let overlay = null;
 let escHandler = null;
 let loraNamesCache = { at: 0, names: null };
@@ -131,6 +155,13 @@ const CSS = `
   border-radius: 50%; border: 1.5px solid rgba(255,255,255,.8); background: rgba(0,0,0,.4);
   display: flex; align-items: center; justify-content: center; font-size: 11px; color: transparent; }
 .cftip-card.sel .cftip-tick { background: ${ACCENT}; border-color: ${ACCENT}; color: #fff; }
+.cftip-card.kb { outline: 2px solid #7db4e0; outline-offset: -2px; }
+.cftip-card.multi { border-color: #7db4e0; box-shadow: 0 0 0 1.5px #7db4e0; }
+.cftip-card .cftip-mt { position: absolute; right: 6px; bottom: 6px; width: 18px; height: 18px;
+  border-radius: 50%; border: 1.5px solid rgba(255,255,255,.75); background: rgba(0,0,0,.45);
+  display: flex; align-items: center; justify-content: center; font-size: 11px;
+  color: rgba(255,255,255,.85); cursor: pointer; z-index: 2; }
+.cftip-card.multi .cftip-mt { background: #3b82f6; border-color: #3b82f6; color: #fff; }
 .cftip-card .cftip-bb { position: absolute; top: 6px; right: 6px; font-size: 9.5px; padding: 1.5px 6px;
   border-radius: 8px; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.4); }
 .cftip-card .cftip-fav { position: absolute; top: 27px; right: 6px; font-size: 11px; }
@@ -307,7 +338,7 @@ function matchLocalLora(name, locals) {
   return best;
 }
 
-export async function openImgPicker({ current = null, onApply } = {}) {
+export async function openImgPicker({ current = null, onApply, onApplyMany } = {}) {
   if (!document.getElementById("cftip-style")) {
     const st = document.createElement("style");
     st.id = "cftip-style";
@@ -322,6 +353,8 @@ export async function openImgPicker({ current = null, onApply } = {}) {
     compact: false, page: 1,
     sel: (current && current.src && current.id != null) ? { src: current.src, id: current.id } : null,
     detail: null,
+    multi: new Map(),                         // key -> true：批量插入选择
+    hi: 0,                                    // 键盘高亮下标（当前页）
   };
   let DATA = null;          // 最近一次 /cftimg/library 响应
   let seq = 0;              // 竞态防护：只渲染最后一次请求的结果
@@ -337,6 +370,8 @@ export async function openImgPicker({ current = null, onApply } = {}) {
   let clickTimer = 0;
   let clickKey = "";
   let asideLeaveTimer = 0;
+  let kbHandler = null;
+  let lastItems = [];
 
   const close = () => {
     hidePanel();
@@ -345,6 +380,7 @@ export async function openImgPicker({ current = null, onApply } = {}) {
     back.remove();
     overlay = null;
     if (escHandler) document.removeEventListener("keydown", escHandler);
+    if (kbHandler) document.removeEventListener("keydown", kbHandler);
   };
   escHandler = (ev) => {
     if (ev.key !== "Escape") return;
@@ -354,6 +390,35 @@ export async function openImgPicker({ current = null, onApply } = {}) {
     close();
   };
   document.addEventListener("keydown", escHandler);
+  kbHandler = (ev) => {
+    const tag = String(ev.target?.tagName || "").toUpperCase();
+    const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    if (ev.key === "/" && !typing) { ev.preventDefault(); qInput.focus(); return; }
+    if (typing || tag === "BUTTON" || tag === "A") return;
+    if (ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") {
+      const it = lastItems[state.hi];
+      if (!it) return;
+      ev.preventDefault();
+      if (ev.key === "Enter") toggleSelect(keyOf(it));
+      else toggleMulti(keyOf(it));
+      return;
+    }
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(ev.key)) return;
+    if (!lastItems.length) return;
+    ev.preventDefault();
+    const cols = Math.max(1, (getComputedStyle(grid).gridTemplateColumns || "").split(" ").filter(Boolean).length);
+    const i = Math.max(0, state.hi);
+    let next = i;
+    if (ev.key === "ArrowRight") next = i + 1;
+    else if (ev.key === "ArrowLeft") next = i - 1;
+    else if (ev.key === "ArrowDown") next = i + cols;
+    else if (ev.key === "ArrowUp") next = i - cols;
+    else if (ev.key === "Home") next = 0;
+    else if (ev.key === "End") next = lastItems.length - 1;
+    state.hi = Math.max(0, Math.min(lastItems.length - 1, next));
+    paintHighlight();
+  };
+  document.addEventListener("keydown", kbHandler);
   back.addEventListener("mousedown", (ev) => { if (ev.target === back) close(); });
 
   back.innerHTML = `<div class="cftip">
@@ -367,6 +432,7 @@ export async function openImgPicker({ current = null, onApply } = {}) {
     </div>
     <div class="cftip-foot"><span class="cftip-count">—</span>
       <span class="cftip-pg" data-pg></span>
+      <button class="cftip-btn" data-apply-many disabled>插入多个节点</button>
       <button class="cftip-btn cftip-btnp" data-apply disabled>应用到节点</button></div>
   </div>`;
 
@@ -378,6 +444,7 @@ export async function openImgPicker({ current = null, onApply } = {}) {
   const countEl = root.querySelector(".cftip-count");
   const pgEl = root.querySelector("[data-pg]");
   const applyBtn = root.querySelector("[data-apply]");
+  const manyBtn = root.querySelector("[data-apply-many]");
   const qInput = root.querySelector("[data-q]");
 
   root.querySelector(".cftip-x").addEventListener("click", close);
@@ -564,14 +631,17 @@ export async function openImgPicker({ current = null, onApply } = {}) {
 
   async function load() {
     const my = ++seq;
-    const ps = new URLSearchParams({ page: String(state.page), page_size: "100" });
+    // 「按最近使用」要跨页排：一次取满 500（服务端硬上限），否则只在当前 100 张里排序
+    const pageSize = state.sort === "recent" ? 500 : 100;
+    const ps = new URLSearchParams({ page: String(state.page), page_size: String(pageSize) });
     if (state.src === "media") {
       // 媒体资源库：kind/starred/q/sort 全在桌面端 lib_list 服务端筛（键名见 media_library）
       ps.set("src", "media");
       ps.set("q", state.q);
       if (state.kind) ps.set("kind", state.kind);
       if (state.starred) ps.set("starred", "1");
-      ps.set("sort", state.sort);
+      ps.set("sort", state.sort === "recent"
+        ? (state.src === "media" ? "time_desc" : "saved") : state.sort);
     } else {
       ps.set("src", state.src);
       ps.set("q", state.q);
@@ -580,7 +650,8 @@ export async function openImgPicker({ current = null, onApply } = {}) {
       ps.set("ratio", state.ratio);   // input 源无元数据会忽略；reference 源服务端等值筛
       ps.set("starred", state.starred ? "1" : "");
       ps.set("nsfw", state.nsfw ? "show" : "hide");
-      ps.set("sort", state.sort);
+      ps.set("sort", state.sort === "recent"
+        ? (state.src === "media" ? "time_desc" : "saved") : state.sort);
     }
     grid.innerHTML = '<div class="cftip-loading">加载中…</div>';
     try {
@@ -617,6 +688,7 @@ export async function openImgPicker({ current = null, onApply } = {}) {
         <select class="cftip-sort" data-sort>
           <option value="saved"${state.sort === "saved" ? " selected" : ""}>按保存时间</option>
           <option value="created"${state.sort === "created" ? " selected" : ""}>按创建时间</option>
+          <option value="recent"${state.sort === "recent" ? " selected" : ""}>按最近使用（前 500 张）</option>
         </select>` +
         ratioSelectHtml(items, state.ratio);
     }
@@ -631,6 +703,7 @@ export async function openImgPicker({ current = null, onApply } = {}) {
           <option value="added_desc"${state.sort === "added_desc" ? " selected" : ""}>按入库时间</option>
           <option value="name_asc"${state.sort === "name_asc" ? " selected" : ""}>按文件名</option>
           <option value="size_desc"${state.sort === "size_desc" ? " selected" : ""}>按文件大小</option>
+          <option value="recent"${state.sort === "recent" ? " selected" : ""}>按最近使用（前 500 张）</option>
         </select>`;
     }
     html += `<button class="cftip-fchip${state.compact ? " on" : ""}" data-dens>紧凑</button>`;
@@ -684,8 +757,10 @@ export async function openImgPicker({ current = null, onApply } = {}) {
       : `<img loading="lazy" src="${esc(it.preview)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
       <div class="cftip-ph" style="display:none;background:${placeholderColor(it.label || it.filename)}">${esc((it.label || it.filename || "?").charAt(0).toUpperCase())}</div>`;
     // v0.2.1：卡片零按钮——操作收进迷你 ℹ 的 hover 面板 / 右键菜单 / 双击
-    return `<div class="cftip-card${sel ? " sel" : ""}${hl ? " hl" : ""}" data-key="${esc(keyOf(it))}">
+    const picked = state.multi.has(keyOf(it));
+    return `<div class="cftip-card${sel ? " sel" : ""}${hl ? " hl" : ""}${picked ? " multi" : ""}" data-key="${esc(keyOf(it))}">
       <span class="cftip-tick">✓</span>
+      <span class="cftip-mt" title="加入批量选择（插入多个节点）">${picked ? "✓" : "＋"}</span>
       ${it.starred ? '<span class="cftip-fav">⭐</span>' : ""}
       <span class="cftip-bb" style="background:${badgeBg}">${esc(badge)}</span>
       <span class="cftip-mini-info" data-mini title="悬停预览 · 点击开详情 · 双击卡片开详情">i</span>
@@ -702,7 +777,8 @@ export async function openImgPicker({ current = null, onApply } = {}) {
     hideCtxMenu();
     hidePanel();
     renderFilters();
-    const items = DATA?.items || [];
+    const raw = DATA?.items || [];
+    const items = state.sort === "recent" ? sortRecent(raw) : raw;
     const total = DATA?.total ?? 0;
     const emptyHint = state.src === "media" && DATA?.ok && !total
       ? "媒体库为空——请到桌面端设置页配置资源目录并扫描"
@@ -711,7 +787,12 @@ export async function openImgPicker({ current = null, onApply } = {}) {
       : `<div class="cftip-empty">${esc(emptyHint)}</div>`;
     const page = DATA?.page ?? state.page;
     const pages = Math.max(1, Math.ceil(total / (DATA?.page_size || 100)));
-    countEl.innerHTML = DATA?.ok ? `共 <b>${total}</b> 张${state.sel ? " · 已选 1 张" : ""}` : "不可用";
+    const picked = state.multi.size;
+    countEl.innerHTML = DATA?.ok
+      ? `共 <b>${total}</b> 张${state.sel ? " · 已选 1 张" : ""}${picked ? " · 批量 " + picked + " 张" : ""}`
+      : "不可用";
+    manyBtn.disabled = !picked;
+    manyBtn.textContent = picked ? `插入 ${picked} 个节点` : "插入多个节点";
     pgEl.innerHTML = pages > 1 ? `
       <button data-prev${page <= 1 ? " disabled" : ""}>◀</button>
       <span>第 ${page} / ${pages} 页</span>
@@ -733,7 +814,17 @@ export async function openImgPicker({ current = null, onApply } = {}) {
 
     root.classList.toggle("with-detail", !!state.detail);
     renderDetail();
+    lastItems = items;
+    state.hi = items.length ? Math.max(0, Math.min(items.length - 1, Number(state.hi) || 0)) : -1;
     bindCards(items);
+    paintHighlight();
+  }
+
+  function paintHighlight() {
+    const cards = Array.from(grid.querySelectorAll(".cftip-card"));
+    cards.forEach((c, i) => c.classList.toggle("kb", i === state.hi));
+    const cur = cards[state.hi];
+    if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" });
   }
 
   function bindCards(items) {
@@ -749,6 +840,8 @@ export async function openImgPicker({ current = null, onApply } = {}) {
       // 单击延时 250ms 选中（给 dblclick 让路）；dblclick 取消单击定时器并打开详情侧栏
       card.addEventListener("click", (ev) => {
         if (ev.target.closest(".cftip-mini-info")) return;
+        if (ev.target.closest(".cftip-mt")) { ev.stopPropagation(); toggleMulti(key); return; }
+        if (ev.ctrlKey || ev.metaKey || ev.shiftKey) { ev.preventDefault(); toggleMulti(key); return; }
         clearTimeout(clickTimer);
         clickKey = key;
         clickTimer = setTimeout(() => { clickTimer = 0; toggleSelect(key); }, 250);
@@ -773,6 +866,12 @@ export async function openImgPicker({ current = null, onApply } = {}) {
         });
       }
     });
+  }
+
+  function toggleMulti(key) {
+    if (state.multi.has(key)) state.multi.delete(key);
+    else state.multi.set(key, true);
+    render();
   }
 
   function toggleSelect(key) {
@@ -926,10 +1025,29 @@ export async function openImgPicker({ current = null, onApply } = {}) {
     qTimer = setTimeout(() => { state.q = this.value.trim(); state.page = 1; load(); }, 300);
   });
 
+  manyBtn.addEventListener("click", () => {
+    const list = [];
+    for (const key of state.multi.keys()) {
+      const it = LIB_CACHE.get(key);
+      if (!it) continue;
+      list.push({
+        src: it.src,
+        id: it.src === "reference" ? it.image_id : String(it.image_id),
+        path: it.path || "",
+        label: it.label || it.filename || "",
+      });
+      rememberRecent(key);
+    }
+    if (!list.length) { toast("批量选择已过期", "请重新点选图片"); return; }
+    onApplyMany?.(list);
+    close();
+  });
+
   applyBtn.addEventListener("click", () => {
     if (!state.sel) return;
     const it = LIB_CACHE.get(`${state.sel.src}:${state.sel.id}`);
     if (!it) { toast("选中的图片数据已过期", "请重新点选"); return; }
+    rememberRecent(`${state.sel.src}:${state.sel.id}`);
     onApply?.({
       src: it.src,
       id: it.src === "reference" ? it.image_id : String(it.image_id),

@@ -82,6 +82,55 @@ def reveal_dir(path):
         return False
 
 
+def search_candidates(query, limit=8, nsfw=False, types="", cursor=""):
+    """按名字搜 C 站候选（只读，不入队）。返回 (ok, payload|原因)。
+
+    走桌面端 `search_model_candidates`：同一套搜索词清洗与字段裁剪，
+    插件不自己拼 Civitai 请求，也就不会长出第二套限流/代理口径。
+    `cursor` 非空时取下一页；旧桌面端没有这个形参，此时退回第一页而不是报错。"""
+    args = [str(query or ""), int(limit or 8), bool(nsfw), str(types or "")]
+    if str(cursor or "").strip():
+        args = args + ["", str(cursor).strip()[:40]]
+    try:
+        raw = _rpc("search_model_candidates", args, 25.0)
+    except Exception:
+        if len(args) > 4:
+            try:
+                raw = _rpc("search_model_candidates", args[:4], 25.0)
+            except Exception:
+                return False, "桌面端未运行或搜索不可用（127.0.0.1:47531）"
+        else:
+            return False, "桌面端未运行或搜索不可用（127.0.0.1:47531）"
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return False, "搜索返回格式异常"
+    if not isinstance(raw, dict):
+        return False, "搜索返回格式异常"
+    return True, raw
+
+
+def download_dependencies(items):
+    """把用户明确选中的 {model_id, version_id, file_ids} 交给桌面端下载队列。
+
+    只透传选择结果；分流、防重复、版本校验仍由桌面端 `download_model_dependencies` 负责。"""
+    if not isinstance(items, list) or not items:
+        return False, "items 不能为空"
+    try:
+        raw = _rpc("download_model_dependencies", [items], 90.0)
+    except Exception:
+        return False, "桌面端未运行或下载接口不可用（127.0.0.1:47531）"
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return False, "下载返回格式异常"
+    if not isinstance(raw, dict):
+        return False, "下载返回格式异常"
+    return True, raw
+
+
 def translate(texts, timeout=60.0):
     """把文本成批交给桌面端翻译（显示用，不写盘、不改工作流）。
 
