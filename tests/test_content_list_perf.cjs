@@ -226,7 +226,10 @@ function installMocks() {
     ok('重查本页：忽略缓存查询并刷新徽章与计数');
 
     await page.click('[data-cft-send]');
-    await page.waitForFunction(() => (window.__batchSent || []).length === 1, null, { timeout: 5000 });
+    await page.waitForFunction(() => {
+      const note = document.querySelector('#cft-selection-bar .cft-bar-note');
+      return (window.__batchSent || []).length === 1 && note && /已提交 1 个/.test(note.textContent);
+    }, null, { timeout: 5000 });
     const sent = await page.evaluate(() => ({ urls: window.__batchSent[0],
       note: document.querySelector('#cft-selection-bar .cft-bar-note').textContent }));
     assert.deepEqual(sent.urls, ['https://civitai.com/models/1006'], '只提交确认未下载的模型：' + JSON.stringify(sent.urls));
