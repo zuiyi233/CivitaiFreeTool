@@ -40,6 +40,7 @@
       ],
       "js": [
         "lib/util.js",
+        "lib/log.js",
         "lib/model-status.js",
         "content/model-page.js",
         "content/list-status.js"
@@ -62,6 +63,7 @@
       ],
       "js": [
         "lib/util.js",
+        "lib/log.js",
         "lib/idb.js",
         "lib/model-status.js",
         "content/image-badge.js",

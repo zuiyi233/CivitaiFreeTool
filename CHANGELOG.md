@@ -4,6 +4,21 @@
 >
 > 本次版本轨：桌面 2 系列（当前 2.13.7），Chrome 2.8.6 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
 
+## 扩展热修：模型列表长列表不再越滚越卡
+
+> 只改 Chrome 扩展内容脚本与 manifest 的加载列表；扩展版本号暂不升（下次发版一起提 2.8.7），
+> 桌面端与 Firefox 轨不受影响。
+
+- **根因**：`content/list-status.js` 对 body 的每次 DOM 插入（含懒加载 `<img>`）都排一次扫描，
+  每次扫描 `querySelectorAll` 全页模型链接并对每张卡片读 `getBoundingClientRect()`（强制布局）。
+  页数越多扫描越贵，滚动时图片持续插入 → 扫描接连触发，主线程被布局拖住。
+- **修复**：只有可能带出模型链接的新增节点才排扫描（`<img>` 等叶子节点直接忽略）；IntersectionObserver
+  回调过之后视口外卡片不再读几何；扫描最小间隔 700ms；`closest()` 结果按锚点缓存；筛选只在状态变化时写 class。
+- **实测**（12 秒滚动 + 懒加载 + 追加卡片）：强制布局读取 8,609 → **0**，扫描 41 → 18 次。
+- **可观测性**：慢扫描（同步段 >120ms）写一条 `warn` 诊断日志（30 秒最多一条，含 `ms/anchors/near`）；
+  `lib/log.js` 加入内容脚本加载列表。
+- **回归**：新增 `tests/test_content_list_perf.cjs`（只插图片不扫描、IO 后不读几何、新卡片滚到视口仍补贴徽章），已进 CI。
+
 ## 插件 0.10.0 / 0.5.0：体检闭环、下载队列与选择器增强
 
 > 桌面端仍为 2.13.8；本批只改 ComfyUI 插件（`comfyui_plugins/`），替换 `custom_nodes` 后重启 ComfyUI 生效。

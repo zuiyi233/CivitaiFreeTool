@@ -1,0 +1,156 @@
+/* 模型列表页性能回归：懒加载图片与滚动不能触发整页重扫/强制布局。
+ *
+ * 现象（用户反馈）：C 站模型列表滚到五六页后，图片加载越来越慢、越来越卡。
+ * 原因是列表状态脚本对每次 DOM 插入（含懒加载的 <img>）都排一次扫描，每次扫描
+ * 对每张卡片读 getBoundingClientRect（强制布局），页数越多越慢。
+ *
+ * 这个测试用真浏览器断言三件事：
+ *   1) 只插入图片（不带模型链接）不排扫描；
+ *   2) IntersectionObserver 回调过之后，新增卡片不再逐张读几何（layoutReads 不随卡片数增长）；
+ *   3) 新卡片滚动到视口后仍会补上状态徽章（优化不能把功能关掉）。
+ *
+ * 跑法：PLAYWRIGHT_PATH=... PLAYWRIGHT_BROWSERS_PATH=... node tests/test_content_list_perf.cjs
+ */
+const fs = require('fs'), path = require('path'), assert = require('assert/strict');
+const root = path.resolve(__dirname, '..');
+const pwCandidates = [
+  process.env.PLAYWRIGHT_PATH,
+  path.join(root, '.tools', 'node_modules', 'playwright'),
+  path.join(root, 'node_modules', 'playwright'),
+].filter(Boolean);
+process.env.PLAYWRIGHT_BROWSERS_PATH = process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(root, '.tools', 'ms-playwright');
+let chromium = null;
+for (const candidate of pwCandidates) {
+  try { ({ chromium } = require(candidate)); break; } catch (_) { /* 试下一个 */ }
+}
+if (!chromium) {
+  console.log('SKIP 列表页性能：playwright 不可用（试过 ' + pwCandidates.join(' / ') + '）');
+  process.exit(0);
+}
+
+const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+const PAGE = (count) => `<!doctype html><html><head><meta charset="utf-8">
+<style>body{margin:0}article{display:flex;gap:8px;padding:6px;border-bottom:1px solid #eee;position:relative}
+article img{width:96px;height:96px;background:#ddd}</style></head><body>
+<div id="feed">${Array.from({ length: count }, (_, i) => `
+<article class="card" data-model="${1000 + i}"><a href="/models/${1000 + i}"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a>
+<div><b>Model ${i}</b></div></article>`).join("")}</div></body></html>`;
+
+function installMocks() {
+  window.__scans = 0;
+  window.__layoutReads = 0;
+  const qsa = Document.prototype.querySelectorAll;
+  Document.prototype.querySelectorAll = function (sel) {
+    if (String(sel).indexOf('/models/') >= 0) window.__scans++;
+    return qsa.apply(this, arguments);
+  };
+  const rect = Element.prototype.getBoundingClientRect;
+  Element.prototype.getBoundingClientRect = function () {
+    window.__layoutReads++;
+    return rect.apply(this, arguments);
+  };
+  const entries = {};
+  for (let i = 1000; i <= 1100; i++) {
+    entries[`model:${i}`] = { key: `model:${i}`, state: 'downloaded', checkedAt: Date.now(),
+      local: { model_name: `m${i}`, version_label: 'v1' } };
+  }
+  for (let i = 20000; i <= 20040; i++) {
+    entries[`model:${i}`] = { key: `model:${i}`, state: 'downloaded', checkedAt: Date.now(),
+      local: { model_name: `m${i}`, version_label: 'v1' } };
+  }
+  const store = { cftModelStatusV1: { version: 1, savedAt: Date.now(), entries } };
+  window.chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage(_msg, cb) { setTimeout(() => cb({ ok: true, byKey: {} }), 2); },
+      onMessage: { addListener() {} },
+    },
+    storage: {
+      local: {
+        get(key, cb) { setTimeout(() => cb({ [key]: store[key] }), 1); },
+        set(_v, cb) { if (typeof cb === 'function') cb(); },
+        remove(_k, cb) { if (typeof cb === 'function') cb(); },
+      },
+      onChanged: { addListener() {} },
+    },
+  };
+}
+
+(async () => {
+  let passed = 0;
+  const ok = (msg) => { passed++; console.log('OK ' + msg); };
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await page.route('https://civitai.com/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: PAGE(100) }));
+    await page.addInitScript(installMocks);
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await page.goto('https://civitai.com/models');
+    await page.addScriptTag({ content: read('chrome-extension/lib/util.js') });
+    await page.addScriptTag({ content: read('chrome-extension/lib/log.js') });
+    await page.addScriptTag({ content: read('chrome-extension/lib/model-status.js') });
+    await page.addScriptTag({ content: read('chrome-extension/content/list-status.js') });
+    await page.waitForTimeout(1600);
+
+    const badges = await page.locator('.cft-list-status').count();
+    assert.ok(badges > 0, '首屏卡片应贴出状态徽章，实际 ' + badges);
+    ok('首屏卡片贴出状态徽章（' + badges + ' 枚）');
+
+    const beforeImages = await page.evaluate(() => ({ scans: window.__scans, reads: window.__layoutReads }));
+    await page.evaluate(() => {
+      const cards = document.querySelectorAll('#feed article');
+      for (let i = 0; i < 300; i++) {
+        const img = document.createElement('img');
+        img.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+        cards[i % cards.length].appendChild(img);
+      }
+    });
+    await page.waitForTimeout(1200);
+    const afterImages = await page.evaluate(() => ({ scans: window.__scans, reads: window.__layoutReads }));
+    assert.equal(afterImages.scans - beforeImages.scans, 0,
+      '只插入图片不应触发列表扫描，实际 ' + (afterImages.scans - beforeImages.scans));
+    assert.equal(afterImages.reads - beforeImages.reads, 0,
+      '只插入图片不应读布局，实际 ' + (afterImages.reads - beforeImages.reads));
+    ok('插入 300 张图片：0 次扫描、0 次布局读取');
+
+    const beforeCards = await page.evaluate(() => ({ scans: window.__scans, reads: window.__layoutReads }));
+    await page.evaluate(() => {
+      const feed = document.getElementById('feed');
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < 40; i++) {
+        const n = 20000 + i;
+        const card = document.createElement('article');
+        card.className = 'card';
+        card.dataset.model = String(n);
+        card.innerHTML = `<a href="/models/${n}"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a><div>M${i}</div>`;
+        frag.appendChild(card);
+      }
+      feed.appendChild(frag);
+    });
+    await page.waitForTimeout(1600);
+    const afterCards = await page.evaluate(() => ({ scans: window.__scans, reads: window.__layoutReads }));
+    assert.ok(afterCards.scans - beforeCards.scans >= 1, '新增卡片应触发一次扫描');
+    assert.ok(afterCards.scans - beforeCards.scans <= 4,
+      '新增卡片不应反复重扫，实际 ' + (afterCards.scans - beforeCards.scans));
+    assert.equal(afterCards.reads - beforeCards.reads, 0,
+      'IO 回调过之后新增卡片不应逐张读几何，实际 ' + (afterCards.reads - beforeCards.reads));
+    ok('新增 40 张卡片：扫描 ' + (afterCards.scans - beforeCards.scans) + ' 次、0 次布局读取');
+
+    await page.evaluate(() => {
+      const card = document.querySelector('article[data-model="20010"]');
+      if (card) card.scrollIntoView({ block: 'center' });
+    });
+    await page.waitForTimeout(1800);
+    const badgeOnNewCard = await page.evaluate(() =>
+      !!document.querySelector('article[data-model="20010"] .cft-list-status'));
+    assert.equal(badgeOnNewCard, true, '滚动到新卡片后应补贴徽章（优化不能关掉功能）');
+    ok('滚到新卡片后补贴徽章');
+
+    assert.deepEqual(errors, [], 'no page errors');
+    console.log('PASSED ' + passed);
+  } finally {
+    await browser.close();
+  }
+})().catch((err) => { console.error(err && err.stack || err); process.exit(1); });

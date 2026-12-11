@@ -8,6 +8,7 @@
  */
 (function () {
   var MS = (typeof globalThis !== 'undefined' && globalThis.CFT && globalThis.CFT.modelStatus) || null;
+  var LOG = (typeof globalThis !== 'undefined' && globalThis.CFT && globalThis.CFT.log) || null;
   var CACHE_KEY = MS ? MS.CACHE_KEY : 'cftModelStatusV1';
   var BADGE_CLASS = 'cft-list-status';
   var MAX_QUERY = 200;
@@ -17,6 +18,10 @@
   var VIEW_MARGIN_PX = 320;
   var QUERY_REPEAT_MS = 15000;
   var QUERY_NEW_KEYS_MS = 1200;
+  var SCAN_MIN_GAP_MS = 700;      // 两次扫描的最小间隔：滚动/懒加载再密也不超过约 1.4 次/秒
+  var IO_TRUST_FRAMES = 1;        // IO 至少回调过一次后，observed 且不在 nearCards 的卡片直接视为视口外
+  var SCAN_SLOW_MS = 120;         // 单次扫描同步段超过这个时长就记一条诊断日志（30s 最多一条）
+  var PERF_LOG_GAP_MS = 30000;
   var FILTERS = [
     { key: 'all', label: '全部' },
     { key: 'not_downloaded', label: '未下载' },
@@ -26,6 +31,7 @@
   var FILTER_BAR_ID = 'cft-selection-bar';
   var FILTER_HIDDEN_CLASS = 'cft-filtered-out';
   var selectionFilter = 'all';
+  var ioSeen = false;      // IntersectionObserver 是否至少回调过一次（信任 nearCards 的前提）
   var selectionBar = null;
   var lastAnchors = [], lastEntries = {};
 
@@ -76,7 +82,9 @@
       var entry = info ? entries[info.key] : null;
       var state = entry && entry.state;
       var show = selectionFilter === 'all' || state === selectionFilter;
-      card.classList.toggle(FILTER_HIDDEN_CLASS, !show);
+      if (card.classList.contains(FILTER_HIDDEN_CLASS) === show) {
+        card.classList.toggle(FILTER_HIDDEN_CLASS, !show);
+      }
     });
     renderSelectionBar(anchors || [], entries || {});
   }
@@ -133,6 +141,8 @@
 
   var observer = null, scanTimer = 0, routeTimer = 0, armed = false, querying = false, handledPath = '';
   var lastQueryAt = 0, lastQuerySig = '', queryRetryTimer = 0, queryRetryAt = 0;
+  var lastScanAt = 0;
+  var lastPerfLogAt = 0;
   var cardObserver = null, observedCards = null, nearCards = null;
   var cachePromise = null;
 
@@ -168,13 +178,19 @@
     } catch (_) { return null; }
   }
 
+  var cardCache = new WeakMap();
   function cardOf(anchor) {
+    var cached = cardCache.get(anchor);
+    if (cached !== undefined) return cached;
+    var card;
     try {
-      return anchor.closest('article')
+      card = anchor.closest('article')
         || anchor.closest('[class*="mantine-Card"]')
         || anchor.closest('[data-testid*="card"]')
         || anchor.parentElement;
-    } catch (_) { return anchor.parentElement; }
+    } catch (_) { card = anchor.parentElement; }
+    try { cardCache.set(anchor, card); } catch (_) { /* 忽略 */ }
+    return card;
   }
 
   // 卡片视口观察：只给视口附近的卡片贴徽章、查状态，长列表滚走的不留 DOM。
@@ -191,6 +207,7 @@
     try {
       var obs = new IntersectionObserver(function (entries) {
         if (cardObserver !== obs) return;
+        ioSeen = true;
         var changed = false;
         for (var i = 0; i < entries.length; i++) {
           var card = entries[i].target;
@@ -227,6 +244,9 @@
   function nearCard(card) {
     if (!card) return false;
     if (nearCards && nearCards.has(card)) return true;
+    // IO 已经表态过的卡片（observed 但不在 nearCards）就是视口外：不再读几何，
+    // 否则长列表每次扫描都要对每张卡强制布局一次，页数越多越卡。
+    if (ioSeen && observedCards && observedCards.has(card)) return false;
     try {
       var r = card.getBoundingClientRect();
       var h = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
@@ -370,6 +390,26 @@
     });
   }
 
+  function nowMs() {
+    try {
+      return (typeof performance !== 'undefined' && performance.now)
+        ? performance.now() : Date.now();
+    } catch (_) { return Date.now(); }
+  }
+
+  // 主线程同步段的耗时（不含缓存/桥等待）：长列表卡不卡就看这一段。
+  function noteScanCost(started, anchorCount, nearCount) {
+    var ms = nowMs() - started;
+    if (ms < SCAN_SLOW_MS || !LOG) return;
+    var now = Date.now();
+    if (now - lastPerfLogAt < PERF_LOG_GAP_MS) return;
+    lastPerfLogAt = now;
+    try {
+      LOG.log('warn', 'list-status', '长列表扫描偏慢', null,
+        { ms: Math.round(ms), anchors: anchorCount, near: nearCount });
+    } catch (_) { /* 日志失败不影响页面 */ }
+  }
+
   async function scan() {
     if (!isTarget()) { clearAll(); return; }
     var anchors = collectAnchors();
@@ -377,6 +417,7 @@
     ensureSelectionBar();
     observeCards(anchors);
     var cache = await loadCache();
+    var scanStarted = nowMs();
     var now = Date.now();
     var entries = {}, unique = {}, nearKeys = {}, missing = [];
     // 状态条只读取已有缓存做整页计数；远离视口的卡片不查询、不贴徽章。
@@ -397,6 +438,7 @@
     lastEntries = entries;
     applyEntries(anchors, entries);
     applySelectionFilter(anchors, entries);
+    noteScanCost(scanStarted, anchors.length, Object.keys(nearKeys).length);
     if (!missing.length || querying || document.hidden) return;
     var requested = missing.slice(0, MAX_QUERY).map(function (m) {
       return { key: m.key, modelId: m.modelId, versionId: m.versionId, url: m.url };
@@ -436,11 +478,47 @@
 
   function scheduleScan() {
     if (scanTimer) return;
-    scanTimer = setTimeout(function () { scanTimer = 0; void scan(); }, SCAN_DEBOUNCE_MS);
+    var wait = Math.max(SCAN_DEBOUNCE_MS, lastScanAt + SCAN_MIN_GAP_MS - Date.now());
+    scanTimer = setTimeout(function () {
+      scanTimer = 0;
+      lastScanAt = Date.now();
+      void scan();
+    }, Math.max(0, wait));
   }
 
   function viewportChanged() {
     if (armed) scheduleScan();
+  }
+
+  // 懒加载图片会不断插入 <img>；这类变更不可能带出模型链接，排扫描只会让长列表越来越卡。
+  var IGNORE_TAGS = { IMG: 1, SOURCE: 1, PICTURE: 1, STYLE: 1, SCRIPT: 1, LINK: 1,
+                      VIDEO: 1, CANVAS: 1, SVG: 1, PATH: 1, BR: 1 };
+  function relevantNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    var el = node;
+    try {
+      if (el.id === FILTER_BAR_ID) return false;
+      if (el.classList && el.classList.contains(BADGE_CLASS)) return false;
+      var tag = String(el.tagName || '').toUpperCase();
+      if (IGNORE_TAGS[tag]) return false;
+      // 叶子节点（图片、占位块、文本容器）不可能含模型链接：直接判否，省掉 matches/querySelector
+      if (el.childElementCount === 0 && tag !== 'A') return false;
+      if (el.matches && el.matches('a[href*="/models/"]')) return true;
+      if (el.querySelector && el.querySelector('a[href*="/models/"]')) return true;
+    } catch (_) { /* 忽略 */ }
+    return false;
+  }
+
+  function onMutations(records) {
+    try {
+      if (document.hidden) return;            // 后台页不排扫描，可见时 visibilitychange 会补一次
+      for (var i = 0; i < records.length; i++) {
+        var added = records[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          if (relevantNode(added[j])) { scheduleScan(); return; }
+        }
+      }
+    } catch (e) { warn('onMutations failed', e); }
   }
 
   function arm() {
@@ -448,7 +526,7 @@
     armed = true;
     ensureCardObserver();
     try {
-      observer = new MutationObserver(scheduleScan);
+      observer = new MutationObserver(onMutations);
       observer.observe(document.body, { childList: true, subtree: true });
     } catch (e) { warn('observe failed', e); }
     try {
