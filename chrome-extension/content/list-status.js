@@ -275,23 +275,36 @@
     return null;
   }
 
-  function badgeOf(card) {
+  function badgeOf(card, key) {
     try {
       if (!card) return null;
-      if (card.__cftListBadge && card.__cftListBadge.isConnected) return card.__cftListBadge;
-      return card.querySelector('.' + BADGE_CLASS);
+      var own = card.__cftListBadge;
+      if (own && own.isConnected
+        && (!key || !own.dataset.cftKey || own.dataset.cftKey === key)) return own;
+      var nodes = card.querySelectorAll('.' + BADGE_CLASS);
+      for (var i = 0; i < nodes.length; i++) {
+        var nodeKey = nodes[i].dataset && nodes[i].dataset.cftKey;
+        if (!nodeKey || nodeKey === key) return nodes[i];
+      }
+      return null;
     } catch (_) { return null; }
   }
 
   function removeBadge(card) {
-    var b = badgeOf(card);
-    if (b) { try { b.remove(); } catch (_) {} }
+    if (!card) return;
     try {
-      if (card && card.__cftListBadge) card.__cftListBadge = null;
-      if (card && card.dataset && card.dataset.cftListPos === '1') {
-        card.style.position = '';
-        delete card.dataset.cftListPos;
+      var nodes = card.querySelectorAll('.' + BADGE_CLASS);
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        var owner = node.__cftOwnerCard || null;
+        try { node.remove(); } catch (_) {}
+        if (owner && owner.__cftListBadge === node) owner.__cftListBadge = null;
+        if (owner) clearCardPosition(owner);
       }
+    } catch (_) {}
+    try {
+      if (card.__cftListBadge) card.__cftListBadge = null;
+      clearCardPosition(card);
     } catch (_) {}
   }
 
@@ -300,18 +313,30 @@
   var authorCache = new WeakMap();
   function authorAnchorOf(card) {
     var cached = authorCache.get(card);
-    if (cached && cached.isConnected) return cached;
-    var picked = null;
+    var picked = null, bestTop = -Infinity, fallback = null, readable = 0;
     try {
       var links = card.querySelectorAll('a[href^="/user/"]');
       for (var i = 0; i < links.length; i++) {
         var text = String(links[i].textContent || '').trim();
         if (!text) continue;
-        if (!picked) picked = links[i];
-        if (!links[i].querySelector('img')) { picked = links[i]; break; }
+        readable++;
+        if (!fallback) fallback = links[i];
+      }
+      if (cached && cached.link && cached.link.isConnected && cached.count === readable) {
+        return cached.link;
+      }
+      for (var j = 0; j < links.length; j++) {
+        var t = String(links[j].textContent || '').trim();
+        if (!t) continue;
+        var r = null;
+        try { r = links[j].getBoundingClientRect(); } catch (_) { r = null; }
+        if (!r || !r.width || !r.height) continue;
+        // 取最靠下的一条：卡片底部才是作者行，顶部同类链接多是悬停遮罩里的头像/名字。
+        if (r.top >= bestTop) { picked = links[j]; bestTop = r.top; }
       }
     } catch (_) { /* 忽略 */ }
-    try { authorCache.set(card, picked); } catch (_) { /* 忽略 */ }
+    if (!picked) picked = fallback;
+    try { authorCache.set(card, { link: picked, count: readable }); } catch (_) { /* 忽略 */ }
     return picked;
   }
 
@@ -345,19 +370,22 @@
     return false;
   }
 
-  function render(card, entry) {
+  function render(card, entry, key, modelId) {
     if (!card || !MS) return;
     if (!nearCard(card)) { removeBadge(card); return; }
     var lab = MS.labelOf(entry, { offline: !!(entry && entry.offline) });
     // unknown 不贴：还没查到不是结论；缓存里明确未知时也不占卡片位置
     if (!entry || !lab || lab.state === 'unknown') { removeBadge(card); return; }
-    var b = badgeOf(card);
+    var b = badgeOf(card, key);
     if (!b) {
       b = document.createElement('span');
       b.className = BADGE_CLASS;
       b.dataset.cftListStatus = '1';
       card.__cftListBadge = b;
     }
+    b.__cftOwnerCard = card;
+    if (key) b.dataset.cftKey = key;
+    if (modelId) b.dataset.cftModelId = modelId;
     var inline = placeBadge(card, b);
     // 文本没变就不要写：textContent 会替换子节点，MutationObserver 会把它当成页面变化，
     // 每轮扫描再触发下一轮（实测 2.5s 内自激 8 次）。class/title 是属性，本来就不在监听面里。
@@ -385,17 +413,105 @@
     try {
       var nodes = document.querySelectorAll('.' + BADGE_CLASS);
       for (var i = 0; i < nodes.length; i++) {
-        var card = nodes[i].parentElement;
-        removeBadge(card);
+        var node = nodes[i];
+        var owner = node.__cftOwnerCard || node.parentElement;
+        try { node.remove(); } catch (_) {}
+        if (owner) {
+          if (owner.__cftListBadge === node) owner.__cftListBadge = null;
+          clearCardPosition(owner);
+        }
       }
     } catch (_) {}
   }
 
+  // 同一张卡片里常有两个模型链接（封面、标题），它们最近的卡片容器可能不是同一个；
+  // 按 key 归组后优先挂到能同时容下本组链接的外层卡片，一张可视卡片只留一枚徽章。
+  function cardElementsOf(items) {
+    var out = [];
+    for (var i = 0; i < items.length; i++) {
+      var card = items[i].card;
+      if (card && out.indexOf(card) < 0) out.push(card);
+    }
+    return out;
+  }
+
+  function modelAnchorCount(card) {
+    try { return card.querySelectorAll('a[href*="/models/"]').length; } catch (_) { return 0; }
+  }
+
+  function pickCoveringCard(items) {
+    var cards = cardElementsOf(items);
+    var best = null;
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      if (card === document.body || card === document.documentElement) continue;
+      var covers = true;
+      for (var j = 0; j < items.length; j++) {
+        if (!card.contains(items[j].anchor)) { covers = false; break; }
+      }
+      if (!covers) continue;
+      // 同时容得下时取外层：内层通常只是封面/标题的小容器
+      if (!best || card.contains(best)) best = card;
+    }
+    // 容器里的模型链接远多于本组，说明它是列表容器而不是一张卡，不能往这里贴
+    if (best && modelAnchorCount(best) > items.length + 4) return null;
+    return best;
+  }
+
+  function dropExtraBadges(host, keep, modelId) {
+    try {
+      var nodes = host.querySelectorAll('.' + BADGE_CLASS);
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (node === keep) continue;
+        var nodeModel = node.dataset && node.dataset.cftModelId;
+        // 同一张卡片上的另一个模型（不同 modelId）不动；同一模型的 version/model 两种 key 只留一枚
+        if (nodeModel && modelId && nodeModel !== modelId) continue;
+        var owner = node.__cftOwnerCard || null;
+        try { node.remove(); } catch (_) {}
+        if (owner) {
+          if (owner.__cftListBadge === node) owner.__cftListBadge = null;
+          clearCardPosition(owner);
+        }
+      }
+    } catch (_) { /* 忽略 */ }
+  }
+
   function applyEntries(anchors, entries) {
+    var groups = {};
     for (var i = 0; i < anchors.length; i++) {
       var a = anchors[i];
       var e = entries && entries[a.info.key];
-      if (e) render(a.card, e);
+      if (!e) continue;
+      var g = groups[a.info.key];
+      if (!g) {
+        g = groups[a.info.key] = { key: a.info.key, entry: e, items: [],
+          modelId: a.info.modelId, versionKey: String(a.info.key).indexOf('version:') === 0 };
+      }
+      g.items.push(a);
+    }
+    var hosts = new Map();
+    var loose = [];
+    for (var key in groups) {
+      var group = groups[key];
+      var host = pickCoveringCard(group.items);
+      if (!host) { loose.push(group); continue; }
+      var prev = hosts.get(host);
+      // 同一张卡片上封面链接带版本、标题链接不带版本：优先用版本 key，状态更具体
+      if (!prev || (group.versionKey && !prev.versionKey)) hosts.set(host, group);
+    }
+    hosts.forEach(function (group, host) {
+      render(host, group.entry, group.key, group.modelId);
+      dropExtraBadges(host, host.__cftListBadge, group.modelId);
+    });
+    for (var n = 0; n < loose.length; n++) {
+      var looseGroup = loose[n];
+      // 同一模型出现在两张互不相容的卡片里：各自保留一枚
+      var cards = cardElementsOf(looseGroup.items);
+      for (var c = 0; c < cards.length; c++) {
+        render(cards[c], looseGroup.entry, looseGroup.key, looseGroup.modelId);
+        dropExtraBadges(cards[c], cards[c].__cftListBadge, looseGroup.modelId);
+      }
     }
   }
 

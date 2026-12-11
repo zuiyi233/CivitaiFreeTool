@@ -60,6 +60,10 @@ function installMocks() {
   }
   entries['model:30001'] = { key: 'model:30001', state: 'downloaded', checkedAt: Date.now(),
     local: { model_name: 'fallback', version_label: 'v1' } };
+  for (const n of [40001, 40002]) {
+    entries[`model:${n}`] = { key: `model:${n}`, state: 'downloaded', checkedAt: Date.now(),
+      local: { model_name: `dup${n}`, version_label: 'v1' } };
+  }
   const store = { cftModelStatusV1: { version: 1, savedAt: Date.now(), entries } };
   window.chrome = {
     runtime: {
@@ -179,6 +183,55 @@ function installMocks() {
     assert.ok(fallback, '没有作者链接的卡片也要贴徽章');
     assert.equal(fallback.pos, 'absolute', '兜底档应为绝对定位');
     ok('无作者链接时退回右上角兜底');
+
+    // 一张可视卡片里有两个模型链接（封面 + 标题）时，两个链接最近的卡片容器可能不是同一个；
+    // 以前会各贴一枚，右上角叠着看不出来，改成作者名旁的内联档后变成两枚。这里钉住只留一枚。
+    const duo = await page.evaluate(async () => {
+      const feed = document.getElementById('feed');
+      const card = document.createElement('div');
+      card.id = 'duo-card';
+      card.className = 'mantine-Card-root';
+      card.innerHTML = '<div class="mantine-Card-inner"><a href="/models/40001?modelVersionId=40001">title</a></div>'
+        + '<a href="/models/40001"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a>'
+        + '<div class="meta"><a href="/user/duo">duo</a></div>';
+      feed.appendChild(card);
+      card.scrollIntoView({ block: 'center' });
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 1800));
+      const badges = [...card.querySelectorAll('.cft-list-status')];
+      return {
+        count: badges.length,
+        pos: badges[0] ? getComputedStyle(badges[0]).position : null,
+        afterAuthor: !!(badges[0] && badges[0].previousElementSibling
+          && badges[0].previousElementSibling.getAttribute('href') === '/user/duo'),
+      };
+    });
+    assert.equal(duo.count, 1, '同一张卡片的两个模型链接只应贴一枚徽章，实际 ' + duo.count);
+    assert.equal(duo.pos, 'static', '唯一那枚应内联在作者名旁');
+    assert.equal(duo.afterAuthor, true, '徽章应紧跟在作者链接之后');
+    ok('卡片有两个模型链接时只贴一枚徽章');
+
+    // 卡片里同时有顶部悬停遮罩的作者链接和底部作者行时，徽章要跟底部那个（作者名旁），不是遮罩头像。
+    const twoUsers = await page.evaluate(async () => {
+      const feed = document.getElementById('feed');
+      const card = document.createElement('article');
+      card.id = 'two-users';
+      card.className = 'card';
+      card.style.display = 'block';
+      card.innerHTML = '<a href="/models/40002"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a>'
+        + '<div class="overlay"><a href="/user/header">header</a></div>'
+        + '<div class="meta"><a href="/user/footer">footer</a></div>';
+      feed.appendChild(card);
+      card.scrollIntoView({ block: 'center' });
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 1800));
+      const b = card.querySelector('.cft-list-status');
+      return { count: card.querySelectorAll('.cft-list-status').length,
+        after: b && b.previousElementSibling ? b.previousElementSibling.textContent : null };
+    });
+    assert.equal(twoUsers.count, 1, '一张卡片只应有一枚徽章');
+    assert.equal(twoUsers.after, 'footer', '徽章应贴在卡片底部的作者行，而不是顶部遮罩链接');
+    ok('多个作者链接时贴在底部作者行');
 
     // 扩展重载后 background 用 chrome.scripting.executeScript 把同一批文件补注回已打开页面；
     // 重复求值必须幂等（顶层 const 曾抛 Identifier 'LOG_STORAGE_KEY' has already been declared）。

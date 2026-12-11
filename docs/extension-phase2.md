@@ -52,9 +52,12 @@ cookies/API keys/webpage text and only talks to `127.0.0.1:47531`.
 ### 链接识别与挂载
 
 - 只用 `a[href]` 里同站 `/models/<数字>` + 可选 `?modelVersionId=`；忽略站外、下载链接、图片页链接。
-- 每个链接规范化成 `{modelId, versionId, key}`；同一 key 只挂一枚徽章。
+- 每个链接规范化成 `{modelId, versionId, key}`；同一张可视卡片只挂一枚徽章：封面与标题两个链接
+  （一个带 `modelVersionId`、一个不带，key 会分成 `version:`/`model:` 两种）按 `modelId` 归并，
+  优先用更具体的版本 key；容器嵌套不同时，取能同时容下本组链接的外层卡片。
 - 挂载点：最近的 `article` / `[class*="mantine-Card"]` / `[data-testid*="card"]`；都没有就挂在
-  链接的父元素。容器 `position` 为 `static` 时才补 `relative`；徽章 `position:absolute; top/right`。
+  链接的父元素。徽章内联插在卡片底部作者链接（`a[href^="/user/"]`，取位置最靠下的一条）之后；
+  卡片没有任何可读作者链接时才退回右上角绝对定位，并给容器补 `position: relative`。
 - 徽章类名 `cft-list-status`，文案复用 `MS.labelOf` 的 `badge + label`；`unknown` 不显示
   （避免未查询时满屏问号），查询回来有确定状态再出现。
 - 动态列表：`MutationObserver`（childList/subtree）合并到 300ms 一次。贴徽章本身是一次 childList
