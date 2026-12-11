@@ -4503,8 +4503,8 @@ class Api:
                 "dirty": bool(getattr(self, "_mm_dirty", False)),
                 "roots": list(self.mm_scan_state.get("roots") or [])}
 
-    def get_scan_rows(self):
-        """精简行数据，以 JSON 字符串返回（规避 js_api 大 list 转换问题）"""
+    def _scan_rows_payload(self):
+        """资源库精简行（内部共用）：网页/扩展/插件读到的字段保持一份定义。"""
         rows = []
         for r in self.mm_scan_state.get('rows', self.model_rows):
             rows.append({
@@ -4520,10 +4520,57 @@ class Api:
                 "name_zh": r.get("name_zh", ""),
                 "has_cover": bool(r.get("has_cover", False)),
                 "author": r.get("author", ""),
-                "has_cover": bool(r.get("has_cover", False)),
                 "update": r.get("update", ""), "hash": r.get("hash", ""),
             })
-        return json.dumps(rows, ensure_ascii=False)
+        return rows
+
+    def get_scan_rows(self):
+        """精简行数据，以 JSON 字符串返回（规避 js_api 大 list 转换问题）"""
+        return json.dumps(self._scan_rows_payload(), ensure_ascii=False)
+
+    def get_scan_library_page(self, offset=0, limit=80, query="", type_filter="", sort="recent"):
+        """资源库分页：搜索/类型/排序在服务端做，扩展弹层不再一次拉 20k 行。
+
+        返回 {ok,total,offset,limit,rows,types}；rows 与 get_scan_rows 同形，
+        旧桌面端没有这个方法时调用方会退回 get_scan_rows 全量读取。
+        """
+        rows = self._scan_rows_payload()
+
+        def type_of(row):
+            return str(row.get("type_filter") or row.get("type") or "未知")
+
+        q = str(query or "").strip().lower()
+        want_type = str(type_filter or "").strip()
+        if want_type:
+            rows = [row for row in rows if type_of(row) == want_type]
+        if q:
+            def haystack(row):
+                words = row.get("trainedWords")
+                word_text = " ".join(str(w) for w in words) if isinstance(words, list) else ""
+                parts = [row.get("name"), row.get("civitai_name"), row.get("path"), row.get("base"),
+                         row.get("author"), word_text, type_of(row)]
+                return " ".join(str(part) for part in parts if part).lower()
+            rows = [row for row in rows if q in haystack(row)]
+
+        if sort == "name":
+            rows.sort(key=lambda row: str(row.get("civitai_name") or row.get("name") or row.get("path") or "").casefold())
+        elif sort == "size":
+            rows.sort(key=lambda row: int(row.get("size") or 0), reverse=True)
+        else:
+            rows.sort(key=lambda row: int(row.get("mtime") or 0), reverse=True)
+
+        all_types = sorted({type_of(row) for row in self._scan_rows_payload() if type_of(row)})
+        try:
+            offset = max(0, int(offset))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = max(1, min(200, int(limit)))
+        except (TypeError, ValueError):
+            limit = 80
+        total = len(rows)
+        return {"ok": True, "total": total, "offset": offset, "limit": limit,
+                "rows": rows[offset:offset + limit], "types": all_types}
 
     def get_model_detail(self, path):
         """Bounded metadata/preview cache; invalidate on sidecar, cover or gallery changes."""

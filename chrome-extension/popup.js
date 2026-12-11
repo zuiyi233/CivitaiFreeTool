@@ -15,7 +15,7 @@ const FILTER_KEY = 'cftExtFiltersV1';   // 只持久化筛选/排序，不持久
 const FILTER_IDS = ['fType', 'fBase', 'fState', 'fSub', 'fDl', 'sort'];
 const HISTORY_KEY = 'cftPageHistoryV1';   // 页面级历史：只看过哪些模型页，与下载历史无关
 let tabs = [], rows = [], selected = new Set(), seenKeys = new Set(), firstRows = true, active = null, job = null, online = false, busy = false, refreshSerial = 0;
-let currentPage = null, currentTitle = '';
+let currentPage = null, currentTitle = '', listPageTabId = null;
 let depState = { loading: false, checked: false, sending: false, sent: false,
   refs: [], items: [], warnings: [], status: '', selected: new Set(), libraryReady: true };
 let depBatchState = { active: false, loading: false, sending: false, sent: false,
@@ -375,7 +375,7 @@ function updateButtons() {
   // 一键归档：不依赖 CFT 在线，只要有当前模型页即可；批量归档同样不依赖在线（离线走浏览器下载降级）
   $('btnArchive').disabled = lock || !active;
   $('btnArchiveBatch').disabled = lock || !count;
-  $('btnArchiveBatch').textContent = `🗂 批量归档选中 ${count} 页`;
+  $('btnArchiveBatch').textContent = `批量归档选中 ${count} 页`;
   // 有更新才展示「下载新版」：只发更新记录里的 latest URL，普通发送不会自动换版本
   const updatePicked = MS ? rows.filter(r => selected.has(r.key) && r.dl && r.dl.update
     && r.dl.update.has_update && r.dl.update.latest_url) : [];
@@ -383,7 +383,7 @@ function updateButtons() {
   if (updateBar) updateBar.hidden = !updatePicked.length;
   if (updateBtn) {
     updateBtn.disabled = lock || !online || !updatePicked.length;
-    updateBtn.textContent = `⬆ 下载选中项的新版（${updatePicked.length}）`;
+    updateBtn.textContent = `下载选中项的新版（${updatePicked.length}）`;
     updateBtn.title = online
       ? '只发送这些模型最新版本的下载页（最新版换底模时沿用 CFT 的判定，仍以记录里的版本为准）'
       : OFFLINE_HINT;
@@ -955,6 +955,7 @@ async function refreshStatuses(opts) {
     dlRefreshing = false;
     if (dlQueued) { const q = dlQueued; dlQueued = null; setTimeout(() => refreshStatuses(q), 0); }
     refreshPageHistory();
+    void refreshStatusStrip();
   }
 }
 // ---- 一键检查更新：只动桌面端既有 mm_check_updates，不自动下载 ----
@@ -1106,9 +1107,11 @@ async function refresh() {
     enrichSummary = result.summary || null;
     syncFilterOptions(); render();
     refreshStatuses({});   // 版本 ID/类型补全后再刷新一次状态（auto：缓存新鲜则零请求）
+    void refreshStatusStrip();
   }catch(_){$('feedback').textContent='读取标签页失败，请重新加载扩展';enriching=false;}
 }
 const LIBRARY_RENDER_LIMIT = 100;
+const LIBRARY_PAGE_SIZE = 80;
 const LIBRARY_VIRTUAL_THRESHOLD = 150;
 const LIBRARY_VIRTUAL_WINDOW = 40;
 const LIBRARY_VIRTUAL_BUFFER = 8;
@@ -1146,7 +1149,7 @@ const ADVISOR_TYPES = [
 ];
 const ADVISOR_STOP_WORDS = new Set(['模型', '推荐', '适合', '帮我', '想要', '想做', '一个', '用于', '可以', '比较', '一些', '风格', '效果', '最好', '需要', '找', '选', '的', '了', '和', '或', '与', '在', '是', '有', '用', '做', '我', '要', '想', '请', '给']);
 let advisorSerial = 0;
-let libState = { loaded: false, loading: false, rows: [], error: '', query: '', type: '', sort: 'recent', limit: LIBRARY_RENDER_LIMIT, detail: null, virtual: null, rowHeight: LIBRARY_ROW_HEIGHT };
+let libState = { loaded: false, loading: false, loadingMore: false, rows: [], total: 0, types: [], paged: false, hasMore: false, fullRows: null, error: '', query: '', type: '', sort: 'recent', limit: LIBRARY_RENDER_LIMIT, detail: null, virtual: null, rowHeight: LIBRARY_ROW_HEIGHT };
 let libraryScrollFrame = 0;
 let libCoverCache = new Map();
 let libCoverLoading = new Set();
@@ -1182,6 +1185,8 @@ function libraryMatches(row, query, type) {
     .filter(Boolean).join(' ').toLowerCase().includes(query);
 }
 function libraryFiltered() {
+  // 分页模式：服务端已经按搜索/类型/排序筛好，直接返回已加载页；旧桌面端退回客户端筛选。
+  if (libState.paged) return libState.rows.slice();
   const query = libState.query.trim().toLowerCase();
   const rows = libState.rows.filter(row => libraryMatches(row, query, libState.type));
   if (libState.sort === 'name') rows.sort((a, b) => libraryTitleOf(a).localeCompare(libraryTitleOf(b), 'zh-CN'));
@@ -1189,11 +1194,24 @@ function libraryFiltered() {
   else rows.sort((a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0));
   return rows;
 }
+function libraryTotalCount() {
+  return libState.paged ? (Number(libState.total) || libState.rows.length) : libState.rows.length;
+}
+function debounce(fn, wait) {
+  let timer = 0;
+  return function () {
+    const args = arguments;
+    clearTimeout(timer);
+    timer = setTimeout(() => fn.apply(null, args), wait || 250);
+  };
+}
 function syncLibraryTypes() {
   const select = $('libraryType');
   if (!select) return;
   const previous = libState.type;
-  const types = Array.from(new Set(libState.rows.map(libraryTypeOf).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+  const types = libState.paged && libState.types.length
+    ? libState.types.slice()
+    : Array.from(new Set(libState.rows.map(libraryTypeOf).filter(Boolean))).sort((a, b) => a.localeCompare(b));
   select.replaceChildren();
   const all = document.createElement('option');
   all.value = ''; all.textContent = '全部类型'; select.append(all);
@@ -1450,7 +1468,15 @@ async function runLibraryAdvisor() {
     status.textContent = libState.loading ? '资源库还在读取，稍后再试。' : '资源库没有可比较的模型；先点「刷新」读取 CFT 索引。';
     return;
   }
-  const candidates = libraryFiltered();
+  let candidates = libraryFiltered();
+  if (libState.paged && libState.total > libState.rows.length) {
+    status.textContent = '正在读取完整本机索引以选型…';
+    const full = await fullLibraryRows();
+    if (full) {
+      const q = libState.query.trim().toLowerCase();
+      candidates = full.filter(row => libraryMatches(row, q, libState.type));
+    }
+  }
   if (!candidates.length) {
     list.replaceChildren();
     status.textContent = '当前筛选下没有模型可比；先清空搜索或类型筛选。';
@@ -1603,15 +1629,20 @@ function scheduleLibraryScrollRender() {
     libraryScrollFrame = 0;
     const list = $('libraryList');
     if (!list) return;
-    const visible = libraryFiltered();
-    const shown = visible.slice(0, libState.limit);
-    if (libState.limit < visible.length && list.scrollTop + list.clientHeight >= list.scrollHeight - 80) {
-      const top = list.scrollTop;
-      libState.limit += LIBRARY_RENDER_LIMIT;
-      renderLibrary();
-      list.scrollTop = top;
-      return;
+    const nearBottom = list.scrollTop + list.clientHeight >= list.scrollHeight - 80;
+    if (libState.paged) {
+      if (nearBottom && libState.hasMore && !libState.loadingMore) { void loadLibraryPage(false); return; }
+    } else {
+      const visible = libraryFiltered();
+      if (libState.limit < visible.length && nearBottom) {
+        const top = list.scrollTop;
+        libState.limit += LIBRARY_RENDER_LIMIT;
+        renderLibrary();
+        list.scrollTop = top;
+        return;
+      }
     }
+    const shown = libState.paged ? libraryFiltered() : libraryFiltered().slice(0, libState.limit);
     if (shown.length <= LIBRARY_VIRTUAL_THRESHOLD) return;
     const next = libraryVirtualRange(list, shown);
     if (libState.virtual && next.start === libState.virtual.start && next.end === libState.virtual.end) return;
@@ -1624,7 +1655,8 @@ function renderLibrary() {
   const list = $('libraryList'), summary = $('librarySummary'), empty = $('libraryEmpty'), count = $('libraryCount');
   if (!list) return;
   libCoverNodes = new Map();
-  if (count) { count.textContent = String(libState.rows.length); count.hidden = !libState.rows.length; }
+  const total = libraryTotalCount();
+  if (count) { count.textContent = String(total); count.hidden = !total; }
   if (libState.loading) {
     if (summary) summary.textContent = '正在读取 CFT 的本地模型索引…';
     if (!libState.rows.length) list.replaceChildren();
@@ -1640,18 +1672,26 @@ function renderLibrary() {
     return;
   }
   if (!libState.rows.length) {
-    if (summary) summary.textContent = 'CFT 的模型索引为空；先运行扫描或点「刷新」。';
+    if (summary) summary.textContent = (libState.query || libState.type)
+      ? '没有匹配的本地模型。可清空搜索或类型筛选。'
+      : 'CFT 的模型索引为空；先运行扫描或点「刷新」。';
     list.replaceChildren();
-    if (empty) empty.hidden = false;
+    if (empty) empty.hidden = !!(libState.query || libState.type);
     const more = $('libraryMore'); if (more) more.hidden = true;
     return;
   }
   const visible = libraryFiltered();
-  const shown = visible.slice(0, libState.limit);
-  const sortName = { recent: '最近更新', name: '名称', size: '文件大小' }[libState.sort] || '最近更新';
+  const shown = libState.paged ? visible : visible.slice(0, libState.limit);
   if (summary) {
-    summary.textContent = `索引 ${libState.rows.length} 个模型 · 匹配 ${visible.length} 个` +
-      (visible.length > shown.length ? ` · 显示前 ${shown.length}` : '') + ` · 按${sortName}排序`;
+    if (libState.paged) {
+      summary.textContent = `索引 ${total} 个模型 · 已加载 ${libState.rows.length} 个`
+        + (libState.hasMore ? ' · 继续下滑或点「加载更多」' : '')
+        + (libState.loadingMore ? ' · 正在加载…' : '');
+    } else {
+      const sortName = { recent: '最近更新', name: '名称', size: '文件大小' }[libState.sort] || '最近更新';
+      summary.textContent = `索引 ${libState.rows.length} 个模型 · 匹配 ${visible.length} 个` +
+        (visible.length > shown.length ? ` · 显示前 ${shown.length}` : '') + ` · 按${sortName}排序`;
+    }
   }
   let rendered = shown;
   if (shown.length > LIBRARY_VIRTUAL_THRESHOLD) {
@@ -1667,8 +1707,13 @@ function renderLibrary() {
   if (empty) empty.hidden = visible.length > 0;
   const more = $('libraryMore');
   if (more) {
-    more.hidden = visible.length <= shown.length;
-    more.textContent = visible.length > shown.length ? `加载更多（还有 ${visible.length - shown.length} 个）` : '加载更多';
+    if (libState.paged) {
+      more.hidden = !libState.hasMore;
+      more.textContent = libState.hasMore ? `加载更多（还有 ${total - libState.rows.length} 个）` : '加载更多';
+    } else {
+      more.hidden = visible.length <= shown.length;
+      more.textContent = visible.length > shown.length ? `加载更多（还有 ${visible.length - shown.length} 个）` : '加载更多';
+    }
   }
   measureLibraryRows(list);
   loadLibraryCovers(rendered);
@@ -1677,10 +1722,76 @@ function renderLibrary() {
     if (!still) closeLibraryDetail();
   }
 }
+async function loadLibraryPage(reset) {
+  if (libState.loadingMore) return false;
+  if (!reset && !libState.hasMore) return true;
+  const offset = reset ? 0 : libState.rows.length;
+  if (reset) { libState.loading = true; libState.error = ''; renderLibrary(); }
+  else { libState.loadingMore = true; renderLibrary(); }
+  try {
+    const response = await rpc('get_scan_library_page',
+      [offset, LIBRARY_PAGE_SIZE, libState.query, libState.type, libState.sort], 20000);
+    const payload = response && response.ok ? response.result : null;
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.rows)) return false;
+    const incoming = payload.rows.filter(row => row && row.path);
+    if (reset) libState.rows = incoming;
+    else {
+      const seen = new Set(libState.rows.map(row => row.path));
+      for (const row of incoming) {
+        if (seen.has(row.path)) continue;
+        seen.add(row.path);
+        libState.rows.push(row);
+      }
+    }
+    libState.paged = true;
+    libState.total = Number(payload.total) || libState.rows.length;
+    libState.types = Array.isArray(payload.types) ? payload.types : libState.types;
+    libState.hasMore = libState.rows.length < libState.total;
+    libState.loaded = true;
+    if (reset) resetLibraryScroll();
+    syncLibraryTypes();
+    syncLibraryControls();
+    return true;
+  } catch (error) {
+    if (reset) libState.error = '资源库读取失败：' + String((error && error.message) || error);
+    return false;
+  } finally {
+    libState.loading = false;
+    libState.loadingMore = false;
+    renderLibrary();
+  }
+}
+
+async function loadLibraryLegacy() {
+  libState.paged = false;
+  libState.fullRows = null;
+  const response = await rpc('get_scan_rows', [], 20000);
+  if (!response.ok) {
+    libState.error = '资源库读取失败：' + (response.error || 'CFT 未应答') + '；可稍后点「刷新」重试。';
+    return;
+  }
+  let payload = response.result;
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload); }
+    catch (_) { throw new Error('CFT 返回的模型索引不是有效 JSON'); }
+  }
+  if (payload && !Array.isArray(payload) && Array.isArray(payload.rows)) payload = payload.rows;
+  if (!Array.isArray(payload)) throw new Error('CFT 返回的模型索引格式异常');
+  libState.rows = payload.filter(row => row && row.path);
+  libState.total = libState.rows.length;
+  libState.hasMore = false;
+  libState.limit = LIBRARY_RENDER_LIMIT;
+  libState.loaded = true;
+  resetLibraryScroll();
+  syncLibraryTypes();
+  syncLibraryControls();
+}
+
 async function loadLibrary(force) {
   if (libState.loading) return;
   if (force) {
     advisorSerial++;
+    libState.fullRows = null;
     const advisorResults = $('libraryAdvisorResults');
     if (advisorResults) advisorResults.replaceChildren();
     const advisorStatus = $('libraryAdvisorStatus');
@@ -1689,26 +1800,14 @@ async function loadLibrary(force) {
   if (libState.loaded && !force) { syncLibraryTypes(); syncLibraryControls(); renderLibrary(); return; }
   libState.loading = true;
   libState.error = '';
+  libState.rows = [];
+  libState.paged = false;
+  libState.hasMore = false;
+  libState.total = 0;
   renderLibrary();
   try {
-    const response = await rpc('get_scan_rows', [], 20000);
-    if (!response.ok) {
-      libState.error = '资源库读取失败：' + (response.error || 'CFT 未应答') + '；可稍后点「刷新」重试。';
-      return;
-    }
-    let payload = response.result;
-    if (typeof payload === 'string') {
-      try { payload = JSON.parse(payload); }
-      catch (_) { throw new Error('CFT 返回的模型索引不是有效 JSON'); }
-    }
-    if (payload && !Array.isArray(payload) && Array.isArray(payload.rows)) payload = payload.rows;
-    if (!Array.isArray(payload)) throw new Error('CFT 返回的模型索引格式异常');
-    libState.rows = payload.filter(row => row && row.path);
-    libState.limit = LIBRARY_RENDER_LIMIT;
-    libState.loaded = true;
-    resetLibraryScroll();
-    syncLibraryTypes();
-    syncLibraryControls();
+    const paged = await loadLibraryPage(true);
+    if (!paged && !libState.error) await loadLibraryLegacy();
   } catch (error) {
     libState.error = '资源库读取失败：' + String((error && error.message) || error);
   } finally {
@@ -1716,6 +1815,20 @@ async function loadLibrary(force) {
     renderLibrary();
   }
 }
+
+async function fullLibraryRows() {
+  if (libState.fullRows) return libState.fullRows;
+  const response = await rpc('get_scan_rows', [], 20000);
+  let payload = response && response.ok ? response.result : null;
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload); } catch (_) { payload = null; }
+  }
+  if (payload && !Array.isArray(payload) && Array.isArray(payload.rows)) payload = payload.rows;
+  if (!Array.isArray(payload)) return null;
+  libState.fullRows = payload.filter(row => row && row.path);
+  return libState.fullRows;
+}
+
 async function automationTool(name, args, timeoutMs) {
   const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), timeoutMs || 20000);
   try {
@@ -1769,8 +1882,19 @@ async function showLibraryAi(path, button) {
 function taskPanelVisible() {
   return viewMode === 'tasks' || (viewMode !== 'library' && (taskState.items || []).length > 0);
 }
-function setMode(next) {
+const VIEW_MODE_KEY = 'cftExtViewMode';
+function rememberedViewMode() {
+  try {
+    const saved = localStorage.getItem(VIEW_MODE_KEY);
+    if (['batch', 'tasks', 'library'].includes(saved)) return saved;
+  } catch (_) {}
+  return 'batch';
+}
+function setMode(next, opts) {
   viewMode = ['current', 'batch', 'tasks', 'library'].includes(next) ? next : 'current';
+  if (!opts || opts.persist !== false) {
+    try { localStorage.setItem(VIEW_MODE_KEY, viewMode); } catch (_) {}
+  }
   if ($('currentPanel')) $('currentPanel').hidden = viewMode !== 'current';
   if ($('batchPanel')) $('batchPanel').hidden = viewMode !== 'batch';
   if ($('taskPanel')) $('taskPanel').hidden = !taskPanelVisible();
@@ -2640,11 +2764,39 @@ $('btnArchive').onclick = startArchive;
 $('clearResults').onclick=async()=>{if(!confirm('清除扩展提交记录后，这些页面可再次发送。请先核对 CFT，避免重复任务；不会删除 CFT 中的下载记录。'))return;try{const r=await ext.runtime.sendMessage({type:'cft-batch-clear'});if(r.ok){renderJob(null);$('feedback').textContent='扩展提交记录已清除；CFT 中的任务未改动';}else $('feedback').textContent=r.msg;}catch(_){$('feedback').textContent='清除失败，请重试';}};
 $('modeCurrent').onclick=()=>setMode('current');$('modeBatch').onclick=()=>setMode('batch');$('modeTasks')?.addEventListener('click',()=>setMode('tasks'));
 $('modeLibrary')?.addEventListener('click',()=>setMode('library'));
+document.addEventListener('keydown',(event)=>{
+  if(!event.altKey||event.ctrlKey||event.metaKey)return;
+  const modes={1:'current',2:'batch',3:'tasks',4:'library'};
+  const next=modes[event.key];
+  if(!next)return;
+  const tag=String((event.target&&event.target.tagName)||'').toLowerCase();
+  if(tag==='input'||tag==='textarea'||tag==='select')return;
+  event.preventDefault();
+  setMode(next);
+});
 $('libraryRefresh')?.addEventListener('click',()=>loadLibrary(true));
-$('librarySearch')?.addEventListener('input',()=>{libState.query=$('librarySearch').value||'';libState.limit=LIBRARY_RENDER_LIMIT;resetLibraryScroll();renderLibrary();});
-$('libraryType')?.addEventListener('change',()=>{libState.type=$('libraryType').value||'';libState.limit=LIBRARY_RENDER_LIMIT;resetLibraryScroll();saveLibraryFilters();renderLibrary();});
-$('librarySort')?.addEventListener('change',()=>{libState.sort=$('librarySort').value||'recent';libState.limit=LIBRARY_RENDER_LIMIT;resetLibraryScroll();saveLibraryFilters();renderLibrary();});
-$('libraryMore')?.addEventListener('click',()=>{libState.limit+=LIBRARY_RENDER_LIMIT;renderLibrary();});
+$('librarySearch')?.addEventListener('input',debounce(()=>{
+  libState.query=$('librarySearch').value||'';
+  libState.fullRows=null;
+  if(libState.paged){void loadLibraryPage(true);return;}
+  libState.limit=LIBRARY_RENDER_LIMIT;resetLibraryScroll();renderLibrary();
+},250));
+$('libraryType')?.addEventListener('change',()=>{
+  libState.type=$('libraryType').value||'';
+  libState.fullRows=null;
+  if(libState.paged){saveLibraryFilters();void loadLibraryPage(true);return;}
+  libState.limit=LIBRARY_RENDER_LIMIT;resetLibraryScroll();saveLibraryFilters();renderLibrary();
+});
+$('librarySort')?.addEventListener('change',()=>{
+  libState.sort=$('librarySort').value||'recent';
+  libState.fullRows=null;
+  if(libState.paged){saveLibraryFilters();void loadLibraryPage(true);return;}
+  libState.limit=LIBRARY_RENDER_LIMIT;resetLibraryScroll();saveLibraryFilters();renderLibrary();
+});
+$('libraryMore')?.addEventListener('click',()=>{
+  if(libState.paged){void loadLibraryPage(false);return;}
+  libState.limit+=LIBRARY_RENDER_LIMIT;renderLibrary();
+});
 $('libraryList')?.addEventListener('scroll',scheduleLibraryScrollRender,{passive:true});
 $('libraryDetailClose')?.addEventListener('click',closeLibraryDetail);
 $('libraryDetailCopy')?.addEventListener('click',copyLibraryWords);
@@ -3054,6 +3206,114 @@ function pageHealthPing(tabId) {
   });
 }
 
+async function contentMessage(tabId, message, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => { if (!done) { done = true; resolve(null); } }, timeoutMs || 900);
+    try {
+      chrome.tabs.sendMessage(tabId, Object.assign({ __cft: true, to: 'content' }, message), (r) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { void chrome.runtime.lastError; } catch (_) {}
+        resolve(r || null);
+      });
+    } catch (_) { done = true; clearTimeout(timer); resolve(null); }
+  });
+}
+
+function pageKindOfUrl(url) {
+  try { return pageKindOfPath(new URL(String(url || '')).pathname); } catch (_) { return 'other'; }
+}
+
+async function refreshStatusStrip() {
+  const strip = $('statusStrip'), text = $('statusStripText');
+  if (!strip || !text) return;
+  let tab = null;
+  try { [tab] = await ext.tabs.query({ active: true, currentWindow: true }); } catch (_) {}
+  if (!tab) { strip.hidden = true; return; }
+  const url = String(tab.url || '');
+  if (!CFT_PAGE_URL_RE.test(url) && /^(chrome|moz)-extension:/.test(url)) {
+    // 小窗自己也可能是 active tab（自动化/调试时）：照样汇报已打开的 C 站标签页
+    tab.id = null;
+  }
+  const kind = CFT_PAGE_URL_RE.test(url) ? pageKindOfUrl(url) : 'other';
+  if (kind === 'list') {
+    const summary = await contentMessage(tab.id, { type: 'listSummary' });
+    if (summary && summary.ok === true) {
+      const counts = summary.counts || {};
+      text.textContent = '本页 ' + (summary.total || 0) + ' 个模型 · 未下载 ' + (counts.not_downloaded || 0)
+        + ' · 已下载 ' + (counts.downloaded || 0) + (counts.update_available ? ' · 有更新 ' + counts.update_available : '');
+      strip.hidden = false;
+      strip.title = '来自页面里的状态徽章；点页面底部工具条可重查或发送未下载';
+      return;
+    }
+    text.textContent = '模型列表页 · 页面脚本未响应';
+    strip.hidden = false;
+    return;
+  }
+  if (kind === 'model') {
+    const local = $('sideLocal');
+    text.textContent = '模型页 · ' + (local && local.textContent ? local.textContent : '状态读取中');
+    strip.hidden = false;
+    return;
+  }
+  const listRows = (built.rows || []).concat(built.others || []);
+  if (listRows.length && MS && typeof MS.categoryOf === 'function') {
+    let not = 0, downloaded = 0, update = 0;
+    for (const row of listRows) {
+      const category = MS.categoryOf(row.dl);
+      if (category === 'not') not++;
+      else if (category === 'downloaded') downloaded++;
+      else if (category === 'update') update++;
+    }
+    text.textContent = listRows.length + ' 个 C 站标签页 · 未下载 ' + not + ' · 已下载 ' + downloaded
+      + (update ? ' · 有更新 ' + update : '');
+    strip.hidden = false;
+    strip.title = '来自已打开标签页与状态缓存；点「批量」查看明细';
+    return;
+  }
+  strip.hidden = true;
+}
+
+async function refreshListPageBox() {
+  const box = $('listPageBox'), total = $('listPageTotal'), countsEl = $('listPageCounts');
+  const btn = $('listSendNotDownloaded');
+  if (!box || !total || !countsEl || !btn) return;
+  if (listPageTabId == null) return;
+  const summary = await contentMessage(listPageTabId, { type: 'listSummary' }, 1500);
+  if (!summary || summary.ok !== true) {
+    total.textContent = '页面脚本未响应';
+    countsEl.textContent = '刷新页面或重载扩展后再试';
+    btn.disabled = true;
+    return;
+  }
+  const counts = summary.counts || {};
+  total.textContent = (summary.total || 0) + ' 个模型';
+  countsEl.textContent = '未下载 ' + (counts.not_downloaded || 0)
+    + ' · 已下载 ' + (counts.downloaded || 0)
+    + (counts.update_available ? ' · 有更新 ' + counts.update_available : '')
+    + (counts.unknown ? ' · 未知 ' + counts.unknown : '');
+  btn.textContent = '发送未下载 (' + (counts.not_downloaded || 0) + ')';
+  btn.disabled = !(counts.not_downloaded > 0);
+  btn.dataset.urls = JSON.stringify(summary.notDownloaded || []);
+}
+
+function showListPageCard(tab) {
+  const box = $('listPageBox');
+  if (!box) return;
+  listPageTabId = tab && Number.isFinite(Number(tab.id)) ? Number(tab.id) : null;
+  if ($('modelName')) $('modelName').textContent = '模型列表页';
+  if ($('modelUrl')) $('modelUrl').textContent = String(tab && tab.url || '');
+  for (const id of ['sendCurrent', 'btnArchive', 'depPanel']) {
+    const el = $(id);
+    if (el) el.hidden = true;
+  }
+  box.hidden = false;
+  setMode('current', { persist: false });
+  void refreshListPageBox();
+}
+
 async function checkPageHealth() {
   const box = $('pageHealth'), text = $('pageHealthText');
   const btnPage = $('pageHealthReloadPage'), btnExt = $('pageHealthReloadExt');
@@ -3106,6 +3366,29 @@ $('pageHealthReloadExt')?.addEventListener('click', () => {
   window.close();
 });
 
+$('listSendNotDownloaded')?.addEventListener('click', async () => {
+  const btn = $('listSendNotDownloaded'), hint = $('sendHint');
+  if (!btn) return;
+  let urls = [];
+  try { urls = JSON.parse(btn.dataset.urls || '[]'); } catch (_) {}
+  if (!urls.length) return;
+  btn.disabled = true;
+  btn.textContent = '提交中…';
+  try {
+    const r = await ext.runtime.sendMessage({ type: 'cft-batch-start', urls });
+    if (hint) {
+      hint.hidden = false;
+      hint.textContent = r && r.ok === true
+        ? '已提交 ' + urls.length + ' 个未下载模型到 CFT；下载进度去「任务」看。'
+        : '提交失败：' + ((r && r.msg) || '扩展未响应');
+    }
+  } catch (_) {
+    if (hint) { hint.hidden = false; hint.textContent = '提交失败：扩展上下文已失效，请刷新页面'; }
+  }
+  void refreshListPageBox();
+});
+$('listRefreshSummary')?.addEventListener('click', () => { void refreshListPageBox(); });
+
 document.addEventListener('DOMContentLoaded',async()=>{
   // 刚在浏览器里重新加载过扩展（默认浏览器被重置那种）时，打开小窗/侧栏是最自然的回血时机。
   // 不等它：桌面端在线时几十毫秒就回来，卡住也不能拖慢界面首屏。
@@ -3122,6 +3405,8 @@ document.addEventListener('DOMContentLoaded',async()=>{
     if (active) {
       $('modelName').textContent = CftTabs.cleanTitle(tab.title);
       $('modelUrl').textContent = active.url;
+    } else if (/^\/models\/?$/.test((() => { try { return new URL(tab.url).pathname; } catch (_) { return ''; } })())) {
+      showListPageCard(tab);
     } else if (currentPage && (currentPage.kind === 'model' || currentPage.kind === 'image')) {
       $('modelName').textContent = currentPage.kind === 'image'
         ? ('Civitai 图片 #' + currentPage.imageId) : (PD.cleanTitle(tab.title) || ('Civitai 模型 #' + currentPage.modelId));
@@ -3130,13 +3415,14 @@ document.addEventListener('DOMContentLoaded',async()=>{
     } else {
       $('modelName').textContent = '当前页面不是 C 站模型页';
       $('modelUrl').textContent = '可以切换到“批量标签页”，发送其它已打开的模型页。';
-      setMode('batch');
+      setMode(rememberedViewMode(), { persist: false });
     }
     renderDepPanel();
     if(active)loadArchiveStatus();
     await loadFilters();
     await status();await refresh();await health();
     void checkPageHealth();
+    void refreshStatusStrip();
     await refreshMediaCleanup();
     await loadMediaCleanupPolicy();
   }
@@ -3149,7 +3435,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) stopPolling();
   else {
-    startPolling(); status(); void checkPageHealth();
+    startPolling(); status(); void checkPageHealth(); void refreshStatusStrip();
     if (!online) health();
     pollArchBatch();
     if ((taskState.items || []).length) { pollTasks(); startTaskPolling(); }

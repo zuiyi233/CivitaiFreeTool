@@ -857,6 +857,21 @@
     if (isTarget()) arm(); else disarm();
   }
 
+  function listSummary() {
+    var counts = selectionCounts(lastAnchors, lastEntries || {});
+    var urls = [], seen = {};
+    for (var i = 0; i < lastAnchors.length; i++) {
+      var a = lastAnchors[i];
+      var e = a && a.info ? lastEntries[a.info.key] : null;
+      if (!e || e.state !== 'not_downloaded') continue;
+      if (seen[a.info.key]) continue;
+      seen[a.info.key] = 1;
+      urls.push(a.info.url);
+    }
+    return { ok: true, path: pathname(), total: uniqueCards(lastAnchors).size,
+      counts: counts, notDownloaded: urls.slice(0, 500) };
+  }
+
   function init() {
     try {
       handledPath = pathname();
@@ -875,6 +890,15 @@
         document.addEventListener('visibilitychange', function () {
           if (!document.hidden) scheduleScan();
         });
+      } catch (_) {}
+      try {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+          chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
+            if (!msg || msg.__cft !== true || msg.to !== 'content' || msg.type !== 'listSummary') return;
+            try { respond(listSummary()); } catch (_) {}
+            return false;
+          });
+        }
       } catch (_) {}
       routeTimer = setInterval(routeCheck, ROUTE_CHECK_MS);
       try { if (routeTimer && routeTimer.unref) routeTimer.unref(); } catch (_) {}

@@ -245,6 +245,7 @@ const payloadMessage=(w,type,payload,sender={id:'test-id'})=>new Promise((resolv
   await page.goto('http://127.0.0.1:'+server.address().port+'/popup.html');await page.waitForFunction(()=>document.querySelectorAll('.tab-row').length===2);assert(await page.locator('#batchPanel').isVisible());ok('当前页非模型时仍可批量其它已打开模型页');await page.setViewportSize({width:420,height:640});await page.screenshot({path:path.join(root,'docs/screenshots/extension-batch.png')});
   assert.equal(await page.locator('.tab-row input:checked').count(),2);await page.locator('.tab-row').filter({hasText:'Demo B'}).locator('input').uncheck();await page.locator('#sendBatch').click();await page.waitForFunction(()=>window.sent.length===1);assert.deepEqual(await page.evaluate(()=>window.sent),[['https://civitai.red/models/1/a?modelVersionId=11']]);ok('按勾选精确发送，不包含未选或其它网页');
   assert.equal(await page.locator('.tab-row input:disabled').count(),1);ok('已提交页面保留状态，避免再次误发');
+  await page.locator('#filterPanel summary').click();
   await page.locator('#scope').selectOption('current');await page.waitForFunction(()=>document.querySelectorAll('.tab-row').length===1);ok('范围可切换当前窗口 / 所有窗口');
   await page.locator('#modeCurrent').click();assert(await page.locator('#sendCurrent').isDisabled());assert.equal(errors.length,0);ok('非模型当前页不可误提交，界面无脚本错误');
  }finally{await browser.close();await new Promise(r=>server.close(r));}

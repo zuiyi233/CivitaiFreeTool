@@ -2,7 +2,8 @@
 <html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><link rel="stylesheet" href="popup.css"/></head>
 <body><main class="card">
 <header><img src="icons/icon32.png" alt=""/><div><strong>CivitaiFreeTool</strong><small>一键发送 · 标签页批量下载 · 一键归档</small></div><span id="connection" role="status">连接中…</span><button id="openSidePanel" class="quiet" type="button" title="在侧边栏打开常驻工作台" hidden>侧栏</button></header>
-<nav aria-label="发送模式"><button id="modeCurrent" class="active" aria-pressed="true">当前页面</button><button id="modeBatch" aria-pressed="false">批量标签页</button><button id="modeTasks" aria-pressed="false">下载任务<span id="modeTaskCount" class="nav-count" hidden></span></button><button id="modeLibrary" aria-pressed="false">资源库</button></nav>
+<nav aria-label="发送模式"><button id="modeCurrent" class="active" aria-pressed="true">当前</button><button id="modeBatch" aria-pressed="false">批量</button><button id="modeTasks" aria-pressed="false">任务<span id="modeTaskCount" class="nav-count" hidden></span></button><button id="modeLibrary" aria-pressed="false">资源库</button></nav>
+<div id="statusStrip" class="status-strip" role="status" hidden><span id="statusStripText"></span></div>
 <p id="sendHint" class="muted" hidden></p>
 <div id="pageHealth" class="page-health" role="status" hidden>
 <span id="pageHealthText"></span>
@@ -11,12 +12,16 @@
 <button id="pageHealthReloadExt" class="quiet" type="button" hidden>重载扩展</button>
 </span>
 </div>
-<section id="currentPanel"><h2 id="modelName">正在读取…</h2><p id="modelUrl" class="muted"></p><p id="sideLocal" class="muted" data-state="unknown" aria-live="polite" hidden></p><button id="sendCurrent" class="primary" disabled>发送当前页到 CFT</button>
-<button id="btnArchive" class="primary" disabled>🗂 一键归档到本地</button><p id="archiveNote" class="muted" hidden></p><p id="archiveStatus" class="muted" hidden></p>
+<section id="currentPanel"><h2 id="modelName">正在读取…</h2><p id="modelUrl" class="muted"></p><div id="listPageBox" class="list-page-box" hidden>
+<div class="list-page-stats"><strong id="listPageTotal">正在读取本页模型…</strong><span id="listPageCounts" class="muted"></span></div>
+<button id="listSendNotDownloaded" class="primary" type="button" disabled>发送本页未下载</button>
+<button id="listRefreshSummary" class="quiet" type="button" title="重新读取页面里的状态徽章统计">刷新统计</button>
+<p id="listPageHint" class="muted">统计来自页面里的状态徽章；滚动列表会继续补查附近的模型。重查与筛选在页面底部的状态条上。</p>
+</div><p id="sideLocal" class="muted" data-state="unknown" aria-live="polite" hidden></p><button id="sendCurrent" class="primary" disabled>发送当前页到 CFT</button>
+<button id="btnArchive" class="primary" disabled>一键归档到本地</button><p id="archiveNote" class="muted" hidden></p><p id="archiveStatus" class="muted" hidden></p>
 <section id="depPanel" hidden aria-label="当前页依赖"><div class="tools"><h3>当前页依赖</h3><button id="depCheck" class="quiet" type="button">检查</button></div><p id="depStatus" class="muted"></p><div id="depList"></div><div class="tools"><button id="depSend" class="primary" type="button" disabled>在桌面端补齐</button></div></section></section>
 <section id="batchPanel" hidden>
-<div class="tools"><label>范围 <select id="scope"><option value="all">所有浏览器窗口</option><option value="current">当前窗口</option></select></label><button id="refresh">刷新</button></div>
-<input id="search" type="search" placeholder="搜索模型名、ID、类型、底模或标签" aria-label="搜索模型标签页"/>
+<div class="tools batch-top"><input id="search" type="search" placeholder="搜索模型名、ID、类型、底模或标签" aria-label="搜索模型标签页"/><button id="refresh">刷新</button></div>
 <details id="filterPanel" class="filter-panel"><summary><span>筛选与排序</span><span id="filterState" class="filter-state">全部</span></summary>
 <div class="filter-body">
 <div class="tools filters">
@@ -31,22 +36,28 @@
 <div class="tools filters">
 <label>下载 <select id="fDl" aria-label="按本机下载状态筛选"><option value="">全部下载状态</option><option value="downloaded">已下载</option><option value="update">有更新</option><option value="downloading">下载中</option><option value="other">已下载其他版本</option><option value="not">未下载</option><option value="unknown">未知</option></select></label>
 </div>
+<div class="tools filters"><label>范围 <select id="scope"><option value="all">所有浏览器窗口</option><option value="current">当前窗口</option></select></label></div>
 <div class="filter-actions"><button id="clearFilters" class="quiet" type="button" disabled>清空筛选</button></div>
 </div></details>
 <div class="tools select-row"><label><input id="selectAll" type="checkbox"/> 全选当前列表</label><span id="selectionCount"></span><button id="selectUndownloaded" class="quiet" type="button" title="只勾选确认“未下载”的页面；状态未知的不动">只选未下载</button></div>
 <div id="tabList" aria-label="可发送的模型标签页"></div>
 <p class="muted" id="tabSummary"></p>
-<p class="muted" id="enrichSummary"></p>
 <p class="muted" id="dlSummary">正在查询本机下载状态…</p>
+<details id="batchToolsPanel" class="more-tools">
+<summary>更多工具 <span class="more-hint">资产体检 · 更新检查 · 依赖收集 · 页面历史</span></summary>
+<div class="more-body">
+<p class="muted" id="enrichSummary"></p>
 <div class="asset-strip"><div class="asset-copy"><strong>本机资产</strong><small>只读汇总缺失、失败、未校验与重复；不删除、不移动文件</small></div><button id="assetHealthBtn" class="asset-check" type="button" disabled title="只读汇总本机资产：缺失、失败、存在未校验、同 SHA256 重复；不删除/移动文件">资产体检</button></div>
 <p class="muted" id="assetHealthSummary" hidden></p>
-<div class="tools" id="dlActions"><button id="btnCheckUpdates" class="quiet" type="button" disabled title="对本机模型库命中的模型批量检查 C 站更新（需要 CFT 里已保存 API Key）">⫫ 检查这些模型的更新</button></div>
-<div class="tools" id="depBatchTools"><button id="depBatchCollect" class="quiet" type="button" title="扫描所有浏览器窗口里的 C 站模型页/图片页，只读 URL、标题与模型/版本 ID；跨页去重后一次性交给桌面端，不会在扩展里下载">⧉ 收集全部 C 站标签页依赖</button></div>
+<div class="tools" id="dlActions"><button id="btnCheckUpdates" class="quiet" type="button" disabled title="对本机模型库命中的模型批量检查 C 站更新（需要 CFT 里已保存 API Key）">检查这些模型的更新</button></div>
+<div class="tools" id="depBatchTools"><button id="depBatchCollect" class="quiet" type="button" title="扫描所有浏览器窗口里的 C 站模型页/图片页，只读 URL、标题与模型/版本 ID；跨页去重后一次性交给桌面端，不会在扩展里下载">收集全部 C 站标签页依赖</button></div>
 <section id="depBatchPanel" hidden aria-label="批量依赖"><p id="depBatchStatus" class="muted"></p><div id="depBatchPages" class="dep-batch-pages"></div><div id="depBatchList" class="dep-batch-list"></div><div class="tools"><button id="depBatchSend" class="primary" type="button" disabled>交给桌面端</button></div></section>
-<p class="muted" id="rateNote" hidden></p>
 <details id="pageHistoryPanel" hidden><summary>看过但未下载 <span id="pageHistoryCount"></span></summary><div id="pageHistoryList"></div><button id="clearPageHistory" class="quiet" type="button">清除页面历史（只删扩展记录）</button></details>
-<div class="tools" id="updateBar" hidden><button id="btnSendUpdates" class="primary" disabled>⬆ 下载选中项的新版</button></div>
-<div class="batch-action-bar"><button id="sendBatch" class="primary" disabled>发送选中到 CFT</button><button id="btnArchiveBatch" class="primary" disabled>🗂 批量归档选中</button></div>
+</div>
+</details>
+<p class="muted" id="rateNote" hidden></p>
+<div class="tools" id="updateBar" hidden><button id="btnSendUpdates" class="primary" disabled>下载选中项的新版</button></div>
+<div class="batch-action-bar"><button id="sendBatch" class="primary" disabled>发送选中到 CFT</button><button id="btnArchiveBatch" class="primary" disabled>批量归档选中</button></div>
 <div id="archBatchPanel" hidden><p id="archPhase" class="muted"></p><p id="archProgress" class="muted"></p><p id="archCounts" class="muted"></p><div id="archAuto" class="muted"></div><div id="archErrors" class="muted"></div><button id="btnArchCancel" hidden>取消批量归档（已入队的模型文件不会撤回）</button></div></section>
 <section id="mediaCleanupPanel" hidden aria-label="媒体页清理">
 <div class="tools"><h3>媒体页清理</h3><button id="mediaCleanupRefresh" class="quiet" type="button">刷新</button></div>
@@ -61,7 +72,7 @@
 <details class="panel-help" id="taskHelp"><summary>状态说明</summary><p class="muted" id="taskHint">「已提交」只代表扩展把链接交给了 CFT，解析与下载都发生在软件里；下面这几行才是 CFT 的实际状态，只有显示「已完成」才算下到本地。</p></details>
 <p class="muted" id="taskSummary"></p>
 <p class="muted" id="taskQueueStats" hidden></p>
-<div class="tools task-batch-actions"><button id="taskPauseAll" class="quiet" type="button" disabled>全部暂停</button><button id="taskResumeAll" class="quiet" type="button" disabled>全部继续</button><button id="taskRetryFailed" class="quiet" type="button" disabled>重试失败</button></div>
+<details class="more-tools" id="taskQueueTools"><summary>队列操作 <span class="more-hint">暂停 · 继续 · 重试失败</span></summary><div class="more-body"><div class="tools task-batch-actions"><button id="taskPauseAll" class="quiet" type="button" disabled>全部暂停</button><button id="taskResumeAll" class="quiet" type="button" disabled>全部继续</button><button id="taskRetryFailed" class="quiet" type="button" disabled>重试失败</button></div></div></details>
 <p class="muted task-empty" id="taskEmpty" hidden>还没有发送任务。先去「当前页面」或「批量标签页」发送，任务状态会保存在扩展里；CFT 只负责实际下载。</p>
 <div id="taskList"></div>
 <div id="taskEvidence" aria-label="下载证据"></div>

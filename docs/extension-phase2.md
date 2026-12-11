@@ -1,6 +1,6 @@
 # 扩展阶段二：浏览即状态、侧栏、更新、通知与历史（v1，已实现）
 
-**状态：2026-10-22 已实现并通过离线/真 Chromium 回归。** 下面“验收”一节写的是当初设计的
+**状态：2026-10-22 已实现并通过离线/真 Chromium 回归。** 弹层当前的信息层级、折叠规则、键盘与验收矩阵见 `docs/extension-popup-ia.md`。 下面“验收”一节写的是当初设计的
 检查项；实际落地的测试文件见 §9（部分能力合并进既有的阶段一测试，而非另起一个文件）。
 
 **English summary.** Phase 2 turns the extension from a popup-only status viewer into a browsing

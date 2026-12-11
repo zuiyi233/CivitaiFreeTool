@@ -320,3 +320,51 @@ nav button{min-width:0;padding:8px 4px}
 #pageHealthText{flex:1;min-width:140px;overflow-wrap:anywhere}
 .page-health-actions{display:flex;gap:8px;flex-shrink:0}
 .page-health-actions button{margin:0;padding:2px 0;font-size:11px;white-space:nowrap}
+
+/* ---- 聚合状态条：打开小窗先看到“这页有多少、哪些没下”，不用先翻列表 ---- */
+.status-strip{display:flex;align-items:center;gap:8px;margin:0 0 10px;padding:7px 10px;
+  border:1px solid var(--line);border-radius:10px;background:var(--soft);color:var(--text);font-size:12px}
+.status-strip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.status-strip strong{color:var(--accent)}
+.status-strip:empty{display:none}
+
+/* ---- 空提示不占高度：旧版每个空 <p> 都留一行，叠起来像一堵墙 ---- */
+.muted:empty{display:none}
+
+/* ---- 高级工具折叠：默认只留主操作，资产/依赖/历史等收进一层 ---- */
+.more-tools{margin:10px 0;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.more-tools>summary{display:flex;align-items:center;gap:6px;padding:8px 10px;cursor:pointer;
+  font-size:12px;color:var(--text);list-style:none;user-select:none}
+.more-tools>summary::-webkit-details-marker{display:none}
+.more-tools>summary::before{content:'▸';color:var(--dim);transition:transform .15s ease}
+.more-tools[open]>summary::before{transform:rotate(90deg)}
+.more-tools[open]>summary{border-bottom:1px solid var(--line)}
+.more-tools .more-hint{margin-left:auto;color:var(--dim);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.more-tools .more-body{padding:2px 10px 10px}
+.more-tools .more-body>.tools:first-child{margin-top:6px}
+
+/* ---- 批量操作固定在底部：长列表滚到底不用再找按钮 ---- */
+.batch-action-bar{position:sticky;bottom:-16px;z-index:3;display:flex;gap:8px;margin-top:10px;
+  padding:10px 0 2px;background:linear-gradient(to top,var(--bg) 70%,transparent)}
+.batch-action-bar button{margin-top:0;flex:1}
+body.side-panel .batch-action-bar{bottom:0}
+
+/* ---- 批量页顶栏：搜索与刷新同一行，范围收进筛选 ---- */
+.batch-top{margin:6px 0}
+.batch-top input[type=search]{flex:1;min-width:0;width:auto}
+.batch-top button{flex:0 0 auto;padding:7px 10px}
+
+/* ---- 列表页聚合卡：打开小窗先看本页有多少、哪些没下，并可直接发未下载 ---- */
+.list-page-box{margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.list-page-stats{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.list-page-stats strong{font-size:15px}
+.list-page-stats span{font-size:11px}
+.list-page-box button.primary{margin-top:0}
+.list-page-box .quiet{margin-top:8px}
+#listPageHint{margin:8px 0 0;line-height:1.45}
+/* ---- 弹层密度收口：列表页顶部状态条已经汇总标签页/下载数，弹层里不再重复一行；侧栏保留 ---- */
+body:not(.side-panel) #tabSummary{display:none}
+body:not(.side-panel) #tabList{max-height:200px}
+body:not(.side-panel) .card{padding:14px}
+body:not(.side-panel) header{margin-bottom:10px}
+body:not(.side-panel) nav{margin-bottom:10px}
