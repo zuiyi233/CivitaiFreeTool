@@ -14,6 +14,7 @@ import unicodedata
 from urllib.parse import parse_qs, urlsplit
 
 import example_media
+import name_alias
 from comfy_metadata import WEIGHT_SUFFIXES
 
 MAX_REF_LEN = 4096
@@ -109,24 +110,37 @@ def search_query(ref):
     return re.sub(r"\s+", " ", base).strip()[:200]
 
 
-def _sidecar_hash(info, filename):
+def _sidecar_hash(info, names):
+    """侧车里与给定任一名字（当前文件名 / 旧名 / C 站名）同一条目的 SHA256。
+
+    侧车记的是下载时的原始文件名；模型被改名（尤其是翻译成中文）后，
+    files[].name 与当前文件名不再相等，只按当前名比对会白丢哈希。"""
     if not isinstance(info, dict):
         return ""
     files = info.get("files")
     if not isinstance(files, list):
         return ""
-    target = filename.casefold()
+    targets = {str(n or "").strip().casefold() for n in (names or [])} - {""}
+    if not targets:
+        return ""
+    candidates = []
     for item in files:
         if not isinstance(item, dict):
             continue
-        name = basename(item.get("name") or "")
-        if name.casefold() != target:
-            continue
-        hashes = item.get("hashes")
-        if isinstance(hashes, dict):
-            value = hashes.get("SHA256") or hashes.get("sha256")
-            if isinstance(value, str) and value:
-                return value.strip().upper()
+        key = basename(item.get("name") or "").casefold()
+        if key in targets:
+            hashes = item.get("hashes")
+            if isinstance(hashes, dict):
+                value = hashes.get("SHA256") or hashes.get("sha256")
+                if isinstance(value, str) and value:
+                    return value.strip().upper()
+        if len(files) == 1:
+            candidates.append(item)
+    # 只有一个文件条目时它就是本文件的记录，即使侧车名与本地名不同（改名场景）。
+    if len(candidates) == 1 and isinstance(candidates[0].get("hashes"), dict):
+        value = candidates[0]["hashes"].get("SHA256") or candidates[0]["hashes"].get("sha256")
+        if isinstance(value, str) and value:
+            return value.strip().upper()
     return ""
 
 
@@ -150,8 +164,11 @@ def _row_entry(row):
         "version_id": str(version_id).strip() if str(version_id or "").strip().isdigit() else "",
         "type": _text(row.get("type") or info.get("type")),
         "base": _text(row.get("base") or info.get("baseModel") or info.get("base_model")),
-        "hash": _sidecar_hash(info, name),
+        "name_zh": name_alias.row_name_zh(row),
+        "aliases": name_alias.row_alias_items(row),
     }
+    names = [name] + [item["text"] for item in entry["aliases"]]
+    entry["hash"] = _sidecar_hash(info, names)
     return entry
 
 
@@ -164,12 +181,21 @@ def _index_add(index, entry):
         index["by_model_id"].setdefault(entry["model_id"], []).append(entry)
     if entry.get("version_id"):
         index["by_version_id"].setdefault(entry["version_id"], []).append(entry)
+    # 对照名（旧文件名 / C 站名 / 原始下载名 / 中文译名）只做兜底：
+    # 精确文件名命中时不参与，避免把「同名不同池」的正常结果挤成歧义。
+    via = entry.setdefault("alias_via", {})
+    for item in entry.get("aliases") or []:
+        key = item.get("key") or ""
+        if not key:
+            continue
+        index["by_alias"].setdefault(key, []).append(entry)
+        via.setdefault(key, item.get("via") or "alias")
     index["entries"].append(entry)
 
 
 def empty_index():
     return {"by_name": {}, "by_stem": {}, "by_model_id": {}, "by_version_id": {},
-            "entries": []}
+            "by_alias": {}, "entries": []}
 
 
 def build_index(rows):
@@ -262,6 +288,7 @@ def match_ref(index, ref):
             out["base"] = _text(ref.get("baseModel") or ref.get("base_model"))
 
     entries = []
+    alias_key = ""
     if vid:
         entries = index["by_version_id"].get(str(vid), [])
     elif mid:
@@ -271,15 +298,25 @@ def match_ref(index, ref):
             entries = index["by_name"].get(stem) or index["by_stem"].get(stem) or []
             if entries:
                 break
+    if not entries and name:
+        # 精确文件名没命中才查对照名：旧文件名 / C 站名 / 原始下载名 / 中文译名。
+        alias_key = name_alias.norm_key(name)
+        entries = list((index.get("by_alias") or {}).get(alias_key) or [])
     entries = _dedup(entries)
 
     if len(entries) == 1:
         entry = entries[0]
         raw_hash = str(entry.get("hash") or "").strip()
+        via = (entry.get("alias_via") or {}).get(alias_key) if alias_key else ""
         out.update({"local": True, "path": entry.get("path") or "",
                     "sha256": raw_hash[:16],
                     "sha256_full": raw_hash.lower() if len(raw_hash) == 64 else "",
-                    "match": "local"})
+                    "match": "alias" if via else "local",
+                    "local_name": entry.get("name") or ""})
+        if via:
+            out["via"] = via
+        if entry.get("name_zh"):
+            out["name_zh"] = entry["name_zh"]
         for key in ("type", "base", "model_id", "version_id"):
             if not out.get(key) and entry.get(key):
                 out[key] = entry[key]

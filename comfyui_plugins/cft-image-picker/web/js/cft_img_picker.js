@@ -34,6 +34,21 @@ function esc(s) {
   }[c]));
 }
 
+// 显示用翻译：同源路由转桌面端翻译服务；不写盘、不碰工作流，失败保持原文并说明原因。
+const ZH_CACHE = new Map();
+async function translateText(text) {
+  const source = String(text || "");
+  if (!source.trim()) return "";
+  if (ZH_CACHE.has(source)) return ZH_CACHE.get(source);
+  try {
+    const r = await fetch("/cftimg/translate", {
+      method: "POST", body: JSON.stringify({ texts: [source] }) });
+    const d = await r.json();
+    if (d?.ok && d.items?.[0]) { ZH_CACHE.set(source, d.items[0]); return d.items[0]; }
+    return "";
+  } catch { return ""; }
+}
+
 const CSS = `
 .cftip-back { position: fixed; inset: 0; z-index: 99999; background: rgba(0,0,0,.45);
   display: flex; align-items: center; justify-content: center;
@@ -86,6 +101,10 @@ const CSS = `
 .cftip-meta .k { opacity: .5; }
 .cftip-sec { padding: 4px 12px 8px; }
 .cftip-sec .sk { font-size: 10.5px; opacity: .5; margin-bottom: 4px; }
+.cftip-tbtn { margin-left: 8px; font-size: 10px; padding: 1px 6px; border-radius: 4px;
+  border: 1px solid rgba(255,255,255,.22); background: transparent; color: inherit; cursor: pointer; }
+.cftip-tbtn:hover { border-color: #e05252; color: #ff9d9d; }
+.cftip-zhdst { margin-top: 4px; padding-top: 4px; border-top: 1px dashed rgba(255,255,255,.15); cursor: text; }
 .cftip-prompt { font-size: 11px; line-height: 1.5; background: rgba(0,0,0,.25); border-radius: 6px;
   padding: 6px 8px; max-height: 110px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
   cursor: pointer; opacity: .9; }
@@ -804,10 +823,12 @@ export async function openImgPicker({ current = null, onApply } = {}) {
       </div>
       ${tags.length ? `<div class="cftip-sec"><div class="sk">标签</div>
         ${tags.map(t => `<span class="cftip-chip2"${t.color ? ` style="border-color:${esc(t.color)}"` : ""}>${esc(t.name || "?")}</span>`).join("")}</div>` : ""}
-      ${snippet ? `<div class="cftip-sec"><div class="sk">${isMedia ? "提示词摘要（点复制）" : "提示词（点复制）"}</div>
-        <div class="cftip-prompt" data-copy="${esc(snippet)}">${esc(snippet)}</div></div>` : ""}
-      ${it.negative ? `<div class="cftip-sec"><div class="sk">负面提示词（点复制）</div>
-        <div class="cftip-prompt" data-copy="${esc(it.negative)}">${esc(it.negative)}</div></div>` : ""}
+      ${snippet ? `<div class="cftip-sec"><div class="sk">${isMedia ? "提示词摘要（点复制）" : "提示词（点复制）"}<button class="cftip-tbtn" data-tr="prompt">译</button></div>
+        <div class="cftip-prompt" data-copy="${esc(snippet)}">${esc(snippet)}</div>
+        <div class="cftip-prompt cftip-zhdst" data-zh="prompt" hidden></div></div>` : ""}
+      ${it.negative ? `<div class="cftip-sec"><div class="sk">负面提示词（点复制）<button class="cftip-tbtn" data-tr="negative">译</button></div>
+        <div class="cftip-prompt" data-copy="${esc(it.negative)}">${esc(it.negative)}</div>
+        <div class="cftip-prompt cftip-zhdst" data-zh="negative" hidden></div></div>` : ""}
       ${isRef && (it.sampler || it.steps != null || it.cfg != null || it.seed != null)
         ? `<div class="cftip-sec"><div class="sk">生成参数</div>
             ${[it.sampler && "🎯 " + it.sampler, it.steps != null && "步数 " + it.steps,
@@ -824,6 +845,20 @@ export async function openImgPicker({ current = null, onApply } = {}) {
       </div>`;
     aside.querySelector("[data-dx]").addEventListener("click", () => closeDetailAnimated());
     aside.querySelectorAll("[data-copy]").forEach(el => el.addEventListener("click", () => copyFlash(el, el.dataset.copy)));
+    aside.querySelectorAll("[data-tr]").forEach(btn => btn.addEventListener("click", async () => {
+      const which = btn.dataset.tr;
+      const source = which === "negative" ? it.negative : snippet;
+      const dst = aside.querySelector(`[data-zh="${which}"]`);
+      if (!dst || dst.dataset.busy) return;
+      dst.hidden = false;
+      dst.dataset.busy = "1";
+      dst.textContent = "翻译中…（经桌面端翻译服务）";
+      const zh = await translateText(source);
+      delete dst.dataset.busy;
+      dst.textContent = zh
+        ? "机器翻译（仅供参考，不改原文 / 不写盘）：" + zh
+        : "翻译失败：桌面端未运行或未配置翻译服务（设置 → 翻译）";
+    }));
     const dsel = aside.querySelector("[data-dsel]");
     if (dsel) dsel.addEventListener("click", () => {
       if (state.sel && `${state.sel.src}:${state.sel.id}` === keyOf(it)) { state.sel = null; }

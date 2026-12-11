@@ -131,7 +131,10 @@ html body #dlHistoryTable th,html body #updTable th,html body #rpTable th { posi
 .wf-graph-node:hover > rect:first-of-type { stroke:var(--primary); }
 .wf-graph-empty { width:650px;max-width:75vw;padding:24px;line-height:1.8;color:var(--text-dim);background:var(--surface); }
 .wf-resource-title { display:flex;align-items:center;gap:10px;min-width:0; }
-.wf-resource-title .wf-resource-name { flex:1;min-width:0; }
+.wf-resource-text { display:flex;flex-direction:column;gap:2px;min-width:0;flex:1; }
+.wf-resource-title .wf-resource-name { min-width:0; }
+.wf-resource-zh, .wf-resource-local { font-size:calc(11px * var(--type-scale,1));color:var(--text-dim);overflow-wrap:anywhere; }
+.wf-resource-zh { color:var(--text); }
 .wf-model-cover { width:42px;height:54px;object-fit:cover;border-radius:5px;flex:none; }
 #page-workflow [data-layout=columns] .wf-resource-title { grid-column:1 / -1; }
 @media (max-width:850px) {#page-workflow .wf-resource-title {grid-column:1 / -1;}}

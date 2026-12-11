@@ -15,6 +15,7 @@
 路由注册失败绝不能拖垮节点加载：register_routes 由 __init__ 的 try/except 兜底并打印。
 """
 
+import asyncio
 import hashlib
 import io
 import json
@@ -459,6 +460,25 @@ async def _handle_save_to_reference(request):
     return web.json_response(save_to_reference_impl(body))
 
 
+async def _handle_translate(request):
+    """POST /cftimg/translate {texts:[...]}：经桌面端翻译为简体中文（显示用，不写盘）。"""
+    try:
+        body = json.loads((await request.read()).decode("utf-8", "replace") or "{}")
+    except Exception:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    texts = body.get("texts")
+    if not isinstance(texts, list) or not 1 <= len(texts) <= 20:
+        return web.json_response({"ok": False, "msg": "texts 需为 1-20 条字符串"}, status=400)
+    texts = [str(t)[:4000] for t in texts if isinstance(t, (str, int, float))]
+    if not texts:
+        return web.json_response({"ok": False, "msg": "texts 为空"}, status=400)
+    loop = asyncio.get_running_loop()
+    ok, data = await loop.run_in_executor(None, desktop_bridge.translate, texts)
+    if not ok:
+        return web.json_response({"ok": False, "desktop": False, "msg": data})
+    return web.json_response({"ok": True, "items": data})
+
+
 def register_routes():
     routes = PromptServer.instance.routes
     routes.get("/cftimg/library")(_handle_library)
@@ -466,5 +486,6 @@ def register_routes():
     routes.post("/cftimg/resolve")(_handle_resolve)
     routes.post("/cftimg/reveal")(_handle_reveal)
     routes.post("/cftimg/save_to_reference")(_handle_save_to_reference)
+    routes.post("/cftimg/translate")(_handle_translate)
     print("[cft-image-picker] 路由已注册：/cftimg/library /cftimg/preview /cftimg/resolve "
           "/cftimg/reveal /cftimg/save_to_reference")

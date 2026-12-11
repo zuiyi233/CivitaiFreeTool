@@ -114,11 +114,15 @@ window.CftWorkflow = (() => {
       if (token !== revision) return;
       if (!Array.isArray(raw)) throw new Error('Invalid matches');
       const matches = refs.map((ref, i) => raw[i] || raw.find(m => m.ref === ref) || {ref,local:false,path:''});
+      const viaKeys = {civitai:'workflow.via.civitai', original:'workflow.via.original', rename:'workflow.via.rename', translation:'workflow.via.translation'};
+      const viaLabel = (via) => CFTI18n.t(viaKeys[via] || 'workflow.via.alias');
       const rowHtml = (m, i) => {
         const ambiguous = !!m.ambiguous;
         const local = !!m.local && !ambiguous;
+        const alias = local && m.match === 'alias';
         const badge = ambiguous ? 'warn' : (local ? 'hit' : 'miss');
-        const badgeText = ambiguous ? '本地多份' : (local ? '本地匹配' : '本地缺失');
+        const localText = '本地匹配';
+        const badgeText = ambiguous ? '本地多份' : (local ? (alias ? localText + ' · ' + viaLabel(m.via) : localText) : '本地缺失');
         const action = local
           ? `<button type="button" class="btn wf-open-model" data-path="${h(m.path)}">打开模型</button>`
           : `<button type="button" class="btn ${ambiguous ? '' : 'btn-primary'} wf-deps" data-index="${i}">${ambiguous ? '选择本地' : '搜索候选'}</button>`;
@@ -129,7 +133,9 @@ window.CftWorkflow = (() => {
               : `<div class="wf-model-path">${h(m.path)}</div>`) +
             `<div class="wf-model-sha">SHA256 前缀：${h(m.sha256 || '未获取')}</div></details>`
           : '';
-        return `<article class="wf-resource"><div class="wf-resource-row"><span class="wf-resource-title"><img class="wf-model-cover" data-wf-cover="${h(m.path)}" alt="模型封面" hidden/><strong class="wf-resource-name" title="${h(m.name || m.ref)}">${h(m.name || m.ref)}</strong></span><span class="wf-badge ${badge}">${icon(local ? 'check' : 'info')}${badgeText}</span>${action}</div>${details}</article>`;
+        const showZh = m.name_zh && m.name_zh !== (m.name || m.ref);
+        const showLocal = local && m.local_name && m.local_name !== (m.name || m.ref);
+        return `<article class="wf-resource"><div class="wf-resource-row"><span class="wf-resource-title"><img class="wf-model-cover" data-wf-cover="${h(m.path)}" alt="模型封面" hidden/><span class="wf-resource-text"><strong class="wf-resource-name" title="${h(m.name || m.ref)}">${h(m.name || m.ref)}</strong>${showZh ? `<small class="wf-resource-zh">${h(CFTI18n.t('workflow.localName'))}：${h(m.name_zh)}</small>` : ''}${showLocal ? `<small class="wf-resource-local">${h(CFTI18n.t('workflow.localFile'))}：${h(m.local_name)}</small>` : ''}</span></span><span class="wf-badge ${badge}">${icon(local ? 'check' : 'info')}${badgeText}</span>${action}</div>${details}</article>`;
       };
       q('#wfModels').innerHTML = matches.length ? `<div class="wf-resource-head"><span>模型名称</span><span>本地状态</span><span>操作</span></div>` + matches.map(rowHtml).join('') : '<div class="wf-empty">未识别到模型引用</div>';
       bindDeps(matches);

@@ -14,6 +14,8 @@ import json
 import folder_paths
 from nodes import LoraLoader
 
+from . import scanner
+
 
 class CftLoraStack:
     NAME = "CFT LoRA 堆栈（选择器）"
@@ -42,6 +44,8 @@ class CftLoraStack:
         if not isinstance(entries, list):
             raise RuntimeError("CFT LoRA 堆栈：loras_json 应为列表")
         missing = []
+        ambiguous = []
+        aliased = []
         plan = []
         for e in entries:
             if not isinstance(e, dict) or e.get("on") is False:
@@ -52,12 +56,31 @@ class CftLoraStack:
             if not name or (sm == 0 and sc == 0):
                 continue
             full = folder_paths.get_full_path("loras", name)
-            if not full:
+            if full:
+                plan.append((name, sm, sc))
+                continue
+            # 导入别人的工作流时，引用名是作者机器上的英文名；本地文件可能已翻译成中文。
+            # 只按当前文件名找不到时，查对照名（旧文件名 / C 站名 / 原始下载名 / 中文译名）。
+            hits = scanner.resolve_alias(name)
+            if len(hits) == 1:
+                aliased.append((name, hits[0]))
+                plan.append((hits[0], sm, sc))
+            elif len(hits) > 1:
+                ambiguous.append((name, hits))
+            else:
                 missing.append(name)
-            plan.append((name, sm, sc))
+        if ambiguous:
+            raise RuntimeError(
+                "CFT LoRA 堆栈：%d 个引用对应多个本地文件，无法替你选择（请在节点上重新选）：%s"
+                % (len(ambiguous),
+                   "；".join("%s → %s" % (name, " / ".join(hits[:4]))
+                            for name, hits in ambiguous[:4])))
         if missing:
             raise RuntimeError("CFT LoRA 堆栈：找不到 %d 个 LoRA 文件：%s"
                                % (len(missing), "；".join(missing[:6])))
+        if aliased:
+            print("[cft-lora-picker] 按对照名匹配 %d 个 LoRA：%s"
+                  % (len(aliased), "；".join("%s → %s" % pair for pair in aliased[:6])))
         for name, sm, sc in plan:
             model, clip = LoraLoader().load_lora(model, clip, name, sm, sc)
         return (model, clip)

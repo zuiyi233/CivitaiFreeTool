@@ -37,6 +37,15 @@ class CommentSidecarRenameTests(unittest.TestCase):
         (imgs / "1.png").write_bytes(b"png")
         return str(self.dir / (stem + ".safetensors"))
 
+    def test_cft_alias_sidecar_moves_with_bundle(self):
+        """对照侧车 `<主干>.cft.json` 也必须跟模型改名：英文旧名→中文名的映射不能断。"""
+        src = self.make_bundle("old name")
+        (self.dir / "old name.cft.json").write_text('{"name_zh": "新模型"}', encoding="utf-8")
+        new_path, msgs = model_manager.rename_to_civitai(src, {"name": "New Model"})
+        self.assertEqual(new_path, str(self.dir / "New Model.safetensors"), msgs)
+        self.assertTrue((self.dir / "New Model.cft.json").is_file())
+        self.assertFalse((self.dir / "old name.cft.json").exists())
+
     def test_renames_all_sidecars_including_comment(self):
         src = self.make_bundle("old name")
         new_path, msgs = model_manager.rename_to_civitai(src, {"name": "New Model"})

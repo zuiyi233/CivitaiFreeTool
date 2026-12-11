@@ -18,10 +18,10 @@ _TTL = 60.0
 _cache = {"at": 0.0, "data": None}
 
 
-def _rpc(method, timeout=2.0):
+def _rpc(method, args=None, timeout=2.0):
     req = urllib.request.Request(
         _BASE + "/api/rpc",
-        data=json.dumps({"method": method, "args": []}).encode("utf-8"),
+        data=json.dumps({"method": method, "args": list(args or [])}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -80,3 +80,25 @@ def reveal_dir(path):
         return isinstance(body, dict) and body.get("ok") is True
     except Exception:
         return False
+
+
+def translate(texts, timeout=60.0):
+    """把文本成批交给桌面端翻译（显示用，不写盘、不改工作流）。
+
+    返回 (ok, items|msg)；桌面端离线/翻译服务不可用时 ok=False，由前端给明确提示，
+    绝不用原文冒充译文。"""
+    try:
+        raw = _rpc("translate_texts", [[str(t) for t in (texts or [])]], timeout)
+    except Exception:
+        return False, "桌面端未运行或翻译服务不可用"
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return False, "翻译返回格式异常"
+    if not isinstance(raw, dict) or raw.get("ok") is not True:
+        return False, "翻译服务不可用（检查桌面端设置 → 翻译）"
+    items = raw.get("items")
+    if not isinstance(items, list) or len(items) != len(texts or []):
+        return False, "翻译返回条数不匹配"
+    return True, items

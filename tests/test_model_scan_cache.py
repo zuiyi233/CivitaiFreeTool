@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config
+import name_alias
 import webui
 
 
@@ -62,6 +63,39 @@ class ModelScanSnapshotTests(unittest.TestCase):
             fh.write("{broken")
         broken = self.api()
         self.assertFalse(broken._load_model_scan_snapshot())
+
+
+class ScanNameAliasTests(unittest.TestCase):
+    """扫描行的中文显示名来自 `<主干>.cft.json`；侧车一变，缓存行必须失效重读。"""
+
+    def wait(self, api, timeout=20):
+        import time
+        deadline = time.monotonic() + timeout
+        while api.get_scan_state()["running"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(api.get_scan_state()["running"])
+
+    def scan(self, api):
+        self.assertTrue(api.scan_models()["started"])
+        self.wait(api)
+        return json.loads(api.get_scan_rows())
+
+    def test_scan_rows_carry_sidecar_name_zh_and_refresh_on_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            model = root / "white_dragon_girl.safetensors"
+            model.write_bytes(b"x")
+            info = root / "shared.info.json"
+            info.write_text(json.dumps({"type": "LORA", "name": "White Dragon Girl"}), encoding="utf-8")
+            files = [{"path": str(model), "rel": model.name, "name": model.name, "size": 1, "mtime": 1}]
+            with patch.object(config, "APP_DIR", str(root / "app")),                  patch.object(webui.model_manager, "scan_models", return_value=files),                  patch.object(webui.model_manager, "find_info_file", return_value=str(info)):
+                api = webui.Api.__new__(webui.Api)
+                api.cfg = dict(config.DEFAULTS, models_dir=d, models_dirs=[d])
+                api.model_rows = []
+                api.mm_scan_state = {"running": False, "rows": [], "msg": ""}
+                self.assertEqual(self.scan(api)[0]["name_zh"], "")
+                name_alias.record_translation(str(model), "White Dragon Girl", "白龙娘")
+                self.assertEqual(self.scan(api)[0]["name_zh"], "白龙娘")
 
 
 if __name__ == "__main__":

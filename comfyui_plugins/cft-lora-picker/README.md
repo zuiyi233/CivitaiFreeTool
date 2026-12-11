@@ -65,8 +65,9 @@ cp -r comfyui_plugins/cft-lora-picker D:/ComfyUI_Mie_2026_V8.0/ComfyUI/custom_no
 
 | 路由 | 说明 |
 |---|---|
-| `GET /cft/loras` | 全量条目：`{ok, desktop, items:[{name, display, nest, base, tags, words, creator, dl, size_mb, mtime, has_info, description, activation_text, has_comments, n_imgs, preview, fav, upd, nsfw}]}`；`name` 即 LoraLoader 的 `lora_name`；`nsfw` 来自侧车顶层的 C 站标记，缺侧车视为 false；`description`（截 2000 字）/`activation_text`（截 500 字）读 `<主干>.json` 伴生侧车（字段名空格/下划线两种写法都认），`has_comments` 为是否存在 `<主干>_评论.txt`。NSFW 的显示/隐藏由前端开关决定，后端恒返回全量 |
+| `GET /cft/loras` | 全量条目：`{ok, desktop, items:[{name, file, display, name_zh, display_zh, aliases, nest, base, tags, words, creator, dl, size_mb, mtime, has_info, description, description_zh, activation_text, has_comments, n_imgs, preview, fav, upd, nsfw}]}`。`name` 是执行用的 lora_name；`display` 是侧车英文名；`name_zh`/`display_zh` 是中文显示名；`aliases` 是工作流里可能出现的旧文件名 / C 站名 / 原始下载名；`name` 即 LoraLoader 的 `lora_name`；`nsfw` 来自侧车顶层的 C 站标记，缺侧车视为 false；`description`（截 2000 字）/`activation_text`（截 500 字）读 `<主干>.json` 伴生侧车（字段名空格/下划线两种写法都认），`has_comments` 为是否存在 `<主干>_评论.txt`。NSFW 的显示/隐藏由前端开关决定，后端恒返回全量 |
 | `GET /cft/preview?p=<b64url(name)>&k=<n>` | 第 n 张预览，恒定 440px JPEG；本地不够 k 时落去远程补图 |
+| `POST /cft/translate {texts:[1-20 条]}` | 经桌面端 `translate_texts` RPC 批量翻译为简体中文，**只返回译文、不写盘**；桌面端离线/未配置翻译服务回 `{ok:false, desktop:false, msg}`，前端明确提示并保留原文 |
 | `GET /cft/detail?p=<b64url(name)>` | 单模型详情（选择器打开详情时按需调用）：`{ok, description, activation_text, comments, info:{…与 /cft/loras 条目同形}}`。`comments` 为 `<主干>_评论.txt` 全文（utf-8/replace 容错，读不到回空串）；5s 内存缓存（key=name+评论 mtime），评论/侧车改盘后最多 5s 或 mtime 变化即刷新 |
 | `POST /cft/reveal {p: <b64url(name)>}` | 经桌面端 47531 `/api/reveal` 打开所在文件夹 |
 
@@ -84,8 +85,10 @@ cp -r comfyui_plugins/cft-lora-picker D:/ComfyUI_Mie_2026_V8.0/ComfyUI/custom_no
 
 AI（或自动化脚本）操作本加载器的完整链路，全部走 HTTP 同源接口：
 
-1. **读库**：`GET /cft/loras` → `items[]`，每项含 `name`（即 lora_name）、`display`、`base`、
-   `words`（触发词）、`nsfw`、`fav`、`dl` 等。按 `base` 匹配工作流的底模，按 `nsfw` 遵守显示偏好。
+1. **读库**：`GET /cft/loras` → `items[]`，每项含 `name`（即 lora_name）、`display`（英文侧车名）、
+   `name_zh`/`display_zh`（中文显示名）、`aliases`（旧名/C站名/原始下载名）、`base`、
+   `words`（触发词）、`nsfw`、`fav`、`dl` 等。按 `base` 匹配工作流的底模，按 `nsfw` 遵守显示偏好；
+   工作流里的英文引用先在 `name` 里找，再在 `aliases` 里找（唯一命中才用）。
 2. **构造列表**：`loras_json = [{"name": <name>, "sm": 1.0, "sc": 1.0, "on": true, "words": [...]}]`。
    多个 LoRA 按数组顺序依次应用；`sm/sc` 逐条独立。
 3. **写工作流**：把该 JSON 字符串写进 `CftLoraStack` 节点的 `loras_json` 输入，
@@ -96,6 +99,29 @@ AI（或自动化脚本）操作本加载器的完整链路，全部走 HTTP 同
 **都能执行**（`folder_paths.get_full_path` 容忍混合分隔符）——比原生 LoraLoader 的 combo
 校验宽容，AI 写哪一种都行；但同工作流里 UNETLoader/CLIPLoader 等原生节点的模型名必须
 与 `/object_info` 列出的写法完全一致（Windows 整合包是反斜杠）。
+
+## 译名对照（导入别人的英文工作流）
+
+同一个 LoRA 在不同地方有不同名字：工作流里是作者机器上的英文文件名，本地磁盘可能已经用
+「文件名翻译为中文」改成中文，侧车里还有 C 站英文名。只按当前文件名匹配时，导入工作流就会
+报「找不到 LoRA」。
+
+插件现在维护一张**可逆对照表**（模型旁的 `<主干>.cft.json`，桌面端改名/翻译时写入）：
+
+- **节点执行**：`CftLoraStack` 先按精确 `lora_name` 找；找不到时按对照名（旧文件名 /
+  C 站名 / 原始下载名 / 中文译名）兜底。唯一命中就用它并打印一行
+  `[cft-lora-picker] 按对照名匹配 …`；多个文件同名会显式报错让你重选，**绝不替你猜**；
+  仍然找不到才报缺失。工作流里保存的 `loras_json` 不被改写，分享出去仍是原作者的英文名。
+- **选择器显示**：卡片/详情/悬停面板优先显示中文名，英文原名或本地文件名始终作为第二行保留；
+  搜索同时匹配中文名、英文侧车名、旧文件名与原始下载名。节点 chips 也显示中文名，
+  悬停提示里给出工作流实际保存的英文 `name`。
+- **原生 LoraLoader**：别人的工作流常用原生节点，ComfyUI 不认对照名。画布右键提供
+  「CFT：按旧名 / 译名修复 LoRA 引用」——只检查当前值不在本地列表里的 `lora_name`，
+  唯一命中才改写，并在 toast 里列出每一处改动；不自动保存工作流。
+- **模型说明**：详情页「模型说明」旁的「译」按需经桌面端翻译服务显示中文，**不写盘、不改原文**；
+  桌面端「翻译简介」写入的 `description_zh` 会直接显示为「中文翻译」块。
+- **不翻译的东西**：触发词、`loras_json` 里的 name、本地文件名。这些是执行与分享的身份，
+  翻了就真的对不上了。
 
 ## 已知边界
 

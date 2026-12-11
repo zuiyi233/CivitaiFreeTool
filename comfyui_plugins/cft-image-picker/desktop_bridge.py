@@ -203,3 +203,24 @@ def reveal_dir(path):
         return isinstance(body, dict) and body.get("ok") is True
     except Exception:
         return False
+
+
+def translate(texts, timeout=60.0):
+    """把文本成批交给桌面端翻译（显示用，不写盘、不改提示词）。
+
+    返回 (ok, items|msg)；桌面端离线/翻译服务不可用时 ok=False，由前端明示原因。"""
+    try:
+        raw = rpc("translate_texts", [[str(t) for t in (texts or [])]], timeout)
+    except Exception:
+        return False, "桌面端未运行或翻译服务不可用"
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return False, "翻译返回格式异常"
+    if not isinstance(raw, dict) or raw.get("ok") is not True:
+        return False, "翻译服务不可用（检查桌面端设置 → 翻译）"
+    items = raw.get("items")
+    if not isinstance(items, list) or len(items) != len(texts or []):
+        return False, "翻译返回条数不匹配"
+    return True, items
