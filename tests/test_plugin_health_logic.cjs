@@ -24,6 +24,8 @@ const ok = (name) => { passed++; console.log("OK " + name); };
   assert.equal(folderFor("VAELoader", "vae_name"), "vae");
   assert.equal(folderFor("UNETLoader", "unet_name"), "diffusion_models");
   assert.equal(folderFor("DualCLIPLoader", "clip_name1"), "text_encoders");
+  assert.equal(folderFor("DualCLIPLoaderGGUF", "clip_name2"), "text_encoders");
+  assert.equal(folderFor("UnetLoaderGGUF", "unet_name"), "diffusion_models");
   assert.equal(folderFor("CLIPVisionLoader", "clip_name"), "clip_vision");
   assert.equal(folderFor("ControlNetLoader", "control_net_name"), "controlnet");
   assert.equal(folderFor("UpscaleModelLoader", "model_name"), "upscale_models");

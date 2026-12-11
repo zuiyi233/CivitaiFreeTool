@@ -22,6 +22,8 @@ export const NODE_RULES = [
   [/^VAELoader$/, /^vae_name$/, "vae"],
   [/^UNETLoader$/, /^unet_name$/, "diffusion_models"],
   [/^(CLIPLoader|DualCLIPLoader|TripleCLIPLoader|QuadrupleCLIPLoader)$/, /^clip_name\d*$/, "text_encoders"],
+  // ComfyUI-GGUF 的两/三/四 CLIP 加载器同构，值同样来自 text_encoders
+  [/^(CLIPLoaderGGUF|DualCLIPLoaderGGUF|TripleCLIPLoaderGGUF|QuadrupleCLIPLoaderGGUF)$/, /^clip_name\d*$/, "text_encoders"],
   [/^CLIPVisionLoader$/, /^clip_name$/, "clip_vision"],
   [/^ControlNetLoader$/, /^control_net_name$/, "controlnet"],
   [/^UpscaleModelLoader$/, /^model_name$/, "upscale_models"],

@@ -475,6 +475,10 @@ async function checkNow() {
     state.refs = [];
     hideBanner();
     hidePanel();
+    if (state.openAfterCheck) {
+      state.openAfterCheck = false;
+      toast("工作流里没有模型引用", "画布上的 loader 都没有可检查的文件控件", "info");
+    }
     return;
   }
   state.checking = true;
@@ -499,9 +503,15 @@ async function checkNow() {
     }
     const buckets = classify(refs);
     if (!problemCount(buckets)) {
-      state.openAfterCheck = false;
       hideBanner();
-      hidePanel();
+      const keepOpen = state.openAfterCheck || !!panel;
+      state.openAfterCheck = false;
+      if (!keepOpen) hidePanel();
+      else if (panel) renderPanelList();
+      else {
+        showPanel();
+        toast("模型引用全部在位", `${refs.length} 条引用都对上本地文件`, "success");
+      }
     } else {
       renderBanner(buckets);
       if (panel) renderPanelList();
