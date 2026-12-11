@@ -20,7 +20,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.6"
+APP_VERSION = "2.13.7"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。

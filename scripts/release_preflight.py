@@ -5,9 +5,9 @@
 没提交的改动。缺一项就会发布一个「看起来对、实际对不上」的版本。
 
 跑法：
-    python scripts/release_preflight.py --version 2.13.6
-    python scripts/release_preflight.py --version 2.13.6 --skip-tests --allow-dirty
-    python scripts/release_preflight.py --version 2.13.6 --json
+    python scripts/release_preflight.py --version 2.13.7
+    python scripts/release_preflight.py --version 2.13.7 --skip-tests --allow-dirty
+    python scripts/release_preflight.py --version 2.13.7 --json
 
 退出码 0 = 可以进入打包；1 = 有硬性项没过。
 """
@@ -69,8 +69,8 @@ def read_manifest(root, folder):
 
 CHROME_ID = "cljlgpakghbofcdjbimchcmefdfnfdii"
 FIREFOX_ID = "civitai-free-tool@advicesama.github.io"
-CHROME_TRACK = "2.8.5"
-FIREFOX_TRACK = "1.9.2"
+CHROME_TRACK = "2.8.6"
+FIREFOX_TRACK = "1.9.3"
 
 
 def chrome_extension_id(key):
@@ -186,7 +186,7 @@ def check(version, root=ROOT, allow_dirty=False, skip_tests=False, run=run_tests
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="发布前门禁")
-    parser.add_argument("--version", required=True, help="目标版本，如 2.13.6")
+    parser.add_argument("--version", required=True, help="目标版本，如 2.13.7")
     parser.add_argument("--root", default=ROOT)
     parser.add_argument("--allow-dirty", action="store_true", help="允许工作树有未提交改动")
     parser.add_argument("--skip-tests", action="store_true")

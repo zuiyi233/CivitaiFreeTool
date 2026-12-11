@@ -56,7 +56,7 @@ function startFakeBridge() {
         }
         if (req.url === '/api/health') {
           res.writeHead(200, headers); res.end(JSON.stringify({
-            ok: true, app: 'CivitaiFreeTool', version: '2.13.6',
+            ok: true, app: 'CivitaiFreeTool', version: '2.13.7',
             tab_cleanup: { protocol: 2, features: ['media', 'media_ledger', 'close', 'safety'] },
           })); return;
         }

@@ -1,4 +1,4 @@
-# CivitaiFreeTool 扩展 1.9.2 · Firefox
+# CivitaiFreeTool 扩展 1.9.3 · Firefox
 
 ## 安装 / 更新
 本 ZIP 未签名：打开 about:debugging → 此 Firefox → 临时载入附加组件，选择 manifest.json。重启后需再次临时加载；永久安装需 Mozilla 签名。

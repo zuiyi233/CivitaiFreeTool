@@ -16,7 +16,7 @@ class SidebarManifestTests(unittest.TestCase):
         manifest = self.load("chrome-extension")
         self.assertEqual(manifest["manifest_version"], 3)
         self.assertEqual(manifest["side_panel"]["default_path"], "sidepanel.html")
-        self.assertEqual(manifest["version"], "2.8.5")
+        self.assertEqual(manifest["version"], "2.8.6")
         self.assertIn("key", manifest)
         self.assertIn("sidePanel", manifest["permissions"])
         self.assertTrue((ROOT / "chrome-extension" / "sidepanel.html").is_file())
@@ -29,7 +29,7 @@ class SidebarManifestTests(unittest.TestCase):
         self.assertEqual(sidebar["default_panel"], "sidepanel.html")
         self.assertEqual(sidebar["default_title"], "CivitaiFreeTool 侧栏")
         self.assertFalse(sidebar["open_at_install"])
-        self.assertEqual(manifest["version"], "1.9.2")
+        self.assertEqual(manifest["version"], "1.9.3")
         self.assertEqual(manifest["browser_specific_settings"]["gecko"]["id"],
                          "civitai-free-tool@advicesama.github.io")
         self.assertTrue((ROOT / "firefox-extension" / "sidepanel.html").is_file())

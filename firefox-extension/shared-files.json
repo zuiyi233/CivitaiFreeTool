@@ -2,13 +2,13 @@
  "source": "chrome-extension",
  "target": "firefox-extension",
  "files": {
-  "sidepanel.js": "f3b279e71078772900be09492e219b601329cad23f542cacdafdd6d28ea1c1f9",
+  "sidepanel.js": "dcae05ae3c63ab67680cc3e8159fdeef4dda01be6edf234e88ae8cd23e33a708",
   "tabs-common.js": "50a6180ed3045c4054f00af303006734dd8d6eeb21a421aec855cad787f88b01",
-  "lib/enrich.js": "0f97fdd965bbe68dfa4647b33887eac0c9bc0668a65898a504681054a13b561d",
-  "lib/model-status.js": "3311a37ae12fb804188d96ecec9dd6a039cd0d11961067d6a8aa02ec3dd71195",
-  "lib/page-deps.js": "db947e4481550887c828a9815cd32458ca57c1a70942c1256a9de84c309e92b8",
+  "lib/enrich.js": "4b82382a3091f7b7948f65287bf01fd7bbfa7489b46a0165aa9a4aa75fc3a630",
+  "lib/model-status.js": "98a239577b25cd047d6407eca43178f5fc0de66634e35cdb82711c0b4a884be6",
+  "lib/page-deps.js": "c29765574fcb7d5fa9c279e4ce18c8c149252f37d811cfab9b0c069ce5603474",
   "lib/tab-index.js": "47ba4700867a8f54737e745e34989054113c59a21d7ab1cec7c1f625f49bc467",
-  "lib/tabrows.js": "0b78df2b8911cc04d8a0b4b2f01bb6ba6cb95c7bd7f4f179d71c174034187133",
+  "lib/tabrows.js": "9e81a7225329f56503c6a5506243cccc598f80a9027f12cd8520d8bc0064b171",
   "lib/evidence.js": "c4d6b7d29d63c66f1c6c853b5adeb84f455ded600603b325f5225a371a702908"
  }
 }

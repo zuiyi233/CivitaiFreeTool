@@ -15,7 +15,7 @@ preflight = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preflight)
 
 
-def make_root(version="2.13.6", app=None, changelog=True, note=True, chrome="2.8.5", firefox="1.9.2"):
+def make_root(version="2.13.7", app=None, changelog=True, note=True, chrome="2.8.6", firefox="1.9.3"):
     d = tempfile.mkdtemp(prefix="cft_preflight_")
     Path(d, "webui.py").write_text('APP_VERSION = "%s"\n' % (app or version), encoding="utf-8")
     major, minor, patch = version.split(".")
@@ -45,19 +45,19 @@ def fake_tests(_root):
 class PreflightTests(unittest.TestCase):
     def test_clean_release_passes(self):
         root = make_root()
-        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=False, run=fake_tests)
+        results = preflight.check("2.13.7", root, allow_dirty=True, skip_tests=False, run=fake_tests)
         hard = [row for row in results if row[3]]
         self.assertTrue(all(ok for _, ok, _, _ in hard), results)
 
     def test_app_version_mismatch_fails(self):
         root = make_root(app="2.13.5")
-        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=True)
+        results = preflight.check("2.13.7", root, allow_dirty=True, skip_tests=True)
         failed = [name for name, ok, _, hard in results if hard and not ok]
         self.assertIn("webui.APP_VERSION", failed)
 
     def test_missing_note_and_changelog_fail(self):
         root = make_root(note=False, changelog=False)
-        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=True)
+        results = preflight.check("2.13.7", root, allow_dirty=True, skip_tests=True)
         failed = [name for name, ok, _, hard in results if hard and not ok]
         self.assertTrue(any("发布说明" in name for name in failed), failed)
         self.assertTrue(any("CHANGELOG" in name for name in failed), failed)
@@ -69,7 +69,7 @@ class PreflightTests(unittest.TestCase):
         data = json.loads(path.read_text(encoding="utf-8"))
         data["key"] = base64.b64encode(b"not-the-fixed-key").decode("ascii")
         path.write_text(json.dumps(data), encoding="utf-8")
-        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=True)
+        results = preflight.check("2.13.7", root, allow_dirty=True, skip_tests=True)
         failed = [name for name, ok, _, hard in results if hard and not ok]
         self.assertTrue(any("Chrome 固定扩展" in name for name in failed), failed)
 
@@ -79,7 +79,7 @@ class PreflightTests(unittest.TestCase):
 
     def test_test_failure_blocks(self):
         root = make_root()
-        results = preflight.check("2.13.6", root, allow_dirty=True, skip_tests=False,
+        results = preflight.check("2.13.7", root, allow_dirty=True, skip_tests=False,
                                   run=lambda _r: (False, "1 failed, 2 passed"))
         failed = [name for name, ok, _, hard in results if hard and not ok]
         self.assertIn("全量测试", failed)

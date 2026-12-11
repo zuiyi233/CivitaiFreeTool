@@ -5,7 +5,7 @@
 `GET /api/health` 新增独立的 `bridge` 对象（与 `tab_cleanup` 分开）：
 
 ```json
-{"protocol": 1, "features": ["download_evidence", "asset_audit", "asset_sync", "asset_state"], "app_version": "2.13.6"}
+{"protocol": 1, "features": ["download_evidence", "asset_audit", "asset_sync", "asset_state"], "app_version": "2.13.7"}
 ```
 
 扩展可用它判断 `download_evidence` / `asset_audit` 是否可用；旧桌面端没有 `bridge` 对象时按旧版处理（允许尝试，失败后提示升级，不伪装成成功）。
@@ -59,7 +59,7 @@
 {
   "v": 1,
   "source": "chrome-extension",
-  "ext_version": "2.8.5",
+  "ext_version": "2.8.6",
   "protocol": 2,
   "features": ["media", "media_ledger", "close", "close_queue", "audit", "sessions", "reopen", "safety"],
   "at": 1792700000000,
@@ -139,11 +139,11 @@ media 行会按 `tab_cleanup.json` 的下载账本补上：
   "age_s": 3.2,
   "stale": false,
   "source": "chrome-extension",
-  "ext_version": "2.8.5",
+  "ext_version": "2.8.6",
   "protocol": 2,
   "features": ["media", "media_ledger", "close", "close_queue", "audit", "sessions", "reopen", "safety"],
   "bridge": {"protocol": 2, "features": ["media", "media_ledger", "close", "close_queue", "audit", "sessions", "reopen", "safety"],
-             "app_version": "2.13.6"},
+             "app_version": "2.13.7"},
   "counts": {"tabs": 678, "civitai": 130, "models": 119, "media": 1, "images": 1, "posts": 0,
              "windows": 3, "discarded": 12},
   "total": 119,
@@ -299,7 +299,7 @@ dry-run 响应：`{ok, dry_run:true, count, will_close:[{tabId,windowId,kind,mod
 
 | 扩展 / 桌面端 | 行为 |
 |---|---|
-| Chrome 2.8.5 / Firefox 1.9.2 + 桌面 2.13.6+ | 媒体页、账本、持久队列、会话、审计、安全阀、重开全部可用 |
+| Chrome 2.8.6 / Firefox 1.9.3 + 桌面 2.13.7+ | 媒体页、账本、持久队列、会话、审计、安全阀、重开全部可用 |
 | 新扩展 + 旧桌面（无 `bridge` 能力对象） | 索引仍可上报；弹层明确提示“桌面端过旧，缺少清理能力”，不把静默少字段当成成功 |
 | 旧扩展 + 新桌面 | 旧载荷没有 `media/protocol`，桥按 v1 兼容处理；新端点仍可被本机 Agent 使用 |
 
