@@ -1497,6 +1497,7 @@
     loadAudit(st);
     loadRecovery(st);
     loadArchive(st);
+    loadOps(st);
     st._archiveListener = () => {
       if (current !== st) return;
       loadArchive(st);

@@ -35,6 +35,9 @@ def create(workflow, label="", kind="manual"):
     meta = {
         "id": sid,
         "at": time.time(),
+        # Windows 的 time.time() 分辨率可能只有一个系统时钟刻度；同一刻连续创建
+        # 两份快照时 at 相同，列表顺序会退化成目录枚举顺序。用 ns 时钟做稳定排序键。
+        "at_ns": time.time_ns(),
         "label": str(label or "")[:120],
         "kind": str(kind or "manual")[:20],
         "workflow": workflow,
@@ -55,6 +58,7 @@ def public(meta):
     return {
         "id": meta["id"],
         "at": meta.get("at"),
+        "at_ns": meta.get("at_ns") or int(float(meta.get("at") or 0) * 1e9),
         "label": meta.get("label") or "",
         "kind": meta.get("kind") or "manual",
         "nodes": len(nodes or []) if isinstance(nodes, list) else None,
@@ -77,7 +81,7 @@ def list_all():
             continue
         if isinstance(meta, dict) and meta.get("id"):
             rows.append(public(meta))
-    rows.sort(key=lambda r: r.get("at") or 0, reverse=True)
+    rows.sort(key=lambda r: (r.get("at_ns") or 0, r.get("id") or ""), reverse=True)
     return rows
 
 

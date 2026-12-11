@@ -577,7 +577,6 @@ const ok = (s) => { console.log('OK ' + s); passed++; };
     assert((await page.locator('.appst-dialog').innerText()).includes('2.0 KB'));
     ok('诊断区列出已生成的支持包');
 
-    await page.locator('[data-app-act="diag-ops"]').click();
     await page.waitForFunction(() => document.querySelector('.appst-dialog').innerText.includes('translate:deepseek'));
     const opsText = await page.locator('.appst-dialog').innerText();
     assert(opsText.includes('p95 900 ms') && opsText.includes('失败'));
