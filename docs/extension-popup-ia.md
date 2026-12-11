@@ -55,11 +55,11 @@
 
 | 场景 | 可见控件 | 页面高度 | 横向溢出 |
 |---|---:|---:|---:|
-| 批量 420×600 | 15 | 739 | 0 |
+| 批量 420×600 | 15 | 719 | 0 |
 | 任务 420×600 | 7 | 528 | 0 |
 | 列表页聚合卡 420×600 | 7 | 505 | 0 |
 | 列表页聚合卡 320×600 | 7 | 588 | 0 |
 
-- 批量模式页面高度仍超过 600，但 `.batch-action-bar` 吸底，发送按钮无需滚动即可见；列表自身滚动，不把整页顶长。
+- 批量模式页面高度仍超过 600，但 `.batch-action-bar` 贴住视口底部（`bottom:0`），发送按钮首屏完整可见（按钮底 598 / 视口 600）；列表自身滚动，不把整页顶长。
 - 行为回归：`tests/test_extension_batch.cjs`（34）、`tests/test_firefox_parity.cjs`（33）、`tests/test_extension_library_server_paging.cjs`（4）、`tests/test_content_guard.cjs`（4）、`tests/test_content_list_perf.cjs`（12）、`tests/test_image_badge_perf.cjs`。
 - 视觉验收：`docs/screenshots/extension-batch.png`；本地另存 420/320、亮/暗截图，不包含用户模型路径或 CFT 数据。
