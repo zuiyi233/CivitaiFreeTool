@@ -26,6 +26,27 @@ _MEMO = {}          # rel -> {"sig": (mtime, size), "entry": {...}}
 _FRAME_RE = re.compile(r"_image_\d+\.(jpg|jpeg|png|webp|gif)$", re.I)
 _COVER_EXTS = ("png", "jpg", "jpeg", "webp")
 
+_WEIGHT_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx", ".sft")
+_QUANT_NOISE = re.compile(r"(?i)(?:[-_. ](?:fp16|fp32|fp8|bf16|int8|int4|pruned|noema|ema))+$")
+_CJK = re.compile(r"[\u3400-\u9fff]")
+
+
+def _has_cjk(value):
+    return bool(_CJK.search(str(value or "")))
+
+
+def _alias_key(value):
+    """与桌面端 name_alias.norm_key 同一口径：去路径/扩展名/量化后缀，分隔符归一，忽略大小写。"""
+    text = str(value or "").replace("\\", "/").rsplit("/", 1)[-1]
+    low = text.casefold()
+    for ext in _WEIGHT_EXTS:
+        if low.endswith(ext):
+            text = text[:-len(ext)]
+            break
+    text = _QUANT_NOISE.sub("", text)
+    text = re.sub(r"[_\-]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip().casefold()[:240]
+
 # 选择器不解释这些字段的语义，只做透传；解析失败的字段一律回退为空值。
 
 
@@ -33,7 +54,8 @@ def _parse_info(trunk):
     """读 `<主干>.civitai.info`，只挑选择器用得到的字段；读不动就当没有。"""
     out = {"display": "", "base": "", "tags": [], "words": [], "creator": "",
            "dl": 0, "model_id": None, "url": "", "remote_imgs": [], "nsfw": False,
-           "description": "", "activation_text": ""}
+           "description": "", "description_zh": "", "activation_text": "",
+           "origin_files": []}
     path = trunk + ".civitai.info"
     if os.path.isfile(path):
         try:
@@ -55,6 +77,11 @@ def _parse_info(trunk):
             out["dl"] = int(stats.get("downloadCount") or 0)
             out["model_id"] = d.get("modelId") if isinstance(d.get("modelId"), int) else None
             out["url"] = str(d.get("url") or "")[:200]
+            files = d.get("files")
+            if isinstance(files, list):
+                # 下载时的原始文件名：本地改名（尤其是翻译成中文）后，这就是工作流里最常见的引用名。
+                out["origin_files"] = [str(i.get("name"))[:200] for i in files[:8]
+                                       if isinstance(i, dict) and i.get("name")]
             # C 站模型级 NSFW 标记（bool），与桌面端 reverse_parse 的口径一致；不做二次审查
             out["nsfw"] = bool(d.get("nsfw"))
             imgs = d.get("images")
@@ -65,6 +92,31 @@ def _parse_info(trunk):
                                       and isinstance(i.get("url"), str)]
     _parse_json_sidecar(trunk, out)
     return out
+
+
+def _parse_cft_sidecar(trunk):
+    """读 `<主干>.cft.json`（桌面端改名/翻译留下的对照数据）；缺失/损坏返回空字典。
+
+    与桌面端 name_alias 模块共用同一份契约，但插件不依赖桌面端在运行：
+    只要文件在盘上，英文旧名 → 本地中文文件的对应关系就成立。"""
+    path = trunk + ".cft.json"
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _sidecar_sig(full):
+    """对照侧车的签名：改名/翻译后条目必须失效重读，不能只盯模型文件 mtime。"""
+    try:
+        st = os.stat(os.path.splitext(full)[0] + ".cft.json")
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def _parse_json_sidecar(trunk, out):
@@ -82,6 +134,7 @@ def _parse_json_sidecar(trunk, out):
     if not isinstance(d, dict):
         return
     out["description"] = str(d.get("description") or "")[:2000]
+    out["description_zh"] = str(d.get("description_zh") or "")[:2000]
     act = d.get("activation text") or d.get("activation_text") or ""
     out["activation_text"] = str(act)[:500]
 
@@ -127,11 +180,24 @@ def _entry(rel, full):
     trunk = os.path.splitext(full)[0]
     stem = os.path.basename(trunk)
     info = _parse_info(trunk)
+    cft = _parse_cft_sidecar(trunk)
+    name_zh = str(cft.get("name_zh") or "")[:120]
+    # 对照名：工作流作者可能用 C 站名、原始下载名或改名前的旧名来引用这个文件。
+    aliases, seen = [], {rel.casefold(), stem.casefold()}
+    for value in [info["display"]] + list(info["origin_files"]) + list(cft.get("aliases") or []) + [name_zh]:
+        text = str(value or "").strip()
+        if not text or text.casefold() in seen:
+            continue
+        seen.add(text.casefold())
+        aliases.append(text[:200])
     st = os.stat(full)
     return {
         "name": rel,
         "file": stem,
         "display": info["display"] or stem,
+        "name_zh": name_zh,
+        "display_zh": name_zh or (stem if _has_cjk(stem) else ""),
+        "aliases": aliases[:16],
         "nest": os.path.basename(os.path.dirname(full)),
         "base": info["base"],
         "tags": info["tags"],
@@ -145,6 +211,7 @@ def _entry(rel, full):
         "mtime": st.st_mtime,
         "has_info": os.path.isfile(trunk + ".civitai.info"),
         "description": info["description"],
+        "description_zh": info["description_zh"],
         "activation_text": info["activation_text"],
         "has_comments": os.path.isfile(trunk + "_评论.txt"),
         "n_local_imgs": len(_local_previews(trunk)),
@@ -167,7 +234,7 @@ def list_loras():
                 continue
             live.add(rel)
             st = os.stat(full)
-            sig = (st.st_mtime, st.st_size)
+            sig = (st.st_mtime, st.st_size, _sidecar_sig(full))
             memo = _MEMO.get(rel)
             if memo is None or memo["sig"] != sig:
                 memo = {"sig": sig, "entry": _entry(rel, full)}
@@ -203,6 +270,31 @@ def entry_for(rel):
         with _LOCK:
             _MEMO[rel] = memo
     return memo["entry"]
+
+
+def alias_index():
+    """对照名 → [lora_name]：当前文件名、C 站名、原始下载名、改名旧名、中文译名。
+
+    只给「精确文件名找不到」的引用兜底；调用方必须要求唯一命中，
+    多个候选时显式报错，绝不替用户猜一个。"""
+    index = {}
+    for entry in list_loras():
+        values = [entry.get("name"), entry.get("display"), entry.get("name_zh"),
+                  entry.get("display_zh")]
+        values.extend(entry.get("aliases") or [])
+        for value in values:
+            key = _alias_key(value)
+            if key:
+                index.setdefault(key, []).append(entry["name"])
+    return index
+
+
+def resolve_alias(name):
+    """一个引用名 → 本地 lora_name 列表（唯一命中才算成功；保持首次出现顺序）。"""
+    key = _alias_key(name)
+    if not key:
+        return []
+    return list(dict.fromkeys(alias_index().get(key) or []))
 
 
 def preview_sources(rel):

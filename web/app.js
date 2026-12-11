@@ -2115,8 +2115,8 @@ function renderMm() {
         '<span class="ml-cover" aria-hidden="true"><img data-idx="' + (i+(window.CFTModelManagement?.offset()||0)) + '" data-path="' + esc(r.path) + '" class="thumb ml-thumb" alt=""/></span>' +
         (r.upd && r.upd.has_update ? modelUpdateBadge(r.upd,'mm-upd') : "") +
         '<div class="ml-txt">' +
-          '<div class="ml-1" data-tip="' + esc((r.civitai_name || r.name) + "\n" + String(r.name || "")) + '">' + (isModelFavorite(r.path)?window.CFTModelCards.favoriteIcon():"")+esc(r.civitai_name || r.name) + "</div>" +
-          ((r.civitai_name && r.name && String(r.civitai_name) !== String(r.name)) ? '<div class="ml-2" data-tip="本地文件名">' + esc(r.name) + "</div>" : "") +
+          '<div class="ml-1" data-tip="' + esc([r.name_zh, r.civitai_name, r.name].filter(Boolean).join(" · ")) + '">' + (isModelFavorite(r.path)?window.CFTModelCards.favoriteIcon():"")+esc(r.name_zh || r.civitai_name || r.name) + "</div>" +
+          (mmSecondaryName(r) ? '<div class="ml-2" data-tip="' + esc(CFTI18n.t("models.originalName")) + '">' + esc(mmSecondaryName(r)) + "</div>" : "") +
           ((r.author || (r.info && r.info.creator)) ? '<div class="ml-3">作者 ' + esc(r.author || (r.info && r.info.creator)) + "</div>" : "") +
         '<div class="ml-summary">'+esc([r.type_filter||r.type,r.base,r.ver,fmtSize(r.size)].filter(Boolean).join(" · "))+'</div></div></div></td>' +
       "<td class='c-name' data-col='cname' data-tip='' >" + esc(r.civitai_name || "-") + "</td>" +
@@ -2583,8 +2583,13 @@ function modelUpdateBadge(update,className){
 function modelCardHtml(r,i,options={}){
     const checked = options.checked ? "checked" : "";
     const _cn = String(r.civitai_name || "").trim();
-    const _disp = _cn || String(r.name || "");
-    const _sub = (_cn && _cn !== r.name) ? String(r.name || "") : "";
+    const _base = _cn || String(r.name || "");
+    const _zh = String(r.name_zh || "").trim();
+    // 中文显示名优先（桌面端「中文显示名」写入），英文原名/本地文件名保留为副标题：
+    // 工作流和 C 站都按英文名认模型，主标题换中文不能把身份弄丢。
+    const _disp = _zh || _base;
+    const _sub = (_zh && _zh !== _base) ? _base
+      : ((_cn && _cn !== r.name) ? String(r.name || "") : "");
     const _meta = [r.base, r.type].filter(Boolean).map((x) => short(String(x), 16)).join(" · ");
     const _meta2 = options.selectionOnly&&!r.path?'未在本地模型库中':[r.ver ? short(String(r.ver), 16) : "", fmtSize(r.size)].filter(Boolean).join(" · ");
     const _risk = (r.risk === "bad" || r.risk === "warn")
@@ -2614,7 +2619,14 @@ function mmMasonryColumns(root){
 const mmViewCache=new Map();let mmFilterRevision=0;let mmFilterSignature=null;
 // 缓存键只放真正影响卡片外观的字段；has_cover / mtime / type_filter 也要放，
 // 否则换封面或替换文件后不会重绘。
-function mmViewStamp(rows){return mmFilterRevision+'|'+JSON.stringify(rows.map(r=>[r.path,r.name,r.civitai_name,r.base,r.ver,r.size,r.author,r.type,r.upd,r.has_cover,r.mtime,r.type_filter,r.risk]))+'|'+JSON.stringify(Object.fromEntries(Object.entries(state.cfg||{}).filter(([k])=>k.startsWith('model_')||k.startsWith('masonry_'))));}
+function mmSecondaryName(r){
+  const shown = String(r.name_zh || r.civitai_name || r.name || "");
+  const en = String(r.civitai_name || "");
+  if (en && en !== shown) return en;
+  const file = String(r.name || "");
+  return file !== shown ? file : "";
+}
+function mmViewStamp(rows){return mmFilterRevision+'|'+JSON.stringify(rows.map(r=>[r.path,r.name,r.civitai_name,r.name_zh,r.base,r.ver,r.size,r.author,r.type,r.upd,r.has_cover,r.mtime,r.type_filter,r.risk]))+'|'+JSON.stringify(Object.fromEntries(Object.entries(state.cfg||{}).filter(([k])=>k.startsWith('model_')||k.startsWith('masonry_'))));}
 function mmSyncCachedSelection(root){for(const card of root.querySelectorAll('.ms-card')){const on=state.mmChecked.has(card.dataset.path);card.classList.toggle('checked',on);card.setAttribute('aria-selected',String(on));}for(const row of root.querySelectorAll('tr[data-path]'))row.classList.toggle('sel-row',state.mmChecked.has(row.dataset.path));$('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';}
 function renderMasonry(rows,restore={}) {
  $('#mmTableWrap').style.display='none';const root=$('#mmMasonry'),view=state.mmView,key=mmViewStamp(rows),version=++mmMasonryRenderVersion;
@@ -4997,7 +5009,8 @@ async function showModelDetail(path, historyId = "", options = {}) {
               : '<img class="detail-thumb" data-i="' + i + '" data-url="' + esc(c.url || "") + '" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/>')
     ).join("") + "</div></div>" +
     '<div class="detail-right">' +
-    '<div class="detail-title">' + esc(info.name || d.name || "-") + "</div>" +
+    '<div class="detail-title">' + esc(d.name_zh || info.name || d.name || "-") + "</div>" +
+    ((d.name_zh && info.name && d.name_zh !== info.name) ? '<div class="detail-cname">' + esc(CFTI18n.t("models.originalName")) + "：" + esc(info.name) + "</div>" : "") +
     (info.association?.hash_verified === false ? '<p class="binding-warning">手动关联来源信息 · SHA256 校验不一致，不能据此确认文件与官方模型相同。</p>' : '') +
     (info.modelName && info.modelName !== info.name ? '<div class="detail-cname">' + esc(info.modelName) + "</div>" : "") +
     '<div class="dt-mrs">' +
@@ -5042,7 +5055,7 @@ async function showModelDetail(path, historyId = "", options = {}) {
       '<div class="dt-ag"><div class="dt-ag-h">信息处理</div><div class="dt-ag-b">' +
         '<button class="btn" id="dRp" data-tip="从 C 站匹配该模型的名字/触发词/封面">' + _icon("upload") + '识别模型信息</button>' +
         '<button class="btn" id="dSync" data-tip="立即从 C 站重新匹配并写回本模型信息（模型名/触发词/版本/封面，沿用现有识别逻辑）">' + _icon("refresh") + '从 C 站同步</button>' +
-        '<button class="btn" id="dTranslate" data-tip="把简介翻译成中文（需在设置配置百度翻译）">' + _icon("globe") + '翻译成中文</button>' +
+        '<button class="btn" id="dTranslate" data-tip="' + esc(CFTI18n.t("models.detailTranslateTip")) + '">' + _icon("globe") + '翻译成中文</button>' +
         '<button class="btn" id="dLocalize" data-tip="把本地文件名翻译成中文">' + _icon("globe") + '文件名翻中文</button>' +
         '<button class="btn" id="dJson" data-tip="生成 WebUI 能识别的元数据文件">' + _icon("file") + '生成 SD 可读 JSON</button>' +
       "</div></div>" +
@@ -5789,7 +5802,7 @@ function showModelContextMenu(e,row){
   menu.innerHTML='<div class="ctx-caption">'+esc(row.civitai_name||row.name||'模型操作')+'</div>'+
     action('detail','查看模型信息','info')+action('dossier',(window.CFTI18n?CFTI18n.t('models.dossier'):'查看模型档案'),'info','版本谱系、触发词、使用画像、风险与缺件；只读')+action('trial',(window.CFTI18n?CFTI18n.t('models.trial'):'对照试跑（A/B）'),'image','用标准 txt2img 图把模型按两组参数提交本机 ComfyUI；只提交，不改工作流')+action('share',CFTI18n.t('share.action'),'external')+action('favorite',isModelFavorite(row.path)?'取消收藏置顶':'收藏并置顶','star')+action('folder','打开所在文件夹','folder')+action('move','移动到…文件夹','folder','只移动当前右键模型及附属文件、图片文件夹，不包含其它勾选模型')+action('site','打开 C站','external')+
     '<hr class="ctx-sep"/>'+group('复制','copy',action('copy_name','复制文件名','copy')+action('copy_cname','复制 C站模型名','copy')+action('copy_path',CFTI18n.t('models.copyPath'),'copy')+action('copy_site',CFTI18n.t('models.copySite'),'copy')+action('copy_cover',CFTI18n.t('models.copyCover'),'copy'))+
-    group('改名与整理','pencil',action('rename','自定义改名','pencil')+action('rename_c','文件名 → C站名称','pencil')+action('localize','文件名翻译为中文','file')+action('organize','按分类规则整理','folder','按设置里的分类规则移动此模型及附属文件；不是刷新或扫描，需先配置目标环境'))+
+    group('改名与整理','pencil',action('rename','自定义改名','pencil')+action('rename_c','文件名 → C站名称','pencil')+action('localize','文件名翻译为中文','file')+action('translate_names',CFTI18n.t('models.translateNames'),'globe',CFTI18n.t('models.translateNames.tip'))+action('organize','按分类规则整理','folder','按设置里的分类规则移动此模型及附属文件；不是刷新或扫描，需先配置目标环境'))+
     group('元数据与更新','settings',action('rp','识别模型信息','search')+action('sdjson','生成 SD 元数据 JSON','file')+action('wl','不再提醒此模型更新','refresh'))+
     '<hr class="ctx-sep"/>'+action('del','移入回收站','trash','可从系统回收站恢复');
   menu.querySelectorAll('.ctx-group').forEach(group=>{
@@ -5863,6 +5876,10 @@ $("#ctxMenu").addEventListener("click", async (e) => {
       setStatus("汉化完成，刷新中...");
       await api.call("scan_models");
       pollMmScan();
+    } else if (act === "translate_names") {
+      const res = await api.call("mm_translate_names", [path]);
+      setStatus((res && res.msg) || CFTI18n.t("models.translateNames.working"));
+      pollMmProgress();
     } else if (act === "rp") {
       await api.call("rp_add_paths", [path]);
       setStatus("已发送去识别模型信息");

@@ -9,6 +9,7 @@
 路由注册失败绝不能拖垮节点加载：register_routes 自吞异常并打印。
 """
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -110,6 +111,11 @@ def _entry_public(e, favs, updates):
         "name": rel,
         "file": e["file"],
         "display": e["display"],
+        # 中文显示名（桌面端翻译/改名写入 .cft.json）；没有就回退英文侧车名。
+        "name_zh": e.get("name_zh") or "",
+        "display_zh": e.get("display_zh") or "",
+        # 对照名：工作流里可能出现的旧文件名 / C 站名 / 原始下载名 / 译名。
+        "aliases": list(e.get("aliases") or []),
         "nest": e["nest"],
         "base": e["base"],
         "tags": e["tags"],
@@ -123,6 +129,7 @@ def _entry_public(e, favs, updates):
         "mtime": e["mtime"],
         "has_info": e["has_info"],
         "description": e.get("description", ""),
+        "description_zh": e.get("description_zh", ""),
         "activation_text": e.get("activation_text", ""),
         "has_comments": bool(e.get("has_comments")),
         "n_imgs": e["n_local_imgs"] + e["n_remote_imgs"],
@@ -204,6 +211,18 @@ def _read_full_description(trunk):
     return str(d.get("description") or "")[:200000]
 
 
+def _read_full_description_zh(trunk):
+    """<主干>.json 的 description_zh 全量（桌面端「翻译简介」写入；原文始终保留）。"""
+    try:
+        with open(trunk + ".json", "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(d, dict):
+        return ""
+    return str(d.get("description_zh") or "")[:200000]
+
+
 async def _handle_detail(request):
     """GET /cft/detail?p=<b64url(name)>：单模型详情，选择器打开详情时才调（按需读盘）。
 
@@ -240,6 +259,7 @@ async def _handle_detail(request):
     data = {
         "ok": True,
         "description": desc_full or e.get("description", ""),
+        "description_zh": _read_full_description_zh(trunk),
         "activation_text": e.get("activation_text", ""),
         "comments": _read_comments(trunk),
         "info": _entry_public(e, set(en.get("favorites") or []),
@@ -249,6 +269,28 @@ async def _handle_detail(request):
     _detail_cache["at"] = now
     _detail_cache["data"] = data
     return web.json_response(data)
+
+
+async def _handle_translate(request):
+    """POST /cft/translate {texts:[...]}：经桌面端翻译为简体中文（显示用，不写盘）。
+
+    翻译是可选增强：桌面端离线或没配翻译服务时回 {ok:false, desktop:false}，
+    前端显示原文并提示原因，绝不静默替换。"""
+    try:
+        body = json.loads((await request.read()).decode("utf-8", "replace") or "{}")
+    except Exception:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    texts = body.get("texts")
+    if not isinstance(texts, list) or not 1 <= len(texts) <= 20:
+        return web.json_response({"ok": False, "msg": "texts 需为 1-20 条字符串"}, status=400)
+    texts = [str(t)[:4000] for t in texts if isinstance(t, (str, int, float))]
+    if not texts:
+        return web.json_response({"ok": False, "msg": "texts 为空"}, status=400)
+    loop = asyncio.get_running_loop()
+    ok, data = await loop.run_in_executor(None, desktop_bridge.translate, texts)
+    if not ok:
+        return web.json_response({"ok": False, "desktop": False, "msg": data})
+    return web.json_response({"ok": True, "items": data})
 
 
 async def _handle_reveal(request):
@@ -270,4 +312,5 @@ def register_routes():
     routes.get("/cft/preview")(_handle_preview)
     routes.get("/cft/detail")(_handle_detail)
     routes.post("/cft/reveal")(_handle_reveal)
-    print("[cft-lora-picker] 路由已注册：/cft/loras /cft/preview /cft/detail /cft/reveal")
+    routes.post("/cft/translate")(_handle_translate)
+    print("[cft-lora-picker] 路由已注册：/cft/loras /cft/preview /cft/detail /cft/reveal /cft/translate")

@@ -1739,7 +1739,7 @@ class Api:
                         ob = os.path.splitext(os.path.basename(old))[0]
                         side = [os.path.join(od, ob + s) for s in
                                 (".preview.png", ".preview.jpg", ".preview.webp", ".txt", ".json",
-                                 ".civitai.info", _COMMENTS_SIDECAR_SUFFIX)
+                                 ".civitai.info", ".cft.json", _COMMENTS_SIDECAR_SUFFIX)
                                 if os.path.exists(os.path.join(od, ob + s))]
                         if side:
                             if posix_compat.IS_WINDOWS:
@@ -2893,6 +2893,14 @@ class Api:
         if norm(old)!=norm(new):
             aliases=getattr(self,"_model_path_aliases",{})
             aliases[norm(old)]=new;self._model_path_aliases=aliases
+            # 把旧文件名写进模型旁的对照侧车：重启/换机器后，英文旧名仍能找回本地中文文件。
+            if os.path.basename(old) != os.path.basename(new):
+                import name_alias
+                name_alias.record_rename(old, new)
+            # 索引里存的是旧路径/旧名：改名后必须重建，否则依赖面板还按旧名报「本地缺失」。
+            self._model_index_cache = None
+            self._model_index_key = None
+            self._model_index_rows = None
         self.dl.relocate(old,new)
         # Synchronize all cached path users; never rename/move files here.
         seen=set()
@@ -4247,6 +4255,7 @@ class Api:
             cancelled = False
             self._mm_dirty = False   # 扫描开始即清脏位；失败在 except 里恢复，下次进入模型页重试
             _cover_missing_clear()   # 扫描可能补/删封面；负缓存必须先失效再探测
+            import name_alias
             try:
                 if not self._job_gate_wait("scan", scan_job, self.mm_scan_state):
                     return
@@ -4288,6 +4297,7 @@ class Api:
                 rows = []
                 old_cache = getattr(self, '_model_scan_cache', {})
                 new_cache = {}
+                alias_stats = {}
                 for index, f in enumerate(files):
                     if not self._job_pause_wait(scan_job):
                         cancelled = True
@@ -4300,8 +4310,13 @@ class Api:
                     info_path = model_manager.find_info_file(f["path"])
                     try:
                         stat = os.stat(info_path) if info_path else None
+                        folder = os.path.dirname(f["path"])
+                        if folder not in alias_stats:
+                            alias_stats[folder] = name_alias.sidecar_stats(folder)
+                        alias_mtime, alias_size = name_alias.sidecar_stat_in(alias_stats[folder], f["path"])
                         signature = (f.get('mtime'), f.get('size'), info_path,
-                                     stat.st_mtime_ns if stat else 0, stat.st_size if stat else 0)
+                                     stat.st_mtime_ns if stat else 0, stat.st_size if stat else 0,
+                                     alias_mtime, alias_size)
                     except OSError:
                         signature = None
                     cached = old_cache.get(f['path'])
@@ -4343,6 +4358,7 @@ class Api:
                         "url": meta.get("url", ""),
                         "trainedWords": tw,
                         "civitai_name": meta.get("name", ""),
+                        "name_zh": str(name_alias.read_sidecar(f["path"]).get("name_zh") or "") if alias_mtime else "",
                         "has_cover": bool(_cover_for(f["path"])),
                         "author": _cre,
                         "has_cover": has_cover,
@@ -4501,6 +4517,7 @@ class Api:
                 "modelId": r.get("modelId", ""), "url": r.get("url", ""),
                 "trainedWords": r.get("trainedWords", []),
                 "civitai_name": r.get("civitai_name", ""),
+                "name_zh": r.get("name_zh", ""),
                 "has_cover": bool(r.get("has_cover", False)),
                 "author": r.get("author", ""),
                 "has_cover": bool(r.get("has_cover", False)),
@@ -5604,7 +5621,7 @@ class Api:
             return dest, None, note
         return None, too_long, ""
 
-    _NEST_GUARD_SUFFIXES = (".civitai.info", ".json", ".preview.png", ".preview.jpg",
+    _NEST_GUARD_SUFFIXES = (".civitai.info", ".cft.json", ".json", ".preview.png", ".preview.jpg",
                             ".preview.webp", _COMMENTS_SIDECAR_SUFFIX, ".images")
     """唯一性守卫要翻的附属名：窝里的侧车与 `<名>.images` 都按 `<权重主干>+后缀` 命名，
     权重文件名本身也一起算。少认一个就等于把别人的一份图或一份元数据直接覆盖掉。"""
@@ -7750,7 +7767,7 @@ class Api:
         if not path.lower().endswith(".part"):
             sidecars = [os.path.join(d, base + s) for s in
                         (".preview.png", ".preview.jpg", ".preview.webp",
-                         ".txt", ".json", ".civitai.info", _COMMENTS_SIDECAR_SUFFIX)
+                         ".txt", ".json", ".civitai.info", ".cft.json", _COMMENTS_SIDECAR_SUFFIX)
                         if os.path.exists(os.path.join(d, base + s))]
         try:
             if sidecars:
@@ -16114,6 +16131,10 @@ class Api:
                         renamed, _ = model_manager.rename_to_civitai(
                             r["path"], meta2, clean_rules=self.cfg.get("rename_clean_rules") or "", include_version=self.cfg.get("filename_include_version",False))
                         if renamed != r["path"]: self._relocate_model(r["path"], renamed)
+                        # 即使因「目标已存在」没改名，也把中文名与英文原名记进对照侧车，
+                        # 这样工作流里的英文引用在插件与工作流分析里仍能对上本地文件。
+                        import name_alias
+                        name_alias.record_translation(renamed if os.path.isfile(renamed) else r["path"], name, zh)
                         self.mm_progress["result"].append({"path": r["path"], "ok": True})
                 except Exception:
                     pass
@@ -16292,6 +16313,74 @@ class Api:
 
         threading.Thread(target=work, daemon=True).start()
         return {"started": True}
+
+    def mm_translate_names(self, paths=None):
+        """生成中文显示名：只写模型旁 `<主干>.cft.json`，不改文件名、不动侧车原文。
+
+        与「文件名翻译为中文」的区别：文件仍是英文名，ComfyUI / SD 的引用不受影响；
+        插件和工作流分析把 `name_zh` 当显示名，英文原名继续作为身份。"""
+        rows = self._selected_model_rows(paths)
+        if not rows:
+            return {"started": False, "msg": "当前选择没有可处理的模型，请刷新列表重新选择"}
+        if getattr(self, "mm_progress", {}).get("running"):
+            return {"started": False, "msg": "已有模型操作正在进行"}
+        self.mm_progress = {"running": True, "total": len(rows), "done": 0, "msg": "", "result": 0}
+        appid = self.cfg.get("baidu_appid", "").strip()
+        key = self.cfg.get("baidu_key", "").strip()
+
+        def work():
+            import name_alias
+            done = skipped = failed = 0
+            cache = {}
+            for r in rows:
+                try:
+                    info = r.get("info") or {}
+                    name = str(info.get("name") or r.get("civitai_name") or "").strip()
+                    if not name or translator._is_cjk(name):
+                        skipped += 1
+                    else:
+                        if name not in cache:
+                            cache[name] = translator.translate(name, appid, key, cfg=self.cfg) or ""
+                        zh = cache[name]
+                        if zh and zh != name:
+                            name_alias.record_translation(r["path"], name, zh)
+                            done += 1
+                        else:
+                            failed += 1
+                except Exception:
+                    failed += 1
+                self.mm_progress["done"] += 1
+            self.mm_progress["running"] = False
+            self.mm_progress["result"] = done
+            if done:
+                msg = "已生成 %d 个中文显示名（不改文件名；工作流里的引用仍是英文名）" % done
+            elif skipped == len(rows):
+                msg = "这些模型已经是中文名，或没有可翻译的名称"
+            else:
+                msg = "没有生成中文显示名（检查设置 → 翻译服务是否可用）"
+            self.mm_progress["msg"] = msg
+
+        threading.Thread(target=work, daemon=True).start()
+        return {"started": True}
+
+    def translate_texts(self, texts=None):
+        """批量把文本翻译成简体中文（插件/选择器只读通道）：返回与输入同长的译文。
+
+        只做显示用翻译：不改模型名、触发词、工作流引用值，也不写任何文件；
+        失败项保留原文。上限 20 条 / 单条 4000 字，避免把整篇简介塞进一次调用。
+        """
+        items = [str(value)[:4000] for value in (texts or [])
+                 if isinstance(value, (str, int, float))][:20]
+        out = []
+        for text in items:
+            if not text.strip() or translator._is_cjk(text):
+                out.append(text)
+                continue
+            try:
+                out.append(translator.translate(text, cfg=self.cfg) or text)
+            except Exception:
+                out.append(text)
+        return json.dumps({"ok": True, "items": out}, ensure_ascii=False)
 
     def mm_open_site(self, path):
         r = next((x for x in self.model_rows if x["path"] == path), None)

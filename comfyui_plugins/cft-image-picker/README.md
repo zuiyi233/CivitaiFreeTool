@@ -69,6 +69,7 @@ cp -r comfyui_plugins/cft-image-picker D:/ComfyUI_Mie_2026_V8.0/ComfyUI/custom_n
 | `GET /cftimg/preview` | `src=reference` → 桌面端 `/api/reference/thumbnail?imageId=&w=` 字节代理（Content-Type image/jpeg；`w` 夹在 64..1024；离线/图缺失 404）。`src=media&id=<item id>` → 本地直读绝对路径缩 440px JPEG（id→path 只认列表页回填的服务端缓存 / 桌面端 `lib_detail`，**不收客户端任意路径**；视频/非图 404 占位）。`src=input&id=<input 相对名>` → 本地读图缩 440px JPEG（落盘缓存，lora-picker 同款） |
 | `POST /cftimg/resolve` | body `{src, id, path?}` → `{ok:true, path:<最新绝对路径>, exists:bool, desktop:bool[, moved][, reason]}`。`src=input` 用 `folder_paths.get_full_path` 解析相对名；`src=reference` 本地 isfile 快照 + 桌面端在线时 `reference_check` 核对（已从库删除 → `reason:"not_in_library"`），快照失效时有界扫描找搬移后的新路径（`moved:true`）；`src=media` 桌面端在线以 `lib_detail` 的登记路径为准（条目不在库 → `reason:"not_in_library"`），离线只验快照 |
 | `POST /cftimg/reveal` | body `{path}` → 经桌面端 `/api/reveal` 打开所在文件夹；白名单在桌面端侧（参考图 `path` 在 reference_dir 内即放行），未登记路径回 `ok:false` |
+| `POST /cftimg/translate` | body `{texts:[1-20 条]}` → 经桌面端 `translate_texts` RPC 批量翻译为简体中文，**只返回译文、不写盘**；桌面端离线/未配置翻译服务回 `{ok:false, desktop:false, msg}` |
 | `POST /cftimg/save_to_reference` | body `{localPath, collection?}` → 本地先验存在，再转调桌面端 `/api/reference/save` 的 localPath 分支（超时 10s），透传 `{ok, path?, collection?, hasMeta, already?, reason?}`；桌面端离线回 `{ok:false, desktop:false, reason:"desktop_offline"}`。CftSaveToReference 节点走同一实现 `save_to_reference_impl`（进程内直调，免自环 HTTP） |
 
 节点 JSON（`img_ref`，即工作流里保存的 widget 值）：
@@ -83,6 +84,12 @@ cp -r comfyui_plugins/cft-image-picker D:/ComfyUI_Mie_2026_V8.0/ComfyUI/custom_n
 输出：`IMAGE [1,H,W,3] float32`（RGB，EXIF 转正）；`MASK` 有 alpha 时 `1.0 - alpha`（LoadImage
 同语义），无 alpha 给全 1（不遮，占位尺寸 64×64 同 LoadImage）；`INT` 宽、`INT` 高。
 JSON 损坏 / 缺 path / 文件不存在 → 节点显式 RuntimeError（信息含 image_id 与旧路径），不静默。
+
+## 提示词中文化（只读）
+
+详情侧栏的「提示词 / 负面提示词」旁有「译」：按需调用 `/cftimg/translate` 经桌面端翻译服务
+显示一段**机器翻译（仅供参考）**。它不改写提示词、不写侧车、不进入工作流——
+提示词本身始终保留作者原文，避免把中文译名混进生成参数。
 
 ## 离线边界
 

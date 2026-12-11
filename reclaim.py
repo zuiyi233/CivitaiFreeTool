@@ -51,7 +51,7 @@ def _root_index(path, roots):
 def _sidecars(path):
     base = os.path.splitext(path)[0]
     out = []
-    for suffix in (".civitai.info", ".info.json", ".json", ".preview.png",
+    for suffix in (".civitai.info", ".info.json", ".cft.json", ".json", ".preview.png",
                    ".preview.jpg", ".preview.webp", "_评论.txt"):
         candidate = base + suffix
         try:

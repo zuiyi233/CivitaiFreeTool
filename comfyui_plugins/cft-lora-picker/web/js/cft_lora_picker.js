@@ -120,6 +120,11 @@ const CSS = `
 .cftpk-card .cftpk-upd { position: absolute; top: 44px; right: 6px; font-size: 11px; }
 .cftpk-card .cftpk-ci { padding: 6px 7px 7px; }
 .cftpk-card .cftpk-cn { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cftpk-card .cftpk-cen { font-size: 9.5px; opacity: .5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+.cftpk-tbtn { margin-left: 8px; font-size: 10px; padding: 1px 6px; border-radius: 4px;
+  border: 1px solid rgba(255,255,255,.22); background: transparent; color: inherit; cursor: pointer; }
+.cftpk-tbtn:hover { border-color: #e05252; color: #ff9d9d; }
+.cftpk-zhdst { margin-top: 5px; padding-top: 5px; border-top: 1px dashed rgba(255,255,255,.15); opacity: .95; }
 .cftpk-card .cftpk-ct { font-size: 10px; opacity: .6; margin-top: 2px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cftpk-card .cftpk-cs { display: flex; gap: 8px; font-size: 10px; opacity: .6; margin-top: 3px; }
@@ -411,10 +416,37 @@ const DETAIL_FETCHER = async (name) => {
 };
 const DETAIL_CACHE = createDetailCache(DETAIL_FETCHER);
 
+// 中文显示名优先（桌面端翻译/改名写入），英文原名/本地文件名始终作为第二行保留：
+// 工作流里引用的是英文名，卡片上不能只剩中文，否则又回到「对不上号」。
+function displayLabel(it) {
+  return it.display_zh || (it.display && it.display !== it.file ? it.display : it.file);
+}
+function originalLabel(it) {
+  const label = displayLabel(it);
+  const original = it.display || it.file || it.name;
+  return original && original !== label ? original : "";
+}
+
+// 显示用翻译：经插件同源路由转桌面端翻译服务；不写任何文件，不碰提示词/触发词。
+const ZH_CACHE = new Map();
+async function translateText(text) {
+  const source = String(text || "");
+  if (!source.trim()) return "";
+  if (ZH_CACHE.has(source)) return ZH_CACHE.get(source);
+  try {
+    const r = await fetch("/cft/translate", {
+      method: "POST", body: JSON.stringify({ texts: [source] }) });
+    const d = await r.json();
+    if (d?.ok && d.items?.[0]) { ZH_CACHE.set(source, d.items[0]); return d.items[0]; }
+    return "";
+  } catch { return ""; }
+}
+
 function cardHtml(it, selMap, detailName) {
   const sel = selMap.has(it.name);
   const v = selMap.get(it.name)?.sm ?? 1;
-  const label = it.display && it.display !== it.file ? it.display : it.file;
+  const label = displayLabel(it);
+  const original = originalLabel(it);
   const sub = it.words?.length ? "🎯 " + it.words.join(", ")
     : (it.tags?.length ? it.tags.slice(0, 4).join(" · ") : (it.creator || "—"));
   const img = it.preview
@@ -430,6 +462,7 @@ function cardHtml(it, selMap, detailName) {
     ${img}
     <div class="cftpk-ci">
       <div class="cftpk-cn" title="${esc(label)}">${esc(label)}</div>
+      ${original ? `<div class="cftpk-cen" title="${esc(original)}">${esc(original)}</div>` : ""}
       <div class="cftpk-ct" title="${esc(sub)}">${esc(sub)}</div>
       <div class="cftpk-cs"><span>⬇ ${fmtDl(it.dl || 0)}</span><span>${it.size_mb} MB</span><span>${esc(it.nest)}</span></div>
     </div>
@@ -598,9 +631,11 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
     const { w, h } = clampPanelSize(vw, vh);
     const nImgs = Math.max(1, it.n_imgs || 0);
     const thumb = i => (it.preview || `/cft/preview?p=${nameB64(it.name)}`).replace(/k=\d+$/, "k=" + i);
-    const label = it.display && it.display !== it.file ? it.display : it.file;
+    const label = displayLabel(it);
+    const original = originalLabel(it);
     const words = Array.isArray(it.words) ? it.words : [];
     const rows = [
+      original ? ["原名", esc(original)] : null,
       it.creator ? ["作者", esc(it.creator)] : null,
       ["下载量", (it.dl || 0).toLocaleString()],
       ["大小", `${it.size_mb} MB`],
@@ -744,7 +779,8 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
       if (state.base && (it.base || "") !== state.base) return false;
       if (state.fav && !it.fav) return false;
       if (!q) return true;
-      return (it.name + " " + it.display + " " + it.nest + " " + (it.tags || []).join(" ")
+      return (it.name + " " + it.display + " " + (it.name_zh || "") + " " + (it.display_zh || "")
+        + " " + (it.aliases || []).join(" ") + " " + it.nest + " " + (it.tags || []).join(" ")
         + " " + (it.words || []).join(" ") + " " + (it.creator || "")).toLowerCase().includes(q);
     });
     if (state.sort === "dl") arr = arr.slice().sort((a, b) => (b.dl || 0) - (a.dl || 0));
@@ -921,6 +957,7 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
         `<img loading="lazy" class="${i === k ? "cur" : ""}" src="${esc(thumb(i))}" data-k="${i}"
           onerror="this.style.visibility='hidden'">`).join("")}</div>` : ""}
       <div class="cftpk-meta">
+        ${originalLabel(it) ? `<span class="k">原名</span><span>${esc(originalLabel(it))}</span>` : ""}
         ${it.creator ? `<span class="k">作者</span><span>${esc(it.creator)}</span>` : ""}
         <span class="k">下载量</span><span>${(it.dl || 0).toLocaleString()}</span>
         <span class="k">大小</span><span>${it.size_mb} MB</span>
@@ -932,14 +969,30 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
         ${it.words.map(w => `<span class="cftpk-wword" data-w="${esc(w)}" title="点复制">${esc(w)}</span>`).join("")}</div>` : ""}
       ${it.tags?.length ? `<div class="cftpk-sec"><div class="sk">标签</div>
         ${it.tags.map(t => `<span class="cftpk-chip2">${esc(t)}</span>`).join("")}</div>` : ""}
-      ${it.description ? `<div class="cftpk-sec"><div class="sk">模型说明（&lt;主干&gt;.json）</div>
-        <div class="cftpk-desc">${esc(it.description)}</div></div>` : ""}
+      ${it.description_zh ? `<div class="cftpk-sec"><div class="sk">模型说明 · 中文翻译</div>
+        <div class="cftpk-desc">${esc(it.description_zh)}</div></div>` : ""}
+      ${it.description ? `<div class="cftpk-sec"><div class="sk">模型说明（原文 · &lt;主干&gt;.json）<button class="cftpk-tbtn" data-tr-desc>译</button></div>
+        <div class="cftpk-desc">${esc(it.description)}</div>
+        <div class="cftpk-desc cftpk-zhdst" data-zh-desc hidden></div></div>` : ""}
       <div class="cftpk-act"><input type="range" min="0" max="2" step="0.05" value="${v}" data-dst>
         <span class="v">×${v}</span>
         <button class="cftpk-btn cftpk-btnp" data-dsel>${sel ? "已选 ✓" : "选择"}</button></div>`;
   }
 
   function bindInfoTab(it) {
+    const trBtn = aside.querySelector("[data-tr-desc]");
+    if (trBtn) trBtn.addEventListener("click", async () => {
+      const dst = aside.querySelector("[data-zh-desc]");
+      if (!dst || dst.dataset.busy) return;
+      dst.hidden = false;
+      dst.dataset.busy = "1";
+      dst.textContent = "翻译中…（经桌面端翻译服务）";
+      const zh = await translateText(it.description);
+      delete dst.dataset.busy;
+      dst.textContent = zh
+        ? "机器翻译（仅供参考，不改原文 / 不写盘）：" + zh
+        : "翻译失败：桌面端未运行或未配置翻译服务（设置 → 翻译）";
+    });
     aside.querySelectorAll("[data-k]").forEach(t =>
       t.addEventListener("click", () => { state.detailK = +t.dataset.k; renderDetail(); }));
     const dst = aside.querySelector("[data-dst]");

@@ -20,7 +20,7 @@ INFO_EXTS = {".json", ".txt", ".yaml", ".yml", ".md", ".html"}
 # 只列 ".txt" 覆盖不到，改名/整理后评论会留在旧名前缀下。
 _SIDE_EXTS = (
     "_评论.txt",
-    ".info.json", ".civitai.info", ".json", ".txt", ".yaml", ".yml", ".md", ".html",
+    ".info.json", ".civitai.info", ".cft.json", ".json", ".txt", ".yaml", ".yml", ".md", ".html",
     ".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".preview.gif",
     ".cover.jpg", ".cover.png", ".cover.jpeg", ".cover.webp",
     ".example.png", ".example.jpg", ".example.jpeg", ".example.webp", ".example.gif",

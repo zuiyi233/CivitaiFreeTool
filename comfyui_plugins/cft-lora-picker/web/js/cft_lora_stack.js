@@ -7,6 +7,42 @@
 import { app } from "../../../scripts/app.js";
 import { openPicker, ensurePickerData } from "./cft_lora_picker.js";
 
+// 节点里的 chips 只显示英文 lora_name，导入别人的工作流时对不上中文库。
+// 这里缓存「lora_name → 中文显示名」，数据到达后重绘一次；写回工作流的仍是英文 name。
+function displayLabel(it) {
+  return it.display_zh || (it.display && it.display !== it.file ? it.display : it.file);
+}
+function originalLabel(it) {
+  const label = displayLabel(it);
+  const original = it.display || it.file || it.name;
+  return original && original !== label ? original : "";
+}
+let NAME_LABELS = new Map();
+let NAME_LABEL_SIG = "";
+function renderAll() {
+  for (const n of app.graph?._nodes || []) {
+    try { n.__cftRender?.(); } catch (_) { }
+  }
+}
+let NAME_REFRESH_AT = 0;
+function refreshNameLabels() {
+  const now = Date.now();
+  if (now - NAME_REFRESH_AT < 3000) return;   // 多个堆栈同时创建时只取一次库
+  NAME_REFRESH_AT = now;
+  ensurePickerData().then((d) => {
+    const next = new Map();
+    for (const it of d?.items || []) {
+      if (!it?.name) continue;
+      next.set(String(it.name).replace(/\\/g, "/"), displayLabel(it));
+    }
+    const sig = next.size + "|" + Array.from(next).map(([k, v]) => k + "=" + v).join("|");
+    if (sig === NAME_LABEL_SIG) return;
+    NAME_LABEL_SIG = sig;
+    NAME_LABELS = next;
+    renderAll();
+  }).catch(() => {});
+}
+
 const ACCENT = "#e05252";
 
 // 这些节点只透传/改强度，不是底模来源——上溯时跳过其 widget 继续找
@@ -129,7 +165,8 @@ async function showHoverCard(anchor, rawName) {
       <div class="hb">库里未收录（无侧车元数据）</div></div>`;
     return;
   }
-  const label = it.display && it.display !== it.file ? it.display : it.file;
+  const label = displayLabel(it);
+  const original = originalLabel(it);
   const safeLabel = esc(label);
   const initial = esc(label.charAt(0).toUpperCase() || "L");
   const meta = [it.base || "未标记", it.creator ? "by " + it.creator : "",
@@ -140,7 +177,7 @@ async function showHoverCard(anchor, rawName) {
   card.innerHTML = `${it.preview
     ? `<img loading="lazy" src="${esc(it.preview)}" alt="" onerror="this.outerHTML='<div class=&quot;ph&quot;>L</div>'">`
     : `<div class="ph">${initial}</div>`}
-    <div class="hc"><div class="hn" title="${safeLabel}">${safeLabel}</div>
+    <div class="hc"><div class="hn" title="${esc(original ? label + " · " + original : label)}">${safeLabel}</div>
       <div class="hb">${meta}</div>${words}</div>`;
 }
 
@@ -318,10 +355,12 @@ function setupNode(node) {
       const sm = typeof e?.sm === "number" ? e.sm : 1;
       const off = e?.on === false;
       const tip = e?.words?.length ? ` | 🎯 ${e.words.join(", ")}` : "";
-      const safeNm = esc(nm);
+      const zh = NAME_LABELS.get(String(nm).replace(/\\/g, "/")) || "";
+      const safeNm = esc(zh || nm);
       const safeTip = esc(tip);
+      const nameTip = esc(zh && zh !== nm ? nm + "（原名，工作流里保存的就是它）" : nm);
       return `<div class="cft-ls-chip"${off ? ' style="opacity:.45"' : ""}>
-        <span class="nm" data-i="${i}" title="${safeNm}（点重新打开选择器）${safeTip}">${safeNm}</span>
+        <span class="nm" data-i="${i}" title="${nameTip}（点重新打开选择器）${safeTip}">${safeNm}</span>
         <input class="st" type="number" step="0.05" min="-10" max="10" value="${sm}" data-i="${i}" title="强度（模型与 CLIP 同值）">
         <button class="tgl" data-i="${i}" title="${off ? "已停用（保留在列表，执行时跳过）——点启用" : "点停用（保留在列表）"}">${off ? "▶" : "⏸"}</button>
         <button class="del" data-i="${i}" title="移除">✕</button></div>`;
@@ -369,7 +408,72 @@ function setupNode(node) {
     }).catch(e => console.error("[cft-lora-picker]", e));
   }
 
+  node.__cftRender = render;
   render();
+  refreshNameLabels();
+}
+
+// ===== 导入别人的工作流：原生 LoraLoader 的引用名修复 =====
+// 别人的工作流里 lora_name 是英文原名；本地文件可能已翻译成中文。ComfyUI 原生节点
+// 不认对照名，会直接报「Value not in list」。这里提供一个显式动作（画布右键），
+// 只在「当前值不在本地列表」时按对照名唯一命中改写，并在 toast 里列出每一处改动。
+function aliasKey(value) {
+  let text = String(value || "").replace(/\\/g, "/").split("/").pop() || "";
+  text = text.replace(/\.(safetensors|ckpt|pt|pth|bin|gguf|onnx|sft)$/i, "");
+  text = text.replace(/(?:[-_. ](?:fp16|fp32|fp8|bf16|int8|int4|pruned|noema|ema))+$/i, "");
+  text = text.replace(/[_-]+/g, " ");
+  return text.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function buildAliasLookup(items) {
+  const map = new Map();
+  for (const it of items || []) {
+    if (!it?.name) continue;
+    const rel = String(it.name).replace(/\\/g, "/");
+    const values = [it.name, it.display, it.file, it.name_zh, it.display_zh].concat(it.aliases || []);
+    for (const value of values) {
+      const key = aliasKey(value);
+      if (!key) continue;
+      if (!map.has(key)) map.set(key, new Set());
+      map.get(key).add(rel);
+    }
+  }
+  return map;
+}
+
+async function repairLoraRefs() {
+  const d = await ensurePickerData();
+  const items = d?.items || [];
+  if (!items.length) { toast("无法修复", "LoRA 库为空或 /cft/loras 不可用"); return; }
+  const valid = new Set(items.map(it => String(it.name).replace(/\\/g, "/")));
+  const lookup = buildAliasLookup(items);
+  const fixed = [], ambiguous = [], missing = [];
+  for (const node of app.graph?._nodes || []) {
+    const w = (node?.widgets || []).find(x => x.name === "lora_name");
+    if (!w) continue;
+    const cur = String(w.value ?? "");
+    if (!cur || valid.has(cur.replace(/\\/g, "/"))) continue;
+    const hits = Array.from(lookup.get(aliasKey(cur)) || []);
+    if (hits.length === 1) {
+      w.value = hits[0];
+      fixed.push(cur + " → " + hits[0]);
+    } else if (hits.length > 1) {
+      ambiguous.push(cur);
+    } else {
+      missing.push(cur);
+    }
+  }
+  if (fixed.length) {
+    app.graph.setDirtyCanvas(true, true);
+    toast(`已按对照名修复 ${fixed.length} 个 LoRA 引用（未保存，确认后自行保存工作流）`,
+      fixed.slice(0, 4).join("；") + (fixed.length > 4 ? " …" : ""));
+  } else if (ambiguous.length) {
+    toast("有引用对应多个本地文件，未改动", ambiguous.slice(0, 4).join("；"));
+  } else if (missing.length) {
+    toast("没有可对照的本地文件", "仍缺失：" + missing.slice(0, 4).join("；"));
+  } else {
+    toast("没有需要修复的 LoRA 引用", "所有 lora_name 都能在本地找到");
+  }
 }
 
 app.registerExtension({
@@ -415,5 +519,11 @@ app.registerExtension({
       catch (e) { console.error("[cft-lora-picker] 恢复渲染失败", e); }
       return r;
     };
+  },
+  getCanvasMenuOptions() {
+    return [null, {
+      content: "CFT：按旧名 / 译名修复 LoRA 引用",
+      callback: () => { repairLoraRefs().catch(e => console.error("[cft-lora-picker]", e)); },
+    }];
   },
 });
