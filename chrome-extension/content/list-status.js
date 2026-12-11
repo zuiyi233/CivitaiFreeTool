@@ -33,6 +33,9 @@
   var selectionFilter = 'all';
   var ioSeen = false;      // IntersectionObserver 是否至少回调过一次（信任 nearCards 的前提）
   var selectionBar = null;
+  var sendingBatch = false;    // 本页未下载批量提交进行中
+  var refreshingStatus = false; // 手动重查进行中
+  var barNoteTimer = 0;
   var lastAnchors = [], lastEntries = {};
 
   function uniqueCards(anchors) {
@@ -73,7 +76,109 @@
     }
     selectionBar.title = counts.unknown
       ? '有 ' + counts.unknown + ' 个模型状态未知，不计入筛选；滚动到附近会继续查询'
-      : '按本机 CFT 的下载状态筛选当前模型列表';
+      : '按本机 CFT 的下载状态筛选当前模型列表；右侧可重查本页或发送未下载';
+    var refreshBtn = selectionBar.querySelector('[data-cft-refresh]');
+    if (refreshBtn) {
+      refreshBtn.disabled = refreshingStatus || !(anchors || []).length;
+      refreshBtn.textContent = refreshingStatus ? '查询中…' : '重查';
+      refreshBtn.setAttribute('aria-busy', refreshingStatus ? 'true' : 'false');
+    }
+    var sendBtn = selectionBar.querySelector('[data-cft-send]');
+    if (sendBtn) {
+      var sendCount = counts.not_downloaded || 0;
+      sendBtn.hidden = sendCount === 0;
+      sendBtn.disabled = sendingBatch || sendCount === 0;
+      sendBtn.textContent = sendingBatch ? '提交中…' : '发送未下载 (' + sendCount + ')';
+      sendBtn.setAttribute('aria-busy', sendingBatch ? 'true' : 'false');
+    }
+  }
+
+  function setBarNote(text) {
+    var note = selectionBar && selectionBar.querySelector('.cft-bar-note');
+    if (!note) return;
+    note.textContent = text || '';
+    note.hidden = !text;
+    if (barNoteTimer) { clearTimeout(barNoteTimer); barNoteTimer = 0; }
+    if (text) barNoteTimer = setTimeout(function () { setBarNote(''); }, 6000);
+  }
+
+  function uniqueAnchorInfos(anchors, stateFilter) {
+    var out = [], seen = {};
+    for (var i = 0; i < (anchors || []).length; i++) {
+      var a = anchors[i];
+      if (!a || !a.info) continue;
+      var e = lastEntries[a.info.key];
+      if (!e) continue;
+      if (stateFilter && e.state !== stateFilter) continue;
+      if (seen[a.info.key]) continue;
+      seen[a.info.key] = 1;
+      out.push(a.info);
+    }
+    return out;
+  }
+
+  function refreshPageStatus() {
+    if (refreshingStatus || !lastAnchors.length) return;
+    var infos = uniqueAnchorInfos(lastAnchors, null);
+    if (!infos.length) { setBarNote('本页还没有可查询的模型'); return; }
+    var capped = infos.slice(0, 400);
+    var chunks = [];
+    for (var i = 0; i < capped.length; i += MAX_QUERY) chunks.push(capped.slice(i, i + MAX_QUERY));
+    refreshingStatus = true;
+    renderSelectionBar(lastAnchors, lastEntries);
+    setBarNote('正在重查 ' + capped.length + ' 个模型…');
+    (async function () {
+      var offline = false, done = 0;
+      for (var c = 0; c < chunks.length; c++) {
+        var result = await bgQuery(chunks[c].map(function (info) {
+          return { key: info.key, modelId: info.modelId, versionId: info.versionId, url: info.url };
+        }), { refresh: true });
+        if (!result || result.ok !== true) { offline = true; break; }
+        if (result.offline) offline = true;
+        if (result.byKey) {
+          for (var k in result.byKey) if (result.byKey[k]) lastEntries[k] = result.byKey[k];
+        }
+        done += chunks[c].length;
+        if (offline) break;
+      }
+      try {
+        applyEntries(lastAnchors, lastEntries);
+        applySelectionFilter(lastAnchors, lastEntries);
+      } catch (e) { warn('refresh apply failed', e); }
+      refreshingStatus = false;
+      renderSelectionBar(lastAnchors, lastEntries);
+      var extra = infos.length > capped.length
+        ? '（本页共 ' + infos.length + ' 个，先查前 ' + capped.length + ' 个）' : '';
+      setBarNote(offline ? '重查未完成：CFT 未连接或未响应' : ('已重查 ' + done + ' 个模型' + extra));
+    })();
+  }
+
+  function sendNotDownloaded() {
+    if (sendingBatch) return;
+    var infos = uniqueAnchorInfos(lastAnchors, 'not_downloaded');
+    if (!infos.length) { setBarNote('本页没有确认“未下载”的模型'); return; }
+    var urls = infos.slice(0, 500).map(function (info) { return info.url; });
+    sendingBatch = true;
+    renderSelectionBar(lastAnchors, lastEntries);
+    setBarNote('正在提交 ' + urls.length + ' 个到 CFT…');
+    try {
+      chrome.runtime.sendMessage({ type: 'cft-batch-start', urls: urls }, function (r) {
+        sendingBatch = false;
+        try { void chrome.runtime.lastError; } catch (_) {}
+        renderSelectionBar(lastAnchors, lastEntries);
+        if (r && r.ok === true) {
+          var extra = infos.length > urls.length ? '（共 ' + infos.length + ' 个，先提交 ' + urls.length + ' 个）' : '';
+          setBarNote('已提交 ' + urls.length + ' 个到 CFT' + extra);
+        } else {
+          setBarNote('提交失败：' + ((r && r.msg) || '扩展未响应'));
+        }
+      });
+    } catch (e) {
+      sendingBatch = false;
+      renderSelectionBar(lastAnchors, lastEntries);
+      setBarNote('提交失败：扩展上下文已失效，请刷新页面');
+      warn('send not downloaded failed', e);
+    }
   }
 
   function applySelectionFilter(anchors, entries) {
@@ -116,6 +221,37 @@
           selectionBar.appendChild(button);
         })(FILTERS[i]);
       }
+      var sep = document.createElement('span');
+      sep.className = 'cft-bar-sep';
+      sep.setAttribute('aria-hidden', 'true');
+      selectionBar.appendChild(sep);
+
+      var refreshBtn = document.createElement('button');
+      refreshBtn.type = 'button';
+      refreshBtn.className = 'cft-bar-refresh';
+      refreshBtn.setAttribute('data-cft-refresh', '1');
+      refreshBtn.title = '忽略缓存，重新查询本页模型在本机的下载状态';
+      refreshBtn.textContent = '重查';
+      refreshBtn.addEventListener('click', function () { refreshPageStatus(); });
+      selectionBar.appendChild(refreshBtn);
+
+      var sendBtn = document.createElement('button');
+      sendBtn.type = 'button';
+      sendBtn.className = 'cft-bar-send';
+      sendBtn.setAttribute('data-cft-send', '1');
+      sendBtn.title = '把本页“未下载”的模型一次提交给 CFT（按当前列表缓存判断，可能不是最新）';
+      sendBtn.textContent = '发送未下载';
+      sendBtn.hidden = true;
+      sendBtn.addEventListener('click', function () { sendNotDownloaded(); });
+      selectionBar.appendChild(sendBtn);
+
+      var note = document.createElement('span');
+      note.className = 'cft-bar-note';
+      note.setAttribute('role', 'status');
+      note.setAttribute('aria-live', 'polite');
+      note.hidden = true;
+      selectionBar.appendChild(note);
+
       document.body.appendChild(selectionBar);
       renderSelectionBar(lastAnchors, lastEntries);
     } catch (e) { warn('selection bar failed', e); selectionBar = null; }
@@ -527,7 +663,8 @@
     });
   }
 
-  function bgQuery(items) {
+  function bgQuery(items, opts) {
+    var o = opts || {};
     return new Promise(function (resolve) {
       var done = false;
       var timer = setTimeout(function () { if (!done) { done = true; resolve(null); } }, 8000);
@@ -538,7 +675,7 @@
         chrome.runtime.sendMessage({
           __cft: true, to: 'bg', type: 'modelStatusQuery',
           // badge:false —— 列表页没有单一模型身份，不能把某个模型状态写到工具栏徽章
-          payload: { items: items, refresh: 'auto', badge: false },
+          payload: { items: items, refresh: o.refresh || 'auto', badge: false },
         }, function (r) {
           if (done) return;
           done = true; clearTimeout(timer);

@@ -78,6 +78,7 @@ jobs:
           node tests/test_extension_sources.cjs
           node tests/test_content_list_perf.cjs
           node tests/test_content_guard.cjs
+          node tests/test_image_badge_perf.cjs
           node tests/test_i18n_catalog.cjs
           node tests/test_plugin_picker_logic.cjs
           node tests/test_plugin_health_logic.cjs

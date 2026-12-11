@@ -312,3 +312,19 @@
   #cft-selection-bar { bottom: 8px; max-width: calc(100vw - 12px); flex-wrap: wrap; justify-content: center; }
   #cft-selection-bar button { padding: 6px 8px; }
 }
+
+/* ---------- 列表筛选条右侧动作：重查 / 发送未下载 ---------- */
+#cft-selection-bar .cft-bar-sep {
+  width: 1px; height: 18px; margin: 0 2px; flex: 0 0 auto;
+  background: rgba(255, 255, 255, 0.18);
+}
+#cft-selection-bar .cft-bar-send { background: rgba(35, 139, 96, 0.92); color: #fff; }
+#cft-selection-bar .cft-bar-send:hover { background: #238b60; color: #fff; }
+#cft-selection-bar .cft-bar-send:disabled { opacity: 0.55; background: rgba(35, 139, 96, 0.45); }
+#cft-selection-bar .cft-bar-note {
+  max-width: 260px; padding: 0 6px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: rgba(255, 255, 255, 0.78); font-size: 11px;
+}
+@media (max-width: 640px) {
+  #cft-selection-bar .cft-bar-note { max-width: 150px; }
+}

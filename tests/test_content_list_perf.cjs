@@ -58,6 +58,9 @@ function installMocks() {
     entries[`model:${i}`] = { key: `model:${i}`, state: 'downloaded', checkedAt: Date.now(),
       local: { model_name: `m${i}`, version_label: 'v1' } };
   }
+  for (const n of [1005, 1006]) {
+    entries[`model:${n}`] = { key: `model:${n}`, state: 'not_downloaded', checkedAt: Date.now() };
+  }
   entries['model:30001'] = { key: 'model:30001', state: 'downloaded', checkedAt: Date.now(),
     local: { model_name: 'fallback', version_label: 'v1' } };
   for (const n of [40001, 40002]) {
@@ -65,10 +68,34 @@ function installMocks() {
       local: { model_name: `dup${n}`, version_label: 'v1' } };
   }
   const store = { cftModelStatusV1: { version: 1, savedAt: Date.now(), entries } };
+  window.__batchSent = [];
   window.chrome = {
     runtime: {
       lastError: null,
-      sendMessage(_msg, cb) { setTimeout(() => cb({ ok: true, byKey: {} }), 2); },
+      sendMessage(msg, cb) {
+        if (msg && msg.type === 'cft-batch-start') {
+          window.__batchSent.push(msg.urls || []);
+          setTimeout(() => cb({ ok: true, job: { items: (msg.urls || []).map((u) => ({ url: u, status: 'sent' })) } }), 2);
+          return;
+        }
+        if (msg && msg.__cft === true && msg.type === 'modelStatusQuery') {
+          const byKey = {};
+          const items = (msg.payload && msg.payload.items) || [];
+          for (const item of items) {
+            const cur = entries[item.key];
+            if (!cur) continue;
+            // 手动重查（refresh:true）时把 1005 改成已下载，模拟桌面端返回的新状态
+            byKey[item.key] = (item.key === 'model:1005' && msg.payload.refresh === true)
+              ? Object.assign({}, cur, { state: 'downloaded', checkedAt: Date.now() })
+              : cur;
+            entries[item.key] = byKey[item.key];
+          }
+          setTimeout(() => cb({ ok: true, byKey, items: Object.values(byKey),
+            cacheAt: Date.now(), offline: false }), 2);
+          return;
+        }
+        setTimeout(() => cb({ ok: true, byKey: {} }), 2);
+      },
       onMessage: { addListener() {} },
     },
     storage: {
@@ -166,6 +193,45 @@ function installMocks() {
       !!document.querySelector('article[data-model="20010"] .cft-list-status'));
     assert.equal(badgeOnNewCard, true, '滚动到新卡片后应补贴徽章（优化不能关掉功能）');
     ok('滚到新卡片后补贴徽章');
+
+    // 列表工具栏：重查本页 + 一键发送本页未下载
+    await page.evaluate(() => document.querySelector('article[data-model="1005"]').scrollIntoView({ block: 'center' }));
+    await page.waitForTimeout(900);
+    const barBefore = await page.evaluate(() => {
+      const send = document.querySelector('[data-cft-send]');
+      const refresh = document.querySelector('[data-cft-refresh]');
+      const counts = [...document.querySelectorAll('#cft-selection-bar [data-cft-filter]')]
+        .map((b) => [b.getAttribute('data-cft-filter'), b.querySelector('.cft-filter-count').textContent]);
+      return { sendText: send && send.textContent, sendHidden: send && send.hidden,
+        refreshText: refresh && refresh.textContent, counts };
+    });
+    assert.equal(barBefore.sendHidden, false, '有未下载项时“发送未下载”应可见');
+    assert.equal(barBefore.sendText, '发送未下载 (2)', '按钮带未下载计数，实际 ' + barBefore.sendText);
+    assert.equal(barBefore.refreshText, '重查', '重查按钮初始文案');
+    ok('列表工具栏显示未下载计数与重查入口');
+
+    await page.click('[data-cft-refresh]');
+    await page.waitForFunction(() => {
+      const note = document.querySelector('#cft-selection-bar .cft-bar-note');
+      return note && !note.hidden && /已重查/.test(note.textContent);
+    }, null, { timeout: 5000 });
+    const barAfter = await page.evaluate(() => ({
+      sendText: document.querySelector('[data-cft-send]').textContent,
+      note: document.querySelector('#cft-selection-bar .cft-bar-note').textContent,
+      badge: (document.querySelector('article[data-model="1005"] .cft-list-status') || {}).textContent || '',
+    }));
+    assert.equal(barAfter.sendText, '发送未下载 (1)', '重查后 1005 变已下载，未下载计数应减一');
+    assert.ok(barAfter.note.includes('已重查'), '重查完成要有结果提示：' + barAfter.note);
+    assert.ok(barAfter.badge.includes('已下载'), '重查结果要直接反映到徽章：' + barAfter.badge);
+    ok('重查本页：忽略缓存查询并刷新徽章与计数');
+
+    await page.click('[data-cft-send]');
+    await page.waitForFunction(() => (window.__batchSent || []).length === 1, null, { timeout: 5000 });
+    const sent = await page.evaluate(() => ({ urls: window.__batchSent[0],
+      note: document.querySelector('#cft-selection-bar .cft-bar-note').textContent }));
+    assert.deepEqual(sent.urls, ['https://civitai.com/models/1006'], '只提交确认未下载的模型：' + JSON.stringify(sent.urls));
+    assert.ok(sent.note.includes('已提交 1 个'), '提交后要有结果提示：' + sent.note);
+    ok('发送未下载：只把未下载项交给 CFT 批量接口');
 
     // 兜底：没有作者链接的卡片仍要贴徽章（退回右上角绝对定位）
     const fallback = await page.evaluate(async () => {
