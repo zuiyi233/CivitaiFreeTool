@@ -134,6 +134,32 @@ class ModelHealthTests(unittest.TestCase):
         self.assertEqual(self.health.resolve("not_a_folder", "x")["status"], "unsupported")
         self.assertEqual(self.health.resolve("checkpoints", "  ")["status"], "empty")
 
+    def _register(self, kind, rel):
+        root = self.root / kind
+        root.mkdir(exist_ok=True)
+        path = root / rel
+        path.write_bytes(b"synthetic-weights")
+        self.folder_paths.add_type(kind, root)
+        self.folder_paths.add(kind, rel, path)
+
+    def test_legacy_folder_names_fall_back_to_registered_aliases(self):
+        """老版本 ComfyUI 只注册 clip / unet 时，text_encoders / diffusion_models 仍能判定。"""
+        self._register("clip", "t5xxl.safetensors")
+        self._register("unet", "flux1-dev.safetensors")
+        self.assertTrue(self.health.supported("text_encoders"))
+        self.assertTrue(self.health.supported("unet"))
+        self.assertEqual(self.health.resolve("text_encoders", "t5xxl.safetensors")["status"], "ok")
+        self.assertEqual(self.health.resolve("diffusion_models", "flux1-dev.safetensors")["status"], "ok")
+        self.assertEqual(self.health.resolve("text_encoders", "gone.safetensors")["status"], "missing")
+
+    def test_new_folder_names_fall_back_from_legacy_aliases(self):
+        """反过来：只注册 text_encoders / diffusion_models 时，clip / unet 也能判定。"""
+        self._register("text_encoders", "t5xxl.safetensors")
+        self._register("diffusion_models", "flux1-dev.safetensors")
+        self.assertEqual(self.health.resolve("clip", "t5xxl.safetensors")["status"], "ok")
+        self.assertEqual(self.health.resolve("unet", "flux1-dev.safetensors")["status"], "ok")
+        self.assertEqual(self.health.resolve("unet", "gone.safetensors")["status"], "missing")
+
     def test_stale_sidecar_for_deleted_model_is_ignored(self):
         path = self.checkpoints / "A" / "deleted.safetensors"
         path.parent.mkdir(parents=True, exist_ok=True)

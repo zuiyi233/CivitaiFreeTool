@@ -24,6 +24,14 @@ _LOCK = threading.Lock()
 _CACHE = {}            # type_name -> {"at": monotonic, "names": set, "alias": {key: set(rel)}}
 _ALIAS_CACHE = {}      # sidecar path -> (mtime_ns, size, [alias strings])
 SIDECAR = ".cft.json"
+# 同一类模型在不同 ComfyUI 版本的目录名（新旧前端都认）：text_encoders ↔ clip、
+# diffusion_models ↔ unet。工作流按自己的口径给类型，查索引时落到实际注册的目录名。
+_TYPE_ALIASES = {
+    "text_encoders": ("clip",),
+    "clip": ("text_encoders",),
+    "diffusion_models": ("unet",),
+    "unet": ("diffusion_models",),
+}
 _WEIGHT_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx", ".sft")
 _MAX_ALIASES = 32
 
@@ -120,11 +128,26 @@ def _index(type_name):
     return entry
 
 
-def supported(type_name):
+def _registered():
     try:
-        return type_name in folder_paths.folder_names_and_paths
+        return folder_paths.folder_names_and_paths
     except Exception:
-        return False
+        return {}
+
+
+def actual_type(type_name):
+    """请求的类型名 → 实际注册的 folder_paths 目录名（含新旧别名）；都不存在返回空串。"""
+    registered = _registered()
+    if type_name in registered:
+        return type_name
+    for alias in _TYPE_ALIASES.get(type_name, ()):
+        if alias in registered:
+            return alias
+    return ""
+
+
+def supported(type_name):
+    return bool(actual_type(type_name))
 
 
 def resolve(type_name, ref):
@@ -133,16 +156,17 @@ def resolve(type_name, ref):
     ref = str(ref or "").strip()
     if not ref:
         return {"status": "empty"}
-    if not supported(type_name):
+    actual = actual_type(type_name)
+    if not actual:
         return {"status": "unsupported"}
     try:
-        index = _index(type_name)
+        index = _index(actual)
     except Exception as exc:
         return {"status": "unsupported", "msg": str(exc)[:160]}
     if ref in index["names"] or ref.replace("\\", "/") in index["names"]:
         return {"status": "ok"}
     try:
-        if folder_paths.get_full_path(type_name, ref):
+        if folder_paths.get_full_path(actual, ref):
             return {"status": "ok"}
     except Exception:
         pass
