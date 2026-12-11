@@ -148,6 +148,7 @@ class Downloader:
         self._last_persist = 0.0
         # 分段下载的全局连接预算：所有任务共用，避免并发连接数超过代理承受能力。
         self._conn_lock = threading.Lock()
+        self._conn_cond = threading.Condition(self._conn_lock)
         self._conn_active = 0
         # 合并落盘：入队/状态变化只置脏，由单个后台线程每 0.8s 合并写一次。
         # 批量入队时绝不能每条任务都全量重写任务文件，否则写锁会把 UI 线程拖死。
@@ -985,20 +986,27 @@ class Downloader:
         except (TypeError, ValueError, OverflowError):
             return 5
 
+    def _configured_download_timeout(self):
+        try:
+            return max(10, min(600, int(self.cfg.get("download_timeout", 60))))
+        except (TypeError, ValueError, OverflowError):
+            return 60
+
     def _configured_connections_per_file(self):
         try:
-            return max(1, min(16, int(self.cfg.get("download_connections_per_file", 4))))
+            return max(1, min(16, int(self.cfg.get("download_connections_per_file", 8))))
         except (TypeError, ValueError, OverflowError):
-            return 4
+            return 8
 
     def _auto_tune_enabled(self):
         return self.cfg.get("download_auto_tune", True) is not False
 
     @staticmethod
     def _tuning_tiers(max_files, max_conns):
-        """从保守基线逐档升到用户上限；默认 5×4 没有升档空间，不改变既有行为。
+        """从保守下限逐档升到用户上限。
 
-        下限 (2,4) 允许限速/断流时继续降档；基线 (5,8) 是 2.12 系列验证过的拓扑。
+        下限 (2,4) 允许限速/断流时继续降档；基线 (5,8) 是 2.12 系列验证过的拓扑，
+        默认配置已在基线，通常只保留降档空间；用户把连接数调高时才继续探升。
         """
         max_files = max(1, min(32, int(max_files)))
         max_conns = max(1, min(16, int(max_conns)))
@@ -1240,15 +1248,16 @@ class Downloader:
         while True:
             if cancel_ev.is_set() or pause_ev.is_set():
                 return False
-            with self._conn_lock:
+            with self._conn_cond:
                 if self._conn_active < self._connection_limit():
                     self._conn_active += 1
                     return True
-            time.sleep(0.05)
+                self._conn_cond.wait(0.5)
 
     def _release_connection(self):
-        with self._conn_lock:
+        with self._conn_cond:
             self._conn_active = max(0, self._conn_active - 1)
+            self._conn_cond.notify_all()
 
     def _ensure_workers(self):
         n = self._max_active_downloads()
@@ -1591,12 +1600,15 @@ class Downloader:
             self._notify(task)
             return
         try:
-            attempts = max(0, int(self.cfg.get("download_retry", 5) or 5))
+            raw_retry = self.cfg.get("download_retry", 5)
+            attempts = 5 if raw_retry in (None, "") else max(0, min(10, int(raw_retry)))
         except Exception:
             attempts = 5
         resume_restarts = 0
         task._resume_restarted = False
-        for attempt in range(attempts + 1):
+        # 额外一轮只留给 RESUME_RESTART（本地断点与远端不一致的一次纠正），
+        # 不是网络重试；download_retry=0 时仍允许这一轮，否则坏 .part 会卡死。
+        for attempt in range(attempts + 2):
             if getattr(task,'_removed',False):task.status=ST_CANCELED;task.speed=0;self._notify(task);return
             if self._cancel_events.get(task.id,threading.Event()).is_set():task.status=ST_CANCELED;task.speed=0;self._notify(task);return
             if self._pause_events.get(task.id,threading.Event()).is_set():task.status=ST_PAUSED;task.speed=0;self._notify(task);return
@@ -1730,7 +1742,7 @@ class Downloader:
             self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
             self.cfg.get("ssl_verify", True),
         )
-        return opener.open(req, timeout=int(self.cfg.get("download_timeout", 300)))
+        return opener.open(req, timeout=self._configured_download_timeout())
 
     def _retire_segments(self, tmp):
         """不能安全续传的分段改名留档，绝不直接删用户可能想排查的内容。"""
@@ -1796,6 +1808,9 @@ class Downloader:
                     resp = self._open_download(task, self._download_headers(
                         {"Range": "bytes=%d-%d" % (start + have, end)}))
                 except urllib.error.HTTPError as e:
+                    wait_after = http_retry.retry_after(getattr(e, "headers", None))
+                    if wait_after is not None:
+                        task._retry_after = wait_after
                     if e.code == 416:
                         flags["restart"] = True
                         failures.append("HTTP 416：分段范围已失效")
@@ -2077,7 +2092,7 @@ class Downloader:
                 self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
                 self.cfg.get("ssl_verify", True),
             )
-            with opener.open(req, timeout=int(self.cfg.get("download_timeout", 300))) as resp:
+            with opener.open(req, timeout=self._configured_download_timeout()) as resp:
                 # C 站限制（Early Access/付费/需登录）会把下载重定向到模型网页 → 提前失败
                 _ct = (resp.headers.get("Content-Type") or "").lower()
                 if "text/html" in _ct or "application/json" in _ct:

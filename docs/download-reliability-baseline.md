@@ -31,7 +31,15 @@ python scripts/reliability_benchmark.py --json
 - `webui.py` / `gui.py`：创建 `job_engine.sqlite3` 并注入下载器；创建失败只记录错误，不阻断程序启动。
 - `data_storage.py`：数据目录迁移白名单加入作业账本及 WAL/SHM。
 - `tests/test_job_engine.py`、`tests/test_download_job_engine.py`：16 个新回归。
-- 全量 Python：2690 passed / 3 skipped / 485 subtests（新增测试后）。
+- 全量 Python：2696 passed / 3 skipped / 485 subtests（本次引擎回归后）。
+
+## 下载引擎参数审计（2026-12-11）
+
+- **官方依据**：Civitai Site API 文档说明没有公开的 per-endpoint 限额；429 使用 `Retry-After`，5xx/429 从约 1 秒开始指数退避、上限约 30 秒；401/403/404 不应重试（<https://developer.civitai.com/site/guide/errors>）。
+- **社区经验**：aria2 的 `--connect-timeout` 默认 60 秒，`--max-connection-per-server` 默认 1；常见 HTTP 下载配置把并发连接调到 8–16，Civitai 用户用 aria2 多连接提速的案例存在但线路差异很大（<https://aria2.github.io/manual/en/html/aria2c.html>、<https://gist.github.com/ifyour/2be0055adbaea83881aacaab905afd43>、<https://jyblog.com/1026/>）。
+- **本机基准**：`python scripts/download_throughput_benchmark.py --connections 2,4,8,16 --payload-mb 64` 在回环、20ms/64KiB 节拍下约为 5.70 / 10.93 / 18.56 / 18.87 MB/s；2→8 收益明显，8→16 已接近平台期，因此默认取 8 而非 16。该数字**不代表真实 Civitai 线路**。
+- **参数决策**：新建配置的 `download_connections_per_file` 默认 8，`download_timeout` 默认 60 秒；`download_timeout` 限 10–600、`download_retry` 限 0–10。已有用户配置不会被自动覆盖，仍按用户保存值运行。
+- **代码修正**：分段请求的 429 现在也携带 `Retry-After` 给外层；分段连接预算的等待从 50ms 轮询改为条件变量唤醒，释放连接时立即通知。
 
 ## 队列启动基线
 

@@ -515,7 +515,8 @@ class SyncEnqueueTest(unittest.TestCase):
         root = self.temp.name
         cfg = dict(config.DEFAULTS, api_key="synthetic-test-key", download_dir=root, models_dir=root, models_dirs=[root],
                    download_target_dir="", download_cover=False, metadata_format="both")
-        for item in (patch.object(config,"APP_DIR",root),patch.object(config,"TASKS_PATH",os.path.join(root,"tasks.json")),
+        for item in (patch.object(config,"APP_DIR",root),patch.object(config,"CONFIG_PATH",os.path.join(root,"user_config.json")),
+                     patch.object(config,"TASKS_PATH",os.path.join(root,"tasks.json")),
                      patch.object(config,"HISTORY_PATH",os.path.join(root,"history.json")),patch.object(config,"load",return_value=cfg),
                      patch.object(downloader.Downloader,"_ensure_workers"),patch.object(browser_bridge,"start")):
             item.start();self.addCleanup(item.stop)
@@ -615,8 +616,16 @@ class RenameTest(unittest.TestCase):
 
     def setUp(self):
         import webui
+        import config
+        from unittest.mock import patch
         self.dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".test_tmp", "rename")
         os.makedirs(self.dir, exist_ok=True)
+        for item in (patch.object(config, "APP_DIR", self.dir),
+                     patch.object(config, "CONFIG_PATH", os.path.join(self.dir, "user_config.json")),
+                     patch.object(config, "TASKS_PATH", os.path.join(self.dir, "tasks.json")),
+                     patch.object(config, "HISTORY_PATH", os.path.join(self.dir, "history.json"))):
+            item.start()
+            self.addCleanup(item.stop)
         self.app = webui.Api()
         self.app.api = FakeAPI()
 

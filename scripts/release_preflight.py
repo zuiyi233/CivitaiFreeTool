@@ -69,8 +69,8 @@ def read_manifest(root, folder):
 
 CHROME_ID = "cljlgpakghbofcdjbimchcmefdfnfdii"
 FIREFOX_ID = "civitai-free-tool@advicesama.github.io"
-CHROME_TRACK = "2.8.4"
-FIREFOX_TRACK = "1.9.1"
+CHROME_TRACK = "2.8.5"
+FIREFOX_TRACK = "1.9.2"
 
 
 def chrome_extension_id(key):

@@ -121,7 +121,7 @@ const assert = require("node:assert/strict");
         },
       };
       window.chrome = {
-        runtime: { id: "test", getManifest: () => ({ version: "2.8.4" }), sendMessage: noop,
+        runtime: { id: "test", getManifest: () => ({ version: "2.8.5" }), sendMessage: noop,
           getURL: (value) => value, onMessage: event(), onInstalled: event(), onStartup: event(), lastError: null },
         storage: { local: { get: async () => store, set: async (value) => Object.assign(store, value),
           remove: async (key) => { delete store[key]; } } },

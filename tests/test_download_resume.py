@@ -182,6 +182,21 @@ class ResumeIdentityTests(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(t.status, downloader.ST_DONE)
 
+    def test_download_impl_retry_zero_means_single_attempt(self):
+        t = self.task()
+        self.d.cfg["download_retry"] = 0
+        calls = []
+
+        def once(task):
+            calls.append(1)
+            task.status = downloader.ST_ERROR
+            task.error = "HTTP 503: Service Unavailable"
+
+        self.d._download_once = once
+        self.d._download_impl(t)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(t.status, downloader.ST_ERROR)
+
     def test_download_impl_does_not_retry_http_404(self):
         t = self.task()
         self.d.cfg["download_retry"] = 3

@@ -19,7 +19,9 @@ class DownloadHistoryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.patches = [patch.object(config, "TASKS_PATH", str(self.root / "tasks.json")),
+        self.patches = [patch.object(config, "APP_DIR", str(self.root)),
+                        patch.object(config, "CONFIG_PATH", str(self.root / "user_config.json")),
+                        patch.object(config, "TASKS_PATH", str(self.root / "tasks.json")),
                         patch.object(config, "HISTORY_PATH", str(self.root / "history.json")),
                         patch.object(downloader.Downloader, "_ensure_workers"),
                         # 合并落盘由后台线程负责；这些用例显式调用 save_tasks，

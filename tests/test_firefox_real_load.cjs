@@ -153,7 +153,7 @@ function client(ws) {
     }
     assert(info, 'popup 应完成渲染并出现「一键发送」标题；stderr：' + stderr.slice(-1000));
     assert.equal(info.id, EXT_ID, 'popup 的 browser.runtime.id 必须是固定 ID');
-    assert.equal(info.version, '1.9.1', 'Firefox 弹层版本应为 1.9.1');
+    assert.equal(info.version, '1.9.2', 'Firefox 弹层版本应为 1.9.2');
     assert.equal(info.hasBrowser, 'object', 'popup 必须在真实 browser API 下运行');
     assert(info.href === popup.url, 'popup 不应被跳到其它页面：' + info.href);
     assert(info.text.includes('发送当前页到 CFT'), '弹层主按钮应可见');

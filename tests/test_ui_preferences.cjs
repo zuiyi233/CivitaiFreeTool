@@ -570,10 +570,10 @@ function ok(name) { passed++; console.log('OK ' + name); }
     await page.evaluate(()=>{window.fixtureAppearance={integrated:true,maximized:true};syncWindowControls(window.fixtureAppearance);});assert.equal(await page.locator('[data-resize-edge=bottom-right]').isVisible(),false);ok('最大化后不出现缩放边缘');
     await page.evaluate(()=>{window.fixtureAppearance={integrated:true,maximized:false};syncWindowControls(window.fixtureAppearance);});
     const modelCard=page.locator('.ms-card').first();await modelCard.click({button:'right'});
-    assert.equal(await page.locator('#ctxMenu .ctx-group').count(),3);assert.equal(await page.locator('#ctxMenu [data-act]:visible').count(),7);ok('模型右键显示七个常用动作（含单模型移动与分享），低频功能按三个用途分组');
+    assert.equal(await page.locator('#ctxMenu .ctx-group').count(),3);assert.equal(await page.locator('#ctxMenu [data-act]:visible').count(),9);ok('模型右键显示九个常用动作（含模型档案、对照试跑、单模型移动与分享），低频功能按三个用途分组');
     await page.locator('#ctxMenu .ctx-group summary').first().click();assert.equal(await page.locator('#ctxMenu [data-act=copy_cname]').isVisible(),true);ok('复制分组可展开，复制 C站名功能保留');
     await page.locator('#ctxMenu .ctx-group summary').nth(1).click();await page.locator('#ctxMenu [data-act=copy_cname]').waitFor({state:'hidden'});assert.equal(await page.locator('#ctxMenu [data-act=rename_c]').isVisible(),true);assert.equal(await page.locator('#ctxMenu [data-act=copy_cname]').isVisible(),false);ok('改名与整理分组展开时收起其他分组');
-    assert.equal(await page.locator('#ctxMenu [data-act]').count(),19);ok('模型右键原有十三项仍保留并添加模型信息、收藏、分享及链接复制入口');
+    assert.equal(await page.locator('#ctxMenu [data-act]').count(),21);ok('模型右键原有动作仍保留，并包含模型档案、对照试跑、收藏、分享及链接复制入口');
     await page.locator('#ctxMenu .ctx-group summary').first().click();await page.locator('#ctxMenu [data-act=copy_name]').click();assert((await page.evaluate(()=>window.fixtureCalls.filter(c=>c.method==='copy_text').at(-1))).args[0].includes('Model'));ok('折叠菜单操作仍作用于右键指定的模型');
     await page.evaluate(()=>{state.mmView='list';renderMm();});await page.locator('#mmTable tbody tr[data-path]').first().click({button:'right'});assert.equal(await page.locator('#ctxMenu .ctx-group').count(),3);ok('模型列表和瀑布流共用同一分组右键菜单');
     await page.keyboard.press('Escape');await page.evaluate(()=>$('#ctxMenu').style.display='none');

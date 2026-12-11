@@ -210,6 +210,7 @@ nav button{min-width:0;padding:8px 4px}
 .library-tools input[type=search]{flex:1 1 auto;min-width:0;margin:0}
 .library-tools select{flex:0 0 120px;max-width:120px;min-width:0}
 #libraryList{max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.lib-spacer{width:100%;flex:0 0 auto;pointer-events:none}
 .lib-item{display:flex;align-items:flex-start;gap:8px;padding:9px;border-bottom:1px solid var(--line);min-width:0}
 .lib-item:last-child{border-bottom:0}
 .lib-main{flex:1 1 auto;min-width:0}
@@ -234,3 +235,69 @@ nav button{min-width:0;padding:8px 4px}
   .lib-action{padding:4px 6px}
 }
 #taskQueueStats{margin:4px 0 0;line-height:1.45}
+/* ---- 资源库 v2：封面、加载更多、详情抽屉 ---- */
+.library-tools select{flex:0 1 100px;max-width:110px}
+#librarySort{flex-basis:96px;max-width:110px}
+.library-more-row{display:flex;justify-content:center;margin:7px 0 0}
+.library-more-row #libraryMore{padding:5px 10px;font-size:11px}
+.lib-thumb{width:46px;height:46px;flex:0 0 46px;border-radius:7px;overflow:hidden;background:var(--soft);border:1px solid var(--line)}
+.lib-thumb img{display:block;width:100%;height:100%;object-fit:cover}
+.lib-thumb img.lib-thumb-missing{display:none}
+#libraryDetail{margin-top:9px;border-top:1px solid var(--line);padding-top:8px}
+#libraryDetail h3{font-size:13px;margin:0;overflow-wrap:anywhere}
+.lib-detail-body{display:flex;gap:10px;align-items:flex-start;min-width:0}
+.lib-detail-thumb{width:72px;height:72px;flex:0 0 72px;border-radius:8px;overflow:hidden;background:var(--soft);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;color:var(--dim);font-size:10px}
+.lib-detail-thumb img{display:block;width:100%;height:100%;object-fit:cover}
+.lib-detail-copy{min-width:0;flex:1}
+.lib-detail-copy p{margin:0 0 4px;overflow-wrap:anywhere;line-height:1.45}
+.lib-detail-copy #libraryDetailPath{font-family:ui-monospace,Consolas,monospace;font-size:9px;color:var(--dim);word-break:break-all}
+.lib-detail-copy #libraryDetailCopy{padding:4px 8px;font-size:10px}
+.lib-detail-copy #libraryDetailCopy:disabled{opacity:.45}
+@media (max-width:360px){
+  .library-tools select{flex:1 1 46%;max-width:none}
+  #librarySort{flex-basis:46%}
+  .lib-detail-body{flex-wrap:wrap}
+}
+/* ---- 资源库：本机 AI 选型助手 ---- */
+.library-advisor{margin:7px 0 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft);padding:0 8px}
+.library-advisor>summary{padding:7px 0;cursor:pointer;font-size:11px;color:var(--dim)}
+.library-advisor>summary .muted{font-size:9px}
+.library-advisor[open]{padding-bottom:8px}
+.library-advisor-tools{display:flex;gap:6px;align-items:center;margin:2px 0 5px;min-width:0}
+.library-advisor-tools input{flex:1 1 auto;min-width:0;margin:0}
+.library-advisor-tools button{flex:0 0 auto}
+#libraryAdvisorStatus{margin:0 0 6px;font-size:10px;line-height:1.45;overflow-wrap:anywhere}
+#libraryAdvisorResults{display:flex;flex-direction:column;gap:6px}
+.advisor-item{border:1px solid var(--line);border-radius:8px;background:var(--card);padding:7px;min-width:0}
+.advisor-head{display:flex;gap:5px;align-items:baseline;flex-wrap:wrap;min-width:0}
+.advisor-head strong{font-size:10px;color:var(--accent);flex:0 0 auto}
+.advisor-title{font-size:11px;font-weight:600;overflow-wrap:anywhere;flex:1 1 120px;min-width:0}
+.advisor-score{font-size:9px;color:var(--dim);flex:0 0 auto}
+.advisor-item p{margin:4px 0 0;font-size:10px;line-height:1.45;overflow-wrap:anywhere}
+.advisor-why,.advisor-facts,.advisor-words{color:var(--dim)}
+.advisor-actions{display:flex;gap:4px;flex-wrap:wrap;margin-top:5px}
+@media (max-width:360px){
+  .library-advisor-tools{flex-wrap:wrap}
+  .library-advisor-tools input{flex:1 1 100%}
+}
+/* ---- 下载任务：批量动作与只读历史 ---- */
+.task-batch-actions{justify-content:flex-start;flex-wrap:wrap;margin:4px 0 6px}
+.task-batch-actions button{padding:4px 8px;font-size:11px}
+.task-batch-actions button:disabled{opacity:.45}
+#historyPanel{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
+#historyPanel>summary{color:var(--dim);font-size:11px}
+#historyPanel .tools input[type=search]{flex:1;margin:0}
+.task-item.task-jump-highlight{outline:2px solid var(--accent);outline-offset:1px;background:var(--soft)}
+#historyList{max-height:280px;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.history-item{display:flex;gap:8px;align-items:flex-start;padding:8px;border-bottom:1px solid var(--line);min-width:0}
+.history-item:last-child{border-bottom:0}
+.history-main{flex:1 1 auto;min-width:0}
+.history-main strong{display:block;font-size:11px;overflow-wrap:anywhere;line-height:1.4}
+.history-main small{display:block;color:var(--dim);font-size:10px;line-height:1.45;overflow-wrap:anywhere}
+.history-main .history-path{font-family:ui-monospace,Consolas,monospace;font-size:9px;word-break:break-all}
+.history-actions{display:flex;flex-direction:column;gap:3px;flex-shrink:0}
+.history-actions button{padding:3px 6px;font-size:10px;white-space:nowrap}
+@media (max-width:360px){
+  .history-item{flex-wrap:wrap}
+  .history-actions{flex-direction:row;width:100%;flex-wrap:wrap}
+}

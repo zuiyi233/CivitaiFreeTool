@@ -584,7 +584,7 @@ verification_status`），`verification_status=verified` 时 `sha256_ok` 直接�
 
 `download_auto_tune` 默认开：每 30–60 秒实测总吞吐，升档只在确实变快时保留，否则回退并冷却 5 分钟；
 遇到 HTTP 429 或连续断流立即降档。`max_concurrent_downloads` 是可调上限 1–32 个文件，
-`download_connections_per_file` 是可调上限 1–16 条连接，两者相乘受全局硬顶 320 条约束；
+`download_connections_per_file` 是可调上限 1–16 条连接（默认 8），两者相乘受全局硬顶 320 条约束；`download_timeout` 默认 60 秒（10–600），`download_retry` 默认 5 次（0–10）；
 关闭自动后直接按这两个上限固定。
 
 `max_images_per_model`（0–200，默认 5）限的是**自动**补齐示例图的张数：下载完成与打开详情两处走

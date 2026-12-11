@@ -46,6 +46,7 @@
 <details class="panel-help" id="taskHelp"><summary>状态说明</summary><p class="muted" id="taskHint">「已提交」只代表扩展把链接交给了 CFT，解析与下载都发生在软件里；下面这几行才是 CFT 的实际状态，只有显示「已完成」才算下到本地。</p></details>
 <p class="muted" id="taskSummary"></p>
 <p class="muted" id="taskQueueStats" hidden></p>
+<div class="tools task-batch-actions"><button id="taskPauseAll" class="quiet" type="button" disabled>全部暂停</button><button id="taskResumeAll" class="quiet" type="button" disabled>全部继续</button><button id="taskRetryFailed" class="quiet" type="button" disabled>重试失败</button></div>
 <p class="muted task-empty" id="taskEmpty" hidden>还没有发送任务。先去「当前页面」或「批量标签页」发送，任务状态会保存在扩展里；CFT 只负责实际下载。</p>
 <div id="taskList"></div>
 <div id="taskEvidence" aria-label="下载证据"></div>
@@ -55,14 +56,33 @@
 <div id="diagnosisList"></div>
 <p class="muted" id="diagnosisWarnings" hidden></p>
 </section>
+<details id="historyPanel" class="task-history">
+<summary>下载历史 <span id="historyCount" class="count-pill" hidden></span></summary>
+<div class="tools"><input id="historySearch" type="search" placeholder="搜索文件名、模型名、路径或状态" aria-label="搜索下载历史"/><button id="historyRefresh" class="quiet" type="button">刷新</button></div>
+<p id="historySummary" class="muted">展开后读取 CFT 的下载历史；只读，不删除记录或文件。</p>
+<div id="historyList"></div>
+<div class="tools"><button id="historyMore" class="quiet" type="button" hidden>加载更多</button></div>
+<p id="historyStatus" class="muted" aria-live="polite"></p>
+</details>
 <button id="clearTasks" class="quiet">清除下载状态跟踪（不影响 CFT 里的任务）</button>
 </section>
 <section id="libraryPanel" hidden aria-label="本地资源库">
 <div class="tools"><h3>本地资源库 <span id="libraryCount" class="count-pill" hidden></span></h3><button id="libraryRefresh" class="quiet" type="button">刷新</button></div>
-<div class="library-tools"><input id="librarySearch" type="search" placeholder="搜索名称、类型、底模、触发词或路径" aria-label="搜索本地模型"/><select id="libraryType" aria-label="按模型类型筛选"><option value="">全部类型</option></select></div>
+<div class="library-tools"><input id="librarySearch" type="search" placeholder="搜索名称、类型、底模、触发词或路径" aria-label="搜索本地模型"/><select id="libraryType" aria-label="按模型类型筛选"><option value="">全部类型</option></select><select id="librarySort" aria-label="资源库排序"><option value="recent">最近更新</option><option value="name">名称</option><option value="size">文件大小</option></select></div>
 <p id="librarySummary" class="muted">打开资源库时读取 CFT 的本地模型索引；只读，不扫描、不移动文件。</p>
+<details id="libraryAdvisor" class="library-advisor">
+<summary>AI 选型助手 <span class="muted">本机对比 · 无外部费用</span></summary>
+<div class="library-advisor-tools"><input id="libraryAdvisorQuery" type="search" placeholder="想做什么？例如：写实人像 SDXL / Flux 风格 / 低显存 LoRA" aria-label="描述选型用途"/><button id="libraryAdvisorRun" class="quiet" type="button">帮我选</button></div>
+<p id="libraryAdvisorStatus" class="muted" aria-live="polite">按用途、风格、底模或类型在当前筛选里挑选候选；只调用本机 cft_describe_model，不调用外部 LLM、不产生 API 费用。</p>
+<div id="libraryAdvisorResults"></div>
+</details>
 <div id="libraryList"></div>
 <p id="libraryEmpty" class="muted" hidden>没有匹配的本地模型。可以点「刷新」重新读取 CFT 的模型索引。</p>
+<div class="library-more-row"><button id="libraryMore" class="quiet" type="button" hidden>加载更多</button></div>
+<section id="libraryDetail" hidden aria-label="本地模型详情">
+<div class="tools"><h3 id="libraryDetailTitle">本地模型详情</h3><button id="libraryDetailClose" class="quiet" type="button">收起</button></div>
+<div class="lib-detail-body"><div id="libraryDetailThumb" class="lib-detail-thumb" aria-hidden="true"></div><div class="lib-detail-copy"><p id="libraryDetailMeta" class="muted"></p><p id="libraryDetailPath" class="lib-path"></p><p id="libraryDetailWords" class="muted"></p><button id="libraryDetailCopy" class="quiet" type="button" disabled>复制触发词</button><p id="libraryDetailStatus" class="muted" aria-live="polite"></p></div></div>
+</section>
 <section id="libraryAiPanel" hidden aria-label="AI 模型摘要">
 <div class="tools"><h3>AI 模型摘要</h3><button id="libraryAiClose" class="quiet" type="button">收起</button></div>
 <pre id="libraryAiText"></pre>

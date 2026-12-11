@@ -26,6 +26,17 @@ class _RangeHandler(BaseHTTPRequestHandler):
         requested = self.headers.get("Range")
         with self.server.lock:
             self.server.requests.append(requested or "")
+            limited = (getattr(self.server, "rate_limit_once", False)
+                       and requested and requested != "bytes=0-"
+                       and not getattr(self.server, "rate_limited", False))
+            if limited:
+                self.server.rate_limited = True
+        if limited:
+            self.send_response(429)
+            self.send_header("Retry-After", "7")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.server.range_support and requested:
             start_raw, end_raw = requested.split("=", 1)[1].split("-", 1)
             start = int(start_raw)
@@ -49,11 +60,13 @@ class _RangeHandler(BaseHTTPRequestHandler):
 
 
 class _RangeServer:
-    def __init__(self, payload, range_support=True):
+    def __init__(self, payload, range_support=True, rate_limit_once=False):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
         self.httpd.daemon_threads = True
         self.httpd.payload = payload
         self.httpd.range_support = range_support
+        self.httpd.rate_limit_once = rate_limit_once
+        self.httpd.rate_limited = False
         self.httpd.requests = []
         self.httpd.lock = threading.Lock()
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -115,6 +128,17 @@ class SegmentedDownloadTests(unittest.TestCase):
         self.assertEqual(Path(self.root, "model.bin").read_bytes(), payload)
         ranged = [r for r in server.httpd.requests if r and r not in ("bytes=0-0", "bytes=0-")]
         self.assertEqual(len(ranged), 16, server.httpd.requests)
+
+    def test_segment_429_carries_retry_after(self):
+        payload = os.urandom(32 * 1024 * 1024)
+        server = _RangeServer(payload, rate_limit_once=True)
+        self.addCleanup(server.close)
+        manager = self.manager()
+        task = self.task(manager, server.url, hashlib.sha256(payload).hexdigest())
+        manager._download_once(task)
+        self.assertEqual(task.status, downloader.ST_ERROR, task.error)
+        self.assertEqual(task._retry_after, 7.0)
+        self.assertIn("429", task.error)
 
     def test_server_without_range_falls_back_to_single_request(self):
         payload = os.urandom(16 * 1024 * 1024)

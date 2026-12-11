@@ -15,7 +15,7 @@ preflight = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preflight)
 
 
-def make_root(version="2.13.6", app=None, changelog=True, note=True, chrome="2.8.4", firefox="1.9.1"):
+def make_root(version="2.13.6", app=None, changelog=True, note=True, chrome="2.8.5", firefox="1.9.2"):
     d = tempfile.mkdtemp(prefix="cft_preflight_")
     Path(d, "webui.py").write_text('APP_VERSION = "%s"\n' % (app or version), encoding="utf-8")
     major, minor, patch = version.split(".")

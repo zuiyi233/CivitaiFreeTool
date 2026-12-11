@@ -17,6 +17,119 @@
   var VIEW_MARGIN_PX = 320;
   var QUERY_REPEAT_MS = 15000;
   var QUERY_NEW_KEYS_MS = 1200;
+  var FILTERS = [
+    { key: 'all', label: '全部' },
+    { key: 'not_downloaded', label: '未下载' },
+    { key: 'downloaded', label: '已下载' },
+    { key: 'update_available', label: '有更新' }
+  ];
+  var FILTER_BAR_ID = 'cft-selection-bar';
+  var FILTER_HIDDEN_CLASS = 'cft-filtered-out';
+  var selectionFilter = 'all';
+  var selectionBar = null;
+  var lastAnchors = [], lastEntries = {};
+
+  function uniqueCards(anchors) {
+    var cards = new Map();
+    for (var i = 0; i < anchors.length; i++) {
+      var card = anchors[i] && anchors[i].card;
+      if (!card) continue;
+      if (!cards.has(card)) cards.set(card, anchors[i].info);
+    }
+    return cards;
+  }
+
+  function selectionCounts(anchors, entries) {
+    var counts = { all: 0, not_downloaded: 0, downloaded: 0, update_available: 0, unknown: 0 };
+    var cards = uniqueCards(anchors);
+    cards.forEach(function (info) {
+      counts.all++;
+      var entry = info ? entries[info.key] : null;
+      var state = entry && entry.state;
+      if (state && Object.prototype.hasOwnProperty.call(counts, state)) counts[state]++;
+      else counts.unknown++;
+    });
+    return counts;
+  }
+
+  function renderSelectionBar(anchors, entries) {
+    if (!selectionBar || !selectionBar.isConnected) return;
+    var counts = selectionCounts(anchors || [], entries || {});
+    var buttons = selectionBar.querySelectorAll('[data-cft-filter]');
+    for (var i = 0; i < buttons.length; i++) {
+      var button = buttons[i];
+      var key = button.getAttribute('data-cft-filter');
+      var count = button.querySelector('.cft-filter-count');
+      var n = counts[key] || 0;
+      if (count && count.textContent !== String(n)) count.textContent = String(n);
+      button.classList.toggle('active', key === selectionFilter);
+      button.setAttribute('aria-pressed', key === selectionFilter ? 'true' : 'false');
+    }
+    selectionBar.title = counts.unknown
+      ? '有 ' + counts.unknown + ' 个模型状态未知，不计入筛选；滚动到附近会继续查询'
+      : '按本机 CFT 的下载状态筛选当前模型列表';
+  }
+
+  function applySelectionFilter(anchors, entries) {
+    var cards = uniqueCards(anchors || []);
+    cards.forEach(function (info, card) {
+      var entry = info ? entries[info.key] : null;
+      var state = entry && entry.state;
+      var show = selectionFilter === 'all' || state === selectionFilter;
+      card.classList.toggle(FILTER_HIDDEN_CLASS, !show);
+    });
+    renderSelectionBar(anchors || [], entries || {});
+  }
+
+  function ensureSelectionBar() {
+    if (pageKind(pathname()) !== 'list') return null;
+    if (selectionBar && selectionBar.isConnected) return selectionBar;
+    try {
+      selectionBar = document.createElement('div');
+      selectionBar.id = FILTER_BAR_ID;
+      selectionBar.setAttribute('role', 'toolbar');
+      selectionBar.setAttribute('aria-label', '按下载状态筛选模型');
+      for (var i = 0; i < FILTERS.length; i++) {
+        (function (def) {
+          var button = document.createElement('button');
+          button.type = 'button';
+          button.setAttribute('data-cft-filter', def.key);
+          button.setAttribute('aria-pressed', def.key === selectionFilter ? 'true' : 'false');
+          button.textContent = def.label;
+          var count = document.createElement('span');
+          count.className = 'cft-filter-count';
+          count.textContent = '0';
+          button.appendChild(count);
+          button.addEventListener('click', function () {
+            selectionFilter = def.key;
+            applySelectionFilter(lastAnchors, lastEntries);
+            scheduleScan();
+          });
+          selectionBar.appendChild(button);
+        })(FILTERS[i]);
+      }
+      document.body.appendChild(selectionBar);
+      renderSelectionBar(lastAnchors, lastEntries);
+    } catch (e) { warn('selection bar failed', e); selectionBar = null; }
+    return selectionBar;
+  }
+
+  function removeSelectionBar() {
+    if (selectionBar && selectionBar.isConnected) {
+      try { selectionBar.remove(); } catch (_) {}
+    }
+    selectionBar = null;
+    selectionFilter = 'all';
+    lastAnchors = [];
+    lastEntries = {};
+  }
+
+  function clearFilterMarks() {
+    try {
+      var cards = document.querySelectorAll('.' + FILTER_HIDDEN_CLASS);
+      for (var i = 0; i < cards.length; i++) cards[i].classList.remove(FILTER_HIDDEN_CLASS);
+    } catch (_) {}
+  }
 
   var observer = null, scanTimer = 0, routeTimer = 0, armed = false, querying = false, handledPath = '';
   var lastQueryAt = 0, lastQuerySig = '', queryRetryTimer = 0, queryRetryAt = 0;
@@ -261,24 +374,29 @@
     if (!isTarget()) { clearAll(); return; }
     var anchors = collectAnchors();
     if (!anchors.length) return;
+    ensureSelectionBar();
     observeCards(anchors);
     var cache = await loadCache();
     var now = Date.now();
-    var entries = {}, unique = {}, missing = [];
+    var entries = {}, unique = {}, nearKeys = {}, missing = [];
+    // 状态条只读取已有缓存做整页计数；远离视口的卡片不查询、不贴徽章。
     for (var i = 0; i < anchors.length; i++) {
-      // 长列表里视口外的卡片不查也不贴；滚动到附近时由观察者再触发扫描
-      if (!nearCard(anchors[i].card)) continue;
       var key = anchors[i].info.key;
       if (!entries[key]) {
         var e = MS ? entryOf(cache, anchors[i].info) : null;
         entries[key] = e || null;
       }
-      if (!unique[key]) {
-        unique[key] = anchors[i].info;
-        if (MS && MS.isStale(entries[key], now)) missing.push(unique[key]);
-      }
+      if (!unique[key]) unique[key] = anchors[i].info;
+      if (nearCard(anchors[i].card)) nearKeys[key] = true;
     }
+    for (var nearKey in nearKeys) {
+      if (!unique[nearKey]) continue;
+      if (MS && MS.isStale(entries[nearKey], now)) missing.push(unique[nearKey]);
+    }
+    lastAnchors = anchors;
+    lastEntries = entries;
     applyEntries(anchors, entries);
+    applySelectionFilter(anchors, entries);
     if (!missing.length || querying || document.hidden) return;
     var requested = missing.slice(0, MAX_QUERY).map(function (m) {
       return { key: m.key, modelId: m.modelId, versionId: m.versionId, url: m.url };
@@ -294,7 +412,9 @@
       var result = await bgQuery(requested);
       if (result && result.ok === true && result.byKey) {
         for (var k in result.byKey) if (result.byKey[k]) entries[k] = result.byKey[k];
+        lastEntries = entries;
         applyEntries(anchors, entries);
+        applySelectionFilter(anchors, entries);
       }
     } catch (e) { warn('status query failed', e); }
     finally { querying = false; }
@@ -345,6 +465,8 @@
       document.removeEventListener('scroll', viewportChanged, true);
       window.removeEventListener('resize', viewportChanged);
     } catch (_) {}
+    clearFilterMarks();
+    removeSelectionBar();
     clearAll();
     resetCardObserver();
     if (queryRetryTimer) { clearTimeout(queryRetryTimer); queryRetryTimer = 0; queryRetryAt = 0; }

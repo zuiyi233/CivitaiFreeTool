@@ -244,3 +244,55 @@
 }
 .cft-toast-action:hover { background: rgba(255, 255, 255, 0.32); }
 .cft-toast-hide { opacity: 0; }
+/* ---------- 模型列表下载状态筛选条（扩展自己的浮层，不改站点数据） ---------- */
+#cft-selection-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 2147483646;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  max-width: calc(100vw - 20px);
+  padding: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  background: rgba(20, 25, 34, 0.94);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  color: #fff;
+  font: 12px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+#cft-selection-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.78);
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#cft-selection-bar button:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
+#cft-selection-bar button.active { background: #fff; color: #17202c; font-weight: 600; }
+#cft-selection-bar button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+#cft-selection-bar .cft-filter-count {
+  min-width: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: inherit;
+  font-size: 10px;
+  line-height: 15px;
+  text-align: center;
+}
+#cft-selection-bar button.active .cft-filter-count { background: rgba(23, 32, 44, 0.12); }
+.cft-filtered-out { display: none !important; }
+@media (max-width: 640px) {
+  #cft-selection-bar { bottom: 8px; max-width: calc(100vw - 12px); flex-wrap: wrap; justify-content: center; }
+  #cft-selection-bar button { padding: 6px 8px; }
+}

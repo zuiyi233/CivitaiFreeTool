@@ -54,7 +54,7 @@ function mockInit(mockRows) {
   window.__toolCalls = [];
   window.__scanMode = "ok";
   window.chrome = {
-    runtime: { id: "test", getManifest: () => ({ version: "2.8.4" }), sendMessage: noop,
+    runtime: { id: "test", getManifest: () => ({ version: "2.8.5" }), sendMessage: noop,
       getURL: (value) => value, onMessage: event(), onInstalled: event(), onStartup: event(), lastError: null },
     storage: { local: {
       get: (key, cb) => {
@@ -101,6 +101,11 @@ function mockInit(mockRows) {
       } else if (request.method === "download_queue_stats") {
         result = { active_downloads: 0, download_workers: 0, connections_active: 0, max_files: 5,
           connections_per_file: 8, auto_tune: { enabled: true, files: 5, connections: 8 } };
+      } else if (request.method === "get_covers") {
+        const paths = (request.args && request.args[0]) || [];
+        const covers = {};
+        for (const p of paths) if (p === mockRows[0].path) covers[p] = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=";
+        result = JSON.stringify(covers);
       }
       body = { ok: true, result };
     }
@@ -113,7 +118,7 @@ function mockInit(mockRows) {
     for (const file of ["popup.html", "sidepanel.html"]) {
       const html = fs.readFileSync(path.join(dir, file), "utf8");
       for (const marker of ["id=\"modeLibrary\"", "id=\"libraryPanel\"", "id=\"librarySearch\"",
-        "id=\"libraryType\"", "id=\"libraryRefresh\"", "id=\"libraryAiPanel\"", "id=\"libraryAiText\"", "id=\"taskQueueStats\""]) {
+        "id=\"libraryType\"", "id=\"libraryRefresh\"", "id=\"libraryAiPanel\"", "id=\"libraryAiText\"", "id=\"libraryAdvisor\"", "id=\"libraryAdvisorQuery\"", "id=\"taskQueueStats\""]) {
         assert(html.includes(marker), dir + "/" + file + " missing library marker " + marker);
       }
     }
@@ -153,6 +158,10 @@ function mockInit(mockRows) {
     assert.equal(initial.active, "true");
     assert.equal(initial.batchHidden, true);
     assert.equal(initial.taskHidden, true);
+    await page.waitForFunction(() => {
+      const image = document.querySelector("#libraryList img[data-cover-path]");
+      return !!image && String(image.src || "").startsWith("data:image/");
+    });
 
     await page.fill("#librarySearch", "flux");
     await page.waitForFunction(() => document.querySelectorAll("#libraryList .lib-item").length === 1);
@@ -184,6 +193,19 @@ function mockInit(mockRows) {
     assert.equal(ai.calls[0].name, "cft_describe_model");
     assert.equal(ai.calls[0].arguments.path, ROWS[0].path);
     assert.equal(ai.calls[0].arguments.limit_images, 2);
+    await page.click("#libraryList [data-lib-action=\"details\"]");
+    await page.waitForSelector("#libraryDetail:not([hidden])");
+    assert.equal(await page.locator("#libraryDetailTitle").textContent(), "H3 Fight Flow V1 | Continuous Fight Interaction LoRA");
+    assert((await page.locator("#libraryDetailWords").textContent()).includes("Unarmed combat interaction"));
+    assert.equal(await page.locator("#libraryDetailCopy").isEnabled(), true);
+    await page.click("#libraryDetailClose");
+    await page.fill("#librarySearch", "");
+    await page.selectOption("#libraryType", "");
+    await page.selectOption("#librarySort", "name");
+    await page.waitForFunction(() => document.querySelector("#libraryList .lib-item strong")?.textContent === "Flux Style LoRA");
+    const savedLibrary = await page.evaluate(() => JSON.parse(localStorage.getItem("cftExtLibraryFiltersV1")));
+    assert.equal(savedLibrary.sort, "name");
+    await page.selectOption("#librarySort", "recent");
 
     await page.click("#libraryAiClose");
     assert.equal(await page.locator("#libraryAiPanel").isHidden(), true);
