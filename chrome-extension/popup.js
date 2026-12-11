@@ -3018,6 +3018,94 @@ async function pollMediaCleanup(sessionId) {
   }, 2000);
 }
 
+const CFT_PAGE_URL_RE = /^https:\/\/(www\.)?civitai\.(com|red)\/(models|images|posts)(\/|$|\?|#)/;
+const PAGE_MODULE_LABELS = { util: '基础工具', log: '日志', modelStatus: '状态库',
+  modelPage: '模型页胶囊', listStatus: '列表徽章', imageBadge: '图片徽章' };
+
+function pageKindOfPath(path) {
+  const p = String(path || '');
+  if (/^\/models\/?$/.test(p)) return 'list';
+  if (/^\/models\/[1-9]\d*/.test(p)) return 'model';
+  if (/^\/images\//.test(p)) return 'images';
+  if (/^\/posts\//.test(p)) return 'posts';
+  return 'other';
+}
+
+function requiredPageModules(kind) {
+  if (kind === 'list') return ['util', 'log', 'modelStatus', 'listStatus'];
+  if (kind === 'model') return ['util', 'log', 'modelStatus', 'modelPage'];
+  if (kind === 'images' || kind === 'posts') return ['util', 'log', 'modelStatus', 'imageBadge', 'listStatus'];
+  return [];
+}
+
+function pageHealthPing(tabId) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => { if (!done) { done = true; resolve(null); } }, 900);
+    try {
+      chrome.tabs.sendMessage(tabId, { __cft: true, to: 'content', type: 'pageHealth' }, (r) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { void chrome.runtime.lastError; } catch (_) {}
+        resolve(r && r.ok === true ? r : null);
+      });
+    } catch (_) { done = true; clearTimeout(timer); resolve(null); }
+  });
+}
+
+async function checkPageHealth() {
+  const box = $('pageHealth'), text = $('pageHealthText');
+  const btnPage = $('pageHealthReloadPage'), btnExt = $('pageHealthReloadExt');
+  if (!box || !text) return;
+  let tab = null;
+  try { [tab] = await ext.tabs.query({ active: true, currentWindow: true }); } catch (_) {}
+  if (!tab || !CFT_PAGE_URL_RE.test(String(tab.url || ''))) { box.hidden = true; return; }
+  let kind = 'other';
+  try { kind = pageKindOfPath(new URL(tab.url).pathname); } catch (_) {}
+  if (!kind || kind === 'other') { box.hidden = true; return; }
+
+  const health = await pageHealthPing(tab.id);
+  let message = '';
+  let lastError = '';
+  if (!health) {
+    message = '此页面的扩展脚本没有响应（可能刚重载过扩展）。刷新页面即可恢复。';
+  } else {
+    const ready = health.ready || {};
+    const missing = requiredPageModules(health.kind || kind).filter((k) => ready[k] !== true);
+    if (missing.length) {
+      message = '此页面脚本未完全生效：缺少' + missing.map((k) => PAGE_MODULE_LABELS[k] || k).join('、')
+        + '。刷新页面或重载扩展后恢复。';
+    }
+    if (Array.isArray(health.errors) && health.errors.length) {
+      lastError = String((health.errors[0] && health.errors[0].message) || '');
+    }
+  }
+  if (!message) {
+    box.hidden = true;
+    box.title = lastError;
+    return;
+  }
+  text.textContent = message;
+  box.title = lastError;
+  box.classList.add('warn');
+  box.hidden = false;
+  if (btnPage) btnPage.hidden = false;
+  if (btnExt) btnExt.hidden = false;
+}
+
+$('pageHealthReloadPage')?.addEventListener('click', async () => {
+  try {
+    const [tab] = await ext.tabs.query({ active: true, currentWindow: true });
+    if (tab && Number.isFinite(Number(tab.id))) await ext.tabs.reload(tab.id);
+  } catch (_) {}
+  window.close();
+});
+$('pageHealthReloadExt')?.addEventListener('click', () => {
+  try { ext.runtime.reload(); } catch (_) {}
+  window.close();
+});
+
 document.addEventListener('DOMContentLoaded',async()=>{
   // 刚在浏览器里重新加载过扩展（默认浏览器被重置那种）时，打开小窗/侧栏是最自然的回血时机。
   // 不等它：桌面端在线时几十毫秒就回来，卡住也不能拖慢界面首屏。
@@ -3048,6 +3136,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
     if(active)loadArchiveStatus();
     await loadFilters();
     await status();await refresh();await health();
+    void checkPageHealth();
     await refreshMediaCleanup();
     await loadMediaCleanupPolicy();
   }
@@ -3060,7 +3149,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) stopPolling();
   else {
-    startPolling(); status();
+    startPolling(); status(); void checkPageHealth();
     if (!online) health();
     pollArchBatch();
     if ((taskState.items || []).length) { pollTasks(); startTaskPolling(); }

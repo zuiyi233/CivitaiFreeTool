@@ -741,6 +741,7 @@
       } catch (_) {}
       routeTimer = setInterval(routeCheck, ROUTE_CHECK_MS);
       try { if (routeTimer && routeTimer.unref) routeTimer.unref(); } catch (_) {}
+      window.__cftListStatusReady = true;
     } catch (e) { warn('init failed', e); }
   }
 

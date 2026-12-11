@@ -312,3 +312,11 @@ nav button{min-width:0;padding:8px 4px}
   .history-item{flex-wrap:wrap}
   .history-actions{flex-direction:row;width:100%;flex-wrap:wrap}
 }
+
+/* ---- 页面脚本自检条：只在内容脚本没生效/缺模块时出现，平时不占高度 ---- */
+.page-health{display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap;margin:0 0 10px;padding:8px 10px;
+  border:1px solid var(--line);border-radius:10px;background:var(--soft);color:var(--dim);font-size:11px;line-height:1.45}
+.page-health.warn{border-color:#e6c3a8;color:#b45309;background:#fff7ed}
+#pageHealthText{flex:1;min-width:140px;overflow-wrap:anywhere}
+.page-health-actions{display:flex;gap:8px;flex-shrink:0}
+.page-health-actions button{margin:0;padding:2px 0;font-size:11px;white-space:nowrap}

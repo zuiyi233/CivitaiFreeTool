@@ -1079,6 +1079,7 @@
       if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
         chrome.runtime.onMessage.addListener(onRuntimeMessage);
       }
+      window.__cftImageBadgeReady = true;
     } catch (e) { warn('init failed', e); }
   }
 

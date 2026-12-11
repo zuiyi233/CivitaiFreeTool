@@ -1970,6 +1970,15 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
             ? await handleRevealPath(payload)
             : { ok: false, msg: '拒绝来源不明的打开请求' });
           break;
+        case 'contentError': {
+          // 内容脚本用 guard.js 上报的页面侧异常：落到扩展日志，弹层/诊断可查
+          const err = payload || {};
+          const where = String(err.module || 'page') + (err.path ? ' @' + String(err.path) : '');
+          bgLog('warn', '[page] ' + where + ': ' + String(err.message || ''),
+            err.stack || undefined);
+          respond({ ok: true });
+          break;
+        }
         case 'notifyTaskDone':
           respond(sender && sender.id === ext.runtime.id
             ? await notifyTaskDone(payload)

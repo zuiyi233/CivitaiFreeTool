@@ -1095,6 +1095,7 @@
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
         chrome.storage.onChanged.addListener(onStatusStorage);
       }
+      window.__cftModelPageReady = true;
     } catch (e) { warn('init failed', e); }
   }
 

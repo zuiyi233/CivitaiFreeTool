@@ -53,6 +53,9 @@ for (const perm of ['tabs', 'storage', 'contextMenus', 'alarms']) {
 }
 assert.ok(!firefox.permissions.includes('offscreen'), 'firefox must not claim offscreen');
 assert.ok(!firefox.permissions.includes('scripting'), 'firefox must not claim scripting');
+for (const spec of chrome.content_scripts) {
+  assert.equal(spec.js[0], 'content/guard.js', 'guard 必须最先加载，才能回答 pageHealth');
+}
 ok('fixed IDs/version tracks and permission boundary');
 
 const matrix = fs.readFileSync(path.join(root, 'docs/extension-permissions.md'), 'utf8');
