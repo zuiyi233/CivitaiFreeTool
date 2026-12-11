@@ -3,7 +3,7 @@
 维护约定：本 fork 只发布到 `zuiyi233/CivitaiFreeTool`，不向官方 `ADVICEsama/CivitaiFreeTool` 或 `upstream` 发布。每次修复后，在隔离目录完成回归检查，提交并安全推送当前源码，再发布对应版本 Release，附带 Chrome 与 Firefox 扩展。
 
 1. 在隔离目录运行后端、桥服务与前端回归检查；涉及原生窗口时另做实际窗口验证。
-2. 同步版本号、更新日志与 `docs/releases/v<版本>.md`。本地版本轨为桌面 2.13.8、Chrome 2.8.6、Firefox 1.9.3；吸收上游改进不采用上游版本号。保留现有下载任务、历史及模型数据。
+2. 同步版本号、更新日志与 `docs/releases/v<版本>.md`。本地版本轨为桌面 2.13.8、Chrome 2.8.7、Firefox 1.9.3；吸收上游改进不采用上游版本号。保留现有下载任务、历史及模型数据。
 3. Windows 使用 Python 3.12，安装 `requirements.txt` 与 PyInstaller，执行 `python -m PyInstaller -y CivitaiFreeToolWeb.spec`；同一版本还必须执行 `python -m PyInstaller -y CivitaiFreeToolCLI.spec`（生成 `dist/CivitaiFreeToolCLI.exe`，stdlib-only 的命令行客户端）与 `python -m PyInstaller -y CivitaiFreeToolMCP.spec`（生成 `dist/CivitaiFreeToolMCP.exe`，需先装 `requirements-mcp.txt`）——这两个 EXE 都要进便携 ZIP。Web Spec 自动用 Windows 自带 .NET Framework 编译器编译 `native/CftChrome.cs`。`CivitaiFreeToolWeb-onedir.spec` 只作为启动速度对比实验，不替换默认 Spec，也不进入正式发布门禁。
 4. 校验 EXE 中的页面、后端版本、原生 DLL、托盘与 Tcl/Tk。备份旧 EXE 后替换本机安装，确认原生窗口启动。
 5. 只提交应用源码、长期测试与发布文档；**不能上传 API Key、用户配置、任务/历史 JSON、图片缓存或用户模型/素材目录**。

@@ -59,7 +59,7 @@
 {
   "v": 1,
   "source": "chrome-extension",
-  "ext_version": "2.8.6",
+  "ext_version": "2.8.7",
   "protocol": 2,
   "features": ["media", "media_ledger", "close", "close_queue", "audit", "sessions", "reopen", "safety"],
   "at": 1792700000000,
@@ -139,7 +139,7 @@ media 行会按 `tab_cleanup.json` 的下载账本补上：
   "age_s": 3.2,
   "stale": false,
   "source": "chrome-extension",
-  "ext_version": "2.8.6",
+  "ext_version": "2.8.7",
   "protocol": 2,
   "features": ["media", "media_ledger", "close", "close_queue", "audit", "sessions", "reopen", "safety"],
   "bridge": {"protocol": 2, "features": ["media", "media_ledger", "close", "close_queue", "audit", "sessions", "reopen", "safety"],
@@ -299,7 +299,7 @@ dry-run 响应：`{ok, dry_run:true, count, will_close:[{tabId,windowId,kind,mod
 
 | 扩展 / 桌面端 | 行为 |
 |---|---|
-| Chrome 2.8.6 / Firefox 1.9.3 + 桌面 2.13.7+ | 媒体页、账本、持久队列、会话、审计、安全阀、重开全部可用 |
+| Chrome 2.8.7 / Firefox 1.9.3 + 桌面 2.13.7+ | 媒体页、账本、持久队列、会话、审计、安全阀、重开全部可用 |
 | 新扩展 + 旧桌面（无 `bridge` 能力对象） | 索引仍可上报；弹层明确提示“桌面端过旧，缺少清理能力”，不把静默少字段当成成功 |
 | 旧扩展 + 新桌面 | 旧载荷没有 `media/protocol`，桥按 v1 兼容处理；新端点仍可被本机 Agent 使用 |
 

@@ -1,4 +1,4 @@
-# CivitaiFreeTool 扩展 2.8.6 · Chrome / Edge
+# CivitaiFreeTool 扩展 2.8.7 · Chrome / Edge
 
 ## 安装 / 更新
 **首次安装**：把 ZIP 解压到一个你会长期保留的固定位置（"全部提取"出来的目录名固定是 `CivitaiFreeTool-ChromeExtension`，不带版本号）。打开 `chrome://extensions`，右上角启用「开发者模式」→「加载已解压的扩展程序」→ 选中该目录。

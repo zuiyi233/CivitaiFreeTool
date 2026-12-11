@@ -43,7 +43,7 @@ ok('generated hash report matches');
 
 const chrome = readJson('chrome-extension/manifest.json');
 const firefox = readJson('firefox-extension/manifest.json');
-assert.equal(chrome.version, '2.8.6');
+assert.equal(chrome.version, '2.8.7');
 assert.equal(firefox.version, '1.9.3');
 assert.equal(chrome.key.startsWith('MIIB'), true);
 assert.equal(firefox.browser_specific_settings.gecko.id, 'civitai-free-tool@advicesama.github.io');

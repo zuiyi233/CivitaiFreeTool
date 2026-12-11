@@ -69,7 +69,7 @@ def read_manifest(root, folder):
 
 CHROME_ID = "cljlgpakghbofcdjbimchcmefdfnfdii"
 FIREFOX_ID = "civitai-free-tool@advicesama.github.io"
-CHROME_TRACK = "2.8.6"
+CHROME_TRACK = "2.8.7"
 FIREFOX_TRACK = "1.9.3"
 
 

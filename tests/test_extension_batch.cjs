@@ -326,5 +326,21 @@ const payloadMessage=(w,type,payload,sender={id:'test-id'})=>new Promise((resolv
   assert.equal(quiet.stored.cftBootWakeAtV1,bootedAt,'跳过时不覆盖时间戳');
   ok('SW 空闲重启不会把本机桥再打一遍（闹钟还在 + 90 秒内补过 → 安静跳过）');
  }
+ {
+  // 扩展重载/更新后补注：SW 冷启动与 onInstalled/onStartup 几乎同时到，两轮探针会在同一刻都失败，
+  // 于是同一页面被 executeScript 注两遍（曾撞出 log.js 的 Identifier already declared）。必须合并成一轮。
+  const tabs=[{id:9,url:'https://civitai.red/models/99/x'}];
+  const injected=[];
+  const race=worker(null,null,booted({tabs,scripting:{
+   executeScript:async(o)=>{injected.push(o);await new Promise(r=>setTimeout(r,50));},
+   insertCSS:async()=>{}}}));
+  race.ctx.chrome.tabs.query=async()=>tabs;
+  const fire=[...(race.senders['runtime.onInstalled']||[]),...(race.senders['runtime.onStartup']||[])];
+  await Promise.all(fire.map(f=>f()));
+  await wait(()=>race.requests.some(r=>r.url.includes('/api/model/status')));
+  await new Promise(r=>setTimeout(r,150));
+  assert.equal(injected.length,1,'并发补注应合并为一次，实际 '+injected.length);
+  ok('并发补注合并：安装与启动事件同到只注入一轮，不重复求值同一份脚本');
+ }
  console.log('PASSED '+passed);
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -2,12 +2,12 @@
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.13.7），Chrome 2.8.6 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.13.7），Chrome 2.8.7 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
 
-## 扩展热修：模型列表长列表不再越滚越卡
+## 扩展热修：模型列表长列表不再越滚越卡（Chrome 2.8.6 → 2.8.7）
 
-> 只改 Chrome 扩展内容脚本与 manifest 的加载列表；扩展版本号暂不升（下次发版一起提 2.8.7），
-> 桌面端与 Firefox 轨不受影响。
+> 只改 Chrome 扩展内容脚本、后台补注逻辑与 manifest 的加载列表；Chrome 版本推进到 2.8.7，
+> 让这次内容改动能和旧构建区分开。桌面端与 Firefox 1.9.3 轨不受影响。
 
 - **根因**：`content/list-status.js` 对 body 的每次 DOM 插入（含懒加载 `<img>`）都排一次扫描，
   每次扫描 `querySelectorAll` 全页模型链接并对每张卡片读 `getBoundingClientRect()`（强制布局）。
@@ -19,7 +19,11 @@
   不再盖住站点自己的收藏/分享/菜单按钮；卡片没有作者链接时才退回右上角兜底。
 - **可观测性**：慢扫描（同步段 >120ms）写一条 `warn` 诊断日志（30 秒最多一条，含 `ms/anchors/near`）；
   `lib/log.js` 加入内容脚本加载列表。
-- **回归**：新增 `tests/test_content_list_perf.cjs`（只插图片不扫描、IO 后不读几何、新卡片滚到视口仍补贴徽章），已进 CI。
+- **修复重载误报**：扩展重载后 background 会把内容脚本补注回已打开的页面，`lib/log.js` 的顶层 `const`
+  被二次求值时抛 `Identifier 'LOG_STORAGE_KEY' has already been declared`。`log.js` 改为 IIFE + `CFT.log`
+  哨兵（重复注入即空操作），background 的并发补注也合并为一次执行。
+- **回归**：新增 `tests/test_content_list_perf.cjs`（只插图片不扫描、IO 后不读几何、新卡片滚到视口仍补贴徽章、
+  同一批脚本重复注入不报错），已进 CI。
 
 ## 插件 0.10.0 / 0.5.0：体检闭环、下载队列与选择器增强
 

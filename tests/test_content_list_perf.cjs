@@ -180,6 +180,22 @@ function installMocks() {
     assert.equal(fallback.pos, 'absolute', '兜底档应为绝对定位');
     ok('无作者链接时退回右上角兜底');
 
+    // 扩展重载后 background 用 chrome.scripting.executeScript 把同一批文件补注回已打开页面；
+    // 重复求值必须幂等（顶层 const 曾抛 Identifier 'LOG_STORAGE_KEY' has already been declared）。
+    for (const rel of ['chrome-extension/lib/util.js', 'chrome-extension/lib/log.js',
+      'chrome-extension/lib/model-status.js', 'chrome-extension/content/list-status.js']) {
+      await page.addScriptTag({ content: read(rel) });
+    }
+    await page.waitForTimeout(400);
+    assert.deepEqual(errors, [], '重复注入同一批内容脚本不应报错');
+    const afterReinject = await page.evaluate(() => ({
+      badges: document.querySelectorAll('.cft-list-status').length,
+      hasLog: !!(globalThis.CFT && globalThis.CFT.log && typeof globalThis.CFT.log.read === 'function'),
+    }));
+    assert.equal(afterReinject.hasLog, true, '重复注入后 CFT.log 仍在');
+    assert.ok(afterReinject.badges >= 11, '重复注入不应清掉已有徽章');
+    ok('重复注入同一批脚本不报错（扩展重载补注场景）');
+
     assert.deepEqual(errors, [], 'no page errors');
     console.log('PASSED ' + passed);
   } finally {

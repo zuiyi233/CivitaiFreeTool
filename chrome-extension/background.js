@@ -565,7 +565,20 @@ function hasContentScript(tabId) {
     .catch(() => false);
 }
 
+// 并发合并：SW 启动的 bootWake 与 onInstalled/onStartup 可能几乎同时触发补注，
+// 两轮 ping 在脚本还没注册监听时都会失败，于是同一页面被注两遍。合并成一次执行，
+// 页面侧文件另有幂等保护（lib/log.js 用 CFT.log 哨兵挡住重复求值）。
+let _reinjectInFlight = null;
 function reinjectContentScripts() {
+  if (_reinjectInFlight) return _reinjectInFlight;
+  _reinjectInFlight = reinjectContentScriptsOnce().then(
+    (result) => { _reinjectInFlight = null; return result; },
+    (error) => { _reinjectInFlight = null; throw error; },
+  );
+  return _reinjectInFlight;
+}
+
+function reinjectContentScriptsOnce() {
   if (!ext.scripting || typeof ext.scripting.executeScript !== 'function') {
     return Promise.resolve({ ok: false, reason: 'no-scripting-api', injected: 0, skipped: 0, failed: 0 });
   }
