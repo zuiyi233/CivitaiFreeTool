@@ -40,6 +40,27 @@ export const WIDGET_FALLBACK = {
   hypernetwork_name: "hypernetworks", photomaker_model_name: "photomaker",
 };
 
+// 候选样图：Civitai nsfwLevel 1=PG / 2=PG13 / 4=R / 8=X / 16=XXX。
+// 打码只看这一级，不替用户决定浏览偏好；NSFW 勾上就原样显示。
+export const THUMB_BLUR_LEVEL = 4;
+
+export function candidateImage(version) {
+  for (const img of (version && version.images) || []) {
+    if (img && (img.thumb || img.url)) return img;
+  }
+  return null;
+}
+
+export function thumbSrc(image) {
+  return image ? String(image.thumb || image.url || "") : "";
+}
+
+export function thumbNeedsBlur(image, nsfw) {
+  if (nsfw || !image) return false;
+  const level = Number(image.nsfw_level);
+  return Number.isFinite(level) && level >= THUMB_BLUR_LEVEL;
+}
+
 export function folderFor(nodeType, widgetName) {
   const type = String(nodeType || "");
   const name = String(widgetName || "");

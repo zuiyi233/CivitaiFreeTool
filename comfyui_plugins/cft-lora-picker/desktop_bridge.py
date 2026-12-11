@@ -82,16 +82,25 @@ def reveal_dir(path):
         return False
 
 
-def search_candidates(query, limit=8, nsfw=False, types=""):
+def search_candidates(query, limit=8, nsfw=False, types="", cursor=""):
     """按名字搜 C 站候选（只读，不入队）。返回 (ok, payload|原因)。
 
     走桌面端 `search_model_candidates`：同一套搜索词清洗与字段裁剪，
-    插件不自己拼 Civitai 请求，也就不会长出第二套限流/代理口径。"""
+    插件不自己拼 Civitai 请求，也就不会长出第二套限流/代理口径。
+    `cursor` 非空时取下一页；旧桌面端没有这个形参，此时退回第一页而不是报错。"""
+    args = [str(query or ""), int(limit or 8), bool(nsfw), str(types or "")]
+    if str(cursor or "").strip():
+        args = args + ["", str(cursor).strip()[:40]]
     try:
-        raw = _rpc("search_model_candidates",
-                   [str(query or ""), int(limit or 8), bool(nsfw), str(types or "")], 25.0)
+        raw = _rpc("search_model_candidates", args, 25.0)
     except Exception:
-        return False, "桌面端未运行或搜索不可用（127.0.0.1:47531）"
+        if len(args) > 4:
+            try:
+                raw = _rpc("search_model_candidates", args[:4], 25.0)
+            except Exception:
+                return False, "桌面端未运行或搜索不可用（127.0.0.1:47531）"
+        else:
+            return False, "桌面端未运行或搜索不可用（127.0.0.1:47531）"
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)

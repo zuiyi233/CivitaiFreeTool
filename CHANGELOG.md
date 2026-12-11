@@ -25,6 +25,13 @@
   新增 `/cft/translate`，详情页「译」按需显示机器翻译（不写盘）。
 - cft-image-picker v0.3.0：详情侧栏提示词/负面提示词旁新增「译」，经 `/cftimg/translate`
   显示机器翻译，提示词原文与工作流不变。
+- cft-lora-picker v0.9.0：缺失项候选搜索带**样图**——桌面端 `search_model_candidates`
+  新增每个版本的 `images`（Civitai 原图 + 160px 缩略图，实测 4.2 MB 原图 / 27 KB 缩略图），
+  插件按所选版本展示，NSFW 等级 ≥ R 且未勾选 NSFW 时打码；「更多结果」按 Civitai `cursor`
+  翻页（`/cft/deps/search` 支持 `cursor`，旧桌面端自动退回第一页且不报错）。桌面端
+  `search_model_candidates` 相应新增 `cursor` 形参与 `images` / `next_cursor` 字段，旧参数不变。
+- cft-image-picker v0.4.1：「按最近使用」改为一次取 500 张再排序（原来只在当前 100 张内排序），
+  选项文案标明样本上限。
 - cft-lora-picker v0.8.0：工作流体检扩到全类型（checkpoint / LoRA / VAE / UNet / CLIP / CLIP Vision /
   ControlNet / 放大 / Style / GLIGEN / 超网络 / PhotoMaker），面板逐条给类型与节点号；缺失项可搜
   C 站候选（版本 + 文件 + 体积）并加入桌面端下载队列（新路由 `/cft/check`、`/cft/deps/search`、

@@ -15,6 +15,7 @@ const ok = (name) => { passed++; console.log("OK " + name); };
 (async () => {
   const {
     folderFor, collectRefs, classify, problemCount, refSig, queryFor, versionFiles, modelKey,
+    candidateImage, thumbSrc, thumbNeedsBlur,
   } = await import(logic);
 
   // 1) 节点类型 + 控件名 → folder_paths 类型
@@ -85,6 +86,25 @@ const ok = (name) => { passed++; console.log("OK " + name); };
   assert.deepEqual(versionFiles({ files: [{ id: 1 }, null, { id: null }, { id: 2 }] }).map((f) => f.id), [1, 2]);
   assert.notEqual(modelKey({ type: "loras", name: "a" }, 0), modelKey({ type: "loras", name: "a" }, 1));
   ok("queryFor / versionFiles / modelKey");
+
+  // 6) 候选样图：跳过空图、优先 thumb、NSFW 等级够高才打码
+  const version = { images: [null, {}, {
+    url: "https://image.civitai.com/u/original=true/1.jpeg",
+    thumb: "https://image.civitai.com/u/width=160,optimized=true/1.jpeg",
+    nsfw_level: 4,
+  }] };
+  const shot = candidateImage(version);
+  assert.equal(thumbSrc(shot), "https://image.civitai.com/u/width=160,optimized=true/1.jpeg");
+  assert.equal(thumbSrc({ url: "https://x/y.jpeg" }), "https://x/y.jpeg");
+  assert.equal(thumbSrc(null), "");
+  assert.equal(candidateImage({ images: [] }), null);
+  assert.equal(candidateImage(null), null);
+  assert.equal(thumbNeedsBlur(shot, false), true);
+  assert.equal(thumbNeedsBlur(shot, true), false);
+  assert.equal(thumbNeedsBlur({ url: "u", nsfw_level: 2 }, false), false);
+  assert.equal(thumbNeedsBlur({ url: "u" }, false), false);
+  assert.equal(thumbNeedsBlur(null, false), false);
+  ok("candidateImage / thumbSrc / thumbNeedsBlur");
 
   console.log(`PASS ${passed} checks (cft workflow health logic)`);
 })().catch((e) => {

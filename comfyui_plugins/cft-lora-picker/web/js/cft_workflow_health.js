@@ -6,8 +6,9 @@
 //   · 只改工作流控件值，不自动保存、不写盘；桌面端离线时明确提示，不静默失败。
 // app 三级向上（与 cft_lora_picker.js 同布局约定）。
 import { app } from "../../../scripts/app.js";
-import { CIVITAI_TYPES, classify, collectRefs as collectRefsFrom,
-  keyOf, modelKey, problemCount, queryFor, refSig, typeLabel, versionFiles }
+import { CIVITAI_TYPES, candidateImage, classify, collectRefs as collectRefsFrom,
+  keyOf, modelKey, problemCount, queryFor, refSig, thumbNeedsBlur, thumbSrc,
+  typeLabel, versionFiles }
   from "./cft_health_logic.js";
 
 const ACCENT = "#e05252";
@@ -84,6 +85,15 @@ const CSS = `
 .cft-wh-cand select { max-width: 210px; font-size: 11px; padding: 2px 4px; border-radius: 5px;
   background: #1b1b1f; color: inherit; border: 1px solid rgba(128,128,128,.45); }
 .cft-wh-cand .res { font-size: 10.5px; margin-top: 5px; opacity: .8; }
+.cft-wh-cand .c { display: flex; gap: 8px; align-items: flex-start; }
+.cft-wh-cand .cbody { flex: 1; min-width: 0; }
+.cft-wh-cand .cth { flex: 0 0 46px; width: 46px; height: 46px; border-radius: 6px;
+  object-fit: cover; background: rgba(128,128,128,.16); }
+.cft-wh-cand .cth.blur { filter: blur(6px); cursor: help; }
+.cft-wh-cand .cth.ph { display: grid; place-items: center; font-size: 9.5px; opacity: .5; }
+.cft-wh-more { margin-top: 6px; display: flex; justify-content: center; }
+.cft-wh-more button { font-size: 11px; padding: 3px 12px; border-radius: 6px; cursor: pointer;
+  background: #1b1b1f; color: inherit; border: 1px solid rgba(128,128,128,.45); }
 .cft-wh-empty { padding: 14px 12px; opacity: .6; }
 .cft-wh-foot { padding: 7px 12px; font-size: 10.5px; opacity: .55;
   border-top: 1px solid rgba(128,128,128,.2); }
@@ -216,6 +226,7 @@ function searchState(ref) {
     st = {
       query: queryFor(ref).slice(0, MAX_QUERY),
       loading: false, error: "", results: null, version: {}, file: {}, res: "",
+      nsfw: false, nextCursor: "", moreLoading: false,
     };
     state.search[key] = st;
   }
@@ -233,17 +244,29 @@ function candidateHtml(ref, model, index, st) {
   const meta = [model.creator, (model.base_models || []).slice(0, 3).join(" / "),
     stats.downloads != null ? `⬇ ${stats.downloads}` : ""].filter(Boolean).join(" · ");
   return `<div class="c" data-model="${index}">
-    <div class="cn">${esc(model.name)}</div>
-    <div class="cm">${esc(meta || "—")}</div>
-    <div class="crow">
-      <select data-ver="${index}">${versions.map((v, i) =>
-        `<option value="${i}"${i === vIdx ? " selected" : ""}>${esc(v.name || ("版本 " + (i + 1)))}${v.base_model ? " · " + esc(v.base_model) : ""}</option>`).join("")}</select>
-      <select data-file="${index}">${files.map((f, i) =>
-        `<option value="${i}"${i === fIdx ? " selected" : ""}>${esc(f.name)} · ${(Number(f.size_kb || 0) / 1024).toFixed(0)} MB</option>`).join("")}</select>
-      <button data-dl="${index}"${files.length ? "" : " disabled"}>加入下载</button>
+    ${thumbHtml(version, !!st.nsfw)}
+    <div class="cbody">
+      <div class="cn">${esc(model.name)}</div>
+      <div class="cm">${esc(meta || "—")}</div>
+      <div class="crow">
+        <select data-ver="${index}">${versions.map((v, i) =>
+          `<option value="${i}"${i === vIdx ? " selected" : ""}>${esc(v.name || ("版本 " + (i + 1)))}${v.base_model ? " · " + esc(v.base_model) : ""}</option>`).join("")}</select>
+        <select data-file="${index}">${files.map((f, i) =>
+          `<option value="${i}"${i === fIdx ? " selected" : ""}>${esc(f.name)} · ${(Number(f.size_kb || 0) / 1024).toFixed(0)} MB</option>`).join("")}</select>
+        <button data-dl="${index}"${files.length ? "" : " disabled"}>加入下载</button>
+      </div>
+      ${st.res && Number(st.resModel) === index ? `<div class="res">${esc(st.res)}</div>` : ""}
     </div>
-    ${st.res && Number(st.resModel) === index ? `<div class="res">${esc(st.res)}</div>` : ""}
   </div>`;
+}
+
+function thumbHtml(version, nsfw) {
+  const image = candidateImage(version);
+  const src = thumbSrc(image);
+  if (!src) return '<span class="cth ph" title="这个版本没有可显示的样图">无图</span>';
+  const blur = thumbNeedsBlur(image, nsfw);
+  return `<img class="cth${blur ? " blur" : ""}" src="${esc(src)}" loading="lazy"
+    referrerpolicy="no-referrer" alt="" title="${blur ? "NSFW 样图已模糊（勾选 NSFW 看原图）" : ""}">`;
 }
 
 function searchPanelHtml(ref, st) {
@@ -251,7 +274,14 @@ function searchPanelHtml(ref, st) {
   if (st.loading) body = `<div class="hint">正在搜索 C 站…</div>`;
   else if (st.error) body = `<div class="hint" style="color:#e2b93b">${esc(st.error)}</div>`;
   else if (st.results && !st.results.length) body = `<div class="hint">没有候选；换个搜索词，或到桌面端手动找。</div>`;
-  else if (st.results) body = `<div class="cft-wh-cand">${st.results.map((m, i) => candidateHtml(ref, m, i, st)).join("")}</div>`;
+  else if (st.results) {
+    const more = st.nextCursor
+      ? `<div class="cft-wh-more"><button data-more${st.moreLoading ? " disabled" : ""}>${
+        st.moreLoading ? "正在加载…" : "更多结果"}</button></div>`
+      : "";
+    body = `<div class="cft-wh-cand">${st.results.map((m, i) => candidateHtml(ref, m, i, st)).join("")}</div>`
+      + more + (st.error ? `<div class="hint" style="color:#e2b93b">${esc(st.error)}</div>` : "");
+  }
   return `<div class="cft-wh-exp">
     <div class="qrow">
       <input type="text" data-q value="${esc(st.query)}" placeholder="C 站搜索词（默认用文件名）">
@@ -393,6 +423,14 @@ function renderPanelList() {
       st.file[modelKey(ref, Number(sel.dataset.file) || 0)] = Number(sel.value) || 0;
     }));
 
+  list.querySelectorAll("[data-more]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const ref = refAt(btn);
+      if (!ref) return;
+      const st = searchState(ref);
+      runSearch(ref, st.query, st.nsfw, { cursor: st.nextCursor, append: true });
+    }));
+
   list.querySelectorAll("[data-dl]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const ref = refAt(btn);
@@ -401,28 +439,40 @@ function renderPanelList() {
     }));
 }
 
-async function runSearch(ref, query, nsfw) {
+async function runSearch(ref, query, nsfw, opts = {}) {
   const st = searchState(ref);
   if (!query) { st.error = "搜索词为空"; st.loading = false; renderPanelList(); return; }
+  const append = !!opts.append && !!st.results;
+  const cursor = append ? String(opts.cursor || st.nextCursor || "") : "";
   st.query = query.slice(0, MAX_QUERY);
-  st.loading = true;
+  st.nsfw = !!nsfw;
   st.error = "";
-  st.res = "";
-  st.results = null;
-  st.version = {};
-  st.file = {};
+  if (append) {
+    st.moreLoading = true;
+  } else {
+    st.loading = true;
+    st.res = "";
+    st.results = null;
+    st.version = {};
+    st.file = {};
+    st.nextCursor = "";
+  }
   renderPanelList();
   try {
     const data = await postJson(SEARCH_ENDPOINT, {
       query: st.query, limit: 8, nsfw: !!nsfw,
-      types: CIVITAI_TYPES[ref.type] || "",
+      types: CIVITAI_TYPES[ref.type] || "", cursor,
     });
-    st.loading = false;
     if (!data.ok) throw new Error(data.msg || "搜索失败");
-    st.results = Array.isArray(data.items) ? data.items : [];
+    const items = Array.isArray(data.items) ? data.items : [];
+    st.results = append ? (st.results || []).concat(items) : items;
+    st.nextCursor = items.length ? String(data.next_cursor || "") : "";
   } catch (e) {
-    st.loading = false;
     st.error = String((e && e.message) || e);
+    if (append) st.nextCursor = st.nextCursor || "";
+  } finally {
+    st.loading = false;
+    st.moreLoading = false;
   }
   renderPanelList();
 }

@@ -9903,7 +9903,26 @@ class Api:
             data = []
         return json.dumps(model_deps.match_refs(self._model_index(), data), ensure_ascii=False)
 
-    def search_model_candidates(self, query, limit=8, nsfw=False, types="", base_models=""):
+    @staticmethod
+    def _candidate_thumb(url, width=160):
+        """Civitai 图片 URL → 指定宽度的缩略图 URL（同一 uuid，只改宽度变换段）。
+
+        形如 .../<uuid>/original=true/1917130.jpeg → .../<uuid>/width=160,optimized=true/1917130.jpeg
+        （实测 4.2 MB 原图 / 27 KB 缩略图）。不是 image.civitai.com、或没有变换段时返回空串，
+        调用方退回原图 URL，绝不硬拼一个可能 404 的地址。"""
+        text = str(url or "").strip()
+        if not text or "image.civitai.com" not in text:
+            return ""
+        try:
+            parts = text.split("?")[0].split("/")
+            if len(parts) < 3 or "=" not in parts[-2]:
+                return ""
+            parts[-2] = "width=%d,optimized=true" % max(32, min(1024, int(width)))
+            return "/".join(parts)
+        except (TypeError, ValueError):
+            return ""
+
+    def search_model_candidates(self, query, limit=8, nsfw=False, types="", base_models="", cursor=""):
         """文件名 → C 站候选（只读、裁剪字段）。候选只用于选择，不入队。"""
         import model_deps
         from civitai_api import DOWNLOADABLE_FILE_TYPES, normalize_file_type
@@ -9921,6 +9940,8 @@ class Api:
             params["types"] = str(types).strip()
         if str(base_models or "").strip():
             params["baseModels"] = str(base_models).strip()
+        if str(cursor or "").strip():
+            params["cursor"] = str(cursor).strip()[:40]
         try:
             data = self.api._get("/models", params)
         except Exception as e:
@@ -9948,6 +9969,24 @@ class Api:
                         "type": str(f.get("type") or ""), "primary": bool(f.get("primary")),
                         "sha256": str(hashes.get("SHA256") or "")[:64],
                     })
+                images = []
+                for image in version.get("images") or []:
+                    if not isinstance(image, dict):
+                        continue
+                    if str(image.get("type") or "image").lower() != "image":
+                        continue
+                    url = str(image.get("url") or "")[:400]
+                    if not url:
+                        continue
+                    images.append({
+                        "url": url,
+                        "thumb": self._candidate_thumb(url),
+                        "nsfw_level": image.get("nsfwLevel"),
+                        "width": image.get("width"),
+                        "height": image.get("height"),
+                    })
+                    if len(images) >= 3:
+                        break
                 total_files = len(files)
                 files.sort(key=lambda x: (not x["primary"], x["type"] not in ("Model", "Pruned Model", "Diffusion Model", "UNet")))
                 files = files[:6]
@@ -9955,7 +9994,7 @@ class Api:
                     "id": version.get("id"), "name": str(version.get("name") or "")[:200],
                     "base_model": str(version.get("baseModel") or ""),
                     "published_at": version.get("publishedAt") or "",
-                    "file_count": total_files, "files": files,
+                    "file_count": total_files, "files": files, "images": images,
                 })
             creator = model.get("creator") if isinstance(model.get("creator"), dict) else {}
             stats = model.get("stats") if isinstance(model.get("stats"), dict) else {}
@@ -9969,7 +10008,9 @@ class Api:
                 "versions": versions,
             })
         meta = data.get("metadata") if isinstance(data, dict) and isinstance(data.get("metadata"), dict) else {}
+        next_cursor = meta.get("nextCursor")
         return json.dumps({"ok": True, "query": q, "total": meta.get("totalItems"),
+                           "next_cursor": "" if next_cursor in (None, "") else str(next_cursor)[:40],
                            "items": items}, ensure_ascii=False)
 
     @staticmethod

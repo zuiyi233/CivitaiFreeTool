@@ -335,10 +335,11 @@ async def _handle_deps_search(request):
         limit = max(1, min(20, int(body.get("limit") or 8)))
     except (TypeError, ValueError):
         limit = 8
+    cursor = str(body.get("cursor") or "").strip()[:40]
     loop = asyncio.get_running_loop()
     ok, data = await loop.run_in_executor(
         None, desktop_bridge.search_candidates, query, limit,
-        bool(body.get("nsfw")), str(body.get("types") or ""))
+        bool(body.get("nsfw")), str(body.get("types") or ""), cursor)
     if not ok:
         return web.json_response({"ok": False, "desktop": False, "msg": data})
     return web.json_response(data)

@@ -631,7 +631,9 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
 
   async function load() {
     const my = ++seq;
-    const ps = new URLSearchParams({ page: String(state.page), page_size: "100" });
+    // 「按最近使用」要跨页排：一次取满 500（服务端硬上限），否则只在当前 100 张里排序
+    const pageSize = state.sort === "recent" ? 500 : 100;
+    const ps = new URLSearchParams({ page: String(state.page), page_size: String(pageSize) });
     if (state.src === "media") {
       // 媒体资源库：kind/starred/q/sort 全在桌面端 lib_list 服务端筛（键名见 media_library）
       ps.set("src", "media");
@@ -686,7 +688,7 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
         <select class="cftip-sort" data-sort>
           <option value="saved"${state.sort === "saved" ? " selected" : ""}>按保存时间</option>
           <option value="created"${state.sort === "created" ? " selected" : ""}>按创建时间</option>
-          <option value="recent"${state.sort === "recent" ? " selected" : ""}>按最近使用</option>
+          <option value="recent"${state.sort === "recent" ? " selected" : ""}>按最近使用（前 500 张）</option>
         </select>` +
         ratioSelectHtml(items, state.ratio);
     }
@@ -701,7 +703,7 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
           <option value="added_desc"${state.sort === "added_desc" ? " selected" : ""}>按入库时间</option>
           <option value="name_asc"${state.sort === "name_asc" ? " selected" : ""}>按文件名</option>
           <option value="size_desc"${state.sort === "size_desc" ? " selected" : ""}>按文件大小</option>
-          <option value="recent"${state.sort === "recent" ? " selected" : ""}>按最近使用</option>
+          <option value="recent"${state.sort === "recent" ? " selected" : ""}>按最近使用（前 500 张）</option>
         </select>`;
     }
     html += `<button class="cftip-fchip${state.compact ? " on" : ""}" data-dens>紧凑</button>`;

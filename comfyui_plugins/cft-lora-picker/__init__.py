@@ -5,7 +5,7 @@
 路由：/cft/loras、/cft/preview、/cft/detail、/cft/reveal。无第三方依赖（Pillow 随 ComfyUI 自带）。
 """
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 WEB_DIRECTORY = "./web"
 
 from .nodes import CftLoraStack  # noqa: E402

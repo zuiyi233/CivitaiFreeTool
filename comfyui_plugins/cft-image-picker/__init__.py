@@ -8,7 +8,7 @@
 无第三方依赖（Pillow 随 ComfyUI 自带）。
 """
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 WEB_DIRECTORY = "./web"
 
 from .nodes import CftLoadImage, CftSaveToReference  # noqa: E402

@@ -219,6 +219,26 @@ class ModelHealthTests(unittest.TestCase):
         self.assertEqual(calls[0][0], "search_model_candidates")
         self.assertEqual(calls[0][1], ["wdg", 8, False, "LORA"])
 
+    def test_search_candidates_passes_cursor_and_falls_back_for_old_desktop(self):
+        calls = []
+
+        def fake_rpc(method, args=None, timeout=2.0):
+            calls.append(list(args or []))
+            if len(args or []) > 4:
+                raise TypeError("search_model_candidates() takes 5 positional arguments")
+            return {"ok": True, "items": [{"id": 1}], "next_cursor": ""}
+
+        original = self.bridge._rpc
+        self.bridge._rpc = fake_rpc
+        try:
+            ok, payload = self.bridge.search_candidates("wdg", 8, False, "LORA", "20")
+        finally:
+            self.bridge._rpc = original
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], ["wdg", 8, False, "LORA", "", "20"])
+        self.assertEqual(calls[1], ["wdg", 8, False, "LORA"])   # 旧桌面端没有 cursor 形参
+        self.assertEqual(payload["items"][0]["id"], 1)
+
     def test_search_and_download_report_desktop_offline(self):
         def broken_rpc(*_a, **_kw):
             raise OSError("connection refused")
