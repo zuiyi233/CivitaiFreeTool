@@ -41,7 +41,7 @@ function mockInit(rows) {
     const text = String(url);
     let body = { ok: true };
     if (text.includes('/api/health')) {
-      body = { ok: true, app: 'CivitaiFreeTool', version: '2.13.7', bridge: { protocol: 1, features: [] } };
+      body = { ok: true, app: 'CivitaiFreeTool', version: '2.13.8', bridge: { protocol: 1, features: [] } };
     } else if (text.includes('/api/rpc')) {
       let request = {};
       try { request = JSON.parse((options && options.body) || '{}'); } catch (_) {}

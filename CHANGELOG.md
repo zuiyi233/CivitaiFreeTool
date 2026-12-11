@@ -1,8 +1,28 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.7）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.8）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
 > 本次版本轨：桌面 2 系列（当前 2.13.7），Chrome 2.8.6 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## v2.13.8：ComfyUI 插件（体检 / 下载闭环 / 图片选择器）与桌面端候选样图
+
+> 桌面端 2.13.7 → 2.13.8；Chrome 2.8.6 / Firefox 1.9.3 版本轨不变。
+> 只替换 `CivitaiFreeToolWeb.exe`；配置、下载任务、历史与模型数据都不动。
+
+- **全类型模型体检**（cft-lora-picker 0.9.1）：加载工作流即检查 checkpoint / LoRA / VAE / UNet / CLIP /
+  CLIP Vision / ControlNet / 放大 / Style / GLIGEN / 超网络 / PhotoMaker，以及 IPAdapter、AnimateDiff、
+  Impact 的 ONNX / SAM / YOLO；唯一对照名命中给「采用」，多义不猜；未知目录类型标「未纳入体检」。
+- **缺失 → 下载闭环**：候选搜索带样图（本地缓存代理，NSFW ≥ R 且未勾选时模糊）、排序（相关 / 最多下载 /
+  最新 / 最高评分）、Base 过滤、搜索历史、cursor「更多结果」；「本地已有」直接改用本地名；
+  提交后显示桌面端下载进度，完成自动重检。
+- **图片选择器**（cft-image-picker 0.4.1）：方向键网格导航、`/` 聚焦搜索、按最近使用排序（前 500 张）、
+  Ctrl/⌘/Shift 或「＋」批量选择、「插入 N 个节点」。
+- **桌面端**：`search_model_candidates` 返回每版本样图与 `next_cursor`，新增 `cursor` / `sort` 形参与
+  `_candidate_thumb` 缩略图改写；旧调用方参数与字段不变。
+- **面板体验**：节点号点击在画布居中、忽略名单（可恢复）、类型筛选、↑↓ 与 Esc 键盘操作、
+  主题色跟随宿主 CSS 变量。
+- **验证**：新增 `tests/plugin_harness/`（mock 桥 + 四组 Playwright 无头验收，已进 CI）；
+  扩展共享文件哈希改为按 LF 归一化，修掉 Windows CRLF 检出下的假报错。
 
 ## v2.13.7：主分支合并与发布整理（2026-12-11）
 
