@@ -37,6 +37,23 @@ jobs:
       - name: Run full test suite
         run: python -m pytest tests test_browser_bridge.py -q
 
+  plugin_harness:
+    name: plugin harness (mock bridge + playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install Playwright
+        run: |
+          npm install --no-save playwright@1.64.0
+          npx playwright install --with-deps chromium
+      # CFT 插件（工作流体检 / 图片选择器 / LoRA 栈）的无头验收：mock 桥 + 真浏览器，
+      # 断言样图/翻页/进度/本地已有/忽略/键盘这些行为，不依赖 ComfyUI 与桌面端。
+      - name: Run plugin harness
+        run: node tests/plugin_harness/run.cjs
+
   frontend:
     name: frontend (download page)
     runs-on: ubuntu-latest

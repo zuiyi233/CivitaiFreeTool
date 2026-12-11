@@ -7,6 +7,9 @@ export const TYPE_LABELS = {
   text_encoders: "CLIP", clip_vision: "CLIP Vision", controlnet: "ControlNet",
   upscale_models: "放大模型", style_models: "Style", gligen: "GLIGEN",
   hypernetworks: "超网络", photomaker: "PhotoMaker",
+  // 常见自定义包的模型目录；本机没注册这些类型时 /cft/check 回 unsupported（面板标「未纳入体检」）
+  ipadapter: "IPAdapter", animatediff_models: "AnimateDiff", onnx: "ONNX 检测",
+  sams: "SAM", ultralytics: "YOLO",
 };
 
 // C 站搜索的类型过滤（空 = 不限）。只映射有明确对应关系的类型。
@@ -14,6 +17,15 @@ export const CIVITAI_TYPES = {
   checkpoints: "Checkpoint", loras: "LORA", vae: "VAE", controlnet: "Controlnet",
   upscale_models: "Upscaler",
 };
+
+// 候选搜索：每页条数与排序（C 站 sort 取值是固定字符串，不能自己编）。
+export const SEARCH_PAGE = 12;
+export const SEARCH_SORTS = [
+  { value: "", label: "相关" },
+  { value: "Most Downloaded", label: "最多下载" },
+  { value: "Newest", label: "最新" },
+  { value: "Highest Rated", label: "最高评分" },
+];
 
 // 节点类型 → 控件名 → folder_paths 类型。
 export const NODE_RULES = [
@@ -31,6 +43,12 @@ export const NODE_RULES = [
   [/^GLIGENLoader$/, /^gligen_name$/, "gligen"],
   [/^HypernetworkLoader$/, /^hypernetwork_name$/, "hypernetworks"],
   [/^PhotoMakerLoader$/, /^photomaker_model_name$/, "photomaker"],
+  // 自定义包：控件名与目录名逐一对过源码，没把握的不硬编（宁可漏也不误报缺失）。
+  [/^IPAdapterModelLoader$/, /^ipadapter_file$/, "ipadapter"],
+  [/^ADE_LoadAnimateDiffModel(_Advanced)?$/, /^model_name$/, "animatediff_models"],
+  [/^ONNXDetectorProvider$/, /^model_name$/, "onnx"],
+  [/^SAMModelLoader$/, /^model_name$/, "sams"],
+  [/^UltralyticsDetectorProvider$/, /^model_name$/, "ultralytics"],
 ];
 
 // 未知节点的兜底：控件名足够独特才认，避免把任意 model_name 当成模型文件。
@@ -97,14 +115,36 @@ export function collectRefs(nodes) {
   return Array.from(out.values());
 }
 
+// unsupported：工作流用到的目录类型本机没注册（老/新 ComfyUI 差异或插件没装）。
+// 单独成桶，不进问题计数，面板里明说「未纳入体检」，不冒充缺失。
 export function classify(refs) {
-  const buckets = { alias: [], ambiguous: [], missing: [], ok: [] };
+  const buckets = { alias: [], ambiguous: [], missing: [], unsupported: [], ok: [] };
   for (const ref of refs || []) (buckets[ref.status] || buckets.missing).push(ref);
   return buckets;
 }
 
 export function problemCount(buckets) {
   return (buckets?.alias.length || 0) + (buckets?.ambiguous.length || 0) + (buckets?.missing.length || 0);
+}
+
+// 画布引用签名：只由 (类型, 名字) 组成，用来跳过没变化的定时体检。
+export function graphSig(refs) {
+  return (refs || []).map((r) => String(r.type) + "\u0000" + String(r.name)).sort().join("|");
+}
+
+// 下载任务 → 进度视图（纯展示口径，便于单测）。
+export function downloadTaskView(task) {
+  const status = String((task && task.status) || "");
+  const raw = Number(task && task.progress);
+  const pct = Math.max(0, Math.min(100, Number.isFinite(raw) ? raw : 0));
+  if (status === "done") return { pct: 100, text: "已完成", tone: "ok" };
+  if (status === "error") return { pct, text: "失败", tone: "bad" };
+  if (status === "canceled") return { pct, text: "已取消", tone: "muted" };
+  if (status === "paused") return { pct, text: "已暂停", tone: "warn" };
+  if (status === "retrying") return { pct, text: "重试中", tone: "warn" };
+  if (status === "downloading") return { pct, text: "下载中", tone: "run" };
+  if (status === "pending") return { pct, text: "排队中", tone: "muted" };
+  return { pct, text: status || "已提交", tone: "muted" };
 }
 
 export function refSig(refs) {

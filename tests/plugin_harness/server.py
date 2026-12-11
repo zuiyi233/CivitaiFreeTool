@@ -1,0 +1,278 @@
+# -*- coding: utf-8 -*-
+"""CFT 插件无头验收用的 mock 桥：不碰真实 ComfyUI / 桌面端，只回答插件要的那几个路由。
+
+用法：python tests/plugin_harness/server.py [port]
+页面：/（LoRA 选择器）、/health（工作流体检）、/stack（CftLoraStack）、/imgs（图片选择器）。
+"""
+import base64
+import http.server
+import json
+import os
+import socketserver
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+JS_LORA = os.path.join(ROOT, "comfyui_plugins", "cft-lora-picker", "web", "js")
+JS_IMG = os.path.join(ROOT, "comfyui_plugins", "cft-image-picker", "web", "js")
+
+TINY_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+ITEMS = [
+    {"name": "Qwen2.1-白龙娘.safetensors", "file": "Qwen2.1-白龙娘", "display": "White Dragon Girl Chat GPT",
+     "name_zh": "白龙娘", "display_zh": "白龙娘",
+     "aliases": ["white_dragon_girl.safetensors", "white_dragon_girl_v2.safetensors", "Qwen2.1-白龙娘"],
+     "nest": "Chat GPT白龙娘", "base": "MOSS", "tags": ["character", "anime"], "words": ["bailongniang"],
+     "creator": "whitecat", "dl": 1234, "size_mb": 88.5, "mtime": 1765000000, "has_info": True,
+     "description": "A Chinese dragon girl character LoRA, trained on 60 images.",
+     "description_zh": "", "activation_text": "", "has_comments": False, "n_imgs": 0,
+     "preview": "", "fav": False, "upd": False, "nsfw": False},
+    {"name": "plain_style.safetensors", "file": "plain_style", "display": "Plain Style",
+     "name_zh": "", "display_zh": "", "aliases": ["Plain Style LoRA"], "nest": "styles",
+     "base": "Illustrious", "tags": ["style"], "words": ["plain style"], "creator": "someone",
+     "dl": 42, "size_mb": 12.0, "mtime": 1764000000, "has_info": True,
+     "description": "A flat style LoRA.", "description_zh": "平涂风格 LoRA。", "activation_text": "",
+     "has_comments": False, "n_imgs": 0, "preview": "", "fav": False, "upd": False, "nsfw": False},
+    {"name": "Krea2-moodyKrea2Mix_v20_东方版_fp8.safetensors", "file": "Krea2-moodyKrea2Mix_v20_东方版_fp8",
+     "display": "Moody Krea2 Mix", "name_zh": "忧郁 Krea2 混合", "display_zh": "忧郁 Krea2 混合",
+     "aliases": ["moodykrea2mix_v20.safetensors"], "nest": "Krea2", "base": "Krea2", "tags": ["style"],
+     "words": [], "creator": "zzz", "dl": 9999, "size_mb": 6.1, "mtime": 1763000000, "has_info": True,
+     "description": "Eastern aesthetic mix.", "description_zh": "", "activation_text": "",
+     "has_comments": False, "n_imgs": 0, "preview": "", "fav": False, "upd": False, "nsfw": False},
+]
+
+HTML = """<!doctype html><html><head><meta charset="utf-8"><title>picker</title>
+<style>html,body{margin:0;background:#17171a;color:#e8e8ec;font-family:system-ui,"Microsoft YaHei"}</style>
+</head><body>
+<script type="module">
+import { openPicker } from "/web/js/cft_lora_picker.js";
+openPicker({ current: [], onApply: (l) => { window.__applied = l; }, onExpand: () => {}, baseHint: "" });
+window.__ready = true;
+</script></body></html>"""
+
+APP_STUB = """export const app = {
+  graph: {
+    _nodes: [], setDirtyCanvas() {},
+    getNodeById(id) { return (window.__app.graph._nodes || []).find((n) => n.id === Number(id)) || null; },
+  },
+  canvas: {
+    centerOnNode(node) { window.__centered = node && node.id; },
+    selectNode(node) { window.__selected = node && node.id; },
+  },
+  registerExtension(ext) { window.__cftExt = ext; },
+  extensionManager: { toast: { add(o) { (window.__toasts = window.__toasts || []).push(o); } } },
+  ui: {}
+};
+window.__app = app;"""
+
+PAGE_HEAD = ('<!doctype html><html><head><meta charset="utf-8">'
+             '<style>html,body{margin:0;background:#1b1b1f;color:#e8e8ec;'
+             'font-family:system-ui,"Microsoft YaHei"}</style></head><body>')
+
+HEALTH_HTML = PAGE_HEAD + (
+    '<script type="module">import "/web/js/cft_workflow_health.js"; window.__ready = true;</script>'
+    '</body></html>')
+STACK_HTML = PAGE_HEAD + (
+    '<script type="module">import "/web/js/cft_lora_stack.js"; window.__ready = true;</script>'
+    '</body></html>')
+IMGS_HTML = PAGE_HEAD + (
+    '<script type="module">'
+    'import { openImgPicker } from "/web/js/cft_img_picker.js";'
+    'openImgPicker({ current: null, onApply: (s) => { window.__applied = s; },'
+    ' onApplyMany: (l) => { window.__many = l; } });'
+    'window.__ready = true;'
+    '</script></body></html>')
+
+
+def _lib_items():
+    return [
+        {"src": "reference", "image_id": 1, "preview": "", "label": "图一",
+         "filename": "one.png", "width": 1024, "height": 1024, "ratio": "1:1",
+         "base_model": "SDXL", "collection": "测试集合", "starred": False},
+        {"src": "reference", "image_id": 2, "preview": "", "label": "图二",
+         "filename": "two.png", "width": 832, "height": 1216, "ratio": "2:3",
+         "base_model": "SDXL", "collection": "测试集合", "starred": True},
+        {"src": "reference", "image_id": 3, "preview": "", "label": "图三",
+         "filename": "three.png", "width": 1216, "height": 832, "ratio": "3:2",
+         "base_model": "Illustrious", "collection": "其它", "starred": False},
+    ]
+
+
+def _search_items(more):
+    if more:
+        return [{
+            "id": 2222, "name": "SDXL Refiner 1.0", "type": "Checkpoint", "nsfw": False,
+            "creator": "stability", "base_models": ["SDXL 1.0"],
+            "stats": {"downloads": 99, "thumbs_up": 1},
+            "versions": [{
+                "id": 3333, "name": "v1.0", "base_model": "SDXL 1.0",
+                "files": [{"id": 91, "name": "sd_xl_refiner_1.0.safetensors",
+                           "size_kb": 6144, "type": "Model", "primary": True}],
+                "images": [],
+            }],
+        }]
+    return [{
+        "id": 1234, "name": "SDXL Base 1.0", "type": "Checkpoint", "nsfw": False,
+        "creator": "stability", "base_models": ["SDXL 1.0"],
+        "stats": {"downloads": 1234567, "thumbs_up": 4200},
+        "versions": [{
+            "id": 5678, "name": "v1.0", "base_model": "SDXL 1.0",
+            "files": [{"id": 90, "name": "sd_xl_base_1.0.safetensors",
+                       "size_kb": 6938048, "type": "Model", "primary": True}],
+            "images": [{
+                "url": "https://image.civitai.com/u/original=true/1.jpeg",
+                "thumb": "https://image.civitai.com/u/width=160,optimized=true/1.jpeg",
+                "nsfw_level": 1, "width": 800, "height": 600}],
+        }],
+    }]
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, payload, code=200):
+        return self._send(code, json.dumps(payload, ensure_ascii=False))
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        path = self.path.split("?")[0]
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except ValueError:
+            body = {}
+        if path == "/__reset":
+            STATUS.clear()
+            return self._json({"ok": True})
+        if path == "/cft/translate":
+            return self._json({"ok": True, "items": ["这是一个用 60 张图训练的中国龙娘角色 LoRA。"]})
+        if path == "/cftimg/resolve":
+            return self._json({"ok": True, "exists": True,
+                               "path": "C:/fake/library/%s.png" % body.get("id"), "moved": False})
+        if path == "/cft/check":
+            results = []
+            for ref in body.get("refs") or []:
+                kind, name = ref.get("type"), ref.get("name")
+                if kind == "loras" and name == "White_Dragon_Girl.safetensors":
+                    results.append({"type": kind, "name": name, "status": "alias",
+                                    "to": "Qwen2.1-白龙娘.safetensors"})
+                elif kind == "loras" and name == "Qwen2.1-白龙娘.safetensors":
+                    results.append({"type": kind, "name": name, "status": "ok"})
+                elif kind == "checkpoints" and name == "SDXL/sd_xl_refiner_1.0.safetensors":
+                    results.append({"type": kind, "name": name, "status": "ok"})
+                elif kind == "checkpoints":
+                    results.append({"type": kind, "name": name, "status": "missing"})
+                elif kind == "vae" and name == "vae/kl-f8-v2.safetensors":
+                    results.append({"type": kind, "name": name, "status": "ok"})
+                elif kind == "vae":
+                    results.append({"type": kind, "name": name, "status": "ambiguous",
+                                    "hits": ["vae/kl-f8.safetensors", "vae/kl-f8-v2.safetensors"]})
+                elif kind == "upscale_models":
+                    results.append({"type": kind, "name": name, "status": "unsupported"})
+                else:
+                    results.append({"type": kind, "name": name, "status": "missing"})
+            return self._json({"ok": True, "results": results})
+        if path == "/cft/deps/search":
+            more = bool(body.get("cursor"))
+            return self._json({"ok": True, "query": body.get("query"),
+                               "sort": body.get("sort") or "",
+                               "next_cursor": "" if more else "cursor-2",
+                               "items": _search_items(more)})
+        if path == "/cft/deps/download":
+            task = "task-%d" % (len(STATUS) + 1)
+            STATUS.setdefault(task, 0)
+            return self._json({"ok": True,
+                               "items": [{"ok": True, "task_id": task, "model_id": 1234,
+                                          "version_id": 5678}],
+                               "task_ids": [task]})
+        if path == "/cft/deps/status":
+            tasks = []
+            for task_id in body.get("task_ids") or []:
+                count = STATUS.get(task_id, 0) + 1
+                STATUS[task_id] = count
+                if count <= 2:
+                    tasks.append({"task_id": task_id, "status": "downloading",
+                                  "progress": 40.0 * count, "speed": 5000000,
+                                  "filename": "sd_xl_base_1.0.safetensors", "error": ""})
+                else:
+                    tasks.append({"task_id": task_id, "status": "done", "progress": 100.0,
+                                  "filename": "sd_xl_base_1.0.safetensors", "error": "",
+                                  "dest_dir": "C:/models/SDXL"})
+            return self._json({"ok": True, "tasks": tasks})
+        if path == "/cft/deps/local":
+            items = []
+            for ref in body.get("refs") or []:
+                name = str(ref.get("name") or "")
+                if name == "sd_xl_refiner_1.0.safetensors":
+                    items.append({"ref": name, "local": True, "match": "local",
+                                  "local_name": "SDXL/sd_xl_refiner_1.0.safetensors",
+                                  "path": "C:/models/SDXL/sd_xl_refiner_1.0.safetensors"})
+                else:
+                    items.append({"ref": name, "local": False, "match": "candidate"})
+            return self._json({"ok": True, "count": len(items), "items": items})
+        return self._send(404, "{}")
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/":
+            return self._send(200, HTML, "text/html; charset=utf-8")
+        if path == "/health":
+            return self._send(200, HEALTH_HTML, "text/html; charset=utf-8")
+        if path == "/stack":
+            return self._send(200, STACK_HTML, "text/html; charset=utf-8")
+        if path == "/imgs":
+            return self._send(200, IMGS_HTML, "text/html; charset=utf-8")
+        if path == "/scripts/app.js":
+            return self._send(200, APP_STUB, "application/javascript; charset=utf-8")
+        if path == "/cft/thumb":
+            return self._send(200, base64.b64decode(TINY_PNG), "image/png")
+        if path == "/cftimg/library":
+            items = _lib_items()
+            return self._json({"ok": True, "src": "reference", "items": items, "total": len(items),
+                               "page": 1, "page_size": 100,
+                               "collections": [{"id": 1, "name": "测试集合", "count": 2},
+                                               {"id": 2, "name": "其它", "count": 1}],
+                               "facets": {"base": {"SDXL": 2, "Illustrious": 1}}})
+        if path == "/cft/loras":
+            return self._json({"ok": True, "desktop": False, "items": ITEMS})
+        if path == "/cft/detail":
+            item = ITEMS[0]
+            return self._json({"ok": True, "description": item["description"], "description_zh": "",
+                               "activation_text": "", "comments": "", "info": item})
+        if path == "/cft/translate":
+            return self._json({"ok": True, "items": ["这是一个用 60 张图训练的中国龙娘角色 LoRA。"]})
+        if path.startswith("/web/js/"):
+            rel = path[len("/web/js/"):]
+            for base in (JS_LORA, JS_IMG):
+                candidate = os.path.join(base, rel)
+                if os.path.isfile(candidate):
+                    with open(candidate, "rb") as handle:
+                        return self._send(200, handle.read(),
+                                          "application/javascript; charset=utf-8")
+        return self._send(404, "{}")
+
+
+STATUS = {}
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8766
+    with Server(("127.0.0.1", port), Handler) as httpd:
+        print("cft plugin harness mock on http://127.0.0.1:%d" % port, flush=True)
+        httpd.serve_forever()

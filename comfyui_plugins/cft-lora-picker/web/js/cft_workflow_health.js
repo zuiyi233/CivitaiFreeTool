@@ -1,28 +1,38 @@
-// CFT 工作流体检（v0.8.0）：加载工作流后检查所有模型 loader 的引用，缺什么一眼看到。
+// CFT 工作流体检（v0.9.1）：加载工作流后检查所有模型 loader 的引用，缺什么一眼看到。
 //   · 引用从节点控件的 name 值来（checkpoint / LoRA / VAE / UNet / CLIP / ControlNet / 放大 …）；
 //   · 判定交给本插件 /cft/check：本地同名 → ok；唯一对照名命中 → alias（可一键修复）；
-//     ＞1 个候选 → ambiguous（不替你猜）；没有 → missing；
-//   · 缺失项可直接搜 C 站候选并加入桌面端下载队列（/cft/deps/search、/cft/deps/download）；
+//     ＞1 个候选 → ambiguous（不替你猜）；没有 → missing；目录类型不存在 → unsupported（明说未纳入）；
+//   · 缺失项搜 C 站候选（样图走 /cft/thumb 本地缓存，支持排序 / 更多结果 / 本地已有判断），
+//     加入桌面端下载队列后可看进度（/cft/deps/status），完成后自动重检；
 //   · 只改工作流控件值，不自动保存、不写盘；桌面端离线时明确提示，不静默失败。
 // app 三级向上（与 cft_lora_picker.js 同布局约定）。
 import { app } from "../../../scripts/app.js";
-import { CIVITAI_TYPES, candidateImage, classify, collectRefs as collectRefsFrom,
-  keyOf, modelKey, problemCount, queryFor, refSig, thumbNeedsBlur, thumbSrc,
-  typeLabel, versionFiles }
+import { CIVITAI_TYPES, SEARCH_PAGE, SEARCH_SORTS, candidateImage, classify,
+  collectRefs as collectRefsFrom, downloadTaskView, graphSig, keyOf, modelKey,
+  problemCount, queryFor, refSig, thumbNeedsBlur, thumbSrc, typeLabel, versionFiles }
   from "./cft_health_logic.js";
 
 const ACCENT = "#e05252";
 const CHECK_ENDPOINT = "/cft/check";
 const SEARCH_ENDPOINT = "/cft/deps/search";
 const DOWNLOAD_ENDPOINT = "/cft/deps/download";
+const STATUS_ENDPOINT = "/cft/deps/status";
+const LOCAL_ENDPOINT = "/cft/deps/local";
+const THUMB_ENDPOINT = "/cft/thumb?u=";
 const CHECK_DEBOUNCE = 450;
 const RECHECK_MS = 15000;
 const MAX_QUERY = 200;
+const IGNORE_KEY = "cft_wh_ignore";
+const HISTORY_KEY = "cft_deps_history";
+const POLL_MS = 2500;
+const MAX_HISTORY = 6;
+const MAX_IGNORE = 300;
 
 const CSS = `
 .cft-wh-banner { position: fixed; left: 12px; bottom: 84px; z-index: 9998; display: flex;
   align-items: center; gap: 8px; padding: 7px 10px; border-radius: 8px;
-  background: #2a2a31; color: #e8e8ec; border: 1px solid #4a4a58;
+  background: var(--comfy-menu-bg, #2a2a31); color: var(--fg-color, #e8e8ec);
+  border: 1px solid var(--border-color, #4a4a58);
   box-shadow: 0 8px 24px rgba(0,0,0,.45); font-size: 12px;
   font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif; }
 .cft-wh-banner .dot { width: 7px; height: 7px; border-radius: 50%; background: ${ACCENT}; flex: none; }
@@ -36,8 +46,9 @@ const CSS = `
 .cft-wh-banner button.x:hover { opacity: 1; }
 
 .cft-wh-panel { position: fixed; left: 12px; bottom: 128px; z-index: 9999;
-  width: min(660px, 94vw); max-height: min(64vh, 640px); display: flex; flex-direction: column;
-  background: #232329; color: #e8e8ec; border: 1px solid #4a4a58; border-radius: 10px;
+  width: min(720px, 94vw); max-height: min(66vh, 680px); display: flex; flex-direction: column;
+  background: var(--comfy-menu-bg, #232329); color: var(--fg-color, #e8e8ec);
+  border: 1px solid var(--border-color, #4a4a58); border-radius: 10px;
   box-shadow: 0 18px 50px rgba(0,0,0,.55);
   font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 12px; overflow: hidden; }
 .cft-wh-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px;
@@ -53,59 +64,81 @@ const CSS = `
 .cft-wh-fchip.on { background: ${ACCENT}; border-color: ${ACCENT}; color: #fff; opacity: 1; }
 .cft-wh-list { overflow-y: auto; padding: 4px 0; }
 .cft-wh-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 9px; padding: 7px 12px;
-  border-bottom: 1px solid rgba(128,128,128,.12); }
+  border-bottom: 1px solid rgba(128,128,128,.12); outline: none; }
+.cft-wh-row:focus-visible { background: rgba(128,128,128,.12); box-shadow: inset 2px 0 0 ${ACCENT}; }
 .cft-wh-row .st { width: 16px; flex: none; text-align: center; font-size: 12px; line-height: 18px; }
 .cft-wh-row .st.ok { color: #6fcf97; }
 .cft-wh-row .st.alias { color: #7db4e0; }
 .cft-wh-row .st.ambiguous { color: #e2b93b; }
+.cft-wh-row .st.unsupported { color: #8a8a96; }
 .cft-wh-row .st.missing { color: ${ACCENT}; }
 .cft-wh-row .main { flex: 1; min-width: 0; }
 .cft-wh-row .nm { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px;
   overflow-wrap: anywhere; }
 .cft-wh-row .sub { font-size: 10.5px; opacity: .55; margin-top: 2px; display: flex; gap: 6px;
-  flex-wrap: wrap; }
-.cft-wh-row .sub .ty { border: 1px solid rgba(128,128,128,.4); border-radius: 6px; padding: 0 5px; }
+  flex-wrap: wrap; align-items: center; }
+.cft-wh-row .sub .nx { font-size: 10px; padding: 0 4px; border-radius: 4px; cursor: pointer;
+  border: 1px solid rgba(128,128,128,.35); background: transparent; color: inherit; opacity: .8; }
+.cft-wh-row .sub .nx:hover { border-color: ${ACCENT}; opacity: 1; }
 .cft-wh-row .act { display: flex; gap: 5px; flex: none; align-items: center; }
 .cft-wh-row .act .to { font-size: 10.5px; color: #7db4e0; max-width: 180px; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
 .cft-wh-row .act select { max-width: 180px; font-size: 11px; padding: 2px 4px; border-radius: 5px;
-  background: #1b1b1f; color: inherit; border: 1px solid rgba(128,128,128,.45); }
+  background: var(--comfy-input-bg, #1b1b1f); color: inherit;
+  border: 1px solid rgba(128,128,128,.45); }
+.cft-wh-row .act .ign { border: none; background: none; opacity: .45; font-size: 10.5px; }
+.cft-wh-row .act .ign:hover { opacity: 1; }
 .cft-wh-exp { flex-basis: 100%; margin-top: 6px; padding: 8px 10px; border-radius: 8px;
   background: rgba(128,128,128,.08); border: 1px solid rgba(128,128,128,.2); }
 .cft-wh-exp .qrow { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.cft-wh-exp input[type=text] { flex: 1; min-width: 140px; padding: 4px 7px; border-radius: 5px;
-  border: 1px solid rgba(128,128,128,.45); background: #1b1b1f; color: inherit; font-size: 11.5px; }
+.cft-wh-exp input[type=text] { flex: 1; min-width: 120px; padding: 4px 7px; border-radius: 5px;
+  border: 1px solid rgba(128,128,128,.45); background: var(--comfy-input-bg, #1b1b1f);
+  color: inherit; font-size: 11.5px; }
+.cft-wh-exp select { font-size: 11px; padding: 3px 5px; border-radius: 5px;
+  background: var(--comfy-input-bg, #1b1b1f); color: inherit;
+  border: 1px solid rgba(128,128,128,.45); }
 .cft-wh-exp .hint { font-size: 10.5px; opacity: .55; margin-top: 6px; }
+.cft-wh-hist { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
+.cft-wh-hist button { font-size: 10.5px; padding: 1px 7px; border-radius: 12px; opacity: .7; }
+.cft-wh-hist button:hover { opacity: 1; }
 .cft-wh-cand { margin-top: 8px; display: flex; flex-direction: column; gap: 7px; }
 .cft-wh-cand .c { padding: 7px 8px; border-radius: 7px; background: rgba(0,0,0,.18);
   border: 1px solid rgba(128,128,128,.18); }
-.cft-wh-cand .cn { font-weight: 600; font-size: 11.5px; overflow-wrap: anywhere; }
-.cft-wh-cand .cm { font-size: 10.5px; opacity: .65; margin-top: 2px; }
-.cft-wh-cand .crow { display: flex; gap: 6px; margin-top: 6px; align-items: center; flex-wrap: wrap; }
-.cft-wh-cand select { max-width: 210px; font-size: 11px; padding: 2px 4px; border-radius: 5px;
-  background: #1b1b1f; color: inherit; border: 1px solid rgba(128,128,128,.45); }
-.cft-wh-cand .res { font-size: 10.5px; margin-top: 5px; opacity: .8; }
 .cft-wh-cand .c { display: flex; gap: 8px; align-items: flex-start; }
 .cft-wh-cand .cbody { flex: 1; min-width: 0; }
 .cft-wh-cand .cth { flex: 0 0 46px; width: 46px; height: 46px; border-radius: 6px;
   object-fit: cover; background: rgba(128,128,128,.16); }
 .cft-wh-cand .cth.blur { filter: blur(6px); cursor: help; }
 .cft-wh-cand .cth.ph { display: grid; place-items: center; font-size: 9.5px; opacity: .5; }
+.cft-wh-cand .cn { font-weight: 600; font-size: 11.5px; overflow-wrap: anywhere; }
+.cft-wh-cand .cm { font-size: 10.5px; opacity: .65; margin-top: 2px; }
+.cft-wh-cand .crow { display: flex; gap: 6px; margin-top: 6px; align-items: center; flex-wrap: wrap; }
+.cft-wh-cand select { max-width: 200px; font-size: 11px; padding: 2px 4px; border-radius: 5px;
+  background: var(--comfy-input-bg, #1b1b1f); color: inherit;
+  border: 1px solid rgba(128,128,128,.45); }
+.cft-wh-cand .res { font-size: 10.5px; margin-top: 5px; opacity: .8; }
+.cft-wh-cand .local { font-size: 10px; padding: 1px 6px; border-radius: 10px; color: #6fcf97;
+  border: 1px solid rgba(111,207,151,.5); }
+.cft-wh-prog { margin-top: 6px; display: flex; align-items: center; gap: 7px; font-size: 10.5px; }
+.cft-wh-prog .bar { flex: 1; height: 4px; border-radius: 3px; background: rgba(128,128,128,.25);
+  overflow: hidden; }
+.cft-wh-prog .bar i { display: block; height: 100%; width: 0; background: ${ACCENT}; }
+.cft-wh-prog .txt { opacity: .7; white-space: nowrap; }
 .cft-wh-more { margin-top: 6px; display: flex; justify-content: center; }
 .cft-wh-more button { font-size: 11px; padding: 3px 12px; border-radius: 6px; cursor: pointer;
-  background: #1b1b1f; color: inherit; border: 1px solid rgba(128,128,128,.45); }
+  background: var(--comfy-input-bg, #1b1b1f); color: inherit;
+  border: 1px solid rgba(128,128,128,.45); }
 .cft-wh-empty { padding: 14px 12px; opacity: .6; }
 .cft-wh-foot { padding: 7px 12px; font-size: 10.5px; opacity: .55;
   border-top: 1px solid rgba(128,128,128,.2); }
 `;
 
-let styleInjected = false;
+let styleEl = null;
 function injectStyle() {
-  if (styleInjected) return;
-  const st = document.createElement("style");
-  st.textContent = CSS;
-  document.head.appendChild(st);
-  styleInjected = true;
+  if (styleEl && document.head.contains(styleEl)) return;
+  styleEl = document.createElement("style");
+  styleEl.textContent = CSS;
+  document.head.appendChild(styleEl);
 }
 
 function esc(value) {
@@ -120,35 +153,72 @@ function toast(summary, detail, severity) {
   } catch { console.log("[cft-workflow-health]", summary, detail || ""); }
 }
 
+function readList(key) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || "[]");
+    return Array.isArray(value) ? value.filter((x) => typeof x === "string") : [];
+  } catch { return []; }
+}
+
+function writeList(key, list, cap) {
+  try { localStorage.setItem(key, JSON.stringify((list || []).slice(0, cap))); } catch { /* 隐私模式忽略 */ }
+}
+
 // 画布 → 模型引用（纯逻辑在 cft_health_logic.js）
 function collectRefs() { return collectRefsFrom(app.graph?._nodes || []); }
 
 async function postJson(url, body) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  let data = null;
-  try { data = await res.json(); } catch { data = null; }
-  if (!res.ok) throw new Error((data && data.msg) || ("HTTP " + res.status));
-  return data || {};
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 40000);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    let data = null;
+    try { data = await res.json(); } catch { data = null; }
+    if (!res.ok) throw new Error((data && data.msg) || ("HTTP " + res.status));
+    return data || {};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function focusNode(id) {
+  const node = app.graph?.getNodeById?.(id);
+  if (!node) return false;
+  try { app.canvas?.centerOnNode?.(node); } catch { /* 旧前端没有这个方法 */ }
+  try { app.canvas?.selectNode?.(node, false); } catch { /* 同上 */ }
+  app.graph?.setDirtyCanvas?.(true, true);
+  return true;
 }
 
 const state = {
   refs: [],               // 最近一次检查的引用（含 status/to/hits/targets）
-  filter: "problems",     // problems | all
+  filter: "problems",     // problems | all | ignored
+  typeFilter: "",         // "" = 全部类型
   bannerHiddenFor: "",
   openKeys: new Set(),    // 展开了搜索面板的引用 key
-  search: {},             // key -> {query, loading, error, results, version:{}, file:{}, res}
+  search: {},             // key -> {query, loading, error, results, version, file, res, ...}
   checking: false,
   lastSig: "",
   openAfterCheck: false,
+  lastGraphSig: "",
+  lastAt: 0,
+  ignore: new Set(readList(IGNORE_KEY)),
+  download: {},           // key -> {taskId, name, model, file, task}
+  pollTimer: 0,
 };
 
 let banner = null;
 let panel = null;
 let checkTimer = 0;
+
+function activeRefs() {
+  return state.refs.filter((ref) => !state.ignore.has(keyOf(ref)));
+}
 
 function hideBanner() {
   if (banner) { banner.remove(); banner = null; }
@@ -158,10 +228,21 @@ function hidePanel() {
   if (panel) { panel.remove(); panel = null; }
 }
 
+function persistIgnore() {
+  writeList(IGNORE_KEY, Array.from(state.ignore), MAX_IGNORE);
+}
+
+function rememberQuery(query) {
+  const text = String(query || "").trim();
+  if (!text) return;
+  const list = [text].concat(readList(HISTORY_KEY).filter((q) => q !== text));
+  writeList(HISTORY_KEY, list, MAX_HISTORY);
+}
+
 function renderBanner(buckets) {
   const problems = problemCount(buckets);
   if (!problems) { hideBanner(); return; }
-  const sig = refSig(state.refs);
+  const sig = refSig(state.refs.filter((r) => !state.ignore.has(keyOf(r))));
   if (sig === state.bannerHiddenFor) { hideBanner(); return; }
   hideBanner();
   const parts = [];
@@ -203,7 +284,7 @@ function applyFixes(rows) {
   if (!changed) { toast("没有可应用的修复", "控件值已经变了，正在重新检查"); scheduleCheck(200); return; }
   app.graph?.setDirtyCanvas?.(true, true);
   toast(`已修复 ${changed} 处模型引用（未保存，确认后自行保存工作流）`, applied.slice(0, 3).join("；"));
-  scheduleCheck(350);
+  scheduleCheck(350, true);
 }
 
 function copyProblemList(buckets) {
@@ -218,22 +299,55 @@ function copyProblemList(buckets) {
     .catch(() => toast("复制失败", "浏览器剪贴板不可用", "warn"));
 }
 
-// 搜索状态按引用 key 持久化：重渲染面板时查询词/候选/选择都不丢
 function searchState(ref) {
   const key = keyOf(ref);
   let st = state.search[key];
   if (!st) {
     st = {
       query: queryFor(ref).slice(0, MAX_QUERY),
+      base: "",
+      sort: "",
       loading: false, error: "", results: null, version: {}, file: {}, res: "",
       nsfw: false, nextCursor: "", moreLoading: false,
+      local: {}, localBusy: false,
+      history: readList(HISTORY_KEY),
     };
     state.search[key] = st;
   }
   return st;
 }
 
-function candidateHtml(ref, model, index, st) {
+function thumbHtml(version, nsfw) {
+  const image = candidateImage(version);
+  const src = thumbSrc(image);
+  if (!src) return '<span class="cth ph" title="这个版本没有可显示的样图">无图</span>';
+  const blur = thumbNeedsBlur(image, nsfw);
+  return `<img class="cth${blur ? " blur" : ""}" src="${esc(THUMB_ENDPOINT + encodeURIComponent(src))}"
+    loading="lazy" referrerpolicy="no-referrer" alt=""
+    title="${blur ? "NSFW 样图已模糊（勾选 NSFW 看原图）" : ""}">`;
+}
+
+function progressHtml(ref, refIndex, modelIndex) {
+  const entry = state.download[keyOf(ref)];
+  if (!entry || Number(entry.modelIndex) !== Number(modelIndex)) return "";
+  const view = downloadTaskView(entry.task);
+  const speed = Number(entry.task?.speed || 0);
+  const extra = entry.task && entry.task.status === "downloading" && speed > 0
+    ? ` · ${(speed / 1024 / 1024).toFixed(1)} MB/s` : "";
+  return `<div class="cft-wh-prog" data-prog="${Number(refIndex)}|${Number(modelIndex)}">
+    <span class="bar"><i style="width:${view.pct.toFixed(1)}%"></i></span>
+    <span class="txt">${esc(view.text)} ${view.pct.toFixed(0)}%${esc(extra)}</span>
+  </div>`;
+}
+
+function localBadge(ref, modelIndex, st) {
+  const item = (st.local || {})[modelIndex];
+  if (!item || !item.local || !item.local_name) return "";
+  return `<span class="local" title="${esc(item.path || item.local_name)}">本地已有</span>
+    <button data-uselocal="${modelIndex}">用本地名</button>`;
+}
+
+function candidateHtml(ref, model, index, st, refIndex) {
   const mkey = modelKey(ref, index);
   const versions = model.versions || [];
   const vIdx = Math.min(st.version[mkey] ?? 0, Math.max(0, versions.length - 1));
@@ -247,47 +361,49 @@ function candidateHtml(ref, model, index, st) {
     ${thumbHtml(version, !!st.nsfw)}
     <div class="cbody">
       <div class="cn">${esc(model.name)}</div>
-      <div class="cm">${esc(meta || "—")}</div>
+      <div class="cm">${esc(meta || "—")} ${localBadge(ref, index, st)}</div>
       <div class="crow">
-        <select data-ver="${index}">${versions.map((v, i) =>
+        <select data-ver="${index}" aria-label="选择版本">${versions.map((v, i) =>
           `<option value="${i}"${i === vIdx ? " selected" : ""}>${esc(v.name || ("版本 " + (i + 1)))}${v.base_model ? " · " + esc(v.base_model) : ""}</option>`).join("")}</select>
-        <select data-file="${index}">${files.map((f, i) =>
+        <select data-file="${index}" aria-label="选择文件">${files.map((f, i) =>
           `<option value="${i}"${i === fIdx ? " selected" : ""}>${esc(f.name)} · ${(Number(f.size_kb || 0) / 1024).toFixed(0)} MB</option>`).join("")}</select>
         <button data-dl="${index}"${files.length ? "" : " disabled"}>加入下载</button>
       </div>
+      ${progressHtml(ref, refIndex, index)}
       ${st.res && Number(st.resModel) === index ? `<div class="res">${esc(st.res)}</div>` : ""}
     </div>
   </div>`;
 }
 
-function thumbHtml(version, nsfw) {
-  const image = candidateImage(version);
-  const src = thumbSrc(image);
-  if (!src) return '<span class="cth ph" title="这个版本没有可显示的样图">无图</span>';
-  const blur = thumbNeedsBlur(image, nsfw);
-  return `<img class="cth${blur ? " blur" : ""}" src="${esc(src)}" loading="lazy"
-    referrerpolicy="no-referrer" alt="" title="${blur ? "NSFW 样图已模糊（勾选 NSFW 看原图）" : ""}">`;
-}
-
 function searchPanelHtml(ref, st) {
   let body = "";
   if (st.loading) body = `<div class="hint">正在搜索 C 站…</div>`;
-  else if (st.error) body = `<div class="hint" style="color:#e2b93b">${esc(st.error)}</div>`;
+  else if (st.error && !st.results) body = `<div class="hint" style="color:#e2b93b">${esc(st.error)}</div>`;
   else if (st.results && !st.results.length) body = `<div class="hint">没有候选；换个搜索词，或到桌面端手动找。</div>`;
   else if (st.results) {
     const more = st.nextCursor
       ? `<div class="cft-wh-more"><button data-more${st.moreLoading ? " disabled" : ""}>${
         st.moreLoading ? "正在加载…" : "更多结果"}</button></div>`
       : "";
-    body = `<div class="cft-wh-cand">${st.results.map((m, i) => candidateHtml(ref, m, i, st)).join("")}</div>`
+    const refIndex = state.refs.indexOf(ref);
+    body = `<div class="cft-wh-cand">${st.results.map((m, i) => candidateHtml(ref, m, i, st, refIndex)).join("")}</div>`
       + more + (st.error ? `<div class="hint" style="color:#e2b93b">${esc(st.error)}</div>` : "");
   }
+  const sorts = SEARCH_SORTS.map((s) =>
+    `<option value="${esc(s.value)}"${st.sort === s.value ? " selected" : ""}>${esc(s.label)}</option>`).join("");
+  const hist = (st.history || []).length
+    ? `<div class="cft-wh-hist">${st.history.slice(0, MAX_HISTORY).map((q) =>
+      `<button data-hist="${esc(q)}" title="用这个搜索词">${esc(q)}</button>`).join("")}</div>`
+    : "";
   return `<div class="cft-wh-exp">
     <div class="qrow">
-      <input type="text" data-q value="${esc(st.query)}" placeholder="C 站搜索词（默认用文件名）">
-      <label style="font-size:10.5px;opacity:.7"><input type="checkbox" data-nsfw> NSFW</label>
+      <input type="text" data-q value="${esc(st.query)}" placeholder="C 站搜索词（默认用文件名）" aria-label="搜索词">
+      <select data-sort aria-label="排序">${sorts}</select>
+      <input type="text" data-base value="${esc(st.base)}" placeholder="Base（可选）" style="flex:0 0 110px" aria-label="Base 模型过滤">
+      <label style="font-size:10.5px;opacity:.7"><input type="checkbox" data-nsfw${st.nsfw ? " checked" : ""}> NSFW</label>
       <button data-search>搜索</button>
     </div>
+    ${hist}
     ${body}
     ${!st.results && !st.loading && !st.error ? `<div class="hint">搜索走桌面端的 C 站通道；桌面端未运行时会明确报错，不会假装有结果。</div>` : ""}
   </div>`;
@@ -296,24 +412,35 @@ function searchPanelHtml(ref, st) {
 function rowHtml(ref, index) {
   const key = keyOf(ref);
   const st = ref.status;
-  const icon = { ok: "✓", alias: "↗", ambiguous: "?", missing: "✕" }[st] || "•";
+  const icon = { ok: "✓", alias: "↗", ambiguous: "?", missing: "✕", unsupported: "–" }[st] || "•";
   const nodeIds = [...new Set((ref.targets || []).map((t) => t.node?.id).filter((v) => v != null))];
+  const nodes = nodeIds.slice(0, 6).map((id) =>
+    `<button class="nx" data-node="${esc(id)}" title="在画布中定位这个节点">#${esc(id)}</button>`).join("");
+  const ignored = state.ignore.has(key);
   const sub = `<span class="ty">${esc(typeLabel(ref.type))}</span>` +
-    (nodeIds.length ? `<span>节点 #${nodeIds.slice(0, 6).join(", #")}</span>` : "");
+    (nodeIds.length ? `<span>节点 ${nodes}</span>` : "") +
+    (st === "unsupported" ? `<span>未纳入体检</span>` : "") +
+    (ignored ? `<span>已忽略</span>` : "");
   let act = "";
-  if (st === "alias") {
+  if (ignored) {
+    act = `<button data-unignore="${index}">恢复</button>`;
+  } else if (st === "alias") {
     act = `<span class="to" title="${esc(ref.to)}">→ ${esc(ref.to)}</span><button data-fix="${index}">采用</button>`;
   } else if (st === "ambiguous") {
     const hits = (ref.hits || []).map((h) => `<option value="${esc(h)}">${esc(h)}</option>`).join("");
-    act = `<select data-hit="${index}">${hits}</select><button data-adopt="${index}">采用</button>`;
+    act = `<select data-hit="${index}" aria-label="选择本地文件">${hits}</select><button data-adopt="${index}">采用</button>`;
   } else if (st === "missing") {
     act = `<button data-find="${index}">${state.openKeys.has(key) ? "收起" : "搜索下载"}</button>`;
   } else {
     act = `<span class="to">本地已有</span>`;
   }
+  if (st !== "ok" && st !== "unsupported" && !ignored) {
+    act += `<button class="ign" data-ignore="${index}" title="不再提示这条引用">忽略</button>`;
+  }
   const expand = st === "missing" && state.openKeys.has(key)
     ? searchPanelHtml(ref, searchState(ref)) : "";
-  return `<div class="cft-wh-row" data-i="${index}" data-key="${esc(key)}">
+  return `<div class="cft-wh-row" data-i="${index}" data-key="${esc(key)}" tabindex="0"
+      role="listitem" aria-label="${esc(typeLabel(ref.type))} ${esc(ref.name)}">
     <span class="st ${esc(st)}">${icon}</span>
     <div class="main"><div class="nm" title="${esc(ref.name)}">${esc(ref.name)}</div>
       <div class="sub">${sub}</div></div>
@@ -325,49 +452,93 @@ function rowHtml(ref, index) {
 function showPanel() {
   injectStyle();
   hidePanel();
-  const buckets = classify(state.refs);
+  const buckets = classify(activeRefs());
   const el = document.createElement("div");
   el.className = "cft-wh-panel";
   el.innerHTML = `<div class="cft-wh-head">
-      <b>工作流模型体检</b><span class="sum">${state.refs.length} 条引用 · 缺失 ${buckets.missing.length} · 多义 ${buckets.ambiguous.length} · 可修复 ${buckets.alias.length}</span>
+      <b>工作流模型体检</b><span class="sum">${activeRefs().length} 条引用 · 缺失 ${buckets.missing.length} · 多义 ${buckets.ambiguous.length} · 可修复 ${buckets.alias.length}</span>
       <span class="sp"></span>
       <button data-act="recheck">重新检查</button>
       ${buckets.alias.length ? '<button data-act="fixall">全部修复</button>' : ""}
       <button data-act="copy">复制名单</button>
-      <button class="x" data-act="close">✕</button>
+      <button class="x" data-act="close" aria-label="关闭">✕</button>
     </div>
-    <div class="cft-wh-filter">
-      <button class="cft-wh-fchip${state.filter === "problems" ? " on" : ""}" data-filter="problems">只看问题</button>
-      <button class="cft-wh-fchip${state.filter === "all" ? " on" : ""}" data-filter="all">全部 ${state.refs.length}</button>
-    </div>
-    <div class="cft-wh-list"></div>
+    <div class="cft-wh-filter" data-role="filters"></div>
+    <div class="cft-wh-list" role="list" tabindex="-1"></div>
     <div class="cft-wh-foot">修复只改工作流控件值，不自动保存；下载经桌面端队列（沿用 C 站分流与防重复）。</div>`;
   document.body.appendChild(el);
   panel = el;
+  renderFilters();
   renderPanelList();
   el.querySelector('[data-act="close"]').addEventListener("click", hidePanel);
-  el.querySelector('[data-act="recheck"]').addEventListener("click", () => scheduleCheck(0));
+  el.querySelector('[data-act="recheck"]').addEventListener("click", () => scheduleCheck(0, true));
   const fixAll = el.querySelector('[data-act="fixall"]');
   if (fixAll) fixAll.addEventListener("click", () => applyFixes(buckets.alias));
   el.querySelector('[data-act="copy"]').addEventListener("click", () => copyProblemList(buckets));
-  el.querySelectorAll("[data-filter]").forEach((btn) =>
-    btn.addEventListener("click", () => { state.filter = btn.dataset.filter; showPanel(); }));
+  el.addEventListener("keydown", onPanelKeydown);
+}
+
+function renderFilters() {
+  if (!panel) return;
+  const host = panel.querySelector('[data-role="filters"]');
+  if (!host) return;
+  const refs = activeRefs();
+  const problems = refs.filter((r) => r.status !== "ok" && r.status !== "unsupported");
+  const counts = new Map();
+  for (const ref of refs) counts.set(ref.type, (counts.get(ref.type) || 0) + 1);
+  const chips = [`<button class="cft-wh-fchip${state.filter === "problems" ? " on" : ""}" data-filter="problems">只看问题 ${problems.length}</button>`,
+    `<button class="cft-wh-fchip${state.filter === "all" ? " on" : ""}" data-filter="all">全部 ${refs.length}</button>`];
+  if (state.ignore.size) {
+    chips.push(`<button class="cft-wh-fchip${state.filter === "ignored" ? " on" : ""}" data-filter="ignored">已忽略 ${state.ignore.size}</button>`);
+  }
+  chips.push(`<button class="cft-wh-fchip${state.typeFilter === "" ? " on" : ""}" data-type="">全部类型</button>`);
+  for (const [type, count] of counts) {
+    chips.push(`<button class="cft-wh-fchip${state.typeFilter === type ? " on" : ""}" data-type="${esc(type)}">${esc(typeLabel(type))} ${count}</button>`);
+  }
+  host.innerHTML = chips.join("");
+  host.querySelectorAll("[data-filter]").forEach((btn) =>
+    btn.addEventListener("click", () => { state.filter = btn.dataset.filter; renderFilters(); renderPanelList(); }));
+  host.querySelectorAll("[data-type]").forEach((btn) =>
+    btn.addEventListener("click", () => { state.typeFilter = btn.dataset.type || ""; renderFilters(); renderPanelList(); }));
+}
+
+function currentRows() {
+  const refs = state.refs;
+  let rows;
+  if (state.filter === "ignored") rows = refs.filter((r) => state.ignore.has(keyOf(r)));
+  else {
+    const active = refs.filter((r) => !state.ignore.has(keyOf(r)));
+    rows = state.filter === "all" ? active : active.filter((r) => r.status !== "ok" && r.status !== "unsupported");
+  }
+  if (state.typeFilter) rows = rows.filter((r) => r.type === state.typeFilter);
+  return rows;
 }
 
 function renderPanelList() {
   if (!panel) return;
   const list = panel.querySelector(".cft-wh-list");
-  const rows = state.filter === "all" ? state.refs : state.refs.filter((r) => r.status !== "ok");
+  if (!list) return;
+  const rows = currentRows();
   list.innerHTML = rows.length
     ? rows.map((r) => rowHtml(r, state.refs.indexOf(r))).join("")
     : '<div class="cft-wh-empty">没有需要处理的模型引用。</div>';
+  bindRows(list);
+  bindSearch(list);
+}
 
+function bindRows(list) {
   const refAt = (el) => {
     const host = el.closest("[data-i]");
     if (!host) return null;
     const index = Number(host.dataset.i);
     return Number.isInteger(index) ? state.refs[index] : null;
   };
+
+  list.querySelectorAll("[data-node]").forEach((btn) =>
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (!focusNode(Number(btn.dataset.node))) toast("找不到该节点", "可能已被删除", "warn");
+    }));
 
   list.querySelectorAll("[data-fix]").forEach((btn) =>
     btn.addEventListener("click", () => {
@@ -391,36 +562,62 @@ function renderPanelList() {
       if (state.openKeys.has(key)) state.openKeys.delete(key);
       else state.openKeys.add(key);
       renderPanelList();
+      const rowEl = Array.from(panel?.querySelectorAll(".cft-wh-row") || [])
+        .find((el) => el.dataset.key === key);
+      rowEl?.querySelector("[data-q]")?.focus();
     }));
+
+  list.querySelectorAll("[data-ignore]").forEach((btn) =>
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const ref = refAt(btn);
+      if (!ref) return;
+      state.ignore.add(keyOf(ref));
+      persistIgnore();
+      state.bannerHiddenFor = "";
+      renderPanelList();
+      renderFilters();
+      renderBanner(classify(activeRefs()));
+    }));
+
+  list.querySelectorAll("[data-unignore]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const ref = refAt(btn);
+      if (!ref) return;
+      state.ignore.delete(keyOf(ref));
+      persistIgnore();
+      renderFilters();
+      renderPanelList();
+      renderBanner(classify(activeRefs()));
+    }));
+}
+
+function bindSearch(list) {
+  const refAt = (el) => {
+    const host = el.closest("[data-i]");
+    if (!host) return null;
+    const index = Number(host.dataset.i);
+    return Number.isInteger(index) ? state.refs[index] : null;
+  };
 
   list.querySelectorAll("[data-search]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const ref = refAt(btn);
       if (!ref) return;
       const box = btn.closest(".cft-wh-exp");
+      const st = searchState(ref);
+      st.base = String(box?.querySelector("[data-base]")?.value || "").trim();
+      st.sort = String(box?.querySelector("[data-sort]")?.value || "");
+      st.nsfw = !!box?.querySelector("[data-nsfw]")?.checked;
+      runSearch(ref, String(box?.querySelector("[data-q]")?.value || "").trim(), st.nsfw);
+    }));
+
+  list.querySelectorAll("[data-hist]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const ref = refAt(btn);
+      const box = btn.closest(".cft-wh-exp");
       const input = box?.querySelector("[data-q]");
-      const nsfw = box?.querySelector("[data-nsfw]");
-      runSearch(ref, String(input?.value || "").trim(), !!nsfw?.checked);
-    }));
-
-  // 候选版本/文件选择：按 (引用, 模型下标) 记住
-  list.querySelectorAll("[data-ver]").forEach((sel) =>
-    sel.addEventListener("change", () => {
-      const ref = refAt(sel);
-      if (!ref) return;
-      const st = searchState(ref);
-      const mkey = modelKey(ref, Number(sel.dataset.ver) || 0);
-      st.version[mkey] = Number(sel.value) || 0;
-      st.file[mkey] = 0;
-      renderPanelList();
-    }));
-
-  list.querySelectorAll("[data-file]").forEach((sel) =>
-    sel.addEventListener("change", () => {
-      const ref = refAt(sel);
-      if (!ref) return;
-      const st = searchState(ref);
-      st.file[modelKey(ref, Number(sel.dataset.file) || 0)] = Number(sel.value) || 0;
+      if (ref && input) { input.value = btn.dataset.hist || ""; input.focus(); }
     }));
 
   list.querySelectorAll("[data-more]").forEach((btn) =>
@@ -431,12 +628,61 @@ function renderPanelList() {
       runSearch(ref, st.query, st.nsfw, { cursor: st.nextCursor, append: true });
     }));
 
+  list.querySelectorAll("[data-ver]").forEach((sel) =>
+    sel.addEventListener("change", () => {
+      const ref = refAt(sel);
+      if (!ref) return;
+      const st = searchState(ref);
+      const mkey = modelKey(ref, Number(sel.dataset.ver) || 0);
+      st.version[mkey] = Number(sel.value) || 0;
+      st.file[mkey] = 0;
+      st.local = {};
+      renderPanelList();
+      checkLocals(ref, st);
+    }));
+
+  list.querySelectorAll("[data-file]").forEach((sel) =>
+    sel.addEventListener("change", () => {
+      const ref = refAt(sel);
+      if (!ref) return;
+      const st = searchState(ref);
+      st.file[modelKey(ref, Number(sel.dataset.file) || 0)] = Number(sel.value) || 0;
+    }));
+
+  list.querySelectorAll("[data-uselocal]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const ref = refAt(btn);
+      const st = ref ? searchState(ref) : null;
+      const item = st ? (st.local || {})[Number(btn.dataset.uselocal)] : null;
+      if (ref && item && item.local_name) {
+        applyFixes([Object.assign({}, ref, { to: item.local_name })]);
+      }
+    }));
+
   list.querySelectorAll("[data-dl]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const ref = refAt(btn);
       if (!ref) return;
       submitDownload(ref, Number(btn.dataset.dl) || 0);
     }));
+}
+
+function onPanelKeydown(ev) {
+  if (!panel) return;
+  if (ev.key === "Escape") {
+    if (panel.contains(document.activeElement)) { ev.preventDefault(); hidePanel(); }
+    return;
+  }
+  if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
+  const rows = Array.from(panel.querySelectorAll(".cft-wh-row"));
+  if (!rows.length) return;
+  const active = document.activeElement;
+  const index = rows.indexOf(active);
+  const next = ev.key === "ArrowDown"
+    ? (index < 0 ? 0 : Math.min(rows.length - 1, index + 1))
+    : (index <= 0 ? 0 : index - 1);
+  ev.preventDefault();
+  rows[next].focus();
 }
 
 async function runSearch(ref, query, nsfw, opts = {}) {
@@ -455,13 +701,17 @@ async function runSearch(ref, query, nsfw, opts = {}) {
     st.results = null;
     st.version = {};
     st.file = {};
+    st.local = {};
     st.nextCursor = "";
+    rememberQuery(st.query);
+    st.history = readList(HISTORY_KEY);
   }
   renderPanelList();
   try {
     const data = await postJson(SEARCH_ENDPOINT, {
-      query: st.query, limit: 8, nsfw: !!nsfw,
+      query: st.query, limit: SEARCH_PAGE, nsfw: !!nsfw,
       types: CIVITAI_TYPES[ref.type] || "", cursor,
+      sort: st.sort || "", base_models: st.base || "",
     });
     if (!data.ok) throw new Error(data.msg || "搜索失败");
     const items = Array.isArray(data.items) ? data.items : [];
@@ -475,6 +725,38 @@ async function runSearch(ref, query, nsfw, opts = {}) {
     st.moreLoading = false;
   }
   renderPanelList();
+  checkLocals(ref, st);
+}
+
+async function checkLocals(ref, st) {
+  if (!st || !st.results || st.localBusy) return;
+  const probes = [];
+  st.results.forEach((model, index) => {
+    const versions = model.versions || [];
+    const vIdx = Math.min(st.version[modelKey(ref, index)] ?? 0, Math.max(0, versions.length - 1));
+    const version = versions[vIdx];
+    const files = versionFiles(version);
+    const file = files[Math.min(st.file[modelKey(ref, index)] ?? 0, Math.max(0, files.length - 1))];
+    if (!file) return;
+    probes.push({ index, name: file.name, version_id: version.id, type: ref.type, key: modelKey(ref, index) });
+  });
+  if (!probes.length) return;
+  st.localBusy = true;
+  try {
+    const data = await postJson(LOCAL_ENDPOINT, {
+      refs: probes.map((p) => ({ name: p.name, version_id: p.version_id, type: p.type })),
+    });
+    if (!data.ok) return;
+    const items = Array.isArray(data.items) ? data.items : [];
+    st.local = {};
+    probes.forEach((probe, i) => {
+      const item = items[i];
+      if (!item) return;
+      st.local[probe.index] = item;
+    });
+  } catch { /* 本地索引不可用时不挡搜索 */ }
+  finally { st.localBusy = false; }
+  if (panel && st.results) { renderFilters(); renderPanelList(); }
 }
 
 async function submitDownload(ref, modelIndex) {
@@ -490,6 +772,13 @@ async function submitDownload(ref, modelIndex) {
   const file = files[fIdx];
   if (!version || !file) {
     st.res = "这个版本没有可下载文件";
+    st.resModel = modelIndex;
+    renderPanelList();
+    return;
+  }
+  const local = (st.local || {})[modelIndex];
+  if (local && local.local && local.local_name) {
+    st.res = "本地已有这个文件，直接用本地名即可";
     st.resModel = modelIndex;
     renderPanelList();
     return;
@@ -510,6 +799,13 @@ async function submitDownload(ref, modelIndex) {
       st.res = first && first.ok === false
         ? (first.msg || "该文件未加入队列")
         : "已加入桌面端下载队列" + (task ? " · " + task : "");
+      if (task) {
+        state.download[keyOf(ref)] = {
+          taskId: String(task), modelIndex, refIndex: state.refs.indexOf(ref), model, file,
+          task: { task_id: String(task), status: "pending", progress: 0 },
+        };
+        ensurePoll();
+      }
       toast("已提交下载", `${model.name} · ${file.name}`, "success");
     }
   } catch (e) {
@@ -518,7 +814,67 @@ async function submitDownload(ref, modelIndex) {
   renderPanelList();
 }
 
-async function checkNow() {
+function ensurePoll() {
+  if (state.pollTimer) return;
+  state.pollTimer = setInterval(pollTasks, POLL_MS);
+  pollTasks();
+}
+
+function activeDownloads() {
+  return Object.entries(state.download)
+    .filter(([, entry]) => entry && entry.taskId && entry.task && [
+      "pending", "downloading", "retrying", "paused",
+    ].includes(String(entry.task.status || "pending")));
+}
+
+async function pollTasks() {
+  const active = activeDownloads();
+  if (!active.length) {
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = 0; }
+    return;
+  }
+  let data = null;
+  try {
+    data = await postJson(STATUS_ENDPOINT, { task_ids: active.map(([, e]) => e.taskId) });
+  } catch {
+    return;
+  }
+  if (!data || !data.ok) return;
+  const byId = new Map((data.tasks || []).map((t) => [String(t.task_id), t]));
+  let finished = 0;
+  for (const [key, entry] of Object.entries(state.download)) {
+    const task = byId.get(String(entry.taskId));
+    if (!task) continue;
+    const before = String(entry.task?.status || "");
+    entry.task = task;
+    if (before !== "done" && task.status === "done") {
+      finished++;
+      toast("下载完成", `${entry.model?.name || ""} · ${task.filename || ""}`.trim(), "success");
+    } else if (before !== "error" && task.status === "error") {
+      toast("下载失败", String(task.error || "").slice(0, 120), "warn");
+    }
+    updateProgressDom(key);
+  }
+  if (finished) {
+    scheduleCheck(600, true);
+    if (panel) renderPanelList();
+  }
+}
+
+function updateProgressDom(key) {
+  if (!panel) return;
+  const entry = state.download[key];
+  if (!entry) return;
+  const host = panel.querySelector(`[data-prog="${Number(entry.refIndex)}|${Number(entry.modelIndex)}"]`);
+  if (!host) return;
+  const view = downloadTaskView(entry.task);
+  const bar = host.querySelector(".bar i");
+  if (bar) bar.style.width = view.pct.toFixed(1) + "%";
+  const txt = host.querySelector(".txt");
+  if (txt) txt.textContent = `${view.text} ${view.pct.toFixed(0)}%`;
+}
+
+async function checkNow(force = false) {
   if (state.checking) { scheduleCheck(400); return; }
   const refs = collectRefs();
   if (!refs.length) {
@@ -531,7 +887,11 @@ async function checkNow() {
     }
     return;
   }
+  const sig = graphSig(refs);
+  if (!force && sig === state.lastGraphSig && Date.now() - state.lastAt < 45000) return;
   state.checking = true;
+  state.lastGraphSig = sig;
+  state.lastAt = Date.now();
   try {
     const data = await postJson(CHECK_ENDPOINT, {
       refs: refs.map((r) => ({ type: r.type, name: r.name })),
@@ -546,25 +906,25 @@ async function checkNow() {
       ref.hits = hit ? hit.hits : [];
     }
     state.refs = refs;
-    const sig = refSig(refs);
-    if (sig !== state.lastSig) {
-      state.lastSig = sig;
+    const sig2 = refSig(activeRefs());
+    if (sig2 !== state.lastSig) {
+      state.lastSig = sig2;
       if (panel) showPanel();
     }
-    const buckets = classify(refs);
+    const buckets = classify(activeRefs());
     if (!problemCount(buckets)) {
       hideBanner();
       const keepOpen = state.openAfterCheck || !!panel;
       state.openAfterCheck = false;
       if (!keepOpen) hidePanel();
-      else if (panel) renderPanelList();
+      else if (panel) { renderFilters(); renderPanelList(); }
       else {
         showPanel();
         toast("模型引用全部在位", `${refs.length} 条引用都对上本地文件`, "success");
       }
     } else {
       renderBanner(buckets);
-      if (panel) renderPanelList();
+      if (panel) { renderFilters(); renderPanelList(); }
       if (state.openAfterCheck) { state.openAfterCheck = false; showPanel(); }
     }
   } catch (e) {
@@ -575,9 +935,9 @@ async function checkNow() {
   }
 }
 
-function scheduleCheck(delay = CHECK_DEBOUNCE) {
+function scheduleCheck(delay = CHECK_DEBOUNCE, force = false) {
   clearTimeout(checkTimer);
-  checkTimer = setTimeout(checkNow, delay);
+  checkTimer = setTimeout(() => checkNow(force), delay);
 }
 
 app.registerExtension({
@@ -590,12 +950,12 @@ app.registerExtension({
         const original = app.loadGraphData.bind(app);
         app.loadGraphData = async function (...args) {
           const result = await original(...args);
-          scheduleCheck(900);
+          scheduleCheck(900, true);
           return result;
         };
       }
     } catch (e) { console.error("[cft-workflow-health] 工作流加载钩子安装失败", e); }
-    scheduleCheck(1500);
+    scheduleCheck(1500, true);
     setInterval(() => {
       if (document.visibilityState === "visible") scheduleCheck(0);
     }, RECHECK_MS);
@@ -606,7 +966,7 @@ app.registerExtension({
       callback: () => {
         state.bannerHiddenFor = "";
         state.openAfterCheck = true;
-        scheduleCheck(0);
+        scheduleCheck(0, true);
       },
     }];
   },

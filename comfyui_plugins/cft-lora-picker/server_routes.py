@@ -30,6 +30,8 @@ _WIDTH_RE = re.compile(r"/(?:width|original=true)[^/]*/")
 _UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://civitai.com/"}
 _REMOTE_HOSTS = {"image.civitai.com"}
 _REMOTE_MAX_BYTES = 8 << 20
+_THUMB_TTL = 7 * 86400.0   # 候选样图缓存：C 站 CDN 图一天内不会再变，7 天足够
+_THUMB_MAX_BYTES = 2 << 20
 _DETAIL_TTL = 5.0          # /cft/detail 内存缓存：选择器连点/翻详情时避免反复读评论全文
 _cache_dir = None
 _detail_cache = {"key": None, "at": 0.0, "data": None}
@@ -336,10 +338,106 @@ async def _handle_deps_search(request):
     except (TypeError, ValueError):
         limit = 8
     cursor = str(body.get("cursor") or "").strip()[:40]
+    sort = str(body.get("sort") or "").strip()[:32]
     loop = asyncio.get_running_loop()
     ok, data = await loop.run_in_executor(
         None, desktop_bridge.search_candidates, query, limit,
-        bool(body.get("nsfw")), str(body.get("types") or ""), cursor)
+        bool(body.get("nsfw")), str(body.get("types") or ""), cursor, sort)
+    if not ok:
+        return web.json_response({"ok": False, "desktop": False, "msg": data})
+    return web.json_response(data)
+
+
+def _thumb_cache_paths(url):
+    key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
+    base = os.path.join(_cache_dir_get(), "thumb-" + key)
+    return base + ".bin", base + ".json"
+
+
+def _fetch_thumb_bytes(url):
+    """抓一张 C 站样图（只读一次，失败抛异常）。返回 (bytes, content_type)。"""
+    req = urllib.request.Request(url, headers=_UA)
+    with urllib.request.build_opener().open(req, timeout=12) as resp:
+        ctype = str(resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        data = resp.read(_THUMB_MAX_BYTES + 1)
+    if len(data) > _THUMB_MAX_BYTES:
+        raise ValueError("thumbnail too large")
+    if not ctype.startswith("image/"):
+        raise ValueError("not an image")
+    return data, ctype
+
+
+async def _handle_thumb(request):
+    """GET /cft/thumb?u=<Civita or URL>：候选样图的本地缓存代理。
+
+    只认 https + image.civitai.com；命中原样回字节，未命中抓一次落盘。
+    这样反复搜索/切换版本不会每次都打 C 站 CDN，离线也能看到上次的图。"""
+    url = str(request.rel_url.query.get("u", "") or "")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "https" or parts.hostname not in _REMOTE_HOSTS:
+            return web.json_response({"ok": False, "msg": "unsupported url"}, status=400)
+    except ValueError:
+        return web.json_response({"ok": False, "msg": "bad url"}, status=400)
+    data_path, meta_path = _thumb_cache_paths(url)
+    try:
+        if os.path.isfile(data_path) and os.path.isfile(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if (os.path.getsize(data_path) > 0
+                    and (time.time() - float(meta.get("at") or 0)) < _THUMB_TTL):
+                with open(data_path, "rb") as fh:
+                    body = fh.read()
+                return web.Response(body=body, content_type=meta.get("type") or "image/jpeg",
+                                    headers={"Cache-Control": "public, max-age=86400"})
+    except (OSError, ValueError):
+        pass
+    loop = asyncio.get_running_loop()
+    try:
+        data, ctype = await loop.run_in_executor(None, _fetch_thumb_bytes, url)
+    except Exception:
+        return web.json_response({"ok": False, "msg": "thumb fetch failed"}, status=502)
+    try:
+        tmp = data_path + ".%d.tmp" % os.getpid()
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, data_path)
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            json.dump({"at": time.time(), "type": ctype, "url": url}, fh)
+    except OSError:
+        pass
+    return web.Response(body=data, content_type=ctype,
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+async def _handle_deps_status(request):
+    """POST /cft/deps/status {task_ids}：按 task_id 取桌面端下载进度（只读）。"""
+    body = await _json_body(request)
+    ids = [str(x)[:64] for x in ((body or {}).get("task_ids") or []) if str(x or "").strip()]
+    loop = asyncio.get_running_loop()
+    ok, data = await loop.run_in_executor(None, desktop_bridge.task_status, ids[:40])
+    if not ok:
+        return web.json_response({"ok": False, "desktop": False, "msg": data})
+    return web.json_response(data)
+
+
+async def _handle_deps_local(request):
+    """POST /cft/deps/local {refs:[{name,version_id,type}]}：本地是否已有（只读，不联网）。"""
+    body = await _json_body(request)
+    refs = (body or {}).get("refs")
+    if not isinstance(refs, list):
+        return web.json_response({"ok": False, "msg": "refs 需为数组"}, status=400)
+    cleaned = []
+    for ref in refs[:50]:
+        if not isinstance(ref, dict):
+            continue
+        cleaned.append({
+            "name": str(ref.get("name") or "")[:400],
+            "version_id": str(ref.get("version_id") or "")[:32],
+            "type": str(ref.get("type") or "")[:40],
+        })
+    loop = asyncio.get_running_loop()
+    ok, data = await loop.run_in_executor(None, desktop_bridge.resolve_local, cleaned)
     if not ok:
         return web.json_response({"ok": False, "desktop": False, "msg": data})
     return web.json_response(data)
@@ -382,5 +480,9 @@ def register_routes():
     routes.post("/cft/check")(_handle_check)
     routes.post("/cft/deps/search")(_handle_deps_search)
     routes.post("/cft/deps/download")(_handle_deps_download)
+    routes.post("/cft/deps/status")(_handle_deps_status)
+    routes.post("/cft/deps/local")(_handle_deps_local)
+    routes.get("/cft/thumb")(_handle_thumb)
     print("[cft-lora-picker] 路由已注册：/cft/loras /cft/preview /cft/detail /cft/reveal "
-          "/cft/translate /cft/check /cft/deps/search /cft/deps/download")
+          "/cft/translate /cft/check /cft/deps/search /cft/deps/download "
+          "/cft/deps/status /cft/deps/local /cft/thumb")

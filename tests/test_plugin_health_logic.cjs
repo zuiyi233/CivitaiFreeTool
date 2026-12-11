@@ -15,7 +15,8 @@ const ok = (name) => { passed++; console.log("OK " + name); };
 (async () => {
   const {
     folderFor, collectRefs, classify, problemCount, refSig, queryFor, versionFiles, modelKey,
-    candidateImage, thumbSrc, thumbNeedsBlur,
+    candidateImage, thumbSrc, thumbNeedsBlur, downloadTaskView, graphSig,
+    SEARCH_PAGE, SEARCH_SORTS,
   } = await import(logic);
 
   // 1) 节点类型 + 控件名 → folder_paths 类型
@@ -27,6 +28,12 @@ const ok = (name) => { passed++; console.log("OK " + name); };
   assert.equal(folderFor("DualCLIPLoader", "clip_name1"), "text_encoders");
   assert.equal(folderFor("DualCLIPLoaderGGUF", "clip_name2"), "text_encoders");
   assert.equal(folderFor("UnetLoaderGGUF", "unet_name"), "diffusion_models");
+  assert.equal(folderFor("IPAdapterModelLoader", "ipadapter_file"), "ipadapter");
+  assert.equal(folderFor("ADE_LoadAnimateDiffModel", "model_name"), "animatediff_models");
+  assert.equal(folderFor("ONNXDetectorProvider", "model_name"), "onnx");
+  assert.equal(folderFor("SAMModelLoader", "model_name"), "sams");
+  assert.equal(folderFor("UltralyticsDetectorProvider", "model_name"), "ultralytics");
+  assert.equal(folderFor("WanVideoModelLoader", "model"), "", "unknown widget stays uncovered");
   assert.equal(folderFor("CLIPVisionLoader", "clip_name"), "clip_vision");
   assert.equal(folderFor("ControlNetLoader", "control_net_name"), "controlnet");
   assert.equal(folderFor("UpscaleModelLoader", "model_name"), "upscale_models");
@@ -105,6 +112,23 @@ const ok = (name) => { passed++; console.log("OK " + name); };
   assert.equal(thumbNeedsBlur({ url: "u" }, false), false);
   assert.equal(thumbNeedsBlur(null, false), false);
   ok("candidateImage / thumbSrc / thumbNeedsBlur");
+
+  // 7) 未纳入体检的类型单独成桶；下载进度视图；画布签名；搜索排序表
+  const mixed = classify([{ status: "unsupported" }, { status: "missing" }, { status: "ok" }]);
+  assert.equal(mixed.unsupported.length, 1, "unsupported gets its own bucket");
+  assert.equal(mixed.missing.length, 1);
+  assert.equal(problemCount(mixed), 1, "unsupported is not counted as a problem");
+  assert.equal(downloadTaskView({ status: "downloading", progress: 42.5 }).pct, 42.5);
+  assert.equal(downloadTaskView({ status: "downloading", progress: 42.5 }).text, "下载中");
+  assert.equal(downloadTaskView({ status: "done", progress: 10 }).pct, 100);
+  assert.equal(downloadTaskView({ status: "error", progress: 10 }).tone, "bad");
+  assert.equal(downloadTaskView({ status: "paused", progress: 10 }).text, "已暂停");
+  assert.equal(downloadTaskView(null).text, "已提交");
+  assert.notEqual(graphSig([{ type: "a", name: "b" }]), graphSig([{ type: "a", name: "c" }]));
+  assert.equal(graphSig([{ type: "a", name: "b" }]), graphSig([{ type: "a", name: "b" }]));
+  assert.equal(SEARCH_PAGE, 12);
+  assert.deepEqual(SEARCH_SORTS.map((s) => s.value), ["", "Most Downloaded", "Newest", "Highest Rated"]);
+  ok("unsupported bucket / downloadTaskView / graphSig / search sorts");
 
   console.log(`PASS ${passed} checks (cft workflow health logic)`);
 })().catch((e) => {

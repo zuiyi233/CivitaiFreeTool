@@ -82,25 +82,30 @@ def reveal_dir(path):
         return False
 
 
-def search_candidates(query, limit=8, nsfw=False, types="", cursor=""):
+def search_candidates(query, limit=8, nsfw=False, types="", cursor="", sort=""):
     """按名字搜 C 站候选（只读，不入队）。返回 (ok, payload|原因)。
 
     走桌面端 `search_model_candidates`：同一套搜索词清洗与字段裁剪，
     插件不自己拼 Civitai 请求，也就不会长出第二套限流/代理口径。
     `cursor` 非空时取下一页；旧桌面端没有这个形参，此时退回第一页而不是报错。"""
-    args = [str(query or ""), int(limit or 8), bool(nsfw), str(types or "")]
-    if str(cursor or "").strip():
-        args = args + ["", str(cursor).strip()[:40]]
-    try:
-        raw = _rpc("search_model_candidates", args, 25.0)
-    except Exception:
-        if len(args) > 4:
-            try:
-                raw = _rpc("search_model_candidates", args[:4], 25.0)
-            except Exception:
-                return False, "桌面端未运行或搜索不可用（127.0.0.1:47531）"
-        else:
-            return False, "桌面端未运行或搜索不可用（127.0.0.1:47531）"
+    base = [str(query or ""), int(limit or 8), bool(nsfw), str(types or "")]
+    args = list(base)
+    if str(cursor or "").strip() or str(sort or "").strip():
+        args = base + ["", str(cursor or "").strip()[:40], str(sort or "").strip()[:32]]
+    raw = None
+    # 逐级退让：新桌面端 7 参 → 只有 cursor 的 6 参 → 旧桌面端 4 参。
+    # 只有「形参不匹配」才降档（老 EXE），C 站报错之类的真实失败原样抛出，不重复请求。
+    for attempt in (args, base + ["", str(cursor or "").strip()[:40]], base):
+        try:
+            raw = _rpc("search_model_candidates", attempt, 25.0)
+            break
+        except Exception as exc:
+            raw = None
+            text = str(exc)
+            if "positional" not in text and "takes" not in text and "参数" not in text:
+                break
+    if raw is None:
+        return False, "桌面端未运行或搜索不可用（127.0.0.1:47531）"
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
@@ -108,6 +113,50 @@ def search_candidates(query, limit=8, nsfw=False, types="", cursor=""):
             return False, "搜索返回格式异常"
     if not isinstance(raw, dict):
         return False, "搜索返回格式异常"
+    return True, raw
+
+
+def task_status(task_ids):
+    """按 task_id 取下载任务进度（只读）。返回 (ok, {"ok": True, "tasks": [...]})。"""
+    ids = {str(x) for x in (task_ids or []) if str(x or "").strip()}
+    if not ids:
+        return True, {"ok": True, "tasks": []}
+    try:
+        raw = _rpc("get_tasks", [], 8.0)
+    except Exception:
+        return False, "桌面端未运行或下载队列不可用（127.0.0.1:47531）"
+    rows = raw if isinstance(raw, list) else (raw.get("tasks") if isinstance(raw, dict) else None)
+    if not isinstance(rows, list):
+        return False, "下载队列返回格式异常"
+    keys = ("task_id", "filename", "status", "progress", "speed", "eta_s", "error",
+            "dest_dir", "routed_dir", "model_id", "version_id")
+    tasks = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("task_id") or row.get("id") or "") not in ids:
+            continue
+        item = {k: row.get(k) for k in keys}
+        item["task_id"] = str(item.get("task_id") or row.get("id") or "")
+        tasks.append(item)
+    return True, {"ok": True, "tasks": tasks}
+
+
+def resolve_local(refs):
+    """名字/版本号 → 本地是否已有（桌面端模型索引，只读）。返回 (ok, payload)。"""
+    if not isinstance(refs, list) or not refs:
+        return True, {"ok": True, "items": []}
+    try:
+        raw = _rpc("resolve_model_dependencies", [refs[:50]], 20.0)
+    except Exception:
+        return False, "桌面端未运行或本地模型索引不可用（127.0.0.1:47531）"
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return False, "本地索引返回格式异常"
+    if not isinstance(raw, dict):
+        return False, "本地索引返回格式异常"
     return True, raw
 
 

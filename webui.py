@@ -9922,7 +9922,8 @@ class Api:
         except (TypeError, ValueError):
             return ""
 
-    def search_model_candidates(self, query, limit=8, nsfw=False, types="", base_models="", cursor=""):
+    def search_model_candidates(self, query, limit=8, nsfw=False, types="", base_models="",
+                                cursor="", sort=""):
         """文件名 → C 站候选（只读、裁剪字段）。候选只用于选择，不入队。"""
         import model_deps
         from civitai_api import DOWNLOADABLE_FILE_TYPES, normalize_file_type
@@ -9942,6 +9943,8 @@ class Api:
             params["baseModels"] = str(base_models).strip()
         if str(cursor or "").strip():
             params["cursor"] = str(cursor).strip()[:40]
+        if str(sort or "").strip():
+            params["sort"] = str(sort).strip()[:32]
         try:
             data = self.api._get("/models", params)
         except Exception as e:

@@ -235,9 +235,84 @@ class ModelHealthTests(unittest.TestCase):
         finally:
             self.bridge._rpc = original
         self.assertTrue(ok)
-        self.assertEqual(calls[0], ["wdg", 8, False, "LORA", "", "20"])
-        self.assertEqual(calls[1], ["wdg", 8, False, "LORA"])   # 旧桌面端没有 cursor 形参
+        self.assertEqual(calls[0], ["wdg", 8, False, "LORA", "", "20", ""])  # 新桌面端（含 sort）
+        self.assertEqual(calls[-1], ["wdg", 8, False, "LORA"])               # 旧桌面端只剩 4 参
         self.assertEqual(payload["items"][0]["id"], 1)
+
+    def test_search_candidates_passes_sort_and_keeps_fallback(self):
+        calls = []
+
+        def fake_rpc(method, args=None, timeout=2.0):
+            calls.append(list(args or []))
+            return {"ok": True, "items": [], "next_cursor": ""}
+
+        original = self.bridge._rpc
+        self.bridge._rpc = fake_rpc
+        try:
+            ok, _payload = self.bridge.search_candidates("wdg", 12, False, "LORA", "", "Most Downloaded")
+        finally:
+            self.bridge._rpc = original
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], ["wdg", 12, False, "LORA", "", "", "Most Downloaded"])
+
+    def test_task_status_filters_ids_and_trims_fields(self):
+        calls = []
+
+        def fake_rpc(method, args=None, timeout=2.0):
+            calls.append(method)
+            return [
+                {"task_id": "t1", "filename": "a.safetensors", "status": "downloading",
+                 "progress": 42.5, "speed": 1000, "eta_s": 3, "error": "", "dest_dir": "",
+                 "routed_dir": "", "model_id": "1", "version_id": "2", "extra": "drop me"},
+                {"task_id": "t2", "filename": "b.safetensors", "status": "done", "progress": 100},
+            ]
+
+        original = self.bridge._rpc
+        self.bridge._rpc = fake_rpc
+        try:
+            ok, data = self.bridge.task_status(["t1"])
+        finally:
+            self.bridge._rpc = original
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], "get_tasks")
+        self.assertEqual([t["task_id"] for t in data["tasks"]], ["t1"])
+        self.assertEqual(data["tasks"][0]["progress"], 42.5)
+        self.assertNotIn("extra", data["tasks"][0])
+
+    def test_task_status_empty_and_offline(self):
+        ok, data = self.bridge.task_status([])
+        self.assertTrue(ok)
+        self.assertEqual(data["tasks"], [])
+
+        def broken_rpc(*_a, **_kw):
+            raise OSError("connection refused")
+
+        original = self.bridge._rpc
+        self.bridge._rpc = broken_rpc
+        try:
+            ok, msg = self.bridge.task_status(["t1"])
+        finally:
+            self.bridge._rpc = original
+        self.assertFalse(ok)
+        self.assertIn("桌面端未运行", msg)
+
+    def test_resolve_local_parses_desktop_json(self):
+        calls = []
+
+        def fake_rpc(method, args=None, timeout=2.0):
+            calls.append((method, args))
+            return json.dumps({"ok": True, "items": [
+                {"local": True, "local_name": "SDXL/base.safetensors"}]})
+
+        original = self.bridge._rpc
+        self.bridge._rpc = fake_rpc
+        try:
+            ok, data = self.bridge.resolve_local([{"name": "base.safetensors", "version_id": "2"}])
+        finally:
+            self.bridge._rpc = original
+        self.assertTrue(ok)
+        self.assertEqual(calls[0][0], "resolve_model_dependencies")
+        self.assertEqual(data["items"][0]["local_name"], "SDXL/base.safetensors")
 
     def test_search_and_download_report_desktop_offline(self):
         def broken_rpc(*_a, **_kw):
