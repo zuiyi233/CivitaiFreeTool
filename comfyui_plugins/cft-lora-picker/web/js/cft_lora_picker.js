@@ -14,15 +14,33 @@
 //      （拖拽把手改 inline width 时临时禁用 transition）；📂 成败都有 toast
 //      （「已在资源管理器打开」/「桌面端未运行」——顺带修掉旧版 reveal 漏 b64 编码的隐性 bug）。
 import { app } from "../../../scripts/app.js";
-import { clampPanelSize, computePanelPosition, clampCtxMenu, createDetailCache, nameB64 }
+import { clampPanelSize, computePanelPosition, clampCtxMenu, createDetailCache, nameB64,
+  sortByRecent, stepGridIndex }
   from "./cft_picker_logic.js";
 
 let DATA = null;            // { ok, desktop, items: [...] }
 let DATA_AT = 0;
 const DATA_TTL = 30000;
 
+// 「最近使用」只记名字（localStorage），用于排序；不写盘、不影响工作流
+const RECENT_KEY = "cftpk_recent";
+let RECENT = loadRecent();
+function loadRecent() {
+  try {
+    const v = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    return Array.isArray(v) ? v.filter(x => typeof x === "string") : [];
+  } catch { return []; }
+}
+function rememberRecent(names) {
+  const list = (names || []).map(x => String(x || "").replace(/\\/g, "/")).filter(Boolean);
+  if (!list.length) return;
+  RECENT = list.concat(RECENT.filter(n => !list.includes(n))).slice(0, 200);
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(RECENT)); } catch { }
+}
+
 let overlay = null;
 let escHandler = null;
+let kbHandler = null;
 
 const ACCENT = "#e05252";
 
@@ -107,6 +125,7 @@ const CSS = `
 .cftpk-card:hover { border-color: ${ACCENT}; }
 .cftpk-card.sel { border-color: ${ACCENT}; box-shadow: 0 0 0 1.5px ${ACCENT}; }
 .cftpk-card.hl { border-color: #7db4e0; box-shadow: 0 0 0 1.5px #7db4e0; }
+.cftpk-card.kb { outline: 2px solid #7db4e0; outline-offset: -2px; }
 .cftpk-card img { width: 100%; aspect-ratio: 4/3; object-fit: cover; display: block; background: #17171a; }
 .cftpk-card .cftpk-ph { width: 100%; aspect-ratio: 4/3; display: flex; align-items: center;
   justify-content: center; font-size: 26px; font-weight: 600; color: rgba(255,255,255,.85); }
@@ -481,7 +500,7 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
   for (const e of current) {
     if (e && e.name && e.on !== false) selMap.set(e.name, { sm: e.sm ?? 1, sc: e.sc ?? e.sm ?? 1 });
   }
-  const state = { q: "", base: "", fav: false, sort: "name", compact: false, nsfw: nsfwPref(),
+  const state = { q: "", base: "", fav: false, sort: "name", compact: false, nsfw: nsfwPref(), hi: 0,
     detail: null, detailK: 0,
     detailTab: "info",          // 详情侧栏当前 tab（info/prompt/comments）
     detailDraft: new Map() };   // name → 提示词草稿的用户输入主体（textarea 按条目记忆）
@@ -498,6 +517,7 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
   let ctxEl = null;          // 右键菜单元素
   let clickTimer = 0;        // 单击延时选中定时器（dblclick 时取消）
   let clickName = "";
+  let lastVisible = [];      // 当前渲染出来的可见条目（键盘导航用）
   let asideLeaveTimer = 0;   // 侧栏滑出动画结束后再真正收回
 
   const close = () => {
@@ -507,6 +527,7 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
     back.remove();
     overlay = null;
     if (escHandler) document.removeEventListener("keydown", escHandler);
+    if (kbHandler) document.removeEventListener("keydown", kbHandler);
   };
   escHandler = (ev) => {
     if (ev.key !== "Escape") return;
@@ -545,6 +566,28 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
   const countEl = root.querySelector(".cftpk-count");
 
   root.querySelector(".cftpk-x").addEventListener("click", close);
+  // 键盘导航：方向键移动高亮（网格按列跳）、Enter/Space 选中、/ 聚焦搜索；输入框里不抢键
+  kbHandler = (ev) => {
+    const tag = String(ev.target?.tagName || "").toUpperCase();
+    const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    if (ev.key === "/" && !typing) {
+      ev.preventDefault();
+      root.querySelector("[data-q]")?.focus();
+      return;
+    }
+    if (typing || tag === "BUTTON" || tag === "A") return;
+    if (ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") {
+      const it = lastVisible[state.hi];
+      if (it) { ev.preventDefault(); toggleSelect(it.name); }
+      return;
+    }
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(ev.key)) return;
+    if (!lastVisible.length) return;
+    ev.preventDefault();
+    state.hi = stepGridIndex(state.hi, gridCols(), lastVisible.length, ev.key);
+    paintHighlight();
+  };
+  document.addEventListener("keydown", kbHandler);
 
   // —— 弹窗可调大小（右下角把手）：拖拽实时改宽高、mouseup 记忆到 localStorage，双击回默认档 ——
   // v0.6：弹窗宽度加了 transition，拖拽期间临时禁用，避免 inline width 跟不上动画
@@ -786,6 +829,7 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
     if (state.sort === "dl") arr = arr.slice().sort((a, b) => (b.dl || 0) - (a.dl || 0));
     else if (state.sort === "size") arr = arr.slice().sort((a, b) => b.size_mb - a.size_mb);
     else if (state.sort === "new") arr = arr.slice().sort((a, b) => b.mtime - a.mtime);
+    else if (state.sort === "recent") arr = sortByRecent(arr, RECENT);
     return arr;
   }
 
@@ -811,6 +855,7 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
         <option value="dl"${state.sort === "dl" ? " selected" : ""}>按下载量</option>
         <option value="size"${state.sort === "size" ? " selected" : ""}>按大小</option>
         <option value="new"${state.sort === "new" ? " selected" : ""}>按最近添加</option>
+        <option value="recent"${state.sort === "recent" ? " selected" : ""}>按最近使用</option>
       </select>`;
     filters.innerHTML = html;
     filters.querySelectorAll("[data-base]").forEach(b =>
@@ -841,6 +886,21 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
     root.classList.toggle("with-detail", !!state.detail);
     renderDetail();
     bindCards(arr);
+    lastVisible = arr;
+    state.hi = arr.length ? Math.max(0, Math.min(arr.length - 1, Number(state.hi) || 0)) : -1;
+    paintHighlight();
+  }
+
+  function gridCols() {
+    const tpl = getComputedStyle(grid).gridTemplateColumns || "";
+    return Math.max(1, tpl.split(" ").filter(Boolean).length);
+  }
+
+  function paintHighlight() {
+    const cards = Array.from(grid.querySelectorAll(".cftpk-card"));
+    cards.forEach((c, i) => c.classList.toggle("kb", i === state.hi));
+    const cur = cards[state.hi];
+    if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" });
   }
 
   function bindCards(arr) {
@@ -1146,6 +1206,7 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
   function finalize(list, send) {
     const words = enrichListWithWords(list);
     if (injBox.checked) injectWordsToPrompt(words);
+    rememberRecent(list.map(x => x.name));
     send(list);
     close();
   }

@@ -6,6 +6,7 @@
 // 经典的两级向上会落到 /extensions/scripts/ 404；同级包 ANIMA_BOOSTER / BSS_FLSampler 同款。
 import { app } from "../../../scripts/app.js";
 import { openPicker, ensurePickerData } from "./cft_lora_picker.js";
+import { aliasKey, analyzeLoraRefs, moveEntry } from "./cft_picker_logic.js";
 
 // 节点里的 chips 只显示英文 lora_name，导入别人的工作流时对不上中文库。
 // 这里缓存「lora_name → 中文显示名」，数据到达后重绘一次；写回工作流的仍是英文 name。
@@ -73,6 +74,13 @@ const CSS = `
 .cft-ls-list { display: flex; flex-direction: column; gap: 4px; max-height: 168px; overflow-y: auto; }
 .cft-ls-chip { display: flex; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 5px;
   background: rgba(128,128,128,.14); border: 1px solid rgba(128,128,128,.28); }
+.cft-ls-chip.off { opacity: .45; }
+.cft-ls-chip:focus-visible { outline: 1.5px solid #e05252; outline-offset: 1px; }
+.cft-ls-chip.dragging { opacity: .35; }
+.cft-ls-chip.drop-before { box-shadow: inset 0 2px 0 #e05252; }
+.cft-ls-chip.drop-after { box-shadow: inset 0 -2px 0 #e05252; }
+.cft-ls-chip .ord { font-size: 9.5px; opacity: .45; min-width: 13px; text-align: right;
+  font-variant-numeric: tabular-nums; cursor: grab; }
 .cft-ls-chip .nm { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   cursor: pointer; }
 .cft-ls-chip .nm:hover { color: ${ACCENT}; }
@@ -105,6 +113,21 @@ const CSS = `
 .cft-hc .hw { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
 .cft-hc .hw span { font-size: 10.5px; background: rgba(224,82,82,.16); border: 1px solid rgba(224,82,82,.4);
   color: #ff9d9d; border-radius: 5px; padding: 1.5px 7px; }
+
+/* 工作流体检横幅：加载工作流后提示对不上的 LoRA 引用，显式动作、不静默改节点 */
+.cft-wf-banner { position: fixed; left: 12px; bottom: 84px; z-index: 9998; display: flex;
+  align-items: center; gap: 8px; padding: 7px 10px; border-radius: 8px;
+  background: #2a2a31; color: #e8e8ec; border: 1px solid #4a4a58;
+  box-shadow: 0 8px 24px rgba(0,0,0,.45); font-size: 12px;
+  font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif; }
+.cft-wf-banner .dot { width: 7px; height: 7px; border-radius: 50%; background: #e05252; flex: none; }
+.cft-wf-banner .txt b { font-weight: 600; }
+.cft-wf-banner button { font-size: 11px; padding: 3px 8px; border-radius: 5px; cursor: pointer;
+  color: inherit; border: 1px solid rgba(128,128,128,.45); background: rgba(128,128,128,.15); }
+.cft-wf-banner button:hover { border-color: #e05252; }
+.cft-wf-banner button.fix { border-color: #e05252; background: #e05252; color: #fff; }
+.cft-wf-banner button.x { border: none; background: none; opacity: .6; padding: 2px 4px; }
+.cft-wf-banner button.x:hover { opacity: 1; }
 `;
 
 let styleInjected = false;
@@ -359,7 +382,9 @@ function setupNode(node) {
       const safeNm = esc(zh || nm);
       const safeTip = esc(tip);
       const nameTip = esc(zh && zh !== nm ? nm + "（原名，工作流里保存的就是它）" : nm);
-      return `<div class="cft-ls-chip"${off ? ' style="opacity:.45"' : ""}>
+      return `<div class="cft-ls-chip${off ? " off" : ""}" data-i="${i}" draggable="true" tabindex="0"
+        role="listitem" aria-label="第 ${i + 1} 个：${safeNm}${off ? "（已停用）" : ""}">
+        <span class="ord" title="应用顺序（拖拽，或 Alt+↑/↓ 调整）">${i + 1}</span>
         <span class="nm" data-i="${i}" title="${nameTip}（点重新打开选择器）${safeTip}">${safeNm}</span>
         <input class="st" type="number" step="0.05" min="-10" max="10" value="${sm}" data-i="${i}" title="强度（模型与 CLIP 同值）">
         <button class="tgl" data-i="${i}" title="${off ? "已停用（保留在列表，执行时跳过）——点启用" : "点停用（保留在列表）"}">${off ? "▶" : "⏸"}</button>
@@ -392,6 +417,67 @@ function setupNode(node) {
       });
       s.addEventListener("mouseleave", hideHoverCard);
     });
+    // 拖拽排序 + 键盘重排：列表顺序就是应用顺序（执行时按顺序依次套 LoRA）
+    let dragFrom = -1;
+    const chipEls = () => Array.from(el.querySelectorAll(".cft-ls-chip"));
+    const focusChip = (idx) => {
+      const all = chipEls();
+      if (!all.length) return;
+      all[Math.max(0, Math.min(all.length - 1, idx))]?.focus();
+    };
+    chipEls().forEach(chip => {
+      chip.addEventListener("dragstart", (ev) => {
+        dragFrom = +chip.dataset.i;
+        chip.classList.add("dragging");
+        try { ev.dataTransfer.setData("text/plain", String(dragFrom)); ev.dataTransfer.effectAllowed = "move"; } catch { }
+      });
+      chip.addEventListener("dragend", () => {
+        dragFrom = -1;
+        chipEls().forEach(c => c.classList.remove("dragging", "drop-before", "drop-after"));
+      });
+      chip.addEventListener("dragover", (ev) => {
+        if (dragFrom < 0 || +chip.dataset.i === dragFrom) return;
+        ev.preventDefault();
+        const r = chip.getBoundingClientRect();
+        const after = ev.clientY > r.top + r.height / 2;
+        chipEls().forEach(c => c.classList.remove("drop-before", "drop-after"));
+        chip.classList.add(after ? "drop-after" : "drop-before");
+      });
+      chip.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        if (dragFrom < 0) return;
+        const r = chip.getBoundingClientRect();
+        const after = ev.clientY > r.top + r.height / 2;
+        let to = +chip.dataset.i + (after ? 1 : 0);
+        if (to > dragFrom) to -= 1;   // 目标在下方时，移除源项会让下标前移一位
+        const from = dragFrom;
+        dragFrom = -1;
+        setList(moveEntry(getList(), from, to));
+        focusChip(to);
+      });
+      chip.addEventListener("keydown", (ev) => {
+        const i = +chip.dataset.i;
+        const list = getList();
+        if (ev.key === "ArrowUp" && ev.altKey) { ev.preventDefault(); setList(moveEntry(list, i, i - 1)); focusChip(i - 1); }
+        else if (ev.key === "ArrowDown" && ev.altKey) { ev.preventDefault(); setList(moveEntry(list, i, i + 1)); focusChip(i + 1); }
+        else if (ev.key === "ArrowUp") { ev.preventDefault(); focusChip(i - 1); }
+        else if (ev.key === "ArrowDown") { ev.preventDefault(); focusChip(i + 1); }
+        else if (ev.key === "Enter") { ev.preventDefault(); open(); }
+        else if (ev.key === " " || ev.key === "Spacebar") {
+          ev.preventDefault();
+          const e = list[i];
+          if (e) e.on = e.on === false;
+          setList(list);
+          focusChip(i);
+        } else if (ev.key === "Delete" || ev.key === "Backspace") {
+          ev.preventDefault();
+          const next = list.slice();
+          next.splice(i, 1);
+          setList(next);
+          focusChip(Math.min(i, next.length - 1));
+        }
+      });
+    });
     el.querySelector(".pick").addEventListener("click", open);
     el.querySelector(".chain").addEventListener("click", () => expandChain(node, getList()));
     w.render = render;
@@ -417,67 +503,126 @@ function setupNode(node) {
 // 别人的工作流里 lora_name 是英文原名；本地文件可能已翻译成中文。ComfyUI 原生节点
 // 不认对照名，会直接报「Value not in list」。这里提供一个显式动作（画布右键），
 // 只在「当前值不在本地列表」时按对照名唯一命中改写，并在 toast 里列出每一处改动。
-function aliasKey(value) {
-  let text = String(value || "").replace(/\\/g, "/").split("/").pop() || "";
-  text = text.replace(/\.(safetensors|ckpt|pt|pth|bin|gguf|onnx|sft)$/i, "");
-  text = text.replace(/(?:[-_. ](?:fp16|fp32|fp8|bf16|int8|int4|pruned|noema|ema))+$/i, "");
-  text = text.replace(/[_-]+/g, " ");
-  return text.replace(/\s+/g, " ").trim().toLowerCase();
-}
-
-function buildAliasLookup(items) {
-  const map = new Map();
-  for (const it of items || []) {
-    if (!it?.name) continue;
-    const rel = String(it.name).replace(/\\/g, "/");
-    const values = [it.name, it.display, it.file, it.name_zh, it.display_zh].concat(it.aliases || []);
-    for (const value of values) {
-      const key = aliasKey(value);
-      if (!key) continue;
-      if (!map.has(key)) map.set(key, new Set());
-      map.get(key).add(rel);
-    }
-  }
-  return map;
-}
-
 async function repairLoraRefs() {
   const d = await ensurePickerData();
   const items = d?.items || [];
   if (!items.length) { toast("无法修复", "LoRA 库为空或 /cft/loras 不可用"); return; }
-  const valid = new Set(items.map(it => String(it.name).replace(/\\/g, "/")));
-  const lookup = buildAliasLookup(items);
-  const fixed = [], ambiguous = [], missing = [];
+  const res = analyzeLoraRefs(app.graph?._nodes || [], items);
+  const map = new Map(res.fixable.map(x => [x.ref, x.to]));
+  const fixed = [];
   for (const node of app.graph?._nodes || []) {
     const w = (node?.widgets || []).find(x => x.name === "lora_name");
     if (!w) continue;
     const cur = String(w.value ?? "");
-    if (!cur || valid.has(cur.replace(/\\/g, "/"))) continue;
-    const hits = Array.from(lookup.get(aliasKey(cur)) || []);
-    if (hits.length === 1) {
-      w.value = hits[0];
-      fixed.push(cur + " → " + hits[0]);
-    } else if (hits.length > 1) {
-      ambiguous.push(cur);
-    } else {
-      missing.push(cur);
-    }
+    const to = map.get(cur);
+    if (!to) continue;
+    w.value = to;
+    fixed.push(cur + " → " + to);
   }
   if (fixed.length) {
     app.graph.setDirtyCanvas(true, true);
     toast(`已按对照名修复 ${fixed.length} 个 LoRA 引用（未保存，确认后自行保存工作流）`,
       fixed.slice(0, 4).join("；") + (fixed.length > 4 ? " …" : ""));
-  } else if (ambiguous.length) {
-    toast("有引用对应多个本地文件，未改动", ambiguous.slice(0, 4).join("；"));
-  } else if (missing.length) {
-    toast("没有可对照的本地文件", "仍缺失：" + missing.slice(0, 4).join("；"));
+    scheduleWorkflowCheck(300);
+  } else if (res.ambiguous.length) {
+    toast("有引用对应多个本地文件，未改动", res.ambiguous.slice(0, 4).map(x => x.ref).join("；"));
+  } else if (res.missing.length) {
+    toast("没有可对照的本地文件", "仍缺失：" + res.missing.slice(0, 4).join("；"));
   } else {
     toast("没有需要修复的 LoRA 引用", "所有 lora_name 都能在本地找到");
   }
 }
 
+// ===== 工作流体检横幅（v0.7.0）=====
+// 加载工作流后自动体检 lora_name：能按对照名修的、命中多个文件的、本地确实没有的分开报；
+// 「按对照名修复」复用上面的显式修复，不静默改节点。横幅按「当前名单」去重，改名后才重报。
+let wfBanner = null;
+let wfSig = "";
+let wfDismissed = "";
+let wfTimer = 0;
+
+function hideWorkflowBanner() {
+  if (wfBanner) { wfBanner.remove(); wfBanner = null; }
+}
+
+function showWorkflowBanner(res) {
+  const sig = JSON.stringify([res.fixable.map(x => x.ref), res.ambiguous.map(x => x.ref), res.missing]);
+  if (!res.fixable.length && !res.ambiguous.length && !res.missing.length) {
+    wfSig = "";
+    hideWorkflowBanner();
+    return;
+  }
+  if (sig === wfSig && wfBanner) return;
+  wfSig = sig;
+  if (sig === wfDismissed) { hideWorkflowBanner(); return; }
+  hideWorkflowBanner();
+  const parts = [];
+  if (res.fixable.length) parts.push(`${res.fixable.length} 个可按对照名修复`);
+  if (res.ambiguous.length) parts.push(`${res.ambiguous.length} 个对应多个本地文件`);
+  if (res.missing.length) parts.push(`${res.missing.length} 个本地缺失`);
+  const box = document.createElement("div");
+  box.className = "cft-wf-banner";
+  box.innerHTML = `<span class="dot"></span>
+    <span class="txt">CFT：<b>${parts.join(" · ")}</b>（LoRA 引用）</span>
+    ${res.fixable.length ? '<button class="fix">按对照名修复</button>' : ""}
+    <button class="copy">复制名单</button>
+    <button class="x" title="本次先不看（工作流再变会重新提示）">✕</button>`;
+  document.body.appendChild(box);
+  wfBanner = box;
+  const fix = box.querySelector(".fix");
+  if (fix) fix.addEventListener("click", () => { repairLoraRefs().catch(e => console.error("[cft-lora-picker]", e)); });
+  box.querySelector(".copy").addEventListener("click", () => {
+    const lines = []
+      .concat(res.fixable.map(x => `${x.ref} → ${x.to}`))
+      .concat(res.ambiguous.map(x => `${x.ref} → ${x.hits.join(" / ")}`))
+      .concat(res.missing);
+    navigator.clipboard?.writeText(lines.join("\n"))
+      .then(() => toast("已复制 LoRA 引用名单", `${lines.length} 行`, "success"))
+      .catch(() => toast("复制失败", "浏览器剪贴板不可用", "warn"));
+  });
+  box.querySelector(".x").addEventListener("click", () => { wfDismissed = sig; hideWorkflowBanner(); });
+}
+
+async function checkWorkflowRefs() {
+  try {
+    const nodes = app.graph?._nodes || [];
+    if (!nodes.some(n => (n?.widgets || []).some(w => w?.name === "lora_name"))) {
+      hideWorkflowBanner();
+      return;
+    }
+    const d = await ensurePickerData();
+    const items = d?.items || [];
+    if (!items.length) return;
+    showWorkflowBanner(analyzeLoraRefs(nodes, items));
+  } catch (e) {
+    console.error("[cft-lora-picker] 工作流体检失败", e);
+  }
+}
+
+function scheduleWorkflowCheck(delay = 600) {
+  clearTimeout(wfTimer);
+  wfTimer = setTimeout(checkWorkflowRefs, delay);
+}
+
 app.registerExtension({
   name: "CFT.LoraStack",
+  async setup() {
+    try {
+      if (typeof app.loadGraphData === "function" && !app.__cftGraphHooked) {
+        app.__cftGraphHooked = true;
+        const orig = app.loadGraphData.bind(app);
+        app.loadGraphData = async function (...args) {
+          const r = await orig(...args);
+          scheduleWorkflowCheck(900);
+          return r;
+        };
+      }
+    } catch (e) { console.error("[cft-lora-picker] 工作流加载钩子安装失败", e); }
+    scheduleWorkflowCheck(1200);
+    setInterval(() => {
+      if (document.visibilityState === "visible") scheduleWorkflowCheck(0);
+    }, 15000);
+  },
   beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name === "LoraLoader") {
       // 展开为标准链的回退入口：只对带 cft_expanded 标记的节点追加菜单项

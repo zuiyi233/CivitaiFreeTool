@@ -60,6 +60,7 @@ jobs:
           node tests/test_firefox_parity.cjs
           node tests/test_extension_sources.cjs
           node tests/test_i18n_catalog.cjs
+          node tests/test_plugin_picker_logic.cjs
       - name: Run download page suites
         run: |
           # test_download_extras 暂时排除：workflow 结果面板在「渲染后再切完整视图」时会盖住图，
