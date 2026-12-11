@@ -27,7 +27,7 @@
 | ComfyUI 选图 / LoRA | [图像选择器](comfyui_plugins/cft-image-picker/README.md)从参考图库/资源库选图；[LoRA 选择器](comfyui_plugins/cft-lora-picker/README.md)可视化搜索、多选和展开标准链 |
 | 模型处置 | 持久标记永久买断（¥）与 Early Access 未解锁（E），扩展列表/徽章/弹层同步显示，EA 到期自动回落 |
 | 工作流分析 | 解析 ComfyUI JSON/PNG、Forge/A1111 参数、提示词和模型引用；2D 连线与 3D 沙盘只读展示 |
-| 扩展工作台 | 当前页/批量标签页提交、本机下载状态、侧栏、更新检查、完成通知、归档与参考图收藏 |
+| 扩展工作台 | 当前页/批量标签页提交、本机下载状态、侧栏、更新检查、完成通知、归档与参考图收藏；弹层聚合列表页统计，可一键发送本页未下载，资源库按 80 条服务端分页 |
 | AI 接入 | MCP、OpenAPI、SSE、CLI、webhook、Skill 与 HTTP；本机桥接、最小权限和显式确认边界 |
 | 外观与性能 | 亮暗主题、字体回退、卡片外观、快捷键、四档性能、前后台降占用与缓存 |
 
@@ -68,7 +68,7 @@ Release 同时附带两款扩展 ZIP，`manifest.json` 在压缩包根目录。*
 - **Firefox 1.9.3**：当前包未签名，通过 `about:debugging` 临时加载；长期安装需要 Mozilla 签名，不宣称已签名永久扩展。
 - 软件运行后，可发送当前模型页，或从当前/全部窗口勾选模型页批量发送；状态、更新检查、通知与归档能力以两款浏览器各自权限边界为准。
 
-详细说明：[Chrome](chrome-extension/README.md) · [Firefox](firefox-extension/README.md) · [扩展状态契约](docs/extension-model-status.md)。
+详细说明：[Chrome](chrome-extension/README.md) · [Firefox](firefox-extension/README.md) · [扩展状态契约](docs/extension-model-status.md) · [弹层信息架构](docs/extension-popup-ia.md)。
 
 ## 下载、整理与安全边界
 
