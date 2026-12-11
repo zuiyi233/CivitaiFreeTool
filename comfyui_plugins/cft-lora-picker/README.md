@@ -2,6 +2,8 @@
 
 CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一个「看得见图、搜得到、能多选」的加载器。
 
+当前版本：0.10.0。
+
 ## 功能
 
 - **CFT LoRA 堆栈（选择器）节点**：一个节点按顺序应用多个 LoRA（MODEL + CLIP 直通）。
@@ -52,6 +54,29 @@ CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一�
   **不依赖桌面端运行**；桌面端开着时自动增强（收藏星标、更新标记、📂 打开所在文件夹、远程抓图走桌面端代理配置）。
 - 本地没有预览图的 LoRA 自动从 C 站 CDN 补图（改写缩略档宽度，440px JPEG 落盘缓存）。
 
+## 体检 · 快照 · 下载队列（v0.10）
+
+- **一键修复并落盘**：修复前先存一份工作流快照（`<ComfyUI 用户目录>/cft-lora-picker/snapshots/`，
+  保留份数由设置 `snapshots_max` 决定）；有保存路径的工作流修完会调 `Comfy.SaveWorkflow` 自动保存，
+  没路径时明确提示 Ctrl+S；面板里的「↩ 撤销修复」可直接载回快照。修复本身仍然只改控件值，
+  不碰模型文件。
+- **提交前自动体检**：服务端包装 `execution.validate_prompt`，三档 `off / warn / strict`
+  （面板右上角切换，写进 `config.json`）。`strict` 只拦 `missing / ambiguous`
+  （`alias` 在节点执行时会按对照名自动对上，不拦），返回的是 ComfyUI 原生 400 错误结构，
+  不是另造一层提示。
+- **体检报告 + CLI**：面板「导出报告」出 Markdown；命令行
+  `python scripts/cft_health_cli.py 工作流.json --url http://127.0.0.1:8188 --out 报告.md`，
+  `--strict` 在有问题时退出码 1（可进 CI）。报告只写引用与版本，不含绝对路径与凭据。
+- **缺失依赖下载队列**：搜索到的候选点「排队」进入本机队列（`queue.json`），后台逐条交给桌面端；
+  支持停止 / 重试 / 移除 / 清理已结束，ComfyUI 重启后队列还在，下载完成后体检自动重跑。
+  队列只透传 `{model_id, version_id, file_ids}`，分流、去重、版本校验仍在桌面端。
+- **预设与触发词冲突**：选择器底部可把当前组合存成预设（名称 + 强度，跨工作流套用、可改名/删除）；
+  应用时若同一个触发词来自多个 LoRA，会明确提示是哪几个——只提示，不改你的选择。
+- **诊断与握手**：面板「诊断」或画布右键「CFT：诊断信息」读取 `/cft/diag`
+  （插件 / 桌面端版本、契约自检、队列计数、最近错误），可复制或下载 JSON。
+- **索引与缓存硬化**：LoRA 解析结果按 mtime + 侧车签名落盘缓存（冷启动不必重读全部侧车）；
+  缩略图缓存按设置 `thumb_cache_mb` 上限做 LRU 清理。
+
 ## 安装
 
 把整个 `cft-lora-picker` 目录复制到 `<ComfyUI>/custom_nodes/`，重启 ComfyUI。无第三方依赖（Pillow 随 ComfyUI 自带）。
@@ -71,6 +96,18 @@ cp -r comfyui_plugins/cft-lora-picker D:/ComfyUI_Mie_2026_V8.0/ComfyUI/custom_no
 | `POST /cft/translate {texts:[1-20 条]}` | 经桌面端 `translate_texts` RPC 批量翻译为简体中文，**只返回译文、不写盘**；桌面端离线/未配置翻译服务回 `{ok:false, desktop:false, msg}`，前端明确提示并保留原文 |
 | `GET /cft/detail?p=<b64url(name)>` | 单模型详情（选择器打开详情时按需调用）：`{ok, description, activation_text, comments, info:{…与 /cft/loras 条目同形}}`。`comments` 为 `<主干>_评论.txt` 全文（utf-8/replace 容错，读不到回空串）；5s 内存缓存（key=name+评论 mtime），评论/侧车改盘后最多 5s 或 mtime 变化即刷新 |
 | `POST /cft/reveal {p: <b64url(name)>}` | 经桌面端 47531 `/api/reveal` 打开所在文件夹 |
+| `POST /cft/check {refs:[{type,name}]}` | 只读体检：`ok / alias（唯一对照名） / ambiguous（多候选） / missing / unsupported`；单次 ≤300 条，索引按类型缓存 60s |
+| `GET /cft/thumb?u=<url>` | C 站样图缓存代理（只认 https + `image.civitai.com`，7 天 TTL，按 `thumb_cache_mb` 淘汰） |
+| `POST /cft/deps/search·download·status·local` | 经桌面端搜 C 站候选 / 单条加入桌面端下载 / 取任务进度 / 查本地是否已有 |
+| `GET /cft/hello` | 版本握手：`{protocol, plugin:{name,version}, comfyui, desktop:{ok,version}}` |
+| `GET/POST /cft/settings` | 插件设置：`preflight`（off\|warn\|strict）、`snapshots_max`、`thumb_cache_mb`、`queue_auto_recheck`、`preflight_types` |
+| `GET /cft/diag` | 诊断：版本、模型目录类型、队列计数、最近错误（不含路径与凭据） |
+| `GET /cft/preflight` | 最近一次提交前体检的结果与当前档位 |
+| `POST /cft/report {refs\|workflow\|prompt, meta}` | 体检报告：`{json, markdown, counts, problems}`；工作流按节点定义把 `widgets_values` 对回控件名，对不齐的节点列入 `skipped_nodes` |
+| `GET/POST /cft/snapshots`、`GET /cft/snapshots/get?id=`、`POST /cft/snapshots/delete` | 工作流快照（修复前留档、撤销载回） |
+| `GET/POST /cft/presets`、`POST /cft/presets/delete\|rename` | LoRA 堆叠预设（名称 + 强度，跨工作流复用） |
+| `GET/POST /cft/deps/queue`、`POST /cft/deps/queue/action {id, action}` | 落盘下载队列（`cancel / retry / remove / clear_done`） |
+| `GET/POST /cft/cache` | 缩略图缓存统计 / 按 `mb` 上限清理 |
 
 节点 JSON（`loras_json`，即工作流里保存的 widget 值）：
 
@@ -153,6 +190,9 @@ AI（或自动化脚本）操作本加载器的完整链路，全部走 HTTP 同
 
 - 节点本体在 Litegraph 画布上，节点内只渲染文字 chips；预览图只出现在选择器弹窗。
 - `.civitai.info` 缺失的条目只显示文件名与窝目录（约占库的 26%），其余字段为空（含 `nsfw`，按非 NSFW 处理）。
+- 提交前体检挂在 `execution.validate_prompt` 上，ComfyUI 若改了这个函数的签名，`strict` 会失效并打印
+  「提交前体检未挂载」；手动体检与面板不受影响。
+- 下载队列依赖桌面端在线；离线时条目停在「排队」并显式报原因，不会假装在下载。
 - 展开为标准链后，原堆栈节点会被移除（输出连线已重接到链尾）；这不是不可撤销操作——右键链上任一
   LoRA 节点选「↩ 收回为 CFT LoRA 堆栈」即可收回。收回只合并**连续串联段**（沿 MODEL 连线扩展，
   遇断线 / 非展开节点 / 分叉即停）；展开后被手动改动过连线或强度的，收回时按当前实际链序与现值合并。

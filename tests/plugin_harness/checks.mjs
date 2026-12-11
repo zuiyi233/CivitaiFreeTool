@@ -24,13 +24,21 @@ async function withPage(options, fn) {
 function track(page) {
   const errors = [];
   const searches = [];
+  const posts = { settings: [], report: [], queue: [], snapshots: [], collect: [] };
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("request", (req) => {
-    if (req.method() === "POST" && req.url().includes("/cft/deps/search")) {
-      try { searches.push(JSON.parse(req.postData() || "{}")); } catch { /* 非 JSON 忽略 */ }
-    }
+    if (req.method() !== "POST") return;
+    const url = req.url();
+    let body = null;
+    try { body = JSON.parse(req.postData() || "{}"); } catch { /* 非 JSON 忽略 */ }
+    if (url.includes("/cft/deps/search")) searches.push(body || {});
+    if (url.includes("/cft/settings")) posts.settings.push(body || {});
+    if (url.includes("/cft/report")) posts.report.push(body || {});
+    if (url.includes("/cft/deps/queue")) posts.queue.push(body || {});
+    if (url.includes("/cft/snapshots")) posts.snapshots.push(body || {});
+    if (url.includes("/cftimg/collect")) posts.collect.push(body || {});
   });
-  return { errors, searches };
+  return { errors, searches, posts };
 }
 
 async function openHealth(page, nodes) {
@@ -54,7 +62,7 @@ async function triggerMenu(page) {
 export async function runHealth(base) {
   return withPage({ viewport: { width: 1280, height: 900 } }, async (page) => {
     page._base = base;
-    const { errors, searches } = track(page);
+    const { errors, searches, posts } = track(page);
     await openHealth(page, HEALTH_NODES);
     await page.waitForSelector(".cft-wh-banner", { timeout: 15000 });
     assert.match(await page.locator(".cft-wh-banner").innerText(), /3 个模型引用对不上本地/);
@@ -62,6 +70,18 @@ export async function runHealth(base) {
 
     await page.locator(".cft-wh-banner .open").click();
     await page.waitForSelector(".cft-wh-panel");
+
+    // 提交前体检档位：改一次就写回插件设置
+    await page.selectOption('.cft-wh-head [data-role="preflight"]', "strict");
+    await page.waitForTimeout(250);
+    assert.ok(posts.settings.some((b) => (b.settings || b).preflight === "strict"),
+      "preflight setting is posted");
+
+    // 诊断面板
+    await page.locator('[data-act="diag"]').click();
+    await page.waitForSelector(".cft-wh-diag pre");
+    assert.match(await page.locator(".cft-wh-diag pre").innerText(), /plugin/);
+    await page.locator('.cft-wh-diag [data-act="x"]').click();
     assert.equal(await page.locator(".cft-wh-row").count(), 3, "three problem rows");
     assert.deepEqual(await page.$$eval(".cft-wh-row .ty", (els) => els.map((e) => e.textContent)),
       ["LoRA", "Checkpoint", "VAE"]);
@@ -89,6 +109,7 @@ export async function runHealth(base) {
 
     await page.locator('.cft-wh-panel [data-fix]').first().click();
     await page.waitForTimeout(900);
+    assert.ok(posts.snapshots.length >= 1, "fix takes a snapshot first");
     assert.equal(await page.evaluate(() => window.__app.graph._nodes[0].widgets[0].value),
       "Qwen2.1-白龙娘.safetensors");
     await page.waitForTimeout(700);
@@ -114,6 +135,12 @@ export async function runHealth(base) {
     const toasts = await page.evaluate(() => window.__toasts || []);
     assert.ok(toasts.some((t) => /下载完成/.test(String(t.summary || ""))), JSON.stringify(toasts));
 
+    // 排队（写进服务端队列，跨重启可见）
+    await page.locator('.cft-wh-cand [data-enq="0"]').click();
+    await page.waitForTimeout(400);
+    assert.ok(posts.queue.some((b) => Array.isArray(b.items) && b.items.length === 1), "queue post");
+    assert.match(await page.locator(".cft-wh-queue").innerText(), /下载队列/);
+
     await page.locator("[data-more]").click();
     await page.waitForFunction(() => document.querySelectorAll(".cft-wh-cand .c").length === 2,
       null, { timeout: 25000 });
@@ -130,8 +157,14 @@ export async function runHealth(base) {
     assert.equal(await page.locator(".cft-wh-banner").count(), 0, "banner disappears when clean");
     assert.match(await page.locator(".cft-wh-panel").innerText(), /没有需要处理的模型引用/);
 
+    // 体检报告导出（请求带 refs 与工作流名）
+    await page.locator('[data-act="report"]').click();
+    await page.waitForTimeout(400);
+    assert.ok(posts.report.length >= 1, "report posted");
+    assert.ok((posts.report.at(-1).refs || []).length >= 1, "report carries refs");
+
     assert.deepEqual(errors, [], "no page errors");
-    console.log("PASS health: banner/panel/type-filter/node-focus/keyboard/ignore/fix/search/sort/thumb/progress/local/more/empty");
+    console.log("PASS health: banner/panel/settings/diag/snapshot/fix/search/sort/thumb/queue/report/more/empty");
   });
 }
 
@@ -238,10 +271,51 @@ export async function runStack(base) {
   });
 }
 
+export async function runPicker(base) {
+  return withPage({ viewport: { width: 1280, height: 900 } }, async (page) => {
+    const errors = [];
+    const posts = { presets: [] };
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("request", (req) => {
+      if (req.method() !== "POST" || !req.url().includes("/cft/presets")) return;
+      let body = null;
+      try { body = JSON.parse(req.postData() || "{}"); } catch { /* 忽略 */ }
+      posts.presets.push(body || {});
+    });
+    await page.addInitScript(() => {
+      window.prompt = () => "验收预设";
+      window.confirm = () => true;
+    });
+    await page.goto(base + "/");
+    await page.waitForSelector(".cftpk-card", { timeout: 20000 });
+    assert.ok(await page.locator(".cftpk-card .cftpk-ph").count() >= 1,
+      "无预览图的卡片显示占位块");
+    await page.locator(".cftpk-card").nth(0).click();
+    await page.waitForTimeout(400);
+    await page.locator(".cftpk-card").nth(1).click();
+    await page.waitForTimeout(400);
+    assert.match(await page.locator(".cftpk-count").innerText(), /已选 2/);
+    await page.locator("[data-preset-save]").click();
+    await page.waitForFunction(() => {
+      const sel = document.querySelector("[data-preset]");
+      return sel && Array.from(sel.options).some((o) => o.textContent.includes("验收预设"));
+    }, null, { timeout: 10000 });
+    assert.equal((posts.presets.at(-1).items || []).length, 2, "预设带上当前选择");
+    await page.locator(".cftpk-clear").click();
+    await page.waitForTimeout(200);
+    assert.match(await page.locator(".cftpk-count").innerText(), /已选 0/);
+    await page.selectOption("[data-preset]", "p1");
+    await page.waitForTimeout(400);
+    assert.match(await page.locator(".cftpk-count").innerText(), /已选 2/, "预设套用回选择");
+    assert.deepEqual(errors, [], "no page errors");
+    console.log("PASS picker: placeholder / preset save / preset apply");
+  });
+}
+
 export async function runImgs(base) {
   return withPage({ viewport: { width: 1280, height: 860 } }, async (page) => {
     const errors = [];
-    page.on("pageerror", (e) => errors.push(e.message));
+    const { posts } = track(page);
     await page.addInitScript(() => {
       localStorage.setItem("cftip_recent", JSON.stringify(["reference:2"]));
     });
@@ -281,7 +355,24 @@ export async function runImgs(base) {
     await page.keyboard.press("/");
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-q") !== null), true);
 
+    // output 源 + 对比 + 收藏
+    await page.locator('[data-src="output"]').click();
+    await page.waitForFunction(() => document.querySelectorAll(".cftip-card").length === 2,
+      null, { timeout: 15000 });
+    assert.match(await page.evaluate(() => document.querySelector(".cftip-card").dataset.key), /^output:/);
+    await page.locator(".cftip-card .cftip-mt").nth(0).click();
+    await page.locator(".cftip-card .cftip-mt").nth(1).click();
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator("[data-compare]").isEnabled(), true);
+    await page.locator("[data-compare]").click();
+    await page.waitForSelector(".cftip-cmp .cell");
+    assert.equal(await page.locator(".cftip-cmp .cell").count(), 2, "compare shows two images");
+    await page.locator(".cftip-cmp [data-x]").click();
+    await page.locator("[data-collect]").click();
+    await page.waitForTimeout(500);
+    assert.ok(posts.collect.some((b) => (b.items || []).length === 2), "collect posts both items");
+
     assert.deepEqual(errors, [], "no page errors");
-    console.log("PASS image picker: keyboard/multi-select/batch apply/recent sort/search focus");
+    console.log("PASS image picker: keyboard/multi-select/batch apply/sort/output/compare/collect");
   });
 }

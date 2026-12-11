@@ -1,0 +1,268 @@
+# -*- coding: utf-8 -*-
+"""插件 HTTP 路由回归：用 stub 的 aiohttp.web / server 直接调 handler。
+
+不启动 ComfyUI、不联网；桌面端未运行（urlopen 直接失败）时验证降级响应。
+"""
+import asyncio
+import importlib
+import json
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LORA = ROOT / "comfyui_plugins" / "cft-lora-picker"
+IMG = ROOT / "comfyui_plugins" / "cft-image-picker"
+
+
+class _Resp(dict):
+    def __init__(self, data, status=200, body=None, content_type=None, headers=None):
+        super().__init__(data=data, status=status, body=body,
+                         content_type=content_type, headers=headers or {})
+
+
+class _Web(types.ModuleType):
+    def json_response(self, data=None, status=200, **kw):
+        return _Resp(data, status, **kw)
+
+    def Response(self, body=b"", content_type="", headers=None, status=200):  # noqa: N802
+        return _Resp({}, status, body=body, content_type=content_type, headers=headers or {})
+
+
+def _aiohttp():
+    web = _Web("aiohttp.web")
+    mod = types.ModuleType("aiohttp")
+    mod.web = web
+    return mod, web
+
+
+class _Routes:
+    def __init__(self):
+        self.registered = {}
+
+    def _decorator(self, method):
+        def deco(path):
+            def wrap(fn):
+                self.registered[(method, path)] = fn
+                return fn
+            return wrap
+        return deco
+
+    def get(self, path):
+        return self._decorator("GET")(path)
+
+    def post(self, path):
+        return self._decorator("POST")(path)
+
+
+class _FolderPaths(types.ModuleType):
+    def __init__(self, root):
+        super().__init__("folder_paths")
+        self.root = Path(root)
+        (self.root / "user").mkdir(parents=True, exist_ok=True)
+        (self.root / "temp").mkdir(parents=True, exist_ok=True)
+        (self.root / "output").mkdir(parents=True, exist_ok=True)
+        (self.root / "loras").mkdir(parents=True, exist_ok=True)
+        self.files = {"loras": {}}
+        self.folder_names_and_paths = {"loras": ([str(self.root / "loras")], set())}
+
+    def get_user_directory(self):
+        return str(self.root / "user")
+
+    def get_temp_directory(self):
+        return str(self.root / "temp")
+
+    def get_output_directory(self):
+        return str(self.root / "output")
+
+    def get_input_directory(self):
+        return str(self.root / "input")
+
+    def get_filename_list(self, kind):
+        return list(self.files.get(kind) or {})
+
+    def get_full_path(self, kind, rel):
+        return (self.files.get(kind) or {}).get(rel)
+
+    def get_folder_paths(self, kind):
+        return [str(self.root / kind)] if (self.root / kind).is_dir() else []
+
+    def filter_files_content_types(self, names, _types):
+        return list(names)
+
+
+class _Req:
+    def __init__(self, body=None, query=None, method="POST"):
+        self._body = json.dumps(body).encode("utf-8") if body is not None else b""
+        self.rel_url = types.SimpleNamespace(query=query or {})
+        self.method = method
+
+    async def read(self):
+        return self._body
+
+
+class _Nodes(types.ModuleType):
+    def __init__(self):
+        super().__init__("nodes")
+
+        class _LoraLoader:
+            def load_lora(self, model, clip, name, sm, sc):
+                return (model, clip)
+
+        self.LoraLoader = _LoraLoader
+        self.NODE_CLASS_MAPPINGS = {}
+
+
+class RouteTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        saved = {}
+        for name in ("folder_paths", "nodes", "aiohttp", "aiohttp.web", "server",
+                     "cft_lora_picker", "cft_image_picker"):
+            saved[name] = sys.modules.get(name)
+        self._saved = saved
+        self.addCleanup(self._restore)
+        sys.modules["folder_paths"] = _FolderPaths(self.root)
+        sys.modules["nodes"] = _Nodes()
+        aiohttp, web = _aiohttp()
+        sys.modules["aiohttp"] = aiohttp
+        sys.modules["aiohttp.web"] = web
+        self.routes = _Routes()
+        server = types.ModuleType("server")
+        server.PromptServer = types.SimpleNamespace(instance=types.SimpleNamespace(routes=self.routes))
+        sys.modules["server"] = server
+        # 把插件拷到临时目录，避免状态写进仓库
+        self.pkg_lora = self.root / "cft_lora_picker"
+        shutil.copytree(LORA, self.pkg_lora, ignore=shutil.ignore_patterns("__pycache__", "data"))
+        sys.path.insert(0, str(self.root))
+        self.addCleanup(sys.path.remove, str(self.root))
+        for name in [k for k in list(sys.modules) if k.startswith("cft_")]:
+            sys.modules.pop(name, None)
+        self.lora = importlib.import_module("cft_lora_picker")
+        self.routes_lora = importlib.import_module("cft_lora_picker.server_routes")
+
+    def _restore(self):
+        for name, mod in self._saved.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod
+
+    def call(self, method, path, body=None, query=None):
+        handler = self.routes.registered.get((method, path))
+        self.assertIsNotNone(handler, "路由未注册：%s %s" % (method, path))
+        return asyncio.run(handler(_Req(body, query, method)))
+
+    # ---- 通用 ----
+
+    def test_hello_and_settings(self):
+        hello = self.call("GET", "/cft/hello")
+        self.assertTrue(hello["data"]["ok"])
+        self.assertEqual(hello["data"]["plugin"]["version"], self.lora.VERSION)
+        settings = self.call("GET", "/cft/settings")
+        self.assertEqual(settings["data"]["settings"]["preflight"], "warn")
+        saved = self.call("POST", "/cft/settings", {"settings": {"preflight": "strict"}})
+        self.assertEqual(saved["data"]["settings"]["preflight"], "strict")
+        bad = self.call("POST", "/cft/settings", {"preflight": "nope"})
+        self.assertEqual(bad["status"], 400)
+
+    def test_presets_crud(self):
+        created = self.call("POST", "/cft/presets", {"name": "人像", "items": [{"name": "a.safetensors"}]})
+        self.assertTrue(created["data"]["ok"])
+        preset_id = created["data"]["preset"]["id"]
+        listed = self.call("GET", "/cft/presets")
+        self.assertEqual([p["id"] for p in listed["data"]["items"]], [preset_id])
+        renamed = self.call("POST", "/cft/presets/rename", {"id": preset_id, "name": "风景"})
+        self.assertTrue(renamed["data"]["ok"])
+        self.assertEqual(renamed["data"]["items"][0]["name"], "风景")
+        deleted = self.call("POST", "/cft/presets/delete", {"id": preset_id})
+        self.assertTrue(deleted["data"]["ok"])
+        self.assertEqual(self.call("GET", "/cft/presets")["data"]["items"], [])
+
+    def test_snapshots_roundtrip(self):
+        created = self.call("POST", "/cft/snapshots",
+                            {"workflow": {"nodes": [{"id": 1}]}, "label": "修复前"})
+        snap = created["data"]["snapshot"]
+        listed = self.call("GET", "/cft/snapshots")
+        self.assertEqual(listed["data"]["items"][0]["id"], snap["id"])
+        got = self.call("GET", "/cft/snapshots/get", query={"id": snap["id"]})
+        self.assertEqual(got["data"]["snapshot"]["workflow"]["nodes"][0]["id"], 1)
+        missing = self.call("GET", "/cft/snapshots/get", query={"id": "../../x"})
+        self.assertEqual(missing["status"], 404)
+        deleted = self.call("POST", "/cft/snapshots/delete", {"id": snap["id"]})
+        self.assertTrue(deleted["data"]["ok"])
+
+    def test_report_from_refs_and_workflow(self):
+        good = self.root / "loras" / "ok.safetensors"
+        good.write_bytes(b"x")
+        sys.modules["folder_paths"].files["loras"]["ok.safetensors"] = str(good)
+        out = self.call("POST", "/cft/report", {"refs": [
+            {"type": "loras", "name": "missing.safetensors"},
+            {"type": "loras", "name": "ok.safetensors"},
+        ]})
+        self.assertEqual(out["data"]["problems"], 1)
+        self.assertIn("missing.safetensors", out["data"]["markdown"])
+        wf = self.call("POST", "/cft/report", {"workflow": {"nodes": [
+            {"id": 1, "type": "VAELoader", "widgets_values": ["vae.safetensors"]},
+        ]}})
+        self.assertEqual(wf["data"]["problems"], 0)
+        self.assertEqual(wf["data"]["counts"]["unsupported"], 1)
+
+    def test_queue_enqueue_and_list(self):
+        self.routes_lora.queue.AUTOSTART = False
+        self.addCleanup(setattr, self.routes_lora.queue, "AUTOSTART", True)
+        enq = self.call("POST", "/cft/deps/queue", {"items": [
+            {"model_id": "1", "version_id": "2", "file_ids": ["3"], "name": "m"}]})
+        self.assertEqual(enq["data"]["added"], 1)
+        listed = asyncio.run(self.routes.registered[("GET", "/cft/deps/queue")](
+            _Req(None, None, "GET")))
+        self.assertEqual(len(listed["data"]["items"]), 1)
+        action = self.call("POST", "/cft/deps/queue/action", {"action": "cancel",
+                                                              "id": enq["data"]["items"][0]["id"]})
+        self.assertTrue(action["data"]["ok"])
+
+    def test_cache_stats(self):
+        cache = self.call("GET", "/cft/cache")
+        self.assertTrue(cache["data"]["ok"])
+        self.assertIn("files", cache["data"]["stats"])
+
+
+class ImageRouteTests(RouteTests):
+    def setUp(self):
+        super().setUp()
+        self.pkg_img = self.root / "cft_image_picker"
+        shutil.copytree(IMG, self.pkg_img, ignore=shutil.ignore_patterns("__pycache__", "data"))
+        for name in [k for k in list(sys.modules) if k.startswith("cft_image_picker")]:
+            sys.modules.pop(name, None)
+        pkg_mod = types.ModuleType("cft_image_picker")
+        pkg_mod.__path__ = [str(self.pkg_img)]
+        pkg_mod.VERSION = "0.5.0"
+        sys.modules["cft_image_picker"] = pkg_mod
+        self.img = pkg_mod
+        self.routes_img = importlib.import_module("cft_image_picker.server_routes")
+        self.routes_img.register_routes()
+
+    def test_hello_and_output_library(self):
+        hello = self.call("GET", "/cftimg/hello")
+        self.assertEqual(hello["data"]["plugin"]["version"], self.img.VERSION)
+        (self.root / "output" / "a.png").write_bytes(b"x" * 12)
+        lib = self.call("GET", "/cftimg/library", query={"src": "output"})
+        self.assertEqual(lib["data"]["src"], "output")
+        self.assertEqual(lib["data"]["total"], 1)
+        self.assertEqual(lib["data"]["items"][0]["src"], "output")
+
+    def test_collect_missing_file_is_explicit(self):
+        out = self.call("POST", "/cftimg/collect", {"items": [
+            {"src": "output", "id": "missing.png"}]})
+        self.assertTrue(out["data"]["ok"])
+        self.assertEqual(out["data"]["saved"], 0)
+        self.assertEqual(out["data"]["results"][0]["reason"], "missing")
+
+
+if __name__ == "__main__":
+    unittest.main()

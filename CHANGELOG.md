@@ -4,6 +4,27 @@
 >
 > 本次版本轨：桌面 2 系列（当前 2.13.7），Chrome 2.8.6 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
 
+## 插件 0.10.0 / 0.5.0：体检闭环、下载队列与选择器增强
+
+> 桌面端仍为 2.13.8；本批只改 ComfyUI 插件（`comfyui_plugins/`），替换 `custom_nodes` 后重启 ComfyUI 生效。
+> 插件不走桌面 EXE 内置，六附件与 2.13.8 Release 不需要重发。
+
+- **cft-lora-picker 0.10.0**
+  - 修复前自动留工作流快照（`snapshots/`，按 `snapshots_max` 淘汰），有路径的工作流修完自动保存，
+    面板「↩ 撤销修复」可载回；修复仍只改控件值。
+  - 提交前自动体检：包装 `execution.validate_prompt`，三档 `off / warn / strict`；
+    strict 只拦 `missing / ambiguous`，回 ComfyUI 原生 400 结构。
+  - 体检报告：面板导出 Markdown；`scripts/cft_health_cli.py` 支持 `--strict` 退出码，报告不含路径与凭据。
+  - 落盘下载队列：排队 / 停止 / 重试 / 移除 / 清理已结束，重启 ComfyUI 保留；完成后自动重检。
+  - LoRA 堆栈预设（跨工作流套用、改名/删除）与触发词重复提示。
+  - 诊断面板与 `/cft/hello` 版本握手；扫描索引按签名落盘、缩略图缓存按上限 LRU 清理。
+- **cft-image-picker 0.5.0**
+  - 新增 output 生成图源（服务端枚举 + 路径校验 + 分页/排序）。
+  - 批量「收藏到参考图库」（逐条独立成败，桌面端离线明确报错）。
+  - 2-4 张并排对比视图（大图 + 尺寸/底模/目录/提示词摘要）。
+- **验证**：新增 4 个 Python 测试文件（状态/快照/预设、引用与规则镜像、队列、预检、路由、
+  CLI、output 源），`tests/plugin_harness` 扩到五组（新增 picker 预设与 output/对比/收藏）。
+
 ## v2.13.8：ComfyUI 插件（体检 / 下载闭环 / 图片选择器）与桌面端候选样图
 
 > 桌面端 2.13.7 → 2.13.8；Chrome 2.8.6 / Firefox 1.9.3 版本轨不变。

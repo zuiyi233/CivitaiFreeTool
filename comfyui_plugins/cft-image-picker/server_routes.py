@@ -26,7 +26,7 @@ import folder_paths
 from aiohttp import web
 from server import PromptServer
 
-from . import desktop_bridge
+from . import desktop_bridge, diag, output_source, state
 
 _THUMB_W = 440
 _HERO_W = 720
@@ -155,6 +155,24 @@ def _library_input(qs):
     })
 
 
+def _library_output(qs):
+    """output 源：本地 output 目录里的图片（生成结果），服务端枚举 + 分页。"""
+    cfg = state.config()
+    page = max(1, _int(qs.get("page"), 1))
+    page_size = _clamp(_int(qs.get("page_size"), cfg.get("output_page_size") or 60),
+                       1, _PAGE_SIZE_MAX)
+    total, rows, capped = output_source.list_images(
+        q=str(qs.get("q", "") or ""),
+        page=page, page_size=page_size,
+        sort=str(qs.get("sort", "") or "time_desc"))
+    return web.json_response({
+        "ok": True, "desktop": False, "src": "output",
+        "total": total, "page": page, "page_size": page_size, "capped": capped,
+        "items": [output_source.public_row(r) for r in rows],
+        "facets": {"base": {}}, "collections": [],
+    })
+
+
 def _qesc(s):
     from urllib.parse import quote
     return quote(str(s), safe="")
@@ -242,6 +260,8 @@ async def _handle_library(request):
         return _library_input(qs)
     if src == "media":
         return _library_media(qs)
+    if src == "output":
+        return _library_output(qs)
 
     collection = str(qs.get("collection", "all") or "all")
     page = _clamp(_int(qs.get("page"), 1), 1, 100000)
@@ -293,6 +313,20 @@ async def _handle_preview(request):
             return web.json_response({"ok": False, "msg": "input 文件不存在"}, status=404)
         try:
             key = hashlib.sha1(("input|%s|%s|%d" % (rel, os.path.getmtime(full), _THUMB_W))
+                               .encode()).hexdigest()[:24]
+            data = _jpeg_bytes(full, key)
+        except Exception as e:
+            return web.json_response({"ok": False, "msg": str(e)[:160]}, status=502)
+        return web.Response(body=data, content_type="image/jpeg",
+                            headers={"Cache-Control": "private, max-age=86400"})
+
+    if src == "output":
+        rel = str(qs.get("id", "") or "")
+        full = output_source.resolve(rel)
+        if not full:
+            return web.json_response({"ok": False, "msg": "output 文件不存在"}, status=404)
+        try:
+            key = hashlib.sha1(("output|%s|%s|%d" % (rel, os.path.getmtime(full), _THUMB_W))
                                .encode()).hexdigest()[:24]
             data = _jpeg_bytes(full, key)
         except Exception as e:
@@ -419,6 +453,11 @@ async def _handle_resolve(request):
     src = str(body.get("src") or "reference")
     if src == "input":
         out = _resolve_input(body)
+    elif src == "output":
+        rel = str(body.get("id") or body.get("path") or "").strip()
+        full = output_source.resolve(rel)
+        out = {"ok": True, "src": "output", "id": rel, "path": full or "",
+               "exists": bool(full)}
     elif src == "media":
         out = _resolve_media(body)
     else:
@@ -479,6 +518,82 @@ async def _handle_translate(request):
     return web.json_response({"ok": True, "items": data})
 
 
+async def _handle_hello(request):
+    loop = asyncio.get_running_loop()
+    desktop = await loop.run_in_executor(None, diag._desktop)
+    return web.json_response({
+        "ok": True, "protocol": diag.PROTOCOL,
+        "plugin": {"name": "cft-image-picker", "version": diag.VERSION},
+        "comfyui": diag._comfyui_version(), "desktop": desktop,
+    })
+
+
+async def _handle_diag(request):
+    loop = asyncio.get_running_loop()
+    return web.json_response(await loop.run_in_executor(None, diag.collect))
+
+
+async def _handle_settings_get(request):
+    return web.json_response({"ok": True, "settings": state.config()})
+
+
+async def _handle_settings_post(request):
+    try:
+        body = json.loads((await request.read()).decode("utf-8", "replace") or "{}")
+    except Exception:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    patch = body.get("settings") if isinstance(body.get("settings"), dict) else body
+    allowed = {k: patch[k] for k in state.CONFIG_DEFAULTS if k in patch}
+    return web.json_response({"ok": True, "settings": state.update_config(allowed)})
+
+
+def _collect_one(item, collection):
+    """单条收藏：按来源解析出本地绝对路径，再交给桌面端入库。"""
+    src = str(item.get("src") or "output")
+    if src == "output":
+        full = output_source.resolve(item.get("id") or item.get("path"))
+    elif src == "input":
+        rel = str(item.get("id") or item.get("path") or "")
+        full = _input_full_path(rel)
+    elif src == "media":
+        full = str(_resolve_media(item).get("path") or "")
+    else:
+        full = str(_resolve_reference(item).get("path") or "")
+    if not full or not os.path.isfile(full):
+        return {"ok": False, "reason": "missing", "id": str(item.get("id") or "")[:200],
+                "src": src, "msg": "文件不存在或已移动，重新选一次"}
+    result = save_to_reference_impl({"localPath": full, "collection": collection})
+    result["id"] = str(item.get("id") or os.path.basename(full))[:200]
+    result["src"] = src
+    return result
+
+
+async def _handle_collect(request):
+    """POST /cftimg/collect {items:[{src,id,path}], collection}：批量收藏进参考图库。
+
+    逐条独立成败：一条失败不拖累其它条（前端按 id 标状态）。桌面端离线时
+    每条都会回 {ok:false, desktop:false, reason:desktop_offline}，不假装成功。"""
+    try:
+        body = json.loads((await request.read()).decode("utf-8", "replace") or "{}")
+    except Exception:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    items = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not items:
+        return web.json_response({"ok": False, "msg": "items 需为非空数组"}, status=400)
+    collection = str(body.get("collection") or "")[:120]
+    loop = asyncio.get_running_loop()
+    results = []
+    for item in items[:50]:
+        if not isinstance(item, dict):
+            continue
+        results.append(await loop.run_in_executor(None, _collect_one, item, collection))
+    saved = sum(1 for r in results if r.get("ok") and not r.get("already"))
+    return web.json_response({"ok": True, "results": results, "saved": saved,
+                              "total": len(results)})
+
+
 def register_routes():
     routes = PromptServer.instance.routes
     routes.get("/cftimg/library")(_handle_library)
@@ -487,5 +602,11 @@ def register_routes():
     routes.post("/cftimg/reveal")(_handle_reveal)
     routes.post("/cftimg/save_to_reference")(_handle_save_to_reference)
     routes.post("/cftimg/translate")(_handle_translate)
+    routes.get("/cftimg/hello")(_handle_hello)
+    routes.get("/cftimg/diag")(_handle_diag)
+    routes.get("/cftimg/settings")(_handle_settings_get)
+    routes.post("/cftimg/settings")(_handle_settings_post)
+    routes.post("/cftimg/collect")(_handle_collect)
     print("[cft-image-picker] 路由已注册：/cftimg/library /cftimg/preview /cftimg/resolve "
-          "/cftimg/reveal /cftimg/save_to_reference")
+          "/cftimg/reveal /cftimg/save_to_reference /cftimg/hello /cftimg/diag "
+          "/cftimg/settings /cftimg/collect")

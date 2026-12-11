@@ -20,6 +20,17 @@ TINY_PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
 
+OUTPUT_ITEMS = [
+    {"src": "output", "image_id": "run/0001.png", "filename": "0001.png", "label": "run/0001.png",
+     "collection": "output", "base_model": "", "ratio": "", "width": None, "height": None,
+     "starred": 0, "has_meta": 0, "path": "run/0001.png", "size": 2048, "mtime": 1765000100,
+     "preview": "/cftimg/preview?src=output&id=run%2F0001.png"},
+    {"src": "output", "image_id": "0002.png", "filename": "0002.png", "label": "0002.png",
+     "collection": "output", "base_model": "", "ratio": "", "width": None, "height": None,
+     "starred": 0, "has_meta": 0, "path": "0002.png", "size": 4096, "mtime": 1765000200,
+     "preview": "/cftimg/preview?src=output&id=0002.png"},
+]
+
 ITEMS = [
     {"name": "Qwen2.1-白龙娘.safetensors", "file": "Qwen2.1-白龙娘", "display": "White Dragon Girl Chat GPT",
      "name_zh": "白龙娘", "display_zh": "白龙娘",
@@ -210,6 +221,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                   "filename": "sd_xl_base_1.0.safetensors", "error": "",
                                   "dest_dir": "C:/models/SDXL"})
             return self._json({"ok": True, "tasks": tasks})
+        if path == "/cft/settings":
+            patch = body.get("settings") if isinstance(body.get("settings"), dict) else body
+            settings = {"preflight": "warn"}
+            settings.update(patch or {})
+            return self._json({"ok": True, "settings": settings})
+        if path == "/cft/report":
+            return self._json({"ok": True, "problems": 1, "counts": {"missing": 1, "ok": 2},
+                               "markdown": "# CFT 体检报告\n\n- 缺失 1\n",
+                               "json": {"problems": 1, "counts": {"missing": 1, "ok": 2}}})
+        if path == "/cft/presets":
+            items = body.get("items") or []
+            name = body.get("name") or "未命名预设"
+            preset = {"id": "p1", "name": name, "items": items, "count": len(items)}
+            return self._json({"ok": True, "preset": preset, "items": [preset]})
+        if path in ("/cft/presets/delete", "/cft/presets/rename"):
+            return self._json({"ok": True, "items": []})
+        if path == "/cft/snapshots":
+            return self._json({"ok": True, "snapshot": {"id": "snap1", "label": "修复前",
+                                                        "at": 1765000000, "nodes": 4}})
+        if path == "/cft/snapshots/delete":
+            return self._json({"ok": True})
+        if path == "/cft/deps/queue":
+            return self._json({"ok": True, "added": 1, "skipped": 0,
+                               "items": [{"id": "q1", "name": "m", "status": "queued", "progress": 0,
+                                          "msg": "", "key": body.get("items", [{}])[0].get("key", "")}],
+                               "counts": {"queued": 1, "running": 0, "done": 0, "failed": 0},
+                               "active": 1, "desktop": False})
+        if path == "/cft/deps/queue/action":
+            return self._json({"ok": True, "msg": "ok", "items": [],
+                               "counts": {"queued": 0, "running": 0, "done": 0, "failed": 0},
+                               "active": 0, "desktop": False})
+        if path == "/cftimg/collect":
+            items = body.get("items") or []
+            results = [{"ok": True, "saved": True, "id": it.get("id"), "src": it.get("src")}
+                       for it in items]
+            return self._json({"ok": True, "saved": len(results), "results": results,
+                               "total": len(results)})
         if path == "/cft/deps/local":
             items = []
             for ref in body.get("refs") or []:
@@ -238,12 +286,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/cft/thumb":
             return self._send(200, base64.b64decode(TINY_PNG), "image/png")
         if path == "/cftimg/library":
+            from urllib.parse import parse_qs, urlsplit
+            qs = parse_qs(urlsplit(self.path).query)
+            src = (qs.get("src") or ["reference"])[0]
+            if src == "output":
+                return self._json({"ok": True, "src": "output", "items": OUTPUT_ITEMS,
+                                   "total": len(OUTPUT_ITEMS), "page": 1, "page_size": 100,
+                                   "facets": {"base": {}}, "collections": []})
             items = _lib_items()
             return self._json({"ok": True, "src": "reference", "items": items, "total": len(items),
                                "page": 1, "page_size": 100,
                                "collections": [{"id": 1, "name": "测试集合", "count": 2},
                                                {"id": 2, "name": "其它", "count": 1}],
                                "facets": {"base": {"SDXL": 2, "Illustrious": 1}}})
+        if path == "/cft/hello":
+            return self._json({"ok": True, "protocol": 1,
+                               "plugin": {"name": "cft-lora-picker", "version": "0.10.0"},
+                               "comfyui": "harness", "desktop": {"ok": False, "version": ""}})
+        if path == "/cft/settings":
+            return self._json({"ok": True, "settings": {"preflight": "warn"}})
+        if path == "/cft/diag":
+            return self._json({"ok": True, "plugin": {"name": "cft-lora-picker", "version": "0.10.0"},
+                               "checks": [{"name": "插件版本", "ok": True, "detail": "0.10.0"}],
+                               "errors": []})
+        if path == "/cft/presets":
+            return self._json({"ok": True, "items": [
+                {"id": "p1", "name": "测试预设", "count": 2,
+                 "items": [{"name": "Qwen2.1-白龙娘.safetensors", "sm": 0.8, "sc": 0.8, "on": True},
+                           {"name": "plain_style.safetensors", "sm": 1, "sc": 1, "on": True}]}]})
+        if path == "/cft/snapshots":
+            return self._json({"ok": True, "items": []})
+        if path == "/cft/deps/queue":
+            return self._json({"ok": True, "items": [], "counts": {"queued": 0, "running": 0,
+                                                                   "done": 0, "failed": 0},
+                               "active": 0, "desktop": False})
+        if path == "/cft/cache":
+            return self._json({"ok": True, "stats": {"files": 0, "bytes": 0}, "cap_mb": 256})
+        if path == "/cftimg/hello":
+            return self._json({"ok": True, "protocol": 1,
+                               "plugin": {"name": "cft-image-picker", "version": "0.5.0"},
+                               "comfyui": "harness", "desktop": {"ok": False}})
+        if path == "/cftimg/settings":
+            return self._json({"ok": True, "settings": {"output_page_size": 60}})
+        if path == "/cftimg/diag":
+            return self._json({"ok": True, "plugin": {"name": "cft-image-picker", "version": "0.5.0"},
+                               "checks": [], "errors": []})
         if path == "/cft/loras":
             return self._json({"ok": True, "desktop": False, "items": ITEMS})
         if path == "/cft/detail":

@@ -25,6 +25,14 @@ const MAX_QUERY = 200;
 const IGNORE_KEY = "cft_wh_ignore";
 const HISTORY_KEY = "cft_deps_history";
 const POLL_MS = 2500;
+const SNAPSHOT_ENDPOINT = "/cft/snapshots";
+const SNAPSHOT_GET = "/cft/snapshots/get";
+const REPORT_ENDPOINT = "/cft/report";
+const QUEUE_ENDPOINT = "/cft/deps/queue";
+const QUEUE_ACTION = "/cft/deps/queue/action";
+const SETTINGS_ENDPOINT = "/cft/settings";
+const DIAG_ENDPOINT = "/cft/diag";
+const QUEUE_POLL_MS = 3000;
 const MAX_HISTORY = 6;
 const MAX_IGNORE = 300;
 
@@ -186,6 +194,269 @@ async function postJson(url, body) {
   }
 }
 
+function injectExtraStyle() {
+  if (document.getElementById("cft-wh-extra")) return;
+  const st = document.createElement("style");
+  st.id = "cft-wh-extra";
+  st.textContent = `
+  .cft-wh-head select.cft-wh-set { font: inherit; font-size: 11px; padding: 2px 4px; border-radius: 6px;
+    background: rgba(255,255,255,.06); color: inherit; border: 1px solid rgba(255,255,255,.16); }
+  .cft-wh-queue { border-top: 1px solid rgba(255,255,255,.09); padding: 6px 10px 8px; max-height: 180px; overflow: auto; }
+  .cft-wh-queue.empty { display: none; }
+  .cft-wh-qhead { display: flex; align-items: center; gap: 8px; font-size: 11px; opacity: .8; margin-bottom: 4px; }
+  .cft-wh-qhead b { font-size: 11.5px; opacity: 1; }
+  .cft-wh-qrow { display: grid; grid-template-columns: minmax(120px, 1.4fr) 54px 90px minmax(80px, 1fr) auto; gap: 8px;
+    align-items: center; font-size: 11px; padding: 3px 0; }
+  .cft-wh-qrow .qn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cft-wh-qrow .qs { text-align: center; border-radius: 8px; padding: 1px 6px; background: rgba(255,255,255,.08); }
+  .cft-wh-qrow .qs.done { background: rgba(80,200,120,.22); }
+  .cft-wh-qrow .qs.failed { background: rgba(224,82,82,.25); }
+  .cft-wh-qrow .qs.running { background: rgba(90,160,255,.25); }
+  .cft-wh-qrow .qbar { height: 5px; border-radius: 3px; background: rgba(255,255,255,.12); overflow: hidden; }
+  .cft-wh-qrow .qbar i { display: block; height: 100%; background: #5aa0ff; }
+  .cft-wh-qrow .qm { opacity: .65; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cft-wh-diag { position: fixed; inset: 0; z-index: 10030; background: rgba(0,0,0,.5); display: flex;
+    align-items: center; justify-content: center; }
+  .cft-wh-diag .box { width: min(680px, 92vw); max-height: 80vh; display: flex; flex-direction: column;
+    background: #1e1e22; color: #e8e8ec; border-radius: 12px; border: 1px solid rgba(255,255,255,.14); }
+  .cft-wh-diag .bh { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,.1); }
+  .cft-wh-diag pre { margin: 0; padding: 12px 14px; overflow: auto; font-size: 11px; line-height: 1.5; flex: 1; }
+  .cft-wh-diag .bf { display: flex; gap: 8px; justify-content: flex-end; padding: 8px 14px; border-top: 1px solid rgba(255,255,255,.1); }`;
+  document.head.appendChild(st);
+}
+
+function workflowLabel() {
+  const wf = app.workflowManager?.activeWorkflow || null;
+  const name = String(wf?.filename || wf?.name || wf?.suffix || "").trim();
+  return name ? name.slice(0, 120) : "未命名工作流";
+}
+
+function downloadText(text, filename, mime) {
+  try {
+    const blob = new Blob([text], { type: mime || "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    return true;
+  } catch (e) {
+    toast("导出失败", String(e).slice(0, 120), "warn");
+    return false;
+  }
+}
+
+async function snapshotNow(label) {
+  try {
+    const workflow = app.graph?.serialize
+      ? app.graph.serialize()
+      : { nodes: app.graph?._nodes || [] };
+    if (!workflow) return null;
+    const data = await postJson(SNAPSHOT_ENDPOINT, { workflow, label, kind: "prefix" });
+    return data.snapshot || null;
+  } catch {
+    return null;
+  }
+}
+
+function tryAutoSave() {
+  const wf = app.workflowManager?.activeWorkflow || null;
+  const hasPath = !!(wf && (wf.path || wf.directory || wf.filename));
+  if (!hasPath) return false;
+  const run = (fn) => {
+    try {
+      const out = fn();
+      if (out && typeof out.catch === "function") out.catch(() => {});
+      return true;
+    } catch { return false; }
+  };
+  if (run(() => app.command?.execute?.("Comfy.SaveWorkflow"))) return true;
+  if (run(() => app.extensionManager?.command?.execute?.("Comfy.SaveWorkflow"))) return true;
+  if (wf && typeof wf.save === "function") return run(() => wf.save());
+  return false;
+}
+
+async function restoreSnapshot(id) {
+  const snapId = String(id || state.lastFix?.id || "");
+  if (!snapId) return;
+  try {
+    const res = await fetch(SNAPSHOT_GET + "?id=" + encodeURIComponent(snapId));
+    const data = await res.json();
+    if (!data.ok || !data.snapshot?.workflow) throw new Error(data.msg || "快照不存在");
+    if (typeof app.loadGraphData !== "function") throw new Error("当前前端不支持直接载入工作流");
+    await app.loadGraphData(data.snapshot.workflow);
+    state.lastFix = null;
+    toast("已撤销到修复前的快照", data.snapshot.label || snapId, "success");
+    scheduleCheck(300, true);
+    showPanel();
+  } catch (e) {
+    toast("撤销失败", String((e && e.message) || e).slice(0, 160), "warn");
+  }
+}
+
+async function exportReport(format) {
+  const refs = activeRefs().map((r) => ({ type: r.type, name: r.name }));
+  if (!refs.length) { toast("没有可导出的引用", "先跑一次体检", "warn"); return; }
+  try {
+    const data = await postJson(REPORT_ENDPOINT, {
+      refs, meta: { workflow: workflowLabel(), mode: state.settings?.preflight || "" },
+    });
+    if (!data.ok) throw new Error(data.msg || "报告生成失败");
+    if (format === "json") {
+      downloadText(JSON.stringify(data.json, null, 2), "cft-health.json", "application/json;charset=utf-8");
+    } else {
+      downloadText(data.markdown || "", "cft-health.md", "text/markdown;charset=utf-8");
+    }
+    toast("体检报告已导出", format === "json" ? "cft-health.json" : "cft-health.md", "success");
+  } catch (e) {
+    toast("导出失败", String((e && e.message) || e).slice(0, 160), "warn");
+  }
+}
+
+async function loadSettings() {
+  try {
+    const res = await fetch(SETTINGS_ENDPOINT);
+    const data = await res.json();
+    if (data.ok) state.settings = data.settings || null;
+  } catch { /* 设置读不到不影响体检 */ }
+}
+
+async function savePreflight(mode) {
+  try {
+    const data = await postJson(SETTINGS_ENDPOINT, { settings: { preflight: mode } });
+    if (!data.ok) throw new Error(data.msg || "保存失败");
+    state.settings = data.settings || { preflight: mode };
+    toast("提交前体检已设为：" + ({ off: "关闭", warn: "只警告", strict: "拦下缺失" }[mode] || mode), "", "success");
+  } catch (e) {
+    toast("设置保存失败", String((e && e.message) || e).slice(0, 120), "warn");
+  }
+}
+
+async function showDiag() {
+  injectExtraStyle();
+  let hello = null;
+  let diag = null;
+  try { hello = await (await fetch("/cft/hello")).json(); } catch { /* 忽略 */ }
+  try { diag = await (await fetch(DIAG_ENDPOINT)).json(); } catch { /* 忽略 */ }
+  const text = JSON.stringify({ hello, diag }, null, 2);
+  const el = document.createElement("div");
+  el.className = "cft-wh-diag";
+  el.innerHTML = `<div class="box"><div class="bh"><b>CFT 诊断</b>
+      <span style="opacity:.6;font-size:11px">插件 / 桌面端版本、契约自检与最近错误（不含路径与凭据）</span>
+      <span style="flex:1"></span><button data-act="copy">复制</button>
+      <button data-act="dl">下载</button><button data-act="x">✕</button></div>
+    <pre></pre></div>`;
+  el.querySelector("pre").textContent = text;
+  document.body.appendChild(el);
+  const close = () => el.remove();
+  el.addEventListener("click", (ev) => { if (ev.target === el) close(); });
+  el.querySelector('[data-act="x"]').addEventListener("click", close);
+  el.querySelector('[data-act="copy"]').addEventListener("click", () => {
+    navigator.clipboard?.writeText(text).then(() => toast("诊断信息已复制", "", "success"))
+      .catch(() => toast("复制失败", "浏览器剪贴板不可用", "warn"));
+  });
+  el.querySelector('[data-act="dl"]').addEventListener("click", () => {
+    downloadText(text, "cft-diag.json", "application/json;charset=utf-8");
+  });
+}
+
+function queueStatusLabel(status) {
+  return ({ queued: "排队", running: "下载中", done: "完成", failed: "失败", canceled: "已取消" })[status] || status || "";
+}
+
+function renderQueue() {
+  if (!panel) return;
+  const host = panel.querySelector('[data-role="queue"]');
+  if (!host) return;
+  const items = state.queue?.items || [];
+  if (!items.length) {
+    host.className = "cft-wh-queue empty";
+    host.innerHTML = "";
+    return;
+  }
+  host.className = "cft-wh-queue";
+  const counts = state.queue?.counts || {};
+  const head = `<div class="cft-wh-qhead"><b>下载队列</b>
+    <span>排队 ${counts.queued || 0} · 下载中 ${counts.running || 0} · 完成 ${counts.done || 0} · 失败 ${counts.failed || 0}</span>
+    <span style="flex:1"></span>
+    ${state.queue?.desktop === false ? '<span style="color:#e2b93b">桌面端离线</span>' : ""}
+    <button data-qact="clear_done">清理已结束</button></div>`;
+  const rows = items.slice(-12).map((it) => {
+    const pct = Math.max(0, Math.min(100, Number(it.progress) || 0));
+    const isActive = it.status === "queued" || it.status === "running";
+    return `<div class="cft-wh-qrow"><span class="qn" title="${esc(it.name || it.label || it.key || "")}">${esc(it.name || it.label || it.version_id)}</span>
+      <span class="qs ${esc(it.status)}">${esc(queueStatusLabel(it.status))}</span>
+      <span class="qbar"><i style="width:${pct}%"></i></span>
+      <span class="qm" title="${esc(it.msg || "")}">${esc(it.msg || "")}</span>
+      <span>${isActive ? `<button data-qact="cancel" data-qid="${esc(it.id)}">停止</button>` : ""}
+        ${it.status === "failed" ? `<button data-qact="retry" data-qid="${esc(it.id)}">重试</button>` : ""}
+        <button data-qact="remove" data-qid="${esc(it.id)}">移除</button></span></div>`;
+  }).join("");
+  host.innerHTML = head + rows;
+  host.querySelectorAll("[data-qact]").forEach((btn) =>
+    btn.addEventListener("click", () => queueAction(btn.dataset.qact, btn.dataset.qid)));
+  if ((counts.queued || 0) + (counts.running || 0) > 0) scheduleQueuePoll();
+}
+
+function scheduleQueuePoll() {
+  if (state.queueTimer) return;
+  state.queueTimer = setTimeout(async () => {
+    state.queueTimer = 0;
+    await refreshQueue();
+    if (panel) renderQueue();
+  }, QUEUE_POLL_MS);
+}
+
+async function refreshQueue() {
+  try {
+    const res = await fetch(QUEUE_ENDPOINT);
+    const data = await res.json();
+    if (data && data.ok) state.queue = data;
+  } catch { /* 队列接口不可用时静默（旧后端） */ }
+}
+
+async function queueAction(action, id) {
+  try {
+    const data = await postJson(QUEUE_ACTION, { action, id });
+    state.queue = data;
+    if (!data.ok) toast("队列操作失败", data.msg || "", "warn");
+    if (panel) renderQueue();
+  } catch (e) {
+    toast("队列操作失败", String((e && e.message) || e).slice(0, 120), "warn");
+  }
+}
+
+async function submitEnqueue(ref, modelIndex) {
+  const st = searchState(ref);
+  const model = (st.results || [])[modelIndex];
+  if (!model) return;
+  const mkey = modelKey(ref, modelIndex);
+  const versions = model.versions || [];
+  const vIdx = Math.min(st.version[mkey] ?? 0, Math.max(0, versions.length - 1));
+  const version = versions[vIdx];
+  const files = versionFiles(version);
+  const fIdx = Math.min(st.file[mkey] ?? 0, Math.max(0, files.length - 1));
+  const file = files[fIdx];
+  if (!version || !file) { st.res = "这个版本没有可下载文件"; st.resModel = modelIndex; renderPanelList(); return; }
+  try {
+    const data = await postJson(QUEUE_ENDPOINT, {
+      items: [{ model_id: model.id, version_id: version.id, file_ids: [file.id],
+        name: model.name, key: keyOf(ref), label: file.name }],
+    });
+    if (!data.ok) throw new Error(data.msg || "入队失败");
+    state.queue = data;
+    toast(data.added ? "已加入下载队列" : "队列里已有这一条",
+      `${model.name} · ${file.name}`, data.added ? "success" : "info");
+    renderPanelList();
+    renderQueue();
+  } catch (e) {
+    st.res = String((e && e.message) || e);
+    st.resModel = modelIndex;
+    renderPanelList();
+  }
+}
+
 function focusNode(id) {
   const node = app.graph?.getNodeById?.(id);
   if (!node) return false;
@@ -210,6 +481,10 @@ const state = {
   ignore: new Set(readList(IGNORE_KEY)),
   download: {},           // key -> {taskId, name, model, file, task}
   pollTimer: 0,
+  queue: null,            // {items, counts, active, desktop}（服务端下载队列）
+  queueTimer: 0,
+  lastFix: null,          // 最近一次修复前的快照 {id, label, at}
+  settings: null,         // 插件设置（体检档位等）
 };
 
 let banner = null;
@@ -267,23 +542,35 @@ function renderBanner(buckets) {
   });
 }
 
-function applyFixes(rows) {
-  let changed = 0;
-  const applied = [];
+async function applyFixes(rows) {
+  const plan = [];
   for (const ref of rows) {
     if (!ref.to) continue;
-    let hits = 0;
     for (const target of ref.targets || []) {
-      if (String(target.widget.value ?? "").trim() === ref.name) {
-        target.widget.value = ref.to;
-        hits++;
-      }
+      if (String(target.widget.value ?? "").trim() === ref.name) plan.push([target, ref]);
     }
-    if (hits) { changed += hits; applied.push(ref.name + " → " + ref.to); }
   }
-  if (!changed) { toast("没有可应用的修复", "控件值已经变了，正在重新检查"); scheduleCheck(200); return; }
+  if (!plan.length) {
+    toast("没有可应用的修复", "控件值已经变了，正在重新检查");
+    scheduleCheck(200);
+    return;
+  }
+  // 先留快照再改：快照失败不挡修复，但会明确告知没有撤销点。
+  const snap = await snapshotNow("修复前");
+  if (snap) state.lastFix = snap;
+  let changed = 0;
+  const applied = [];
+  for (const [target, ref] of plan) {
+    target.widget.value = ref.to;
+    changed++;
+    if (!applied.includes(ref.name + " → " + ref.to)) applied.push(ref.name + " → " + ref.to);
+  }
   app.graph?.setDirtyCanvas?.(true, true);
-  toast(`已修复 ${changed} 处模型引用（未保存，确认后自行保存工作流）`, applied.slice(0, 3).join("；"));
+  const saved = tryAutoSave();
+  toast(`已修复 ${changed} 处模型引用${saved ? "，已保存工作流" : "（未保存：Ctrl+S 或面板里撤销）"}`,
+    applied.slice(0, 3).join("；") + (snap ? " · 已留修复前快照" : " · 快照未生成"),
+    "success");
+  if (panel) showPanel();
   scheduleCheck(350, true);
 }
 
@@ -368,6 +655,7 @@ function candidateHtml(ref, model, index, st, refIndex) {
         <select data-file="${index}" aria-label="选择文件">${files.map((f, i) =>
           `<option value="${i}"${i === fIdx ? " selected" : ""}>${esc(f.name)} · ${(Number(f.size_kb || 0) / 1024).toFixed(0)} MB</option>`).join("")}</select>
         <button data-dl="${index}"${files.length ? "" : " disabled"}>加入下载</button>
+        <button data-enq="${index}"${files.length ? "" : " disabled"} title="排进本机下载队列：可暂停/重试，ComfyUI 重启不丢">排队</button>
       </div>
       ${progressHtml(ref, refIndex, index)}
       ${st.res && Number(st.resModel) === index ? `<div class="res">${esc(st.res)}</div>` : ""}
@@ -455,17 +743,27 @@ function showPanel() {
   const buckets = classify(activeRefs());
   const el = document.createElement("div");
   el.className = "cft-wh-panel";
+  const mode = state.settings?.preflight || "warn";
+  const modeOpt = (value, label) =>
+    `<option value="${value}"${mode === value ? " selected" : ""}>${label}</option>`;
   el.innerHTML = `<div class="cft-wh-head">
       <b>工作流模型体检</b><span class="sum">${activeRefs().length} 条引用 · 缺失 ${buckets.missing.length} · 多义 ${buckets.ambiguous.length} · 可修复 ${buckets.alias.length}</span>
       <span class="sp"></span>
       <button data-act="recheck">重新检查</button>
       ${buckets.alias.length ? '<button data-act="fixall">全部修复</button>' : ""}
+      ${state.lastFix ? '<button data-act="undo" title="载入修复前快照">↩ 撤销修复</button>' : ""}
       <button data-act="copy">复制名单</button>
+      <button data-act="report">导出报告</button>
+      <button data-act="diag">诊断</button>
+      <select class="cft-wh-set" data-role="preflight" aria-label="提交前体检档位" title="提交生成前自动体检：只警告 / 拦下缺失 / 关闭">
+        ${modeOpt("warn", "预检：只警告")}${modeOpt("strict", "预检：拦下缺失")}${modeOpt("off", "预检：关闭")}
+      </select>
       <button class="x" data-act="close" aria-label="关闭">✕</button>
     </div>
     <div class="cft-wh-filter" data-role="filters"></div>
     <div class="cft-wh-list" role="list" tabindex="-1"></div>
-    <div class="cft-wh-foot">修复只改工作流控件值，不自动保存；下载经桌面端队列（沿用 C 站分流与防重复）。</div>`;
+    <div class="cft-wh-queue empty" data-role="queue"></div>
+    <div class="cft-wh-foot">修复会先留一份工作流快照（可撤销），有路径的工作流修完自动保存；下载先进本机队列，重启 ComfyUI 不丢。</div>`;
   document.body.appendChild(el);
   panel = el;
   renderFilters();
@@ -475,7 +773,15 @@ function showPanel() {
   const fixAll = el.querySelector('[data-act="fixall"]');
   if (fixAll) fixAll.addEventListener("click", () => applyFixes(buckets.alias));
   el.querySelector('[data-act="copy"]').addEventListener("click", () => copyProblemList(buckets));
+  const undo = el.querySelector('[data-act="undo"]');
+  if (undo) undo.addEventListener("click", () => restoreSnapshot());
+  el.querySelector('[data-act="report"]').addEventListener("click", () => exportReport("md"));
+  el.querySelector('[data-act="diag"]').addEventListener("click", showDiag);
+  const preflight = el.querySelector('[data-role="preflight"]');
+  if (preflight) preflight.addEventListener("change", () => savePreflight(preflight.value));
   el.addEventListener("keydown", onPanelKeydown);
+  injectExtraStyle();
+  refreshQueue().then(() => { if (panel === el) renderQueue(); });
 }
 
 function renderFilters() {
@@ -664,6 +970,13 @@ function bindSearch(list) {
       const ref = refAt(btn);
       if (!ref) return;
       submitDownload(ref, Number(btn.dataset.dl) || 0);
+    }));
+
+  list.querySelectorAll("[data-enq]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const ref = refAt(btn);
+      if (!ref) return;
+      submitEnqueue(ref, Number(btn.dataset.enq) || 0);
     }));
 }
 
@@ -955,6 +1268,7 @@ app.registerExtension({
         };
       }
     } catch (e) { console.error("[cft-workflow-health] 工作流加载钩子安装失败", e); }
+    loadSettings().then(() => { if (panel) showPanel(); });
     scheduleCheck(1500, true);
     setInterval(() => {
       if (document.visibilityState === "visible") scheduleCheck(0);
@@ -968,6 +1282,12 @@ app.registerExtension({
         state.openAfterCheck = true;
         scheduleCheck(0, true);
       },
+    }, {
+      content: "CFT：导出体检报告",
+      callback: () => exportReport("md"),
+    }, {
+      content: "CFT：诊断信息",
+      callback: () => showDiag(),
     }];
   },
 });

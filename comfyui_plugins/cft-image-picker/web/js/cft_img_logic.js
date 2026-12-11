@@ -64,6 +64,13 @@ export function panelMetaRows(it) {
     if (it.checkpoint) rows.push(["checkpoint", String(it.checkpoint)]);
     return rows;
   }
+  if (it.src === "output") {
+    const rows = [["文件名", String(it.filename || it.label || "?")]];
+    if (it.width && it.height) rows.push(["尺寸", `${it.width}×${it.height}`]);
+    if (Number(it.size) > 0) rows.push(["大小", `${(Number(it.size) / 1048576).toFixed(2)} MB`]);
+    if (Number(it.mtime) > 0) rows.push(["修改时间", new Date(Number(it.mtime) * 1000).toLocaleString()]);
+    return rows;
+  }
   // input：文件名 / 尺寸（未知则不显示该行）
   const rows = [["文件名", String(it.filename || it.label || "?")]];
   if (it.width && it.height) rows.push(["尺寸", `${it.width}×${it.height}`]);

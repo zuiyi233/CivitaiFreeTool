@@ -3,12 +3,13 @@
 
 节点：CftLoadImage（CFT 图像选择器）、CftSaveToReference（生成图存入参考图库，P3）。
 前端：web/js/*（选择器弹窗 + 节点缩略图 + 入库状态小字）。
-路由：/cftimg/library、/cftimg/preview、/cftimg/resolve、/cftimg/reveal、
-     /cftimg/save_to_reference（转调桌面端 /api/reference/save 的 localPath 分支）。
+路由：/cftimg/library（reference|media|input|output）、/cftimg/preview、/cftimg/resolve、
+     /cftimg/reveal、/cftimg/save_to_reference、/cftimg/collect（批量收藏入库）、
+     /cftimg/hello、/cftimg/diag、/cftimg/settings。
 无第三方依赖（Pillow 随 ComfyUI 自带）。
 """
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 WEB_DIRECTORY = "./web"
 
 from .nodes import CftLoadImage, CftSaveToReference  # noqa: E402

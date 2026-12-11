@@ -23,7 +23,8 @@ import urllib.request
 from aiohttp import web
 from server import PromptServer
 
-from . import desktop_bridge, model_health, scanner
+from . import (desktop_bridge, diag, model_health, presets, queue, report, scanner,
+               snapshots, state, workflow_refs)
 
 _THUMB_W = 440
 _WIDTH_RE = re.compile(r"/(?:width|original=true)[^/]*/")
@@ -406,6 +407,7 @@ async def _handle_thumb(request):
             json.dump({"at": time.time(), "type": ctype, "url": url}, fh)
     except OSError:
         pass
+    _maybe_prune()
     return web.Response(body=data, content_type=ctype,
                         headers={"Cache-Control": "public, max-age=86400"})
 
@@ -470,6 +472,223 @@ async def _handle_reveal(request):
     return web.json_response({"ok": ok})
 
 
+def _cache_files():
+    root = _cache_dir_get()
+    rows = []
+    for name in os.listdir(root):
+        path = os.path.join(root, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            rows.append((os.path.getmtime(path), path, os.path.getsize(path)))
+        except OSError:
+            continue
+    return rows
+
+
+def _cache_prune(mb=None):
+    """缩略图/预览缓存按上限淘汰（最久未访问先删）。返回删了多少、释放多少。"""
+    try:
+        cap = max(16, min(4096, int(mb or state.config().get("thumb_cache_mb") or 256))) * 1024 * 1024
+    except (TypeError, ValueError):
+        cap = 256 * 1024 * 1024
+    rows = _cache_files()
+    total = sum(size for _mtime, _path, size in rows)
+    removed = freed = 0
+    for mtime, path, size in sorted(rows):
+        if total <= cap:
+            break
+        try:
+            os.remove(path)
+        except OSError:
+            continue
+        total -= size
+        removed += 1
+        freed += size
+    return {"removed": removed, "freed": freed, "bytes": total, "cap": cap}
+
+
+_last_prune = {"at": 0.0}
+
+
+def _maybe_prune():
+    now = time.time()
+    if now - _last_prune["at"] < 300:
+        return
+    _last_prune["at"] = now
+    try:
+        _cache_prune()
+    except Exception as exc:
+        state.record_error("thumb-cache", exc)
+
+
+async def _handle_hello(request):
+    loop = asyncio.get_running_loop()
+    desktop = await loop.run_in_executor(None, diag._desktop)
+    return web.json_response({
+        "ok": True,
+        "protocol": diag.PROTOCOL,
+        "plugin": {"name": "cft-lora-picker", "version": diag.VERSION},
+        "comfyui": diag._comfyui_version(),
+        "desktop": desktop,
+    })
+
+
+async def _handle_settings_get(request):
+    return web.json_response({"ok": True, "settings": state.config()})
+
+
+async def _handle_settings_post(request):
+    body = await _json_body(request)
+    if body is None:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    patch = body.get("settings") if isinstance(body.get("settings"), dict) else body
+    allowed = {k: patch[k] for k in state.CONFIG_DEFAULTS if k in patch}
+    if "preflight" in allowed and allowed["preflight"] not in state.PREFLIGHT_MODES:
+        return web.json_response({"ok": False, "msg": "preflight 只能是 off / warn / strict"}, status=400)
+    return web.json_response({"ok": True, "settings": state.update_config(allowed)})
+
+
+async def _handle_diag(request):
+    loop = asyncio.get_running_loop()
+    data = await loop.run_in_executor(None, diag.collect)
+    return web.json_response(data)
+
+
+async def _handle_preflight_state(request):
+    from . import preflight
+    return web.json_response({"ok": True, "mode": state.config().get("preflight"),
+                              "last": preflight.last_result()})
+
+
+async def _handle_report(request):
+    """POST /cft/report {refs|workflow, meta} → JSON + Markdown 体检报告（只读）。"""
+    body = await _json_body(request)
+    if body is None:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    refs = body.get("refs")
+    skipped = []
+    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+    if not isinstance(refs, list):
+        workflow = body.get("workflow")
+        prompt = body.get("prompt")
+        if isinstance(prompt, dict):
+            refs = workflow_refs.refs_from_prompt(prompt)
+        elif not isinstance(workflow, dict):
+            return web.json_response({"ok": False, "msg": "需要 refs / workflow / prompt"}, status=400)
+        else:
+            try:
+                refs, skipped = workflow_refs.refs_from_workflow(workflow)
+            except Exception as exc:
+                return web.json_response(
+                    {"ok": False, "msg": "workflow 解析失败：%s" % str(exc)[:160]}, status=400)
+    cleaned = [{"type": str(r.get("type") or "")[:60], "name": str(r.get("name") or "")[:400]}
+               for r in refs if isinstance(r, dict)]
+    cleaned = [r for r in cleaned if r["type"] and r["name"]][:400]
+    loop = asyncio.get_running_loop()
+    results = await loop.run_in_executor(None, model_health.resolve_many, cleaned)
+    desktop = await loop.run_in_executor(None, diag._desktop)
+    meta.setdefault("plugin", diag.VERSION)
+    meta.setdefault("comfyui", diag._comfyui_version())
+    meta.setdefault("desktop", (desktop or {}).get("version") or "")
+    meta.setdefault("mode", state.config().get("preflight"))
+    return web.json_response(report.build(meta, results, skipped))
+
+
+async def _handle_snapshots(request):
+    if request.method == "GET":
+        return web.json_response({"ok": True, "items": snapshots.list_all()})
+    body = await _json_body(request)
+    if body is None:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    try:
+        snap = snapshots.create(body.get("workflow"),
+                                str(body.get("label") or ""), str(body.get("kind") or "manual"))
+    except (ValueError, OSError) as exc:
+        return web.json_response({"ok": False, "msg": str(exc)[:200]}, status=400)
+    return web.json_response({"ok": True, "snapshot": snap})
+
+
+async def _handle_snapshot_get(request):
+    sid = str(request.rel_url.query.get("id", "") or "")
+    snap = snapshots.get(sid)
+    if snap is None:
+        return web.json_response({"ok": False, "msg": "快照不存在"}, status=404)
+    return web.json_response({"ok": True, "snapshot": snap})
+
+
+async def _handle_snapshot_delete(request):
+    body = await _json_body(request)
+    sid = str((body or {}).get("id") or "")
+    return web.json_response({"ok": snapshots.delete(sid)})
+
+
+async def _handle_presets(request):
+    if request.method == "GET":
+        return web.json_response({"ok": True, "items": presets.list_all()})
+    body = await _json_body(request)
+    if body is None:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    payload = body.get("preset") if isinstance(body.get("preset"), dict) else body
+    try:
+        preset = presets.save(payload)
+    except ValueError as exc:
+        return web.json_response({"ok": False, "msg": str(exc)}, status=400)
+    return web.json_response({"ok": True, "preset": preset, "items": presets.list_all()})
+
+
+async def _handle_preset_delete(request):
+    body = await _json_body(request)
+    ok = presets.delete(str((body or {}).get("id") or ""))
+    if not ok:
+        return web.json_response({"ok": False, "msg": "预设不存在"}, status=404)
+    return web.json_response({"ok": True, "items": presets.list_all()})
+
+
+async def _handle_preset_rename(request):
+    body = await _json_body(request)
+    try:
+        ok = presets.rename(str((body or {}).get("id") or ""), str((body or {}).get("name") or ""))
+    except ValueError as exc:
+        return web.json_response({"ok": False, "msg": str(exc)}, status=400)
+    if not ok:
+        return web.json_response({"ok": False, "msg": "预设不存在"}, status=404)
+    return web.json_response({"ok": True, "items": presets.list_all()})
+
+
+async def _handle_queue(request):
+    if request.method == "GET":
+        return web.json_response({"ok": True, **queue.summary()})
+    body = await _json_body(request)
+    items = (body or {}).get("items")
+    if not isinstance(items, list) or not items:
+        return web.json_response({"ok": False, "msg": "items 需为非空数组"}, status=400)
+    added, skipped, rows = queue.enqueue(items[:50])
+    return web.json_response({"ok": True, "added": added, "skipped": skipped,
+                              "items": rows, "counts": queue.summary().get("counts")})
+
+
+async def _handle_queue_action(request):
+    body = await _json_body(request)
+    ok, msg = queue.action(str((body or {}).get("id") or ""),
+                           str((body or {}).get("action") or ""))
+    return web.json_response({"ok": ok, "msg": msg, "items": queue.list_items(),
+                              **queue.summary()})
+
+
+async def _handle_cache(request):
+    if request.method == "GET":
+        stats = {"files": 0, "bytes": 0}
+        for _mtime, _path, size in _cache_files():
+            stats["files"] += 1
+            stats["bytes"] += size
+        return web.json_response({"ok": True, "stats": stats,
+                                  "cap_mb": state.config().get("thumb_cache_mb")})
+    body = await _json_body(request)
+    result = _cache_prune((body or {}).get("mb"))
+    return web.json_response({"ok": True, **result})
+
+
 def register_routes():
     routes = PromptServer.instance.routes
     routes.get("/cft/loras")(_handle_loras)
@@ -483,6 +702,26 @@ def register_routes():
     routes.post("/cft/deps/status")(_handle_deps_status)
     routes.post("/cft/deps/local")(_handle_deps_local)
     routes.get("/cft/thumb")(_handle_thumb)
+    routes.get("/cft/hello")(_handle_hello)
+    routes.get("/cft/settings")(_handle_settings_get)
+    routes.post("/cft/settings")(_handle_settings_post)
+    routes.get("/cft/diag")(_handle_diag)
+    routes.get("/cft/preflight")(_handle_preflight_state)
+    routes.post("/cft/report")(_handle_report)
+    routes.get("/cft/snapshots")(_handle_snapshots)
+    routes.post("/cft/snapshots")(_handle_snapshots)
+    routes.get("/cft/snapshots/get")(_handle_snapshot_get)
+    routes.post("/cft/snapshots/delete")(_handle_snapshot_delete)
+    routes.get("/cft/presets")(_handle_presets)
+    routes.post("/cft/presets")(_handle_presets)
+    routes.post("/cft/presets/delete")(_handle_preset_delete)
+    routes.post("/cft/presets/rename")(_handle_preset_rename)
+    routes.get("/cft/deps/queue")(_handle_queue)
+    routes.post("/cft/deps/queue")(_handle_queue)
+    routes.post("/cft/deps/queue/action")(_handle_queue_action)
+    routes.get("/cft/cache")(_handle_cache)
+    routes.post("/cft/cache")(_handle_cache)
     print("[cft-lora-picker] 路由已注册：/cft/loras /cft/preview /cft/detail /cft/reveal "
-          "/cft/translate /cft/check /cft/deps/search /cft/deps/download "
-          "/cft/deps/status /cft/deps/local /cft/thumb")
+          "/cft/translate /cft/check /cft/deps/* /cft/thumb /cft/hello /cft/settings "
+          "/cft/diag /cft/preflight /cft/report /cft/snapshots* /cft/presets* /cft/cache")
+

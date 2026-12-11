@@ -4,6 +4,8 @@ CivitaiFreeTool 出品的 ComfyUI 自定义节点：把桌面端参考图库 / �
 ComfyUI 里「看得见图、搜得到、带生成参数」的图像加载器，并把生成图一键存回参考图库。
 方案真源：`docs/comfyui-image-picker-plan.md`。
 
+当前版本：0.5.0。
+
 ## 功能
 
 - **CFT 图像选择器（参考图库）节点（CftLoadImage）**：替代原生 LoadImage 的选图入口。
@@ -37,6 +39,12 @@ ComfyUI 里「看得见图、搜得到、带生成参数」的图像加载器，
     **CftLoraStack** 节点的 `loras_json`（多个堆栈取第一个；已存在的跳过；C 站资源名会先尽力
     匹配本地 lora 文件名 `/object_info/LoraLoader`，匹配不上的按原名写入并在 toast 里明示——
     执行时会显式报错，可停用或改名）；图上没有堆栈节点时 toast 提示。
+- **output 生成图源（v0.5）**：选择器第四档 🖼 output 生成图，直接列 ComfyUI `output/` 里的图片
+  （服务端枚举、路径校验、分页、按修改时间/文件名/大小排序），挑「这次跑的图」不用先去文件夹里翻。
+- **收藏到参考图库（v0.5）**：选一张或多张（＋ 多选）→「收藏 N 张」直接进桌面端参考图库，
+  带 PNG 里的 prompt / seed / LoRA 元数据；逐条独立成败，桌面端离线会明确说「桌面端未运行」。
+- **对比视图（v0.5）**：选 2-4 张点「对比」并排看大图与元信息（尺寸/底模/目录/提示词摘要），
+  挑参考图时不用来回开详情侧栏。
 - **应用前校验**：选择器应用时先 `POST /cftimg/resolve` 拿最新绝对路径 + 存在性——
   参考图被搬去别的集合（物理移动）会自动拿到新路径（有界扫描最多 2×500 条），
   已从库删除 / 文件丢失则明确拒绝应用。
@@ -65,11 +73,13 @@ cp -r comfyui_plugins/cft-image-picker D:/ComfyUI_Mie_2026_V8.0/ComfyUI/custom_n
 
 | 路由 | 说明 |
 |---|---|
-| `GET /cftimg/library` | 参数 `src`（reference\|media\|input）、`q`、`collection`、`base`、`ratio`、`starred`（1=只看星标）、`nsfw`（hide/show，默认 hide）、`sort`（saved\|created；media 源为 time_desc\|time_asc\|name_asc\|size_desc\|added_desc）、`kind`（media 源：image\|video）、`page`、`page_size`（≤500）。`src=reference` → 桌面端 RPC 透传 `reference_items`（60s TTL 缓存），每项补 `src/label/preview`，顶层带 `total/page/page_size/facets.base/collections`；**桌面端离线回 `{ok:false, desktop:false, msg:"桌面端未运行，仅 input 目录可选"}`**。`src=media` → 桌面端 RPC 透传 `lib_list`（flt JSON 单位置参；`kind/starred/q/sort` 服务端筛），行内补 `src/image_id/label/preview` 并回填 id→path 服务端缓存；`src=input` → 扫 `folder_paths.get_filename_list("input")`（只留图片），`q` 子串过滤 + 本地分页，每项 `path` 是 **input 相对名** |
-| `GET /cftimg/preview` | `src=reference` → 桌面端 `/api/reference/thumbnail?imageId=&w=` 字节代理（Content-Type image/jpeg；`w` 夹在 64..1024；离线/图缺失 404）。`src=media&id=<item id>` → 本地直读绝对路径缩 440px JPEG（id→path 只认列表页回填的服务端缓存 / 桌面端 `lib_detail`，**不收客户端任意路径**；视频/非图 404 占位）。`src=input&id=<input 相对名>` → 本地读图缩 440px JPEG（落盘缓存，lora-picker 同款） |
+| `GET /cftimg/library` | 参数 `src`（reference\|media\|input\|output）、`q`、`collection`、`base`、`ratio`、`starred`（1=只看星标）、`nsfw`（hide/show，默认 hide）、`sort`（saved\|created；media 源为 time_desc\|time_asc\|name_asc\|size_desc\|added_desc）、`kind`（media 源：image\|video）、`page`、`page_size`（≤500）。`src=reference` → 桌面端 RPC 透传 `reference_items`（60s TTL 缓存），每项补 `src/label/preview`，顶层带 `total/page/page_size/facets.base/collections`；**桌面端离线回 `{ok:false, desktop:false, msg:"桌面端未运行，仅 input 目录可选"}`**。`src=media` → 桌面端 RPC 透传 `lib_list`（flt JSON 单位置参；`kind/starred/q/sort` 服务端筛），行内补 `src/image_id/label/preview` 并回填 id→path 服务端缓存；`src=input` → 扫 `folder_paths.get_filename_list("input")`（只留图片），`q` 子串过滤 + 本地分页，每项 `path` 是 **input 相对名** |
+| `GET /cftimg/preview` | `src=reference` → 桌面端 `/api/reference/thumbnail?imageId=&w=` 字节代理（Content-Type image/jpeg；`w` 夹在 64..1024；离线/图缺失 404）。`src=media&id=<item id>` → 本地直读绝对路径缩 440px JPEG（id→path 只认列表页回填的服务端缓存 / 桌面端 `lib_detail`，**不收客户端任意路径**；视频/非图 404 占位）。`src=input&id=<input 相对名>` → 本地读图缩 440px JPEG（落盘缓存，lora-picker 同款）。`src=output&id=<output 相对名>` → 只认 output 根内、经 `..` 穿越校验的绝对路径，缩 440px JPEG |
 | `POST /cftimg/resolve` | body `{src, id, path?}` → `{ok:true, path:<最新绝对路径>, exists:bool, desktop:bool[, moved][, reason]}`。`src=input` 用 `folder_paths.get_full_path` 解析相对名；`src=reference` 本地 isfile 快照 + 桌面端在线时 `reference_check` 核对（已从库删除 → `reason:"not_in_library"`），快照失效时有界扫描找搬移后的新路径（`moved:true`）；`src=media` 桌面端在线以 `lib_detail` 的登记路径为准（条目不在库 → `reason:"not_in_library"`），离线只验快照 |
 | `POST /cftimg/reveal` | body `{path}` → 经桌面端 `/api/reveal` 打开所在文件夹；白名单在桌面端侧（参考图 `path` 在 reference_dir 内即放行），未登记路径回 `ok:false` |
 | `POST /cftimg/translate` | body `{texts:[1-20 条]}` → 经桌面端 `translate_texts` RPC 批量翻译为简体中文，**只返回译文、不写盘**；桌面端离线/未配置翻译服务回 `{ok:false, desktop:false, msg}` |
+| `POST /cftimg/collect` | body `{items:[{src,id,path?}], collection?}` → 批量收藏进参考图库：逐条解析本地路径（output 走 output 根内校验、input 走相对名、reference/media 走 resolve），再转调桌面端 localPath 分支；回 `{ok, saved, results:[{ok, id, src, reason?, desktop?}]}`，单条失败不拖累其它条 |
+| `GET /cftimg/hello` / `GET /cftimg/diag` / `GET/POST /cftimg/settings` | 版本握手 / 诊断（版本、桌面端状态、最近错误）/ 设置（`output_page_size`、`compare`、`collect_collection`） |
 | `POST /cftimg/save_to_reference` | body `{localPath, collection?}` → 本地先验存在，再转调桌面端 `/api/reference/save` 的 localPath 分支（超时 10s），透传 `{ok, path?, collection?, hasMeta, already?, reason?}`；桌面端离线回 `{ok:false, desktop:false, reason:"desktop_offline"}`。CftSaveToReference 节点走同一实现 `save_to_reference_impl`（进程内直调，免自环 HTTP） |
 
 节点 JSON（`img_ref`，即工作流里保存的 widget 值）：
@@ -141,6 +151,8 @@ AI（或自动化脚本）操作本选择器的完整链路，全部走 HTTP 同
 
 ## 已知边界
 
+- output 源卡片只显示文件名、大小与修改时间；宽高要等预览图解码，列表阶段不算（大目录不为此加一次全量解码）。
+- 收藏入库依赖桌面端；桌面端离线时按钮可用但逐条返回 `desktop_offline`，不会排队重试。
 - input 目录卡片没有尺寸/元数据（P1 兜底源只给文件名与缩略）。
 - 参考图 `loras.name` 是 C 站资源名，未必等于本地文件名；匹配不上时塞入的是原名，执行时
   CftLoraStack 会显式报缺失（这是 Debug-First 行为，不是 bug）。

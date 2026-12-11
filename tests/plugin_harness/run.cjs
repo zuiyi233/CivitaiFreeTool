@@ -50,7 +50,7 @@ function waitFor(base, timeoutMs = 15000) {
   let failed = 0;
   try {
     await waitFor(base);
-    for (const name of ["runHealth", "runHealthOk", "runStack", "runImgs"]) {
+    for (const name of ["runHealth", "runHealthOk", "runStack", "runPicker", "runImgs"]) {
       try {
         await checks[name](base);
       } catch (err) {

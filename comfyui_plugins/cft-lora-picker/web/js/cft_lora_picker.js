@@ -552,6 +552,9 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
     </div>
     <div class="cftpk-foot"><span class="cftpk-count">已选 <b>0</b> 个</span>
       <button class="cftpk-clear">清空</button>
+      <span class="cftpk-presets"><select data-preset aria-label="LoRA 预设"><option value="">预设…</option></select>
+        <button class="cftpk-btn" data-preset-save title="把当前选择存成预设（跨工作流复用）">存预设</button>
+        <button class="cftpk-btn" data-preset-del title="删除选中的预设">删</button></span>
       <label class="cftpk-inj" title="应用/展开时把已选 LoRA 的触发词追加到正向 CLIPTextEncode"><input type="checkbox" data-inj>🎯 触发词</label>
       <button class="cftpk-btn cftpk-btns" data-exp>展开为标准 LoraLoader 链</button>
       <button class="cftpk-btn cftpk-btnp" data-apply>应用到节点</button></div>
@@ -564,6 +567,71 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
   const filters = root.querySelector("[data-filters]");
   const sub = root.querySelector("[data-sub]");
   const countEl = root.querySelector(".cftpk-count");
+  const presetSel = root.querySelector("[data-preset]");
+
+  // —— LoRA 堆栈预设：插件状态目录里的 presets.json，跨工作流复用 ——
+  // 预设只存名字 + 强度；库里找不到的名字不静默丢弃，应用时显式报数。
+  let presets = [];
+  function fillPresets(selected) {
+    if (!presetSel) return;
+    presetSel.innerHTML = '<option value="">预设…</option>' + presets.map(p =>
+      `<option value="${esc(p.id)}"${p.id === selected ? " selected" : ""}>${esc(p.name)} (${p.count})</option>`).join("");
+  }
+  async function loadPresets() {
+    try {
+      const res = await fetch("/cft/presets");
+      const data = await res.json();
+      presets = Array.isArray(data.items) ? data.items : [];
+    } catch { presets = []; }
+    fillPresets(presetSel?.value || "");
+  }
+  function applyPreset(id) {
+    const preset = presets.find(p => p.id === id);
+    if (!preset) return;
+    const known = new Set((DATA?.items || []).map(it => it.name));
+    const missing = [];
+    selMap.clear();
+    for (const item of preset.items || []) {
+      if (known.has(item.name)) selMap.set(item.name, { sm: item.sm ?? 1, sc: item.sc ?? item.sm ?? 1 });
+      else missing.push(item.name);
+    }
+    refresh();
+    if (missing.length) toast("预设已套用，但 " + missing.length + " 个 LoRA 本地找不到",
+      missing.slice(0, 3).join("；"), "warn");
+    else toast("已套用预设：" + preset.name, `${selMap.size} 个 LoRA`, "success");
+  }
+  presetSel?.addEventListener("change", () => { if (presetSel.value) applyPreset(presetSel.value); });
+  root.querySelector("[data-preset-save]")?.addEventListener("click", async () => {
+    if (!selMap.size) { toast("没有可保存的选择", "先勾选几个 LoRA 再存预设", "warn"); return; }
+    const name = window.prompt("预设名称", "我的组合");
+    if (!name || !name.trim()) return;
+    const items = [...selMap.entries()].map(([nm, v]) => ({ name: nm, sm: v.sm, sc: v.sc, on: true }));
+    try {
+      const res = await fetch("/cft/presets", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim(), items }) });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.msg || "保存失败");
+      presets = data.items || presets;
+      fillPresets(data.preset?.id || "");
+      toast("预设已保存", data.preset?.name || name.trim(), "success");
+    } catch (e) { toast("预设保存失败", String(e).slice(0, 120), "warn"); }
+  });
+  root.querySelector("[data-preset-del]")?.addEventListener("click", async () => {
+    const id = presetSel?.value;
+    if (!id) { toast("先选一个预设", "下拉里选要删除的预设", "warn"); return; }
+    const preset = presets.find(p => p.id === id);
+    if (!window.confirm(`删除预设「${preset?.name || id}」？`)) return;
+    try {
+      const res = await fetch("/cft/presets/delete", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }) });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.msg || "删除失败");
+      presets = data.items || [];
+      fillPresets("");
+      toast("预设已删除", preset?.name || "", "success");
+    } catch (e) { toast("预设删除失败", String(e).slice(0, 120), "warn"); }
+  });
+  loadPresets();
 
   root.querySelector(".cftpk-x").addEventListener("click", close);
   // 键盘导航：方向键移动高亮（网格按列跳）、Enter/Space 选中、/ 聚焦搜索；输入框里不抢键
@@ -1203,8 +1271,28 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
   injBox.checked = injWordsPref();
   injBox.addEventListener("change", () => saveInjWordsPref(injBox.checked));
 
+  // 触发词冲突：同一触发词来自多个 LoRA 时提示（不改用户选择，只说明事实）。
+  function duplicateWords(list) {
+    const owners = new Map();
+    for (const e of list) {
+      for (const w of (e.words || [])) {
+        const k = String(w).toLowerCase();
+        if (!owners.has(k)) owners.set(k, []);
+        owners.get(k).push(e.name);
+      }
+    }
+    return [...owners.entries()].filter(([, names]) => new Set(names).size > 1);
+  }
+
   function finalize(list, send) {
     const words = enrichListWithWords(list);
+    const dupes = duplicateWords(list);
+    if (dupes.length) {
+      const [word, names] = dupes[0];
+      toast("触发词重复：" + word,
+        `${new Set(names).size} 个 LoRA 共用这个触发词，可能互相干扰` +
+        (dupes.length > 1 ? `；另有 ${dupes.length - 1} 组` : ""), "warn");
+    }
     if (injBox.checked) injectWordsToPrompt(words);
     rememberRecent(list.map(x => x.name));
     send(list);

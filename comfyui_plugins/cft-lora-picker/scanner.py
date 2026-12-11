@@ -18,17 +18,70 @@ import json
 import os
 import re
 import threading
+import time
 
 import folder_paths
 
 _LOCK = threading.Lock()
-_MEMO = {}          # rel -> {"sig": (mtime, size), "entry": {...}}
+_MEMO = {}          # rel -> {"sig_key": str, "entry": {...}}
+_INDEX_NAME = "scan_index.json"
+_INDEX_LOADED = False
+_SAVE_AT = {"at": 0.0}
 _FRAME_RE = re.compile(r"_image_\d+\.(jpg|jpeg|png|webp|gif)$", re.I)
 _COVER_EXTS = ("png", "jpg", "jpeg", "webp")
 
 _WEIGHT_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx", ".sft")
 _QUANT_NOISE = re.compile(r"(?i)(?:[-_. ](?:fp16|fp32|fp8|bf16|int8|int4|pruned|noema|ema))+$")
 _CJK = re.compile(r"[\u3400-\u9fff]")
+
+
+def _index_path():
+    """冷启动索引落点：插件状态目录（拿不到就退回插件 data/）。"""
+    try:
+        from . import state
+        return os.path.join(state.data_dir(), _INDEX_NAME)
+    except Exception:
+        return os.path.join(os.path.dirname(__file__), "data", _INDEX_NAME)
+
+
+def _sig_key(sig):
+    return json.dumps(sig, ensure_ascii=False, default=str)
+
+
+def _load_index():
+    """导入后第一次扫描时把上次的解析结果读回来；签名不符的条目会在 list_loras 里重算。"""
+    global _INDEX_LOADED
+    if _INDEX_LOADED:
+        return
+    _INDEX_LOADED = True
+    try:
+        with open(_index_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return
+    rows = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(rows, dict):
+        return
+    for rel, memo in rows.items():
+        if isinstance(memo, dict) and memo.get("sig_key") and isinstance(memo.get("entry"), dict):
+            _MEMO[str(rel)] = memo
+
+
+def _save_index():
+    """最多每 5 秒落一次盘；写失败只影响下次冷启动，不影响本次结果。"""
+    now = time.monotonic()
+    if now - _SAVE_AT["at"] < 5.0:
+        return
+    _SAVE_AT["at"] = now
+    path = _index_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "entries": _MEMO}, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def _has_cjk(value):
@@ -223,6 +276,7 @@ def _entry(rel, full):
 
 def list_loras():
     """全部 LoRA 条目（缓存；侧车或权重变化才重新解析单个条目）。"""
+    _load_index()
     with _LOCK:
         names = folder_paths.get_filename_list("loras")
         live = set()
@@ -235,9 +289,10 @@ def list_loras():
             live.add(rel)
             st = os.stat(full)
             sig = (st.st_mtime, st.st_size, _sidecar_sig(full))
+            sig_key = _sig_key(sig)
             memo = _MEMO.get(rel)
-            if memo is None or memo["sig"] != sig:
-                memo = {"sig": sig, "entry": _entry(rel, full)}
+            if memo is None or memo.get("sig_key") != sig_key:
+                memo = {"sig_key": sig_key, "entry": _entry(rel, full)}
                 _MEMO[rel] = memo
                 dirty = True
             result.append(memo["entry"])
@@ -245,7 +300,8 @@ def list_loras():
             del _MEMO[gone]
             dirty = True
         result.sort(key=lambda e: e["display"].lower())
-        _ = dirty
+        if dirty:
+            _save_index()
         return result
 
 
@@ -266,7 +322,7 @@ def entry_for(rel):
         full = resolve(rel)
         if not full:
             return None
-        memo = {"sig": None, "entry": _entry(rel, full)}
+        memo = {"sig_key": None, "entry": _entry(rel, full)}
         with _LOCK:
             _MEMO[rel] = memo
     return memo["entry"]
@@ -305,7 +361,7 @@ def preview_sources(rel):
         full = resolve(rel)
         if not full:
             return [], []
-        memo = {"sig": None, "entry": _entry(rel, full)}
+        memo = {"sig_key": None, "entry": _entry(rel, full)}
         with _LOCK:
             _MEMO[rel] = memo
     e = memo["entry"]

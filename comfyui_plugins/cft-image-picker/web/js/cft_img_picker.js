@@ -346,10 +346,10 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
     document.head.appendChild(st);
   }
   const state = {
-    src: (current && (current.src === "input" || current.src === "media")) ? current.src : "reference",
+    src: (current && ["input", "media", "output"].includes(current.src)) ? current.src : "reference",
     q: "", collection: "all", base: "", ratio: "", starred: false, nsfw: nsfwPref(),
     kind: "",                                   // src=media 专用：""|"image"|"video"
-    sort: (current && current.src) === "media" ? "time_desc" : "saved",
+    sort: (current && ["media", "output"].includes(current.src)) ? "time_desc" : "saved",
     compact: false, page: 1,
     sel: (current && current.src && current.id != null) ? { src: current.src, id: current.id } : null,
     detail: null,
@@ -432,6 +432,8 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
     </div>
     <div class="cftip-foot"><span class="cftip-count">—</span>
       <span class="cftip-pg" data-pg></span>
+      <button class="cftip-btn" data-collect disabled title="把选中的图收藏进桌面端参考图库（带 prompt/seed/LoRA 元数据）">收藏到参考图库</button>
+      <button class="cftip-btn" data-compare disabled title="并排对比选中的图（2-4 张）">对比</button>
       <button class="cftip-btn" data-apply-many disabled>插入多个节点</button>
       <button class="cftip-btn cftip-btnp" data-apply disabled>应用到节点</button></div>
   </div>`;
@@ -445,6 +447,8 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
   const pgEl = root.querySelector("[data-pg]");
   const applyBtn = root.querySelector("[data-apply]");
   const manyBtn = root.querySelector("[data-apply-many]");
+  const collectBtn = root.querySelector("[data-collect]");
+  const compareBtn = root.querySelector("[data-compare]");
   const qInput = root.querySelector("[data-q]");
 
   root.querySelector(".cftip-x").addEventListener("click", close);
@@ -672,7 +676,8 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
     const items = DATA?.items || [];
     let html = `<button class="cftip-fchip${state.src === "reference" ? " on" : ""}" data-src="reference">📚 参考图库</button>
       <button class="cftip-fchip${state.src === "media" ? " on" : ""}" data-src="media">🗂 媒体库</button>
-      <button class="cftip-fchip${state.src === "input" ? " on" : ""}" data-src="input">📁 input 目录</button>`;
+      <button class="cftip-fchip${state.src === "input" ? " on" : ""}" data-src="input">📁 input 目录</button>
+      <button class="cftip-fchip${state.src === "output" ? " on" : ""}" data-src="output">🖼 output 生成图</button>`;
     if (state.src === "reference" && DATA?.ok) {
       html += `<button class="cftip-fchip${state.collection === "all" ? " on" : ""}" data-coll="all">全部集合</button>`;
       for (const c of (DATA.collections || []).slice(0, 8)) {
@@ -706,6 +711,14 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
           <option value="recent"${state.sort === "recent" ? " selected" : ""}>按最近使用（前 500 张）</option>
         </select>`;
     }
+    if (state.src === "output" && DATA?.ok) {
+      html += `<select class="cftip-sort" data-sort>
+          <option value="time_desc"${state.sort === "time_desc" ? " selected" : ""}>按修改时间（新→旧）</option>
+          <option value="time_asc"${state.sort === "time_asc" ? " selected" : ""}>按修改时间（旧→新）</option>
+          <option value="name_asc"${state.sort === "name_asc" ? " selected" : ""}>按文件名</option>
+          <option value="size_desc"${state.sort === "size_desc" ? " selected" : ""}>按文件大小</option>
+        </select>`;
+    }
     html += `<button class="cftip-fchip${state.compact ? " on" : ""}" data-dens>紧凑</button>`;
     filters.innerHTML = html;
 
@@ -714,7 +727,7 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
       state.src = b.dataset.src;
       state.collection = "all"; state.base = ""; state.ratio = ""; state.kind = ""; state.page = 1;
       state.sel = null; state.detail = null;
-      state.sort = state.src === "media" ? "time_desc" : "saved";
+      state.sort = ["media", "output"].includes(state.src) ? "time_desc" : "saved";
       state.starred = false;
       load();
     }));
@@ -789,10 +802,11 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
     const pages = Math.max(1, Math.ceil(total / (DATA?.page_size || 100)));
     const picked = state.multi.size;
     countEl.innerHTML = DATA?.ok
-      ? `共 <b>${total}</b> 张${state.sel ? " · 已选 1 张" : ""}${picked ? " · 批量 " + picked + " 张" : ""}`
+      ? `共 <b>${total}</b> 张${DATA?.capped ? "（只列前 4000 张）" : ""}${state.sel ? " · 已选 1 张" : ""}${picked ? " · 批量 " + picked + " 张" : ""}`
       : "不可用";
     manyBtn.disabled = !picked;
     manyBtn.textContent = picked ? `插入 ${picked} 个节点` : "插入多个节点";
+    updateFoot();
     pgEl.innerHTML = pages > 1 ? `
       <button data-prev${page <= 1 ? " disabled" : ""}>◀</button>
       <span>第 ${page} / ${pages} 页</span>
@@ -1024,6 +1038,114 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
     clearTimeout(qTimer);
     qTimer = setTimeout(() => { state.q = this.value.trim(); state.page = 1; load(); }, 300);
   });
+
+  function selectedItems() {
+    const out = [];
+    if (state.multi.size) {
+      for (const key of state.multi.keys()) {
+        const it = LIB_CACHE.get(key);
+        if (it) out.push(it);
+      }
+    } else if (state.sel) {
+      const it = LIB_CACHE.get(`${state.sel.src}:${state.sel.id}`);
+      if (it) out.push(it);
+    }
+    return out;
+  }
+
+  function injectCompareStyle() {
+    if (document.getElementById("cftip-cmp-style")) return;
+    const st = document.createElement("style");
+    st.id = "cftip-cmp-style";
+    st.textContent = `
+    .cftip-cmp { position: fixed; inset: 0; z-index: 100060; background: rgba(0,0,0,.62);
+      display: flex; align-items: center; justify-content: center; }
+    .cftip-cmp .box { width: min(1080px, 94vw); max-height: 88vh; display: flex; flex-direction: column;
+      background: #1c1c20; color: #e9e9ee; border-radius: 12px; border: 1px solid rgba(255,255,255,.14); overflow: hidden; }
+    .cftip-cmp .bh { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,.1); }
+    .cftip-cmp .bg { flex: 1; overflow: auto; display: grid; gap: 10px; padding: 12px;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .cftip-cmp .cell { border: 1px solid rgba(255,255,255,.1); border-radius: 10px; overflow: hidden; background: rgba(255,255,255,.03); }
+    .cftip-cmp .cell img { width: 100%; max-height: 46vh; object-fit: contain; background: #111; display: block; }
+    .cftip-cmp .meta { padding: 8px 10px; font-size: 11px; line-height: 1.55; }
+    .cftip-cmp .meta .k { opacity: .55; margin-right: 4px; }
+    .cftip-cmp .meta div { display: flex; gap: 4px; }
+    .cftip-cmp .pr { margin-top: 6px; opacity: .85; white-space: pre-wrap; max-height: 90px; overflow: auto; }`;
+    document.head.appendChild(st);
+  }
+
+  function showCompare() {
+    const items = selectedItems().slice(0, 4);
+    if (items.length < 2) { toast("至少选两张才能对比", "点卡片右上角的 ＋ 多选几张", "warn"); return; }
+    injectCompareStyle();
+    const el = document.createElement("div");
+    el.className = "cftip-cmp";
+    const cells = items.map((it) => {
+      const rows = panelMetaRows(it).map(([k, v]) =>
+        `<div><span class="k">${esc(k)}</span><span>${esc(String(v))}</span></div>`).join("");
+      const prompt = String(it.prompt || "").trim();
+      return `<div class="cell"><img src="${esc(it.preview || "")}" alt=""
+        onerror="this.style.display='none'"><div class="meta">${rows}
+        ${prompt ? `<div class="pr">${esc(prompt.slice(0, 240))}</div>` : ""}</div></div>`;
+    }).join("");
+    el.innerHTML = `<div class="box"><div class="bh"><b>对比 ${items.length} 张</b>
+      <span style="opacity:.6;font-size:11px">并排看尺寸/底模/提示词差异</span><span style="flex:1"></span>
+      <button data-x>✕</button></div><div class="bg">${cells}</div></div>`;
+    document.body.appendChild(el);
+    el.addEventListener("click", (ev) => { if (ev.target === el) el.remove(); });
+    el.querySelector("[data-x]").addEventListener("click", () => el.remove());
+  }
+
+  async function collectSelected() {
+    const items = selectedItems().map((it) => ({
+      src: it.src,
+      id: it.src === "reference" ? it.image_id : String(it.image_id),
+      path: it.path || "",
+    }));
+    if (!items.length) { toast("没有选中的图片", "先点一张图，或用 ＋ 多选", "warn"); return; }
+    const before = collectBtn.textContent;
+    collectBtn.disabled = true;
+    collectBtn.textContent = "收藏中…";
+    try {
+      const resp = await fetch("/cftimg/collect", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items }),
+      });
+      const data = await resp.json();
+      if (!data.ok) throw new Error(data.msg || "收藏失败");
+      const failed = (data.results || []).filter((r) => !r.ok);
+      if (data.saved) {
+        toast(`已收藏 ${data.saved} 张到参考图库`,
+          failed.length ? `${failed.length} 张失败：${failed[0].msg || failed[0].reason || ""}` : "",
+          failed.length ? "warn" : "success");
+      } else if (failed.length) {
+        const first = failed[0];
+        toast("收藏失败", String(first.desktop === false ? "桌面端未运行" : (first.msg || first.reason || "")).slice(0, 140), "warn");
+      } else {
+        toast("没有新增", "这些图已经在参考图库里", "info");
+      }
+    } catch (e) {
+      toast("收藏失败", String((e && e.message) || e).slice(0, 140), "warn");
+    } finally {
+      collectBtn.textContent = before || "收藏到参考图库";
+      updateFoot();
+    }
+  }
+
+  function updateFoot() {
+    const have = selectedItems().length;
+    if (collectBtn) {
+      collectBtn.disabled = !have;
+      collectBtn.textContent = have > 1 ? `收藏 ${have} 张` : "收藏到参考图库";
+    }
+    if (compareBtn) {
+      compareBtn.disabled = have < 2;
+      compareBtn.textContent = have > 1 ? `对比 ${Math.min(have, 4)}` : "对比";
+    }
+  }
+
+  collectBtn?.addEventListener("click", collectSelected);
+  compareBtn?.addEventListener("click", showCompare);
 
   manyBtn.addEventListener("click", () => {
     const list = [];
