@@ -3,12 +3,12 @@
  "target": "firefox-extension",
  "files": {
   "sidepanel.js": "dcae05ae3c63ab67680cc3e8159fdeef4dda01be6edf234e88ae8cd23e33a708",
-  "tabs-common.js": "50a6180ed3045c4054f00af303006734dd8d6eeb21a421aec855cad787f88b01",
+  "tabs-common.js": "5e8d5b4932cd79fa99f96a6efaa3b782d624a77d76b1c3c0b3212b965f9e2de9",
   "lib/enrich.js": "4b82382a3091f7b7948f65287bf01fd7bbfa7489b46a0165aa9a4aa75fc3a630",
   "lib/model-status.js": "98a239577b25cd047d6407eca43178f5fc0de66634e35cdb82711c0b4a884be6",
   "lib/page-deps.js": "c29765574fcb7d5fa9c279e4ce18c8c149252f37d811cfab9b0c069ce5603474",
-  "lib/tab-index.js": "47ba4700867a8f54737e745e34989054113c59a21d7ab1cec7c1f625f49bc467",
+  "lib/tab-index.js": "7e8c0cec8b26cd1b81812f16d36a4fec6b11bed1e526a7a996b7a43b63538d38",
   "lib/tabrows.js": "9e81a7225329f56503c6a5506243cccc598f80a9027f12cd8520d8bc0064b171",
-  "lib/evidence.js": "c4d6b7d29d63c66f1c6c853b5adeb84f455ded600603b325f5225a371a702908"
+  "lib/evidence.js": "15b1bb82ad8962759ea9577c192577e0a104094af05c84d282c2a4eff8595b04"
  }
 }

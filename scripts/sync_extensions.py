@@ -27,10 +27,10 @@ def load():
 
 
 def digest(path):
+    """共享文件的哈希按 LF 归一化后再算：checkout 的 core.autocrlf 不该改变这份契约。"""
     h = hashlib.sha256()
     with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            h.update(chunk)
+        h.update(handle.read().replace(b"\r\n", b"\n"))
     return h.hexdigest()
 
 

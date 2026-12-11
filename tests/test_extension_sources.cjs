@@ -9,8 +9,13 @@ const root = path.resolve(__dirname, '..');
 let passed = 0;
 const ok = (name) => { passed++; console.log('OK ' + name); };
 const readJson = (rel) => JSON.parse(fs.readFileSync(path.join(root, rel), 'utf8'));
-const hash = (rel) => crypto.createHash('sha256')
-  .update(fs.readFileSync(path.join(root, rel))).digest('hex');
+// 按 LF 归一化算哈希：Windows 的 core.autocrlf 会把工作区换成 CRLF，
+// 那不是内容差异，不该让这份契约在本地假报错。
+const hash = (rel) => {
+  const raw = fs.readFileSync(path.join(root, rel)).toString('binary');
+  return crypto.createHash('sha256')
+    .update(Buffer.from(raw.replace(/\r\n/g, '\n'), 'binary')).digest('hex');
+};
 
 const manifest = readJson('extensions.json');
 assert.equal(manifest.source, 'chrome-extension');
