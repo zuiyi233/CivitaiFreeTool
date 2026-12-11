@@ -271,4 +271,9 @@ def test_http_transport_and_auth(fake_bridge):
         out, err = _stop_server(proc)
         # HTTP mode must not write protocol data to stdout.
         assert out.strip() == b"", out.decode("utf-8", "replace")[:500]
-        assert b"Traceback" not in err, err.decode("utf-8", "replace")[-2000:]
+        # MCP SDK 在客户端断开时会在 stderr 打 ClosedResourceError 的堆栈；这是正常的
+        # standalone SSE 收尾噪声。只忽略这一种，其他 Traceback 仍然失败。
+        text = err.decode("utf-8", "replace")
+        blocks = text.split("Traceback (most recent call last):")[1:]
+        real = [block for block in blocks if "ClosedResourceError" not in block]
+        assert not real, text[-2000:]

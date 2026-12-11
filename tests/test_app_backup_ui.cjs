@@ -320,6 +320,11 @@ const ok = (s) => { console.log('OK ' + s); passed++; };
           ok: true, items: [{ name: 'CFT-support-20261027-120000.zip',
             path: 'D:/app/CFT-support-20261027-120000.zip', bytes: 2048,
             at: 1793006400 }] });
+        if (method === 'diagnostics_ops_summary') return JSON.stringify({
+          ok: true,
+          summary: { kinds: [{ kind: 'ai', count: 3, errors: 1, p50_ms: 20, p95_ms: 900, max_ms: 900 }] },
+          recent: [{ kind: 'ai', name: 'translate:deepseek', ms: 900, ok: false,
+                     at: '2026-12-12 02:30:00' }] });
         if (method === 'pick_dir') return 'D:/rec';
         return original(method, ...args);
       };
@@ -571,6 +576,12 @@ const ok = (s) => { console.log('OK ' + s); passed++; };
     await page.waitForFunction(() => document.querySelector('.appst-dialog').innerText.includes('CFT-support-20261027-120000.zip'));
     assert((await page.locator('.appst-dialog').innerText()).includes('2.0 KB'));
     ok('诊断区列出已生成的支持包');
+
+    await page.locator('[data-app-act="diag-ops"]').click();
+    await page.waitForFunction(() => document.querySelector('.appst-dialog').innerText.includes('translate:deepseek'));
+    const opsText = await page.locator('.appst-dialog').innerText();
+    assert(opsText.includes('p95 900 ms') && opsText.includes('失败'));
+    ok('诊断区显示 AI / RPC 调用的 p50/p95 与最近失败');
 
     await page.evaluate(() => CftOverlays.dismiss(['dialogs']));
     await page.locator('.appst-dialog').waitFor({ state: 'detached' });

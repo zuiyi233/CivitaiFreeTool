@@ -4,6 +4,27 @@
 >
 > 本次版本轨：桌面 2 系列（当前 2.13.8），Chrome 2.8.7 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
 
+## 运行日志与 AI 调用延迟（2026-12-12）
+
+> 桌面端 2.13.8、Chrome 2.8.7、Firefox 1.9.3 版本轨不变；这批只改运行日志、诊断面板与
+> 任务/历史查询的耗时路径，不改变下载、归档或模型文件。
+
+- **新增 `ops_log.jsonl`**：记录 AI/自动化/RPC/翻译调用的 `kind/name/ms/ok/status/note`，
+  512KB 轮转；`note` 只写错误码或异常类型，不写消息、路径、模型名、原文、Cookie 或 Key。
+- **诊断面板**：“数据与备份 → 诊断与支持包”新增「刷新调用统计」，按 kind 显示次数、错误数、
+  p50/p95/max 与最近调用；支持包同步包含该摘要与最近 80 条。
+- **日志入口**：`GET /api/automation/logs?source=ops` 返回机器可读摘要；
+  `source=both` 仍兼容原来的错误日志与自动化事件。
+- **任务查询**：`get_tasks()` 的资产落账改为首次同步、后续后台线程，避免每 10 秒把磁盘检查
+  塞进 AI/UI 请求线程（审计中首次 897ms、后续 77ms）。
+- **历史查询**：`get_download_history()` 支持 `limit/status/enrich` 投影，只对返回行做文件与
+  缩略图检查；历史清理预览不再扫全部文件。自动化 `/history` 优先走投影，旧桌面端自动回退。
+- **翻译耗时**：`translator._timed_ai_batch` 记录 provider、耗时与成败；扩展的 AI 摘要/选型
+  状态显示实际用时，长等待有明确反馈。
+- **验证**：新增 `tests/test_ops_log.py`；`test_diagnostics`、`test_download_actions`、
+  `test_download_history`、`test_structured_translation`、`test_app_backup_ui.cjs` 全部通过。
+  详细契约见 `docs/ops-log.md`。
+
 ## 扩展 2.8.7：弹层聚合、列表页批量与页面自检（2026-12-12）
 
 > 只改 Chrome 扩展（版本仍为 2.8.7）与 `webui.py` 的资源库分页接口；桌面端 2.13.8、Firefox 1.9.3 版本轨不变。

@@ -2289,6 +2289,18 @@ class Api:
             return json.dumps({"ok": False, "msg": str(e)[:200], "items": []},
                               ensure_ascii=False)
 
+    def diagnostics_ops_summary(self, limit=20):
+        """运行日志摘要：按 AI / RPC / 自动化分组给出 p50/p95 与最近调用。"""
+        try:
+            import ops_log
+            limit = max(1, min(100, int(limit or 20)))
+            return json.dumps({"ok": True, "summary": ops_log.summary(),
+                               "recent": ops_log.recent(limit)}, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"ok": False, "msg": str(e)[:200],
+                               "summary": {"kinds": []}, "recent": []},
+                              ensure_ascii=False)
+
     def app_state_restore_preview(self, zip_path):
         try:
             import app_state
@@ -3247,17 +3259,39 @@ class Api:
         return asset_state.status_map(path)
 
     def _asset_sync_tasks(self, rows):
-        """任务终态出现后低频落账，避免每次 UI 轮询都全量写盘。"""
+        """任务终态出现后低频落账；放后台线程，别把 AI/UI 的任务查询拖到秒级。
+
+        旧实现直接在 get_tasks 的请求线程里读改写 asset_state.json，审计里首次
+        GET /api/automation/tasks 因此要 0.9s。落账失败只影响资产体检，下一次窗口重试。
+        """
         if time.time() - float(getattr(self, "_asset_sync_at", 0) or 0) < 10:
+            return
+        if getattr(self, "_asset_sync_running", False):
             return
         terminal = [row for row in rows or [] if row.get("status") in ("done", "error", "canceled")]
         if not terminal:
             return
         self._asset_sync_at = time.time()
-        try:
-            asset_state.reconcile(self._asset_state_path(), tasks=terminal)
-        except Exception:
-            pass
+        # 首次落账同步做一次：测试与退出路径需要确定的完成点；之后都放后台，避免
+        # 每 10 秒把一次磁盘检查塞进任务查询。
+        if not getattr(self, "_asset_sync_warmed", False):
+            self._asset_sync_warmed = True
+            try:
+                asset_state.reconcile(self._asset_state_path(), tasks=terminal)
+            except Exception:
+                pass
+            return
+        self._asset_sync_running = True
+
+        def _work():
+            try:
+                asset_state.reconcile(self._asset_state_path(), tasks=terminal)
+            except Exception:
+                pass
+            finally:
+                self._asset_sync_running = False
+
+        threading.Thread(target=_work, daemon=True, name="cft-asset-sync").start()
 
     def _task_row(self, t):
         """单个任务的展示行（get_tasks / 增量同步共用，避免两套字段漂移）。"""
@@ -3675,7 +3709,7 @@ class Api:
                 if info.get("meta",{}).get("info") or model_manager.find_info_file(path):
                     self._cache_history_task(SimpleNamespace(id=row["id"],filename=row["filename"],dest_dir=os.path.dirname(path),info=info))
 
-    def get_download_history(self, page=None, page_size=100, q=""):
+    def get_download_history(self, page=None, page_size=100, q="", limit=None, status="", enrich=True):
         pending={t.id for t in getattr(self.dl,"tasks",[]) if t.status in (downloader.ST_PENDING,downloader.ST_DOWNLOADING,downloader.ST_RETRYING,downloader.ST_PAUSED)}
         active=getattr(self.dl,"_active_ids",set());pending.update(active if isinstance(active,set) else [])
         all_items = [row for row in self.dl.get_history() if row.get("id") not in pending]
@@ -3689,7 +3723,16 @@ class Api:
                     labels.get(row.get("status"), ""), row.get("status"), row.get("error")))]
         else:
             items = all_items
+        wanted_status = str(status or "").strip()
+        if wanted_status:
+            items = [row for row in items if row.get("status") == wanted_status]
         total = len(items)
+        if limit is not None:
+            try:
+                limit_n = max(1, min(500, int(limit)))
+            except (TypeError, ValueError, OverflowError):
+                limit_n = 50
+            items = items[:limit_n]
         try:
             page_num = max(1, int(page or 1))
         except (TypeError, ValueError, OverflowError):
@@ -3707,13 +3750,14 @@ class Api:
             self._history_migration_started = True
             self._history_migration_running = True
             threading.Thread(target=self._run_history_migration, daemon=True).start()
-        for row in items:
-            path = row.get("file_path") or os.path.join(row.get("dest_dir", ""), row.get("filename", ""))
-            row["file_path"], row["file_exists"] = path, os.path.isfile(path)
-            thumb=self._history_asset(row["id"], ".jpg")
-            row["cached_thumb"] = os.path.isfile(thumb)
-            try:row["thumb_revision"]=os.stat(thumb).st_mtime_ns
-            except OSError:row["thumb_revision"]=0
+        if enrich:
+            for row in items:
+                path = row.get("file_path") or os.path.join(row.get("dest_dir", ""), row.get("filename", ""))
+                row["file_path"], row["file_exists"] = path, os.path.isfile(path)
+                thumb = self._history_asset(row["id"], ".jpg")
+                row["cached_thumb"] = os.path.isfile(thumb)
+                try: row["thumb_revision"] = os.stat(thumb).st_mtime_ns
+                except OSError: row["thumb_revision"] = 0
         return {"items": items, "total": total, "all_total": all_total,
                 "page": page_num, "page_size": size, "pages": pages,
                 "paged": page is not None, "error": self.dl.persistence_error}
@@ -3737,7 +3781,7 @@ class Api:
         幂等：重复调用不存在的 id 只记进 missing，不报错。
         「历史」的口径与界面/GET /history 一致：仍在下载/等待中的任务不算历史，已过滤掉。
         """
-        visible = [row for row in (self.get_download_history().get("items") or []) if row.get("id")]
+        visible = [row for row in (self.get_download_history(enrich=False).get("items") or []) if row.get("id")]
         wanted = []
         if all:
             wanted = [row.get("id") for row in visible]

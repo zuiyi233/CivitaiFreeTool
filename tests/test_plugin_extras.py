@@ -353,7 +353,7 @@ class QueueTests(_Base):
         import time
         for _ in range(100):
             rows = self.queue.list_items()
-            if rows and rows[0].get("msg"):
+            if rows and rows[0].get("status") == "queued" and "桌面端未运行" in rows[0].get("msg", ""):
                 break
             time.sleep(0.01)
         rows = self.queue.list_items()

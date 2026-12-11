@@ -28,6 +28,28 @@ class StructuredTranslation(unittest.TestCase):
                 handler = network.call_args.args[0]
                 self.assertIsNone(handler.redirect_request(req, None, 302, '', {}, 'https://other.test'))
 
+    def test_ai_batch_records_latency_without_text(self):
+        import os
+        import tempfile
+        import ops_log
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_log.set_path(os.path.join(tmp, "ops.jsonl"))
+            ops_log.clear()
+            try:
+                with patch.object(translator, '_ai_batch', return_value=['你好']):
+                    self.assertEqual(translator._timed_ai_batch(['秘密文本'], {'translation_provider': 'custom'}, 5), ['你好'])
+                row = ops_log.recent(1)[0]
+                self.assertEqual(row['kind'], 'ai')
+                self.assertEqual(row['ok'], True)
+                self.assertNotIn('秘密文本', json.dumps(row, ensure_ascii=False))
+                with patch.object(translator, '_ai_batch', side_effect=RuntimeError('offline')):
+                    with self.assertRaises(RuntimeError):
+                        translator._timed_ai_batch(['x'], {'translation_provider': 'custom'}, 5)
+                self.assertFalse(ops_log.recent(1)[0]['ok'])
+            finally:
+                ops_log.clear()
+                ops_log.set_path(None)
+
     def test_fenced_code_is_untouched(self):
         source = 'Hello\n```python\nx = "Do not translate"\n```\n- World'
         with patch.object(translator, '_mymemory', side_effect=lambda text: '译' + text):

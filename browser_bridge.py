@@ -2016,8 +2016,23 @@ class _Handler(BaseHTTPRequestHandler):
             result = (404, {"ok": False, "msg": "Not Found"})
         status, payload = result
         payload = payload if isinstance(payload, dict) else {"ok": bool(status == 200), "result": payload}
-        automation_api.record_event(method, path, status, (time.time() - t0) * 1000.0,
-                                    payload.get("msg") or ("ok" if payload.get("ok") else ""))
+        elapsed_ms = (time.time() - t0) * 1000.0
+        note = payload.get("msg") or ("ok" if payload.get("ok") else "")
+        automation_api.record_event(method, path, status, elapsed_ms, note)
+        try:
+            import ops_log
+            tool = ""
+            if path.startswith("/api/automation/tool/"):
+                tool = unquote(path[len("/api/automation/tool/"):]).strip("/")
+            elif path == "/api/automation/tool" and isinstance(body, dict):
+                tool = str(body.get("name") or "")
+            name = ("tool:" + tool) if tool else path
+            # 只落错误码/成败，不落 msg：msg 可能带用户路径或模型名，运行日志不做内容库
+            code = str(payload.get("code") or ("ok" if payload.get("ok") is not False else "error"))
+            ops_log.record("automation", name, elapsed_ms, payload.get("ok") is not False,
+                           status, code)
+        except Exception:
+            pass
         return self._json(status, payload, origin)
 
     def _automation_ctx(self):
@@ -2097,14 +2112,22 @@ class _Handler(BaseHTTPRequestHandler):
         if not callable(fn):
             return self._json(400, {"error": "方法不存在: %s" % method[:40]}, origin)
         started = time.monotonic()
+        ok = True
         try:
             result = fn(*args)
         except Exception as e:
+            ok = False
             return self._json(500, {"error": "%s: %s" % (type(e).__name__, str(e)[:200])}, origin)
         finally:
+            elapsed_ms = (time.monotonic() - started) * 1000.0
             try:
                 import diagnostics
-                diagnostics.record_slow(method, (time.monotonic() - started) * 1000.0)
+                diagnostics.record_slow(method, elapsed_ms)
+            except Exception:
+                pass
+            try:
+                import ops_log
+                ops_log.record("rpc", method, elapsed_ms, ok, 200 if ok else 500)
             except Exception:
                 pass
         return self._json(200, {"result": result}, origin)

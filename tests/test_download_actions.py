@@ -44,6 +44,22 @@ class DownloadActionsTests(unittest.TestCase):
   self.assertEqual([r['id'] for r in a.get_download_history(page=1,page_size=2,q='失败')['items']],['1'])
   legacy=a.get_download_history()
   self.assertEqual(len(legacy['items']),3);self.assertFalse(legacy['paged'])
+  limited=a.get_download_history(limit=2)
+  self.assertEqual((len(limited['items']),limited['total']), (2,3))
+  self.assertEqual([r['id'] for r in a.get_download_history(limit=5,status='error')['items']],['1'])
+  a.dl=SimpleNamespace(tasks=[],_active_ids=set(),get_history=lambda:[{'id':'4','status':'done','dest_dir':'X','filename':'lean.safetensors'}],persistence_error='')
+  lean=a.get_download_history(limit=1,enrich=False)
+  self.assertNotIn('file_exists',lean['items'][0])
+ def test_history_projection_enriches_only_requested_rows(self):
+  from unittest.mock import patch
+  a=self.api();a._history_migration_started=True
+  rows=[{'id':str(i),'status':'done','dest_dir':'X','filename':str(i)+'.safetensors'} for i in range(200)]
+  a.dl=SimpleNamespace(tasks=[],_active_ids=set(),get_history=lambda:rows,persistence_error='')
+  calls=[]
+  with patch('webui.os.path.isfile', side_effect=lambda p: calls.append(p) or False):
+   out=a.get_download_history(limit=10)
+  self.assertEqual(len(out['items']),10)
+  self.assertLessEqual(len(calls),20)
  def test_legacy_without_identity_never_guesses(self):
   a=self.api();import threading
   a.dl=SimpleNamespace(_lock=threading.Lock(),tasks=[],get_history=lambda:[{'id':'old','status':'error'}]);self.assertFalse(a.history_retry('old')['ok'])

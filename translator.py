@@ -163,6 +163,30 @@ def _ai_batch(texts, cfg, timeout):
     return result
 
 
+def _timed_ai_batch(texts, cfg, timeout):
+    """批量翻译的耗时与成败只进运行日志，不带原文、模型名或凭据。"""
+    import time
+    provider, _base, _model = provider_config(cfg)
+    started = time.monotonic()
+    ok = False
+    error = None
+    try:
+        result = _ai_batch(texts, cfg, timeout)
+        ok = True
+        return result
+    except Exception as exc:
+        error = exc
+        raise
+    finally:
+        try:
+            import ops_log
+            ops_log.record("ai", "translate:" + str(provider or "custom"),
+                           (time.monotonic() - started) * 1000.0, ok, 0,
+                           "" if ok else type(error).__name__)
+        except Exception:
+            pass
+
+
 def translate(text, appid=None, key=None, timeout=30, cfg=None, strict=False):
     """Translate text while retaining HTML/line structure; never overwrite source on failure."""
     if not text:
@@ -189,7 +213,7 @@ def translate(text, appid=None, key=None, timeout=30, cfg=None, strict=False):
         if provider in PROVIDERS:
             output = []
             for i in range(0, len(texts), 40):
-                output.extend(_ai_batch(texts[i:i+40], cfg, timeout))
+                output.extend(_timed_ai_batch(texts[i:i+40], cfg, timeout))
         elif provider in ("mymemory", "baidu"):
             output = []
             for value in texts:

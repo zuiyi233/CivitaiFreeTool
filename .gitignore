@@ -24,6 +24,8 @@ download_batches.json.bak
 model_watch.json
 model_watch.json.bak
 extension_logs.json
+ops_log.jsonl
+ops_log.jsonl.1
 extension_logs.json.bak
 update_journal.json
 update_journal.json.bak

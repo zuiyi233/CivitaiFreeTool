@@ -35,7 +35,15 @@ class DiagnosticsTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_support_package_contains_no_secrets(self):
-        out = diagnostics.build_support_package(os.path.join(self.tmp.name, "support.zip"))
+        import ops_log
+        ops_log.set_path(os.path.join(self.tmp.name, "ops.jsonl"))
+        ops_log.clear()
+        ops_log.record("ai", "translate:deepseek", 88, True, 0, "api_key=secret")
+        try:
+            out = diagnostics.build_support_package(os.path.join(self.tmp.name, "support.zip"))
+        finally:
+            ops_log.clear()
+            ops_log.set_path(None)
         self.assertTrue(out["ok"], out)
         with zipfile.ZipFile(out["path"]) as zf:
             self.assertEqual(sorted(zf.namelist()), ["README.txt", "support.json"])
@@ -47,6 +55,8 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(payload["config"]["values"]["api_key"], "***")
         self.assertEqual(payload["config"]["values"]["theme"], "dark")
         self.assertIn("errors", payload)
+        self.assertEqual(payload["ops_log"]["summary"]["kinds"][0]["kind"], "ai")
+        self.assertNotIn("secret", json.dumps(payload["ops_log"], ensure_ascii=False))
 
     def test_support_files_lists_generated_packages(self):
         out = diagnostics.build_support_package(

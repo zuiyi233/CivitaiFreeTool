@@ -97,6 +97,14 @@ def _app_version():
     return "unknown"
 
 
+def _ops_snapshot():
+    try:
+        import ops_log
+        return {"summary": ops_log.summary(), "recent": ops_log.recent(80)}
+    except Exception as exc:
+        return {"ok": False, "msg": str(exc)[:120]}
+
+
 def _config_digest(cfg=None):
     cfg = cfg if isinstance(cfg, dict) else (config.load() if hasattr(config, "load") else {})
     cfg = cfg if isinstance(cfg, dict) else {}
@@ -139,6 +147,7 @@ def build_support_package(dest_path=None):
         "jobs": jobs if isinstance(jobs, dict) else {"raw": jobs},
         "operations": {"entries": list((journal or {}).get("entries") or [])[-50:]},
         "slow_operations": slow if isinstance(slow, dict) else {},
+        "ops_log": _ops_snapshot(),
         "extension": _extension_version(),
         "errors": _redact_log(_tail(os.path.join(config.APP_DIR, "error.log"), MAX_LOG_BYTES), cfg),
         "logs": {"error_tail_bytes": os.path.getsize(os.path.join(config.APP_DIR, "error.log"))

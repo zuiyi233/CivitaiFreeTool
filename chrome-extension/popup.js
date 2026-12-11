@@ -1458,6 +1458,7 @@ async function runLibraryAdvisor() {
   const status = $('libraryAdvisorStatus'), list = $('libraryAdvisorResults');
   if (!input || !status || !list) return;
   const serial = ++advisorSerial;
+  const rankStartedAt = Date.now();
   const query = input.value.trim();
   if (!query) {
     status.textContent = '先输入用途、风格、底模或类型，例如「写实人像 SDXL」。';
@@ -1508,6 +1509,7 @@ async function runLibraryAdvisor() {
         ? '本机工具未应答，当前排序只基于本地索引'
         : '本机工具对比成功 ' + okCount + ' 个，' + failed + ' 个未应答';
     status.textContent = '首选 ' + libraryTitleOf(ranked[0].row) + '；' + toolText +
+      ' · 用时 ' + ((Date.now() - rankStartedAt) / 1000).toFixed(1) + 's' +
       ' · 只读，不上传模型文件、不调用外部 LLM、不产生 API 费用。';
   } finally {
     if (run && serial === advisorSerial) run.disabled = false;
@@ -1860,18 +1862,24 @@ function libraryAiTextOf(data, blocks) {
 async function showLibraryAi(path, button) {
   const panel = $('libraryAiPanel'), text = $('libraryAiText'), status = $('libraryAiStatus');
   if (!panel || !text || !path) return;
+  const startedAt = Date.now();
+  const elapsedText = () => ' · 用时 ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's';
   panel.hidden = false;
   text.textContent = '正在请求 CFT 的 AI 模型摘要…';
   if (status) status.textContent = '来源：本机 CFT 的 cft_describe_model 工具 · 只读 · 不上传模型文件';
   if (button) button.disabled = true;
   try {
     const response = await automationTool('cft_describe_model', { path, limit_images: 2, include_prompts: true });
-    if (!response.ok) { text.textContent = response.error; return; }
+    if (!response.ok) {
+      text.textContent = response.error;
+      if (status) status.textContent = 'AI 摘要未完成' + elapsedText() + ' · 来源：本机 CFT 的 cft_describe_model 工具';
+      return;
+    }
     const blocks = Array.isArray(response.data.content)
       ? response.data.content.filter(block => block && block.type === 'text' && block.text).map(block => String(block.text))
       : [];
     text.textContent = libraryAiTextOf(response.data.data, blocks);
-    if (status) status.textContent = '来源：本机 CFT 的 cft_describe_model 工具 · 只读 · 不上传模型文件';
+    if (status) status.textContent = '来源：本机 CFT 的 cft_describe_model 工具 · 只读 · 不上传模型文件' + elapsedText();
     panel.scrollIntoView({ block: 'nearest' });
   } catch (error) {
     text.textContent = 'AI 摘要失败：' + String((error && error.message) || error);

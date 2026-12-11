@@ -10,7 +10,7 @@
 
 ![Version](https://img.shields.io/badge/version-2.13.8-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.8.7-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
 
-[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.7](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.7) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
+[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.8](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.8) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
 
 ## 当前工作台
 
@@ -56,7 +56,7 @@
 
 - `user_config.json` 可能包含 API Key、翻译密钥或代理信息，**不要上传或分享**。
 - 配置、任务/历史 JSON、模型文件和运行缓存不属于发布源码/便携包。
-- 示例截图与测试使用虚构数据；提供日志前仍需脱敏。
+- 示例截图与测试使用虚构数据；提供日志前仍需脱敏。运行日志与 AI 调用耗时的字段契约见 `docs/ops-log.md`。
 - 客户端访问 C 站使用账户权限，不绕过付费、Early Access、浏览等级或访问限制。
 
 ## Chrome / Firefox 扩展

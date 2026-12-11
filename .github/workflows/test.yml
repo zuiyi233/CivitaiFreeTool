@@ -36,6 +36,11 @@ jobs:
           python -m pip install -r requirements-mcp.txt
       # 全量后端与桥回归：发布前的真实门禁（bridge job 只是快速冒烟）
       - name: Run full test suite
+        env:
+          # GitHub 的默认 TEMP 在 C:\Users\RUNNER~1\...，同一目录一会短名一会长名，
+          # 会让路径比较类回归在 CI 里假失败；runner.temp 是 D:\a\_temp，无 8.3 名。
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: python -m pytest tests test_browser_bridge.py -q
 
   plugin_harness:

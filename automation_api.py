@@ -1352,6 +1352,12 @@ def _logs(api, ctx, query):
         out["error_log"] = {"path": path, "lines": lines}
     if source in ("events", "both"):
         out["events"] = list(_EVENTS)[-tail:]
+    if source in ("ops", "both"):
+        try:
+            import ops_log
+            out["ops"] = {"summary": ops_log.summary(), "recent": ops_log.recent(tail)}
+        except Exception as e:
+            out["ops"] = {"ok": False, "msg": str(e)[:120]}
     return 200, out
 
 
@@ -2225,7 +2231,11 @@ def _history(api, ctx, query):
     detail = str(query.get("detail", ["0"])[0]).lower() in ("1", "true", "yes")
     want = (query.get("status", [""])[0] or "").strip()
     try:
-        data = _jsonish(api.get_download_history()) or {}
+        try:
+            data = _jsonish(api.get_download_history(limit=limit, status=want)) or {}
+        except TypeError:
+            # 旧桌面端不认识投影参数：保持原契约，不因为性能优化把老版本打挂
+            data = _jsonish(api.get_download_history()) or {}
     except Exception as e:
         return 500, {"ok": False, "msg": "读取历史失败: %s" % str(e)[:200]}
     items = data.get("items") if isinstance(data, dict) else data

@@ -508,6 +508,18 @@
       '<div class="appst-row"><span class="appst-name">' + escText(row.name) +
         '<small>' + escText(clock(row.at)) + "</small></span>" +
         '<span class="appst-dim">' + Number(row.ms || 0) + " ms</span></div>").join("");
+    const opsSummary = list(st.ops && st.ops.summary && st.ops.summary.kinds).slice(0, 6).map((row) =>
+      '<div class="appst-row"><span class="appst-name">' + escText(row.kind) +
+        '<small>' + escText(tr("diagnostics.opsMeta")
+          .replace("{count}", String(Number(row.count || 0)))
+          .replace("{errors}", String(Number(row.errors || 0)))) + "</small></span>" +
+        '<span class="appst-dim">p50 ' + Number(row.p50_ms || 0) + " ms · p95 " +
+        Number(row.p95_ms || 0) + " ms</span></div>").join("");
+    const opsRows = list(st.ops && st.ops.recent).slice(0, 10).map((row) =>
+      '<div class="appst-row"><span class="appst-name">' + escText(row.name) +
+        '<small>' + escText(row.kind) + " · " + escText(row.at) + "</small></span>" +
+        '<span class="appst-dim">' + Number(row.ms || 0) + " ms" +
+        (row.ok ? "" : " · " + escText(tr("diagnostics.opsFailed"))) + "</span></div>").join("");
     const supportRows = list(st.support).slice(0, 8).map((row) =>
       '<div class="appst-row"><span class="appst-name">' + escText(row.name) +
         '<small>' + escText(clock(row.at)) + "</small></span>" +
@@ -519,7 +531,9 @@
         '<button class="btn" type="button" data-app-act="diag-slow"' + (st.diagBusy ? " disabled" : "") + ">" +
         escText(tr("diagnostics.slow", "查看慢操作")) + "</button>" +
         '<button class="btn" type="button" data-app-act="diag-files"' + (st.diagBusy ? " disabled" : "") + ">" +
-        escText(tr("diagnostics.files", "Generated support bundles")) + "</button></div>" +
+        escText(tr("diagnostics.files", "Generated support bundles")) + "</button>" +
+        '<button class="btn" type="button" data-app-act="diag-ops"' + (st.opsBusy ? " disabled" : "") + ">" +
+        escText(tr("diagnostics.opsRefresh")) + "</button></div>" +
       (st.diagMessage ? '<div class="appst-message">' + escText(st.diagMessage) + "</div>" : "") +
       (st.slow ? ('<div class="appst-dim">' + escText(tr("diagnostics.threshold", "超过阈值（毫秒）")) +
         "：" + Number(st.slow.threshold_ms || 0) + "</div>" +
@@ -527,7 +541,11 @@
           escText(tr("diagnostics.empty", "还没有达到阈值的慢操作。")) + "</div>") + "</div>") : "") +
       (st.support ? ('<div class="appst-list">' + (supportRows ||
         '<div class="appst-dim">' + escText(tr("diagnostics.filesEmpty",
-          "No support bundles yet.")) + "</div>") + "</div>") : "");
+          "No support bundles yet.")) + "</div>") + "</div>") : "") +
+      (st.ops ? ('<div class="appst-dim">' + escText(tr("diagnostics.opsRecent")) + "</div>" +
+        '<div class="appst-list">' + (opsSummary || '<div class="appst-dim">' +
+          escText(tr("diagnostics.opsEmpty")) + "</div>") + "</div>" +
+        '<div class="appst-list">' + (opsRows || "") + "</div>") : "");
   }
 
   function render() {
@@ -749,11 +767,11 @@
       st.diagMessage = raw.ok
         ? tr("diagnostics.done", "诊断包已生成") + "：" + String(raw.path || "") +
           "（" + fmtBytes(raw.bytes) + "）"
-        : (raw.msg || tr("diagnostics.failed", "诊断包生成失败"));
+        : (raw.msg || tr("diagnostics.failed"));
     } catch (e) {
       if (current !== st) return;
       st.diagBusy = false;
-      st.diagMessage = tr("diagnostics.failed", "诊断包生成失败") + "：" + String((e && e.message) || e);
+      st.diagMessage = tr("diagnostics.failed") + "：" + String((e && e.message) || e);
     }
     render();
   }
@@ -777,6 +795,23 @@
     render();
   }
 
+  async function loadOps(st) {
+    st.opsBusy = true;
+    render();
+    try {
+      const raw = asJson(await api.call("diagnostics_ops_summary", 20));
+      if (current !== st) return;
+      st.ops = raw.ok ? raw : { summary: { kinds: [] }, recent: [] };
+      if (!raw.ok) st.diagMessage = raw.msg || tr("diagnostics.failed");
+    } catch (e) {
+      if (current !== st) return;
+      st.ops = { summary: { kinds: [] }, recent: [] };
+      st.diagMessage = String((e && e.message) || e);
+    } finally {
+      if (current === st) { st.opsBusy = false; render(); }
+    }
+  }
+
   async function loadSlow(st) {
     st.diagBusy = true;
     render();
@@ -785,7 +820,7 @@
       if (current !== st) return;
       st.diagBusy = false;
       st.slow = raw.ok ? raw : { items: [], threshold_ms: 0 };
-      if (!raw.ok) st.diagMessage = raw.msg || tr("diagnostics.failed", "诊断包生成失败");
+      if (!raw.ok) st.diagMessage = raw.msg || tr("diagnostics.failed");
     } catch (e) {
       if (current !== st) return;
       st.diagBusy = false;
@@ -1411,6 +1446,7 @@
     if (act === "diag-support") { await makeSupport(st); return; }
     if (act === "diag-slow") { await loadSlow(st); return; }
     if (act === "diag-files") { await loadSupport(st); return; }
+    if (act === "diag-ops") { await loadOps(st); return; }
     if (act === "restore-all") { selectAllRestore(st, true); return; }
     if (act === "restore-none") { selectAllRestore(st, false); return; }
     if (act === "restore-yes") { await confirmRestore(st); return; }
@@ -1430,7 +1466,7 @@
       mask, dlg, audit: null, auditError: "", busy: false, message: "", result: "",
       preview: null, zip: "", pendingExport: "", includeHash: false, includePosters: false,
       keepSecrets: true, aiOff: null, rec: null, recovery: null, recoveryError: "",
-      slow: null, support: null, diagBusy: false, diagMessage: "",
+      slow: null, support: null, ops: null, diagBusy: false, opsBusy: false, diagMessage: "",
       storage: null, storageBusy: false, storageError: "",
       locations: null, locationsBusy: false, locationsError: "",
       cachePlan: null, cacheSel: new Set(), cacheBusy: false, cacheError: "",
