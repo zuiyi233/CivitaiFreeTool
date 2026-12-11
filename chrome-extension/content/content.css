@@ -104,6 +104,22 @@
 .cft-list-status.dl-other_version { background: rgba(107, 114, 128, 0.92); }
 .cft-list-status.dl-not_downloaded { background: rgba(107, 114, 128, 0.82); }
 .cft-list-status.offline { border: 1px dashed rgba(255, 255, 255, 0.7); }
+/* 贴在作者名右侧的内联档：不再绝对定位，避免盖住站点自己的收藏/分享按钮 */
+.cft-list-status.inline {
+  position: static;
+  top: auto;
+  right: auto;
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 6px;
+  padding: 0 5px;
+  font-size: 10px;
+  line-height: 1.6;
+  border-radius: 3px;
+  opacity: 0.95;
+  pointer-events: auto;   /* 内联档不压任何站点控件，允许悬停看 title 详情 */
+  cursor: default;
+}
 
 /* ---------- SAVE / SAVED 徽章 ---------- */
 .cft-badge-anchor { position: relative; }

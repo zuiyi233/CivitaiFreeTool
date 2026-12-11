@@ -295,6 +295,56 @@
     } catch (_) {}
   }
 
+  // 卡片里的作者链接（/user/<name>）：徽章贴它右边，不盖站点自己的按钮。
+  // 头像链接没有可读文本，优先取有文本的那个；取不到就退回右上角绝对定位。
+  var authorCache = new WeakMap();
+  function authorAnchorOf(card) {
+    var cached = authorCache.get(card);
+    if (cached && cached.isConnected) return cached;
+    var picked = null;
+    try {
+      var links = card.querySelectorAll('a[href^="/user/"]');
+      for (var i = 0; i < links.length; i++) {
+        var text = String(links[i].textContent || '').trim();
+        if (!text) continue;
+        if (!picked) picked = links[i];
+        if (!links[i].querySelector('img')) { picked = links[i]; break; }
+      }
+    } catch (_) { /* 忽略 */ }
+    try { authorCache.set(card, picked); } catch (_) { /* 忽略 */ }
+    return picked;
+  }
+
+  function clearCardPosition(card) {
+    try {
+      if (card && card.dataset && card.dataset.cftListPos === '1') {
+        card.style.position = '';
+        delete card.dataset.cftListPos;
+      }
+    } catch (_) { /* 忽略 */ }
+  }
+
+  // 返回 true = 内联档（在作者名旁），false = 绝对定位兜底。
+  function placeBadge(card, b) {
+    var author = authorAnchorOf(card);
+    if (author && author.parentElement) {
+      clearCardPosition(card);
+      if (b.parentElement !== author.parentElement || b.previousElementSibling !== author) {
+        try { author.insertAdjacentElement('afterend', b); }
+        catch (_) { try { author.parentNode.appendChild(b); } catch (__) { /* 忽略 */ } }
+      }
+      return true;
+    }
+    if (b.parentElement !== card) card.appendChild(b);
+    try {
+      if (getComputedStyle(card).position === 'static') {
+        card.style.position = 'relative';
+        card.dataset.cftListPos = '1';
+      }
+    } catch (_) { /* 忽略 */ }
+    return false;
+  }
+
   function render(card, entry) {
     if (!card || !MS) return;
     if (!nearCard(card)) { removeBadge(card); return; }
@@ -306,21 +356,16 @@
       b = document.createElement('span');
       b.className = BADGE_CLASS;
       b.dataset.cftListStatus = '1';
-      try {
-        if (getComputedStyle(card).position === 'static') {
-          card.style.position = 'relative';
-          card.dataset.cftListPos = '1';
-        }
-      } catch (_) {}
-      card.appendChild(b);
       card.__cftListBadge = b;
     }
+    var inline = placeBadge(card, b);
     // 文本没变就不要写：textContent 会替换子节点，MutationObserver 会把它当成页面变化，
     // 每轮扫描再触发下一轮（实测 2.5s 内自激 8 次）。class/title 是属性，本来就不在监听面里。
     var text = lab.badge + ' ' + lab.short;
     if (b.textContent !== text) b.textContent = text;
     b.title = lab.title || lab.text;
-    b.className = BADGE_CLASS + ' dl-' + lab.state + (lab.offline ? ' offline' : '');
+    b.className = BADGE_CLASS + (inline ? ' inline' : '') + ' dl-' + lab.state
+      + (lab.offline ? ' offline' : '');
   }
 
   function collectAnchors() {

@@ -34,7 +34,7 @@ const PAGE = (count) => `<!doctype html><html><head><meta charset="utf-8">
 article img{width:96px;height:96px;background:#ddd}</style></head><body>
 <div id="feed">${Array.from({ length: count }, (_, i) => `
 <article class="card" data-model="${1000 + i}"><a href="/models/${1000 + i}"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a>
-<div><b>Model ${i}</b></div></article>`).join("")}</div></body></html>`;
+<div><b>Model ${i}</b></div><div class="meta"><a href="/user/u${i}">user${i}</a></div></article>`).join("")}</div></body></html>`;
 
 function installMocks() {
   window.__scans = 0;
@@ -58,6 +58,8 @@ function installMocks() {
     entries[`model:${i}`] = { key: `model:${i}`, state: 'downloaded', checkedAt: Date.now(),
       local: { model_name: `m${i}`, version_label: 'v1' } };
   }
+  entries['model:30001'] = { key: 'model:30001', state: 'downloaded', checkedAt: Date.now(),
+    local: { model_name: 'fallback', version_label: 'v1' } };
   const store = { cftModelStatusV1: { version: 1, savedAt: Date.now(), entries } };
   window.chrome = {
     runtime: {
@@ -88,6 +90,7 @@ function installMocks() {
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
     await page.goto('https://civitai.com/models');
+    await page.addStyleTag({ content: read('chrome-extension/content/content.css') });
     await page.addScriptTag({ content: read('chrome-extension/lib/util.js') });
     await page.addScriptTag({ content: read('chrome-extension/lib/log.js') });
     await page.addScriptTag({ content: read('chrome-extension/lib/model-status.js') });
@@ -97,6 +100,18 @@ function installMocks() {
     const badges = await page.locator('.cft-list-status').count();
     assert.ok(badges > 0, '首屏卡片应贴出状态徽章，实际 ' + badges);
     ok('首屏卡片贴出状态徽章（' + badges + ' 枚）');
+
+    // 徽章应贴在作者链接右边（内联），不再绝对定位盖住站点按钮
+    const place = await page.evaluate(() => {
+      const card = document.querySelector('#feed article.card');
+      const b = card && card.querySelector('.cft-list-status');
+      if (!b) return null;
+      const prev = b.previousElementSibling;
+      return { href: prev ? prev.getAttribute('href') : '', pos: getComputedStyle(b).position };
+    });
+    assert.ok(place && /^\/user\//.test(place.href), '徽章应紧跟在作者链接后面，实际 ' + JSON.stringify(place));
+    assert.equal(place.pos, 'static', '作者旁的内联徽章不应绝对定位');
+    ok('徽章贴在作者名右侧（内联，不遮站点按钮）');
 
     const beforeImages = await page.evaluate(() => ({ scans: window.__scans, reads: window.__layoutReads }));
     await page.evaluate(() => {
@@ -147,6 +162,23 @@ function installMocks() {
       !!document.querySelector('article[data-model="20010"] .cft-list-status'));
     assert.equal(badgeOnNewCard, true, '滚动到新卡片后应补贴徽章（优化不能关掉功能）');
     ok('滚到新卡片后补贴徽章');
+
+    // 兜底：没有作者链接的卡片仍要贴徽章（退回右上角绝对定位）
+    const fallback = await page.evaluate(async () => {
+      const card = document.createElement('article');
+      card.className = 'card';
+      card.id = 'no-author';
+      card.innerHTML = '<a href="/models/30001"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a><div>No author</div>';
+      document.getElementById('feed').appendChild(card);
+      card.scrollIntoView({ block: 'center' });
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 1600));
+      const b = card.querySelector('.cft-list-status');
+      return b ? { pos: getComputedStyle(b).position, text: b.textContent } : null;
+    });
+    assert.ok(fallback, '没有作者链接的卡片也要贴徽章');
+    assert.equal(fallback.pos, 'absolute', '兜底档应为绝对定位');
+    ok('无作者链接时退回右上角兜底');
 
     assert.deepEqual(errors, [], 'no page errors');
     console.log('PASSED ' + passed);
