@@ -1,13 +1,14 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.8）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.9）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.13.8），Chrome 2.8.7 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.13.9），Chrome 2.8.7 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
 
-## 运行日志与 AI 调用延迟（2026-12-12）
+## v2.13.9：运行日志、诊断面板与扩展 2.8.7 收口（2026-12-12）
 
-> 桌面端 2.13.8、Chrome 2.8.7、Firefox 1.9.3 版本轨不变；这批只改运行日志、诊断面板与
-> 任务/历史查询的耗时路径，不改变下载、归档或模型文件。
+> 桌面端 2.13.8 → 2.13.9；Chrome 2.8.7 / Firefox 1.9.3 版本轨不变，固定扩展 ID/key 不变。
+> 本版合并运行日志、诊断面板、任务/历史查询降延迟，以及 2.13.8 之后提交的扩展 2.8.7 改动；
+> 不改变下载、归档或模型文件，配置文件、任务与历史原样保留。
 
 - **新增 `ops_log.jsonl`**：记录 AI/自动化/RPC/翻译调用的 `kind/name/ms/ok/status/note`，
   512KB 轮转；`note` 只写错误码或异常类型，不写消息、路径、模型名、原文、Cookie 或 Key。
@@ -16,7 +17,7 @@
 - **日志入口**：`GET /api/automation/logs?source=ops` 返回机器可读摘要；
   `source=both` 仍兼容原来的错误日志与自动化事件。
 - **任务查询**：`get_tasks()` 的资产落账改为首次同步、后续后台线程，避免每 10 秒把磁盘检查
-  塞进 AI/UI 请求线程（审计中首次 897ms、后续 77ms）。
+  塞进 AI/UI 请求线程（审计中首次 897ms、后续 77ms；2.13.9 实机首次 1188ms、后续 0–15ms，HTTP 总耗时 48–64ms）。
 - **历史查询**：`get_download_history()` 支持 `limit/status/enrich` 投影，只对返回行做文件与
   缩略图检查；历史清理预览不再扫全部文件。自动化 `/history` 优先走投影，旧桌面端自动回退。
 - **翻译耗时**：`translator._timed_ai_batch` 记录 provider、耗时与成败；扩展的 AI 摘要/选型
@@ -24,10 +25,13 @@
 - **验证**：新增 `tests/test_ops_log.py`；`test_diagnostics`、`test_download_actions`、
   `test_download_history`、`test_structured_translation`、`test_app_backup_ui.cjs` 全部通过。
   详细契约见 `docs/ops-log.md`。
+- **配套扩展 2.8.7**：弹层信息架构、列表页聚合/批量、页面自检、长列表性能与资源库服务端分页
+  一并进入本版；细节见下节。
+- **回归与 CI**：本地全量 `pytest tests test_browser_bridge.py` 通过（2803 passed / 3 skipped / 485 subtests）；GitHub Actions 运行 `48855076170` 在 `f429ba78` 全绿。
 
-## 扩展 2.8.7：弹层聚合、列表页批量与页面自检（2026-12-12）
+### 扩展 2.8.7：弹层聚合、列表页批量与页面自检（2026-12-12）
 
-> 只改 Chrome 扩展（版本仍为 2.8.7）与 `webui.py` 的资源库分页接口；桌面端 2.13.8、Firefox 1.9.3 版本轨不变。
+> 本批改 Chrome 扩展（版本仍为 2.8.7）与 `webui.py` 的资源库分页接口；桌面端随 2.13.9 发布，Firefox 1.9.3 版本轨不变。
 > 重点不是再加功能，而是把“打开弹层先看一屏控件”改成“先选页，再发送”。
 
 - **弹层信息架构**：导航改为「当前 / 批量 / 任务 / 资源库」四个短标签；新增 `#statusStrip` 汇总 C 站标签页与下载数；
@@ -47,7 +51,7 @@
 - **验证**：扩展测试矩阵全绿（批量 34、Firefox 33、资源库分页 4、页面自检 4、列表性能 12、图片页性能 1），
   真实 Edge 420/320 亮暗截图与无横向溢出测量通过；详见 `docs/extension-popup-ia.md`。
 - **发布**：Chrome 2.8.7 扩展 ZIP 从当前提交重建，固定 ID `cljlgpakghbofcdjbimchcmefdfnfdii` 与 key 不变；
-  桌面 EXE 未改，不重打桌面安装包。
+  桌面端同版重打 2.13.9，扩展与桌面一起进入六附件。
 
 ## 扩展热修：模型列表长列表不再越滚越卡（Chrome 2.8.6 → 2.8.7）
 
