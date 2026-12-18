@@ -12,7 +12,8 @@ class ContractTest(unittest.TestCase):
         # 2026-11-13：35 → 37（用户批准扩容 cft_comfy_lora_catalog / cft_comfy_lora_run）。
         # 2026-12-08：37 → 41（模型工具箱只读/确认执行、存储中心只读、模型档案）。
         # 2026-12-10：41 → 44（下载证据、资产体检、显式资产账本同步）。
-        self.assertEqual(len(ai_contract.TOOLS), 44)
+        # 2026-12-12：44 → 45（只读显示翻译 cft_translate_text）。
+        self.assertEqual(len(ai_contract.TOOLS), 45)
         self.assertEqual(len(ai_contract.EVENTS), 21)
         self.assertEqual(len(ai_contract.DOMAIN_EVENT_TYPES), 20)
 
@@ -50,10 +51,10 @@ class ContractTest(unittest.TestCase):
             json.dumps(tool["inputSchema"])
 
     def test_profiles_are_ordered_and_expected_sizes(self):
-        self.assertEqual(len(ai_contract.tools_for_profile("text")), 32)
-        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 37)
-        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 39)
-        self.assertEqual(len(ai_contract.tools_for_profile("all")), 44)
+        self.assertEqual(len(ai_contract.tools_for_profile("text")), 33)
+        self.assertEqual(len(ai_contract.tools_for_profile("vision")), 38)
+        self.assertEqual(len(ai_contract.tools_for_profile("admin")), 40)
+        self.assertEqual(len(ai_contract.tools_for_profile("all")), 45)
         self.assertEqual(ai_contract.tools_for_profile("nope")[0]["toolset"], "core")
 
     def test_destructive_tools_are_marked(self):
@@ -119,6 +120,17 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(search["inputSchema"]["properties"]["limit"]["maximum"], 100)
         self.assertEqual(search["inputSchema"]["properties"]["limit"]["default"], 20)
         self.assertEqual(search["inputSchema"]["properties"]["collection"]["default"], "all")
+
+    def test_translation_tool_is_read_only_display_service(self):
+        tool = ai_contract.TOOLS["cft_translate_text"]
+        self.assertEqual(tool["toolset"], "core")
+        self.assertEqual(tool["handler"], "translate_text")
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+        self.assertTrue(tool["annotations"]["openWorldHint"])
+        texts = tool["inputSchema"]["properties"]["texts"]
+        self.assertEqual(texts["minItems"], 1)
+        self.assertEqual(texts["maxItems"], 20)
+        self.assertEqual(texts["items"]["maxLength"], 4000)
 
     def test_public_projection_shapes(self):
         tool = ai_contract.TOOLS["cft_get_state"]

@@ -1124,6 +1124,33 @@ def execute_tool(name, arguments, api, ctx, dispatch_fn):
                 body["timeout"] = args["timeout_s"]
             return _unwrap(name, _dispatch(dispatch_fn, api, ctx, "POST", "/api/automation/library/op", body=body), t0)
 
+        if handler == "translate_text":
+            raw_texts = args.get("texts")
+            if not isinstance(raw_texts, list) or not 1 <= len(raw_texts) <= 20:
+                return _err(name, 400, {"code": "invalid_argument",
+                                        "msg": "texts 需为 1-20 条字符串",
+                                        "hint": "只翻译显示用元数据，不要传文件名、触发词或工作流引用"}, t0)
+            texts = [str(value)[:4000] for value in raw_texts if isinstance(value, str)]
+            if len(texts) != len(raw_texts) or not all(value.strip() for value in texts):
+                return _err(name, 400, {"code": "invalid_argument",
+                                        "msg": "texts 只能包含非空字符串"}, t0)
+            data, failure = _api_json(api, "translate_texts", texts)
+            if failure:
+                return _err(name, 502, {"code": "internal_error",
+                                        "msg": "翻译服务未返回结果",
+                                        "hint": "检查桌面端「设置 → 翻译」；不要把原文当译文",
+                                        "detail": failure.get("msg")}, t0)
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                return _err(name, 502, {"code": "network_error",
+                                        "msg": "翻译服务失败，不能把原文冒充译文",
+                                        "hint": "检查桌面端「设置 → 翻译」；调用方应显示失败而不是原文",
+                                        "desktop": bool(data.get("desktop")) if isinstance(data, dict) else False}, t0)
+            items = data.get("items")
+            if not isinstance(items, list) or len(items) != len(texts):
+                return _err(name, 502, {"code": "internal_error",
+                                        "msg": "翻译返回条数不匹配"}, t0)
+            return _ok(name, {"items": items}, t0=t0)
+
         if handler == "gallery_list":
             flt = {}
             for key in ("kind", "starred", "q", "sort", "dirs", "tag_ids", "checkpoints", "loras"):

@@ -16501,21 +16501,29 @@ class Api:
     def translate_texts(self, texts=None):
         """批量把文本翻译成简体中文（插件/选择器只读通道）：返回与输入同长的译文。
 
-        只做显示用翻译：不改模型名、触发词、工作流引用值，也不写任何文件；
-        失败项保留原文。上限 20 条 / 单条 4000 字，避免把整篇简介塞进一次调用。
+        只做显示用翻译：不改模型名、触发词、工作流引用值，也不写任何文件。
+        翻译失败必须显式返回 ok=false，绝不能把原文冒充译文；调用方据此提示用户。
+        上限 20 条 / 单条 4000 字，避免把整篇简介塞进一次调用。
         """
         items = [str(value)[:4000] for value in (texts or [])
                  if isinstance(value, (str, int, float))][:20]
-        out = []
+        out, failed = [], 0
         for text in items:
             if not text.strip() or translator._is_cjk(text):
                 out.append(text)
                 continue
             try:
-                out.append(translator.translate(text, cfg=self.cfg) or text)
+                translated = translator.translate(text, cfg=self.cfg, strict=True)
+                if not translated:
+                    raise RuntimeError("translation.empty")
+                out.append(translated)
             except Exception:
+                failed += 1
                 out.append(text)
-        return json.dumps({"ok": True, "items": out}, ensure_ascii=False)
+        payload = {"ok": failed == 0, "items": out}
+        if failed:
+            payload.update({"desktop": True, "msg": "translation.failed", "failed": failed})
+        return json.dumps(payload, ensure_ascii=False)
 
     def mm_open_site(self, path):
         r = next((x for x in self.model_rows if x["path"] == path), None)

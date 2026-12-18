@@ -89,7 +89,7 @@ description: "Control the local CivitaiFreeTool desktop app via MCP; search, dow
 
 | 需要 | 读 |
 | --- | --- |
-| 44 个工具的参数/安全注解/返回类型 | [references/tools.md](references/tools.md) |
+| 45 个工具的参数/安全注解/返回类型 | [references/tools.md](references/tools.md) |
 | 端到端调用序列与预期结果 | [references/recipes.md](references/recipes.md) |
 | OpenAPI 导入、每工具别名、SSE 订阅与重连 | [references/recipes.md](references/recipes.md) §8 |
 | CLI 子命令/退出码、webhook 配置/签名/测试 | [references/recipes.md](references/recipes.md) §9；[docs/ai-cli-webhook.md](../../docs/ai-cli-webhook.md) |

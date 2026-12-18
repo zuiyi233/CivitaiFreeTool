@@ -23,7 +23,7 @@ class AiToolsTest(unittest.TestCase):
         st, out = ai_tools.execute_tool("cft_capabilities", {}, None, {"version": "2.7.0"}, FakeDispatch())
         self.assertEqual(st, 200)
         self.assertTrue(out["data"]["mcp"]["stdio"])
-        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 32)
+        self.assertEqual(out["data"]["toolsets"]["core"]["count"], 33)
 
     def test_capabilities_reports_extension_and_mcp_http(self):
         def ext():
@@ -86,6 +86,41 @@ class AiToolsTest(unittest.TestCase):
         self.assertEqual(st, 503)
         self.assertTrue(out["hint"])
         self.assertIn("扩展", out["hint"])
+
+    def test_translate_text_forwards_display_text(self):
+        calls = []
+
+        class Api:
+            def translate_texts(self, texts):
+                calls.append(texts)
+                return json.dumps({"ok": True, "items": ["你好"]})
+
+        st, out = ai_tools.execute_tool(
+            "cft_translate_text", {"texts": ["Hello"]}, Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200, out)
+        self.assertEqual(calls, [["Hello"]])
+        self.assertEqual(out["data"]["items"], ["你好"])
+
+    def test_translate_text_failure_never_returns_original_as_success(self):
+        class Api:
+            def translate_texts(self, texts):
+                return json.dumps({"ok": False, "msg": "translation.failed", "desktop": True})
+
+        st, out = ai_tools.execute_tool(
+            "cft_translate_text", {"texts": ["Hello"]}, Api(), {}, FakeDispatch())
+        self.assertEqual(st, 502)
+        self.assertEqual(out["code"], "network_error")
+        self.assertTrue(out["retryable"])
+        self.assertTrue(out["desktop"])
+        self.assertNotIn("data", out)
+
+    def test_translate_text_rejects_empty_and_non_string_inputs(self):
+        for texts in ([], [""], [1], ["a"] * 21):
+            with self.subTest(texts=texts):
+                st, out = ai_tools.execute_tool(
+                    "cft_translate_text", {"texts": texts}, None, {}, FakeDispatch())
+                self.assertEqual(st, 400)
+                self.assertEqual(out["code"], "invalid_argument")
 
     def test_unknown_tool(self):
         st, out = ai_tools.execute_tool("nope", {}, None, {}, FakeDispatch())

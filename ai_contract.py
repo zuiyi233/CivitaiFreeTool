@@ -658,6 +658,23 @@ def _build_tools():
             "fields": FIELDS,
         }, required=["path"])))
 
+    translate_texts = _arr(
+        _str("Display text; keep filenames, trigger words, prompts and workflow references out.",
+             max_length=4000),
+        description="Display strings to translate to Simplified Chinese (1-20).")
+    translate_texts["minItems"] = 1
+    translate_texts["maxItems"] = 20
+    add(_tool(
+        "cft_translate_text", "Translate display text",
+        "Translate 1-20 short display strings to Simplified Chinese through the configured "
+        "translation provider. Read-only: no model/file/workflow writes. Returns translations "
+        "in input order and fails explicitly when the provider is unavailable; never returns "
+        "the original as a successful translation. Use only for display metadata such as model "
+        "descriptions and tags, never for UI catalog strings, filenames, trigger words, prompts "
+        "or workflow reference values.",
+        "core", "translate_text", annotations=_READ_NET,
+        input_schema=_obj({"texts": translate_texts}, required=["texts"])))
+
     add(_tool(
         "cft_view_model", "View model images",
         "Return model cover/sample images as MCP image content (or paths) plus prompts, generation params "
@@ -1104,6 +1121,8 @@ routes them into ComfyUI folders, manages the local model library, and indexes C
   when the user explicitly asks to replace the file.
 - Do not request inline images with text-only models. Use `cft_describe_model`,
   `cft_browse_gallery` and `cft_analyze_workflow` for metadata instead.
+- Display metadata translation: `cft_translate_text` is read-only and returns `items` in order.
+  If it fails, show the failure; never treat the original as a translated string.
 - Keep payloads small: use `limit`, `fields`, `compact=true`, and avoid `full=true`.
 
 ## Recipes

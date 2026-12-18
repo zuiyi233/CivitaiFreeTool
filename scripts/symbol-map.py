@@ -903,7 +903,7 @@ ENTRIES = [
                  "桌面端是唯一真值源，扩展的 chrome.storage 只是缓存"),
     dict(sec="one", name="TOOLS", loc=("py", "ai_contract.py", "TOOLS"),
          refs=("py-attr", "ai_contract", "TOOLS"),
-         purpose="33 个 AI 工具的注册表（由 _build_tools 产出），MCP 服务、OpenAPI 投影、CLI 与技能文档都从这里取；"
+         purpose="45 个 AI 工具的注册表（由 _build_tools 产出），MCP 服务、OpenAPI 投影、CLI 与技能文档都从这里取；"
                  "少注册一处，四种传输里就有一种看不见这个能力"),
     dict(sec="one", name="EVENTS / EVENT_TYPES / DOMAIN_EVENT_TYPES", loc=("py", "ai_contract.py", "EVENTS"),
          refs=("py-attr", "ai_contract", "EVENTS"),

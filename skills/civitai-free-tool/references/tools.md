@@ -8,7 +8,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 - Contract API: `1.0`
 - MCP server: `civitai-free-tool` `1.0.0`
 - Minimum app version: `2.7.0`
-- Tools: **44** (core 32, vision 5, admin 7)
+- Tools: **45** (core 33, vision 5, admin 7)
 - Toolsets are opt-in: `core` is the default; multimodal hosts add `vision`; `admin` is explicit only.
 - Profiles: text=core, vision=core+vision, admin=core+admin, all=core+vision+admin.
 - `additionalProperties: false` on every schema: unknown arguments are rejected.
@@ -57,6 +57,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_model_dossier` | core | read · idem · local | text |
 | `cft_browser_tabs` | core | read · idem · local | text |
 | `cft_describe_model` | core | read · idem · local | text |
+| `cft_translate_text` | core | read · idem · net | text |
 | `cft_view_model` | vision | read · idem · local | mixed |
 | `cft_view_gallery` | vision | read · idem · local | mixed |
 | `cft_view_workflow` | vision | read · idem · local | mixed |
@@ -70,7 +71,7 @@ This is the catalog shared by the MCP sidecar and the HTTP automation API. Tool 
 | `cft_migrate_storage` | admin | write · destructive · local | text |
 | `cft_delete_gallery` | admin | write · destructive · local | text |
 
-## core (32 tools)
+## core (33 tools)
 
 Text-only tools (no image bytes). A text-only host can complete the download, verify, repair, library and gallery-metadata workflows with these.
 
@@ -530,6 +531,17 @@ Return a text summary of a model: name/type/base model/trigger words, cover/samp
 | `limit_images` | integer | no | Sample image summaries; default: 4; min: 0; max: 20 |
 | `include_prompts` | boolean | no | Include prompt/negative text; default: true |
 | `fields` | array<string> | no | Dot-path fields to keep, e.g. ['id','info.routed_dir'] |
+
+### `cft_translate_text`
+
+Translate 1-20 short display strings to Simplified Chinese through the configured translation provider. Read-only: no model/file/workflow writes. Returns translations in input order and fails explicitly when the provider is unavailable; never returns the original as a successful translation. Use only for display metadata such as model descriptions and tags, never for UI catalog strings, filenames, trigger words, prompts or workflow reference values.
+
+- Safety: read · idem · net
+- Returns: text
+
+| Parameter | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `texts` | array<string> | yes | Display strings to translate to Simplified Chinese (1-20) |
 
 ## vision (5 tools)
 

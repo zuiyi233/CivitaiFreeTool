@@ -36,6 +36,10 @@ class FakeApi:
     def get_tasks(self):
         return list(self.tasks)
 
+    def translate_texts(self, texts):
+        self.translated = list(texts)
+        return json.dumps({"ok": True, "items": ["你好"]})
+
     def get_download_file_choice(self):
         return None
 
@@ -125,20 +129,27 @@ class AiHttpTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["version"], "2.7.0")
-        self.assertEqual(body["toolsets"]["core"]["count"], 32)
+        self.assertEqual(body["toolsets"]["core"]["count"], 33)
         self.assertIn("limits", body)
         self.assertIn("guide", body)
 
     def test_tools_projection(self):
         st, body = self.call("/api/automation/tools", query={"format": ["openai"], "profile": ["text"]})
         self.assertEqual(st, 200)
-        self.assertEqual(body["count"], 32)
+        self.assertEqual(body["count"], 33)
         self.assertEqual(body["tools"][0]["type"], "function")
         self.assertIn("name", body["tools"][0]["function"])
         st, body = self.call("/api/automation/tools", query={"format": ["anthropic"], "profile": ["vision"]})
         self.assertEqual(st, 200)
-        self.assertEqual(body["count"], 37)
+        self.assertEqual(body["count"], 38)
         self.assertIn("input_schema", body["tools"][0])
+
+    def test_translate_text_tool_executes_through_http_projection(self):
+        st, body = self.call("/api/automation/tool/cft_translate_text", "POST",
+                             body={"texts": ["Hello"]})
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["data"]["items"], ["你好"])
+        self.assertEqual(self.api.translated, ["Hello"])
 
     def test_tools_rejects_bad_profile(self):
         st, body = self.call("/api/automation/tools", query={"profile": ["nope"]})

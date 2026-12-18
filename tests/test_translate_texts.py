@@ -1,0 +1,51 @@
+import json
+import unittest
+from unittest.mock import patch
+
+import webui
+
+
+class TranslateTextsTest(unittest.TestCase):
+    def api(self):
+        api = webui.Api.__new__(webui.Api)
+        api.cfg = {}
+        return api
+
+    def test_success_returns_strict_translation(self):
+        with patch.object(webui.translator, "translate", return_value="你好") as translate:
+            out = json.loads(self.api().translate_texts(["Hello"]))
+        self.assertEqual(out, {"ok": True, "items": ["你好"]})
+        translate.assert_called_once_with("Hello", cfg={}, strict=True)
+
+    def test_failure_is_explicit_and_never_uses_original_as_translation(self):
+        with patch.object(webui.translator, "translate", side_effect=RuntimeError("provider down")):
+            out = json.loads(self.api().translate_texts(["Hello"]))
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["items"], ["Hello"])
+        self.assertTrue(out["desktop"])
+        self.assertEqual(out["msg"], "translation.failed")
+        self.assertEqual(out["failed"], 1)
+
+    def test_partial_failure_marks_whole_response_failed(self):
+        with patch.object(webui.translator, "translate", side_effect=["你好", RuntimeError("offline")]):
+            out = json.loads(self.api().translate_texts(["Hello", "World"]))
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["items"], ["你好", "World"])
+        self.assertEqual(out["failed"], 1)
+
+    def test_empty_model_output_is_a_failure(self):
+        with patch.object(webui.translator, "translate", return_value=""):
+            out = json.loads(self.api().translate_texts(["Hello"]))
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["failed"], 1)
+
+    def test_chinese_and_blank_texts_are_not_sent_to_provider(self):
+        with patch.object(webui.translator, "translate") as translate:
+            out = json.loads(self.api().translate_texts(["你好", "", "   "]))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["items"], ["你好", "", "   "])
+        translate.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

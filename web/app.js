@@ -6335,7 +6335,7 @@ const SETTING_FIELDS = [
   ["下载", "rename_clean_rules", "文件名清理符号", "select", [["", "不清理"], ["comma", "去逗号（推荐）"], ["comma,paren", "去逗号 + 括号"], ["comma,paren,dash", "去逗号+括号，横线/下划线→空格"]]],
   ["下载", "metadata_format", "metadata 格式", "select", ["sd", "civitai", "both"]],
   ["翻译", "translation_provider", "翻译服务", "select", [["mymemory","MyMemory"],["baidu","Baidu"],["deepseek","DeepSeek"],["opencode","OpenCode Zen"],["custom","OpenAI-compatible API"]]],
-  ["翻译", "translation_protocol", "API 协议", "select", [["chat","OpenAI Chat Completions"],["responses","OpenAI Responses"],["anthropic","Anthropic Messages"],["gemini","Google Gemini"]]],
+  ["翻译", "translation_protocol", "API 协议", "select", [["chat","OpenAI Chat Completions"],["responses","OpenAI Responses"],["anthropic","Anthropic Messages"],["gemini","Google Gemini"],["plain","Plain text (translation-only model)"]]],
   ["翻译", "translation_base_url", "API 地址", "text"],
   ["翻译", "translation_model", "模型 ID", "text"],
   ["翻译", "translation_api_key", "API Key", "password"],

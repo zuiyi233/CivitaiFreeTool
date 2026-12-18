@@ -12,6 +12,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 LORA = ROOT / "comfyui_plugins" / "cft-lora-picker"
@@ -230,6 +231,26 @@ class RouteTests(unittest.TestCase):
         cache = self.call("GET", "/cft/cache")
         self.assertTrue(cache["data"]["ok"])
         self.assertIn("files", cache["data"]["stats"])
+
+    def test_translate_failure_is_not_reported_as_translation(self):
+        bridge = self.routes_lora.desktop_bridge
+        with patch.object(bridge, "_rpc", return_value='{"ok": false, "items": ["Hello"], "msg": "translation.failed"}'):
+            ok, data = bridge.translate(["Hello"])
+        self.assertFalse(ok)
+        self.assertIn("翻译服务不可用", data)
+
+        with patch.object(bridge, "translate", return_value=(False, "翻译服务不可用")):
+            route = self.call("POST", "/cft/translate", {"texts": ["Hello"]})
+        self.assertFalse(route["data"]["ok"])
+        self.assertFalse(route["data"]["desktop"])
+        self.assertEqual(route["data"]["msg"], "翻译服务不可用")
+
+    def test_translate_success_returns_items(self):
+        bridge = self.routes_lora.desktop_bridge
+        with patch.object(bridge, "translate", return_value=(True, ["你好"])):
+            route = self.call("POST", "/cft/translate", {"texts": ["Hello"]})
+        self.assertTrue(route["data"]["ok"])
+        self.assertEqual(route["data"]["items"], ["你好"])
 
 
 class ImageRouteTests(RouteTests):

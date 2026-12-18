@@ -22,11 +22,38 @@ class StructuredTranslation(unittest.TestCase):
                 self.assertNotIn('test-only-token', req.full_url)
                 payload = json.loads(req.data)
                 self.assertNotIn('test-only-token', json.dumps(payload))
+                if protocol == 'gemini':
+                    self.assertEqual(payload['generationConfig']['maxOutputTokens'], 4096)
+                else:
+                    self.assertEqual(payload['max_tokens'], 4096)
                 expected = {'chat': '/chat/completions', 'responses': '/responses',
                             'anthropic': '/messages', 'gemini': '/models/example-model:generateContent'}[protocol]
                 self.assertTrue(req.full_url.endswith(expected), req.full_url)
                 handler = network.call_args.args[0]
                 self.assertIsNone(handler.redirect_request(req, None, 302, '', {}, 'https://other.test'))
+
+    def test_plain_protocol_sends_no_system_prompt_and_reads_text(self):
+        cfg = {'translation_provider': 'custom', 'translation_protocol': 'plain',
+               'translation_base_url': 'http://127.0.0.1:18080/v1',
+               'translation_model': 'Hy-MT3-1.8B-Q8_0.gguf', 'translation_api_key': ''}
+        with patch('urllib.request.build_opener') as network:
+            network.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps(
+                {'choices': [{'message': {'content': '你好'}}]}).encode()
+            self.assertEqual(translator.translate('Hello', cfg=cfg, strict=True), '你好')
+            req = network.return_value.open.call_args.args[0]
+            payload = json.loads(req.data)
+        self.assertTrue(req.full_url.endswith('/chat/completions'))
+        self.assertEqual(payload['max_tokens'], 4096)
+        self.assertEqual([m['role'] for m in payload['messages']], ['user'])
+        self.assertIn('Hello', payload['messages'][0]['content'])
+
+    def test_ai_batch_splits_by_context_budget(self):
+        texts = ['a' * 1200] * 4
+        batches = list(translator._batch_segments(texts))
+        self.assertEqual([len(batch) for batch in batches], [3, 1])
+        self.assertTrue(all(sum(len(text) for text in batch) <= translator.MAX_BATCH_CHARS
+                            for batch in batches))
+        self.assertEqual(len(list(translator._batch_segments(['short'] * 40))), 1)
 
     def test_ai_batch_records_latency_without_text(self):
         import os
@@ -91,5 +118,31 @@ class StructuredTranslation(unittest.TestCase):
         with patch('urllib.request.urlopen') as network:
             self.assertEqual(translator.translate('Hello',cfg=cfg),'Hello')
         network.assert_not_called()
+
+    def test_loopback_allows_empty_key_and_omits_auth_header(self):
+        replies = {
+            'chat': ({'choices': [{'message': {'content': '["你好"]'}}]}, 'Authorization'),
+            'responses': ({'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': '["你好"]'}]}]}, 'Authorization'),
+            'anthropic': ({'content': [{'type': 'text', 'text': '["你好"]'}]}, 'x-api-key'),
+            'gemini': ({'candidates': [{'content': {'parts': [{'text': '["你好"]'}]}}]}, 'x-goog-api-key'),
+        }
+        for protocol, (reply, auth_header) in replies.items():
+            with self.subTest(protocol=protocol), patch('urllib.request.build_opener') as network:
+                network.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps(reply).encode()
+                cfg = {'translation_provider': 'custom', 'translation_protocol': protocol,
+                       'translation_base_url': 'http://127.0.0.1:11434/v1',
+                       'translation_model': 'example-model', 'translation_api_key': ''}
+                self.assertEqual(translator.translate('Hello', cfg=cfg, strict=True), '你好')
+                req = network.return_value.open.call_args.args[0]
+                self.assertIsNone(req.get_header(auth_header), req.headers)
+
+    def test_remote_empty_key_is_rejected_before_network(self):
+        cfg = {'translation_provider': 'custom', 'translation_protocol': 'chat',
+               'translation_base_url': 'https://example.test/v1',
+               'translation_model': 'example-model', 'translation_api_key': ''}
+        with patch('urllib.request.build_opener') as network:
+            self.assertEqual(translator.translate('Hello', cfg=cfg), 'Hello')
+        network.assert_not_called()
+
 
 if __name__=='__main__':unittest.main()
