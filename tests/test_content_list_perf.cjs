@@ -253,6 +253,34 @@ function installMocks() {
     assert.equal(fallback.pos, 'absolute', '兜底档应为绝对定位');
     ok('无作者链接时退回右上角兜底');
 
+    // 当前 C 站卡片结构：内容层 [data-card-hover] 包在圆角外框里；作者行隐藏时不能把徽章塞进看不见的作者旁
+    const liveDom = await page.evaluate(async () => {
+      const feed = document.getElementById('feed');
+      const card = document.createElement('div');
+      card.id = 'live-card';
+      card.className = 'rounded-md border-gray-3 overflow-hidden';
+      card.style.cssText = 'width:260px;margin:8px 0';
+      card.innerHTML = '<div data-card-hover="true" class="qD4-9G_content">'
+        + '<a href="/models/20035"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a></div>'
+        + '<div class="author-row" style="display:none"><a href="/user/hidden">hidden</a></div>';
+      feed.appendChild(card);
+      card.scrollIntoView({ block: 'center' });
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 1600));
+      const badges = [...card.querySelectorAll('.cft-list-status')];
+      return {
+        count: badges.length,
+        parentId: badges[0] && badges[0].parentElement && badges[0].parentElement.id,
+        pos: badges[0] ? getComputedStyle(badges[0]).position : null,
+        cardPos: getComputedStyle(card).position,
+      };
+    });
+    assert.equal(liveDom.count, 1, '当前站点卡片结构应贴出一枚徽章');
+    assert.equal(liveDom.parentId, 'live-card', '徽章应挂在圆角卡片外框，而不是内层内容区');
+    assert.equal(liveDom.pos, 'absolute', '作者行隐藏时应退回绝对定位兜底');
+    assert.equal(liveDom.cardPos, 'relative', '绝对定位兜底应给卡片补 position:relative');
+    ok('当前站点卡片 DOM + 隐藏作者行：徽章挂外框并自动兜底可见');
+
     // 一张可视卡片里有两个模型链接（封面 + 标题）时，两个链接最近的卡片容器可能不是同一个；
     // 以前会各贴一枚，右上角叠着看不出来，改成作者名旁的内联档后变成两枚。这里钉住只留一枚。
     const duo = await page.evaluate(async () => {

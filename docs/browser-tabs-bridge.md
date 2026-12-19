@@ -59,7 +59,7 @@
 {
   "v": 1,
   "source": "chrome-extension",
-  "ext_version": "2.8.7",
+  "ext_version": "2.8.8",
   "protocol": 2,
   "features": ["media", "media_ledger", "close", "close_queue", "audit", "sessions", "reopen", "safety"],
   "at": 1792700000000,
@@ -139,7 +139,7 @@ media 行会按 `tab_cleanup.json` 的下载账本补上：
   "age_s": 3.2,
   "stale": false,
   "source": "chrome-extension",
-  "ext_version": "2.8.7",
+  "ext_version": "2.8.8",
   "protocol": 2,
   "features": ["media", "media_ledger", "close", "close_queue", "audit", "sessions", "reopen", "safety"],
   "bridge": {"protocol": 2, "features": ["media", "media_ledger", "close", "close_queue", "audit", "sessions", "reopen", "safety"],

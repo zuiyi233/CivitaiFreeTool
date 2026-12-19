@@ -14,6 +14,8 @@
   var MAX_QUERY = 200;
   var SCAN_DEBOUNCE_MS = 300;
   var ROUTE_CHECK_MS = 1000;
+  var ROUTE_SLOW_MS = 3000;       // 非目标页只做低频路径探测，多个模型详情页同时开着时不空转
+  var VIEWPORT_AUDIT_MS = 400;    // 滚动停下后若 IO 没回报，再用几何位置补一次视口闸门
   var VIEW_MARGIN = '320px 0px';
   var VIEW_MARGIN_PX = 320;
   var QUERY_REPEAT_MS = 15000;
@@ -32,6 +34,8 @@
   var FILTER_HIDDEN_CLASS = 'cft-filtered-out';
   var selectionFilter = 'all';
   var ioSeen = false;      // IntersectionObserver 是否至少回调过一次（信任 nearCards 的前提）
+  var lastIoAt = 0;        // 最近一次 IO 回调时间：滚动后 400ms 内 IO 已回报就不再强制读几何
+  var auditTimer = 0;      // 视口几何兜底审计
   var selectionBar = null;
   var sendingBatch = false;    // 本页未下载批量提交进行中
   var refreshingStatus = false; // 手动重查进行中
@@ -315,16 +319,57 @@
   }
 
   var cardCache = new WeakMap();
+  function modelAnchorCountIn(node) {
+    try { return node ? node.querySelectorAll('a[href*="/models/"]').length : 0; } catch (_) { return 0; }
+  }
+
+  // 单张卡片的模型链接通常 <=4（封面+标题，个别多版本）；超过说明爬到列表容器了，不能当卡片。
+  function isCardSized(node) {
+    if (!node || node === document.body || node === document.documentElement) return false;
+    var count = modelAnchorCountIn(node);
+    return count >= 1 && count <= 4;
+  }
+
   function cardOf(anchor) {
     var cached = cardCache.get(anchor);
-    if (cached !== undefined) return cached;
-    var card;
+    if (cached !== undefined) {
+      // React 重渲染可能换了父卡：缓存的卡必须仍然在位且包着链接
+      try {
+        if (cached && cached.isConnected !== false && cached.contains(anchor)) return cached;
+      } catch (_) { /* 重新识别 */ }
+      try { cardCache.delete(anchor); } catch (_) { /* 忽略 */ }
+    }
+    var card = anchor.parentElement || anchor;
     try {
-      card = anchor.closest('article')
-        || anchor.closest('[class*="mantine-Card"]')
-        || anchor.closest('[data-testid*="card"]')
-        || anchor.parentElement;
-    } catch (_) { card = anchor.parentElement; }
+      // 当前 C 站：内容层 [data-card-hover] 的父级才是圆角卡片外框（含图片/标题/作者）。
+      // 优先选能容纳本链接且链接数像单卡的那一层，避免把整页/列表容器当卡片。
+      var hover = anchor.closest('[data-card-hover]');
+      if (hover) {
+        var frame = hover.parentElement;
+        if (frame && isCardSized(frame)) card = frame;
+        else if (isCardSized(hover)) card = hover;
+      }
+      if (card === anchor.parentElement || !isCardSized(card)) {
+        var article = anchor.closest('article');
+        if (article && isCardSized(article)) card = article;
+      }
+      if (!isCardSized(card)) {
+        var known = anchor.closest('[class*="mantine-Card"], [data-testid*="card"], [class*="Card-root"]');
+        if (known && isCardSized(known)) card = known;
+      }
+      if (!isCardSized(card)) {
+        var el = anchor.parentElement, steps = 0;
+        while (el && el !== document.body && el !== document.documentElement && steps < 8) {
+          if (!isCardSized(el)) break;
+          var hasMedia = false;
+          try { hasMedia = !!el.querySelector('img,video,picture,canvas'); } catch (_) { hasMedia = false; }
+          card = el;
+          if (hasMedia) break;
+          el = el.parentElement;
+          steps++;
+        }
+      }
+    } catch (_) { /* 回退到最近父节点 */ }
     try { cardCache.set(anchor, card); } catch (_) { /* 忽略 */ }
     return card;
   }
@@ -344,6 +389,7 @@
       var obs = new IntersectionObserver(function (entries) {
         if (cardObserver !== obs) return;
         ioSeen = true;
+        lastIoAt = Date.now();
         var changed = false;
         for (var i = 0; i < entries.length; i++) {
           var card = entries[i].target;
@@ -388,6 +434,47 @@
       var h = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
       return !!r && r.width > 0 && r.height > 0 && r.bottom >= -VIEW_MARGIN_PX && r.top <= h + VIEW_MARGIN_PX;
     } catch (_) { return false; }
+  }
+
+  // IO 正常时（lastIoAt 很新）不跑；只有滚动/可见切换后 IO 沉默超过 400ms 才兜底读一次几何，
+  // 避免内滚动容器/虚拟列表/浏览器节流导致“IO 只回报一次后不再更新”的页面徽章卡死。
+  function auditNearByGeometry() {
+    if (!armed || document.hidden || !observedCards || !nearCards) return;
+    var cards = [], seen = new Set();
+    for (var i = 0; i < lastAnchors.length; i++) {
+      var c = lastAnchors[i] && lastAnchors[i].card;
+      if (c && !seen.has(c)) { seen.add(c); cards.push(c); }
+    }
+    if (!cards.length) return;
+    var h = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+    var changed = false;
+    for (var j = 0; j < cards.length; j++) {
+      var card = cards[j];
+      if (!card || card.isConnected === false) continue;
+      var r = null;
+      try { r = card.getBoundingClientRect(); } catch (_) { r = null; }
+      var inside = !!r && r.width > 0 && r.height > 0
+        && r.bottom >= -VIEW_MARGIN_PX && r.top <= h + VIEW_MARGIN_PX;
+      if (inside) {
+        if (!nearCards.has(card)) { nearCards.add(card); changed = true; }
+      } else if (nearCards.delete(card)) {
+        removeBadge(card);
+        changed = true;
+      }
+    }
+    if (changed) scheduleScan();
+  }
+
+  function scheduleViewportAudit() {
+    if (!armed || document.hidden) return;
+    if (auditTimer) clearTimeout(auditTimer);
+    auditTimer = setTimeout(function () {
+      auditTimer = 0;
+      if (!armed || document.hidden) return;
+      // IO 最近已经回报过，说明 nearCards 是新的，不做额外布局读取
+      if (lastIoAt && Date.now() - lastIoAt < VIEWPORT_AUDIT_MS - 150) return;
+      auditNearByGeometry();
+    }, VIEWPORT_AUDIT_MS);
   }
 
   function loadCache() {
@@ -485,16 +572,72 @@
     } catch (_) { /* 忽略 */ }
   }
 
+  // 内联徽章是否真的可见：作者行可能被站点隐藏/裁切（overflow hidden、hover 才显示、
+  // 卡片很窄放不下等），看不到就改走卡片自身的绝对定位兜底，避免“徽章插了但看不见”。
+  function inlineBadgeVisible(card, author, b) {
+    try {
+      if (!author || !author.isConnected || !b || !b.isConnected) return false;
+      var ar = author.getBoundingClientRect();
+      if (!ar || ar.width < 4 || ar.height < 4) return false;
+      var br = b.getBoundingClientRect();
+      if (!br || br.width < 8 || br.height < 8) return false;
+      var cr = card.getBoundingClientRect ? card.getBoundingClientRect() : null;
+      if (cr && cr.width > 0 && cr.height > 0) {
+        if (br.right > cr.right + 2 || br.left < cr.left - 2
+          || br.bottom > cr.bottom + 2 || br.top < cr.top - 2) return false;
+      }
+      var p = author;
+      while (p && p.nodeType === 1 && p !== document.body && p !== document.documentElement) {
+        var cs = null;
+        try { cs = getComputedStyle(p); } catch (_) { cs = null; }
+        if (cs) {
+          if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse'
+            || parseFloat(cs.opacity) === 0) return false;
+          if (p !== author && /(hidden|clip|auto|scroll)/.test(
+            String(cs.overflow || '') + ' ' + String(cs.overflowX || '') + ' ' + String(cs.overflowY || ''))) {
+            var pr = p.getBoundingClientRect();
+            if (br.right > pr.right + 2 || br.left < pr.left - 2
+              || br.bottom > pr.bottom + 2 || br.top < pr.top - 2) return false;
+          }
+        }
+        if (p === card) break;
+        p = p.parentElement;
+      }
+      return true;
+    } catch (_) { return false; }
+  }
+
+  function placeInlineBadge(card, b, author) {
+    if (b.__cftInlineOkAuthor === author && b.parentElement === author.parentElement
+      && b.previousElementSibling === author) return true;
+    // 同一作者链接已判定不可见：不要再反复插进去做无效布局
+    if (b.__cftInlineBlockedAuthor === author) return false;
+    clearCardPosition(card);
+    try { b.classList.add('inline'); } catch (_) {}
+    if (b.parentElement !== author.parentElement || b.previousElementSibling !== author) {
+      try { author.insertAdjacentElement('afterend', b); }
+      catch (_) { try { author.parentNode.appendChild(b); } catch (__) { return false; } }
+    }
+    if (inlineBadgeVisible(card, author, b)) {
+      b.__cftInlineOkAuthor = author;
+      b.__cftInlineBlockedAuthor = null;
+      return true;
+    }
+    b.__cftInlineBlockedAuthor = author;
+    b.__cftInlineOkAuthor = null;
+    try { b.classList.remove('inline'); } catch (_) {}
+    try { b.remove(); } catch (_) {}
+    return false;
+  }
+
   // 返回 true = 内联档（在作者名旁），false = 绝对定位兜底。
   function placeBadge(card, b) {
     var author = authorAnchorOf(card);
     if (author && author.parentElement) {
-      clearCardPosition(card);
-      if (b.parentElement !== author.parentElement || b.previousElementSibling !== author) {
-        try { author.insertAdjacentElement('afterend', b); }
-        catch (_) { try { author.parentNode.appendChild(b); } catch (__) { /* 忽略 */ } }
-      }
-      return true;
+      if (placeInlineBadge(card, b, author)) return true;
+    } else {
+      b.__cftInlineOkAuthor = null;
+      b.__cftInlineBlockedAuthor = null;
     }
     if (b.parentElement !== card) card.appendChild(b);
     try {
@@ -522,14 +665,15 @@
     b.__cftOwnerCard = card;
     if (key) b.dataset.cftKey = key;
     if (modelId) b.dataset.cftModelId = modelId;
-    var inline = placeBadge(card, b);
-    // 文本没变就不要写：textContent 会替换子节点，MutationObserver 会把它当成页面变化，
-    // 每轮扫描再触发下一轮（实测 2.5s 内自激 8 次）。class/title 是属性，本来就不在监听面里。
+    // 先填文本与基础样式再做可见性判定：新徽章宽高为 0 会被误判成“放不下”而永远退回绝对定位
     var text = lab.badge + ' ' + lab.short;
     if (b.textContent !== text) b.textContent = text;
     b.title = lab.title || lab.text;
-    b.className = BADGE_CLASS + (inline ? ' inline' : '') + ' dl-' + lab.state
+    b.className = BADGE_CLASS + ' dl-' + lab.state + (lab.offline ? ' offline' : '');
+    var inline = placeBadge(card, b);
+    var nextClass = BADGE_CLASS + (inline ? ' inline' : '') + ' dl-' + lab.state
       + (lab.offline ? ' offline' : '');
+    if (b.className !== nextClass) b.className = nextClass;
   }
 
   function collectAnchors() {
@@ -710,6 +854,7 @@
 
   async function scan() {
     if (!isTarget()) { clearAll(); return; }
+    if (document.hidden) return;          // 后台标签页不做 DOM 扫描；切到前台由 visibilitychange 补
     var anchors = collectAnchors();
     if (!anchors.length) return;
     ensureSelectionBar();
@@ -785,7 +930,9 @@
   }
 
   function viewportChanged() {
-    if (armed) scheduleScan();
+    if (!armed) return;
+    scheduleScan();
+    scheduleViewportAudit();
   }
 
   // 懒加载图片会不断插入 <img>；这类变更不可能带出模型链接，排扫描只会让长列表越来越卡。
@@ -841,6 +988,7 @@
       document.removeEventListener('scroll', viewportChanged, true);
       window.removeEventListener('resize', viewportChanged);
     } catch (_) {}
+    if (auditTimer) { try { clearTimeout(auditTimer); } catch (_) {} auditTimer = 0; }
     clearFilterMarks();
     removeSelectionBar();
     clearAll();
@@ -848,6 +996,8 @@
     if (queryRetryTimer) { clearTimeout(queryRetryTimer); queryRetryTimer = 0; queryRetryAt = 0; }
     lastQueryAt = 0;
     lastQuerySig = '';
+    ioSeen = false;
+    lastIoAt = 0;
   }
 
   function routeCheck() {
@@ -855,6 +1005,32 @@
     if (p === handledPath) return;
     handledPath = p;
     if (isTarget()) arm(); else disarm();
+    scheduleRouteTimer();
+  }
+
+  // 隐藏标签页不跑路径定时器；目标页 1s，非目标页 3s 慢速兜底。
+  // 正常 SPA 切换还会被 popstate / Navigation API 立即触发，不必每秒轮询。
+  function scheduleRouteTimer() {
+    if (routeTimer) return;
+    if (document.hidden) return;
+    var wait = isTarget() ? ROUTE_CHECK_MS : ROUTE_SLOW_MS;
+    routeTimer = setTimeout(function () {
+      routeTimer = 0;
+      routeCheck();
+      scheduleRouteTimer();
+    }, wait);
+    try { if (routeTimer && routeTimer.unref) routeTimer.unref(); } catch (_) {}
+  }
+
+  function stopRouteTimer() {
+    if (!routeTimer) return;
+    try { clearTimeout(routeTimer); } catch (_) {}
+    routeTimer = 0;
+  }
+
+  function onRouteEvent() {
+    routeCheck();
+    scheduleRouteTimer();
   }
 
   function listSummary() {
@@ -879,17 +1055,34 @@
       try {
         if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
           chrome.storage.onChanged.addListener(function (changes, area) {
-            if (area === 'local' && changes && changes[CACHE_KEY]) {
-              cachePromise = MS ? Promise.resolve(MS.sanitizeCache(changes[CACHE_KEY].newValue)) : null;
-              scheduleScan();
-            }
+            if (area !== 'local' || !changes || !changes[CACHE_KEY]) return;
+            // 非目标页/隐藏标签页只更新内存缓存，不扫描 DOM、不排队
+            if (!isTarget() || document.hidden) return;
+            cachePromise = MS ? Promise.resolve(MS.sanitizeCache(changes[CACHE_KEY].newValue)) : null;
+            scheduleScan();
           });
         }
       } catch (_) {}
       try {
         document.addEventListener('visibilitychange', function () {
-          if (!document.hidden) scheduleScan();
+          if (document.hidden) {
+            stopRouteTimer();
+            if (auditTimer) { try { clearTimeout(auditTimer); } catch (_) {} auditTimer = 0; }
+            return;
+          }
+          onRouteEvent();
+          if (armed) {
+            scheduleScan();
+            scheduleViewportAudit();
+          }
         });
+      } catch (_) {}
+      try { window.addEventListener('popstate', onRouteEvent, { passive: true }); } catch (_) {}
+      try {
+        if (typeof navigation !== 'undefined' && navigation && navigation.addEventListener) {
+          navigation.addEventListener('currententrychange', onRouteEvent);
+          navigation.addEventListener('navigatesuccess', onRouteEvent);
+        }
       } catch (_) {}
       try {
         if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
@@ -900,8 +1093,7 @@
           });
         }
       } catch (_) {}
-      routeTimer = setInterval(routeCheck, ROUTE_CHECK_MS);
-      try { if (routeTimer && routeTimer.unref) routeTimer.unref(); } catch (_) {}
+      scheduleRouteTimer();
       window.__cftListStatusReady = true;
     } catch (e) { warn('init failed', e); }
   }

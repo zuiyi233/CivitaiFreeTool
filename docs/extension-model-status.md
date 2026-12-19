@@ -218,9 +218,11 @@ chrome-extension/
   批量状态变为非 running 后从缓存重新挂。
 - `tabs.onUpdated`：URL 变成/离开 C 站模型页时，从缓存补/清徽章（不发网络）。
 - `runtime.onStartup`：枚举所有模型标签，从缓存补徽章。
-- **免点击（2.7.0 起）**：`runtime.onStartup` / `runtime.onInstalled` / `cft-status-heartbeat`（2 分钟）
-  三处触发 `refreshOpenTabsStatus()`，后台自己把已打开的模型页批量查一轮（一轮 ≤60 个未休眠标签，
-  同一批 1.5 秒内合并成一次请求），点亮徽章并推给页面胶囊；Firefox 1.8.0 同一套逻辑，只有徽章这一层。
+- **免点击（2.7.0 起，2.8.8 降耗）**：`runtime.onStartup` / `runtime.onInstalled` / `cft-status-heartbeat`（2 分钟）
+  三处触发 `refreshOpenTabsStatus()`，后台自己把已打开的模型页按需批量查一轮（一轮 ≤60 个未休眠标签，
+  同一批 1.5 秒内合并成一次请求）。2.8.8 起按 TTL 只查过期/缺失模型、同模型多标签去重后一次请求，
+  结果合并写回 `cftModelStatusV1`（storage 变更通知各页面），只给状态被更新的标签页重设徽章和推送；
+  缓存全部新鲜时心跳零请求、零广播。Firefox 1.8.0 同一套逻辑，只有徽章这一层。
   设计见 [extension-status-autoshow.md](extension-status-autoshow.md)。
 - **降级不覆盖已知状态**：桥没连着（或桌面端太旧）时，徽章继续用缓存里那一版结论并打 `offline` 标记，
   不塌成 `?`；只有"从来没查过"才是空徽章。状态请求发的是清洗过的 URL，不是标签页原始地址。
@@ -245,7 +247,18 @@ chrome-extension/
 - SPA 路由切换后重挂并重新查询；版本 ID 先从 URL，再从下载链接/评价链接/代码块提取，
   仍取不到就按模型级查询。
 - `archiveDone` 成功后 1 秒强制刷新。
-- `chrome.storage.onChanged` 监听到 `cftModelStatusV1` 变化时，用缓存更新胶囊（不联网）。
+- `chrome.storage.onChanged` 监听到 `cftModelStatusV1` 变化时，用缓存更新胶囊（不联网）；
+  2.8.8 起 80ms 合并写入，隐藏标签页跳过 DOM 读取，切回前台由 `visibilitychange` 补查。
+- 2.8.8 起隐藏模型页停止 5s/15s 定时器与 body 观察者，后台补注/推送在隐藏页不写 DOM。
+
+### 5.4.1 列表页 / 图片页状态徽章（Chrome 2.8.8）
+
+- `/models` 列表卡片与 `/images/*`、`/posts/*` 的模型链接贴 `✓/↑/…/◐/↓`；状态未知不贴，
+  查询带 `badge:false` 不覆盖工具栏徽章；底部居中状态条汇总并支持「重查」「发送未下载」。
+- 卡片识别：优先取 `[data-card-hover]` 的圆角卡片外框，并限制为单卡链接数；一张卡只留一枚。
+- 徽章位置：作者行可见时贴作者名右侧；作者行隐藏/被裁切/放不下时退回卡片顶部居中绝对定位。
+- 视口闸门：IntersectionObserver 正常时视口外不读几何；IO 超过 400ms 未回报（内滚动/虚拟列表/节流）时
+  在滚动停下后做一次几何审计兜底；隐藏标签页停止路径定时器与扫描。
 
 ### 5.5 弹层
 
@@ -296,10 +309,8 @@ README 明确这条能力边界。
 
 按价值/成本排序，供下一阶段选择：
 
-1. **C 站列表页/图片页覆盖**：在 `/models` 列表卡片和 `/images/*` 的资源模型列表上直接标
-   ✓/↓/↑，浏览时就能筛掉已下载的模型；复用同一状态缓存。
-2. **Side Panel 常驻工作台**：用 `chrome.sidePanel` 把当前弹层变成侧栏，标签页状态实时刷新，
-   适合一次开几十个模型页的批量场景。
+1. **C 站列表页/图片页覆盖**：已在 2.8.7/2.8.8 实现（`/models` 列表卡片与 `/images/*`、`/posts/*` 直接标状态徽章，并支持状态条筛选/重查/发送未下载；详见 5.4.1）。
+2. **Side Panel 常驻工作台**：已实现（`chrome.sidePanel` 复用弹层脚本）。
 3. **一键检查这些模型的更新**：对打开页面涉及的本地模型批量触发桌面端 `mm_check_updates`
    （需要 API Key），完成后自动刷新状态；比用户去 CFT 更新页逐个点更顺。
 4. **下载/归档完成通知 + 打开所在目录**：`chrome.notifications` + 桌面桥新增只读的

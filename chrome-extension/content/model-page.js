@@ -654,7 +654,7 @@
       [1500, 4000].forEach(function (ms) {
         setTimeout(function () {
           try {
-            if (isPageHidden()) return;
+            if (isPageHidden() || safePathname() !== path) return;
             var ids = getCivitaiIdsFromPage();
             if (ids.modelId && ids.modelVersionId && ids.modelVersionId !== lastStatusVersion) {
               requestStatus('auto', { versionChanged: true });
@@ -937,7 +937,7 @@
           return; // 模型页无需处理，安全跳过
         }
         case 'modelStatusPush': {
-          renderStatus(payload.entry);   // popup/后台刷新后即时更新胶囊，不再多打一轮本机桥
+          if (!isPageHidden()) renderStatus(payload.entry);   // 隐藏页不写 DOM，切回时按缓存/重查补齐
           return;
         }
         default: return; // 未知类型：不占用 sendResponse
@@ -982,21 +982,41 @@
     try { ensureStatusChip(); } catch (e) { warn('status ensure failed', e); }
   }
 
-  // 弹层/后台写缓存后同步页面胶囊：只读 storage，不联网
+  // 弹层/后台写缓存后同步页面胶囊：只读 storage，不联网。
+  // 缓存一次心跳会连写多条，这里 80ms 合并；隐藏标签页完全不读 DOM（切回时 visibilitychange 补查）。
+  var statusSyncTimer = 0;
+  var pendingStatusCache;
+  function applyStatusStorage(cacheRaw) {
+    if (isPageHidden() || !isModelPath(safePathname())) return;
+    var urlIds = parseCivitaiIdsFromPageUrl();
+    if (!urlIds.modelId) return;
+    var ids = urlIds.modelVersionId ? urlIds : getCivitaiIdsFromPage();
+    var entry = MS.getEntry(cacheRaw, ids.modelId, ids.modelVersionId);
+    if (entry) renderStatus(entry);
+  }
   function onStatusStorage(changes, area) {
     try {
       if (area !== 'local' || !MS || !MS.getEntry || !changes || !changes[MS.CACHE_KEY]) return;
-      var ids = getCivitaiIdsFromPage();
-      var entry = MS.getEntry(changes[MS.CACHE_KEY].newValue, ids.modelId, ids.modelVersionId);
-      if (entry) renderStatus(entry);
+      if (isPageHidden() || !isModelPath(safePathname())) return;
+      pendingStatusCache = changes[MS.CACHE_KEY].newValue;
+      if (statusSyncTimer) return;
+      statusSyncTimer = setTimeout(function () {
+        statusSyncTimer = 0;
+        var raw = pendingStatusCache;
+        pendingStatusCache = undefined;
+        try { applyStatusStorage(raw); } catch (e) { warn('status storage sync failed', e); }
+      }, 80);
     } catch (e) { warn('status storage sync failed', e); }
   }
 
   // 同一轮 SPA 渲染里的连续路由事件合并成一次处理
   function scheduleEnsure() {
     try {
-      if (routeTimer) return;
-      routeTimer = setTimeout(function () { routeTimer = 0; runEnsure(); }, ROUTE_SETTLE_MS);
+      if (isPageHidden() || routeTimer) return;
+      routeTimer = setTimeout(function () {
+        routeTimer = 0;
+        if (!isPageHidden()) runEnsure();
+      }, ROUTE_SETTLE_MS);
     } catch (e) { warn('scheduleEnsure failed', e); }
   }
 
@@ -1041,6 +1061,7 @@
   }
 
   function arm() {
+    if (isPageHidden()) return;   // 后台打开的新标签页等切到前台再装观察者/定时器
     armBodyObserver();
     armBackstop();
     armRouteWatch();
@@ -1051,6 +1072,8 @@
     backstopTimer = 0;
     try { if (routeWatchTimer) clearInterval(routeWatchTimer); } catch (_) {}
     routeWatchTimer = 0;
+    try { if (routeTimer) clearTimeout(routeTimer); } catch (_) {}
+    routeTimer = 0;
     try { if (bodyObserver) bodyObserver.disconnect(); } catch (_) {}
     bodyObserver = null;
   }
@@ -1073,7 +1096,7 @@
     try {
       var d = doc();
       if (d) d.addEventListener('visibilitychange', function () {
-        if (isPageHidden()) return;
+        if (isPageHidden()) { disarm(); return; }   // 隐藏标签页停掉 5s/15s 定时器与 body 观察者
         revalidate();
         if (Date.now() - statusReqAt > 60000) requestStatus('auto');
       });
@@ -1084,7 +1107,7 @@
     try {
       var d = doc();
       if (!d) return;
-      runEnsure();
+      if (!isPageHidden()) runEnsure();
       wrapHistory('pushState');
       wrapHistory('replaceState');
       armWindowEvents();

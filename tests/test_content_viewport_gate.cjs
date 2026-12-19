@@ -210,6 +210,50 @@ function remoteBadges(page, selector, from, to) {
       await page.close();
       ok('模型列表：IntersectionObserver 不回告时，几何兜底仍贴首屏并在滚动后补贴');
     }
+
+    {
+      // IO 只在初始 observe 时回报一次，之后滚动完全沉默：滚动停下后的几何审计要兜底
+      const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+      const errors = pageErrors(page);
+      const cards = Array.from({ length: 30 }, (_, i) => {
+        const id = i + 1;
+        return '<article class="card" style="height:240px;border:1px solid #ccc">'
+          + '<a href="https://civitai.com/models/' + id + '">model ' + id + '</a></article>';
+      }).join('');
+      await page.route('https://civitai.com/**', (route) => route.fulfill({
+        status: 200, contentType: 'text/html', body: '<!doctype html><body style="margin:0">' + cards + '</body>',
+      }));
+      await page.addInitScript(() => {
+        window.IntersectionObserver = class {
+          constructor(cb) { this.cb = cb; this.fired = false; }
+          observe(el) {
+            if (this.fired) return;
+            this.fired = true;
+            setTimeout(() => this.cb([{ target: el, isIntersecting: true }]), 0);
+          }
+          unobserve() {}
+          disconnect() {}
+        };
+      });
+      await page.addInitScript(installChromeMock);
+      await page.goto('https://civitai.com/models');
+      await page.addScriptTag({ content: read('chrome-extension/lib/model-status.js') });
+      await page.addScriptTag({ content: read('chrome-extension/content/list-status.js') });
+      await page.waitForFunction(() => document.querySelectorAll('.cft-list-status').length >= 1);
+      await page.waitForTimeout(500);
+      // 初始 IO 行为只够覆盖首个被 observe 的卡片，后续卡片靠几何审计/闸门补齐
+      await page.evaluate(() => window.scrollTo(0, 6800));
+      await page.waitForFunction(() => !!document.querySelectorAll('.card')[29].querySelector('.cft-list-status'), null, { timeout: 5000 });
+      const after = await page.evaluate(() => ({
+        target: !!document.querySelectorAll('.card')[29].querySelector('.cft-list-status'),
+        badges: document.querySelectorAll('.cft-list-status').length,
+      }));
+      assert.equal(after.target, true, 'IO 只回报一次后沉默：滚动停下应靠几何审计补贴第 30 张卡徽章');
+      assert(after.badges >= 1, '审计后至少保留一枚徽章');
+      assert.equal(errors.length, 0, 'IO 单次回报脚本错误：' + errors.join('\n'));
+      await page.close();
+      ok('模型列表：IO 只回报一次后沉默，滚动几何审计仍能补徽章');
+    }
   } finally {
     await browser.close();
   }

@@ -517,13 +517,33 @@ function refreshOpenTabsStatus(reason) {
   if (_statusRefreshInFlight) return _statusRefreshInFlight;
   return collectOpenModelTabs().then((items) => {
     if (!items.length) return { ok: true, count: 0, reason: reason || '' };
-    const run = readStatusCache().then((cache) => queryStatusOnce(items).then((result) => {
-      const filled = { ok: true, count: items.length, reason: reason || '' };
-      return Promise.all([
-        applyBadgesForItems(items, result, cache),
-        pushStatusToTabs(items, result, cache),
-      ]).then(() => filled);
-    }));
+    const run = readStatusCache().then(async (cache) => {
+      const now = Date.now();
+      // 心跳只查过期/缺失的模型；同模型多标签去重，结果合并回状态缓存（storage 变更会通知各标签页）
+      const queryByKey = new Map();
+      for (const it of items) {
+        if (queryByKey.has(it.key)) continue;
+        const entry = MS.getEntry(cache, it.modelId, it.versionId);
+        if (MS.isStale(entry, now)) queryByKey.set(it.key, it);
+      }
+      const queryItems = Array.from(queryByKey.values());
+      if (!queryItems.length) {
+        return { ok: true, count: items.length, queried: 0,
+          reason: reason || '', skippedFresh: items.length };
+      }
+      const result = await queryStatusOnce(queryItems);
+      const merged = MS.mergeCache(cache, result, { items: queryItems, now });
+      const nextCache = merged.cache;
+      await writeStatusCache(nextCache);
+      const touched = new Set(queryItems.map((it) => it.key));
+      const staleTabs = items.filter((it) => touched.has(it.key));
+      await Promise.all([
+        applyBadgesForItems(staleTabs, result, nextCache),
+        pushStatusToTabs(staleTabs, result, nextCache),
+      ]);
+      return { ok: true, count: items.length, queried: queryItems.length,
+        tabs: staleTabs.length, reason: reason || '' };
+    });
     _statusRefreshInFlight = run.catch(() => ({ ok: false, count: items.length, reason: reason || '' }))
       .then((out) => { _statusRefreshInFlight = null; return out; });
     return _statusRefreshInFlight;

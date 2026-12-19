@@ -21,8 +21,8 @@ function worker(initial) {
   const senders = {};
   const actionCalls = [];
   const fetchCalls = [];
-  const notifyCalls = [], alarmCalls = [];
-  const tabs = [{ id: 11, windowId: 1, url: 'https://civitai.red/models/101?modelVersionId=1001' }];
+  const notifyCalls = [], alarmCalls = [], tabMessages = [];
+  let tabs = [{ id: 11, windowId: 1, url: 'https://civitai.red/models/101?modelVersionId=1001' }];
   let statusPayload = null, statusStatus = 200, failStatus = false;
   let revealStatus = 200, revealBody = null, notifyFail = false;
   let rpcState = { running: false, done: 2, total: 2, newer: 1, msg: '检查完成：1 个模型有更新' };
@@ -60,7 +60,7 @@ function worker(initial) {
     }),
     tabs: mkNs('tabs', {
       query: async () => clone(tabs),
-      sendMessage: async () => { throw new Error('no receiver'); },
+      sendMessage: async (tabId, msg) => { tabMessages.push([tabId, clone(msg)]); throw new Error('no receiver'); },
     }),
     offscreen: mkNs('offscreen'), downloads: mkNs('downloads'), contextMenus: mkNs('contextMenus'),
     windows: mkNs('windows'), sidePanel: mkNs('sidePanel'),
@@ -139,7 +139,8 @@ function worker(initial) {
     else if (ret !== false && ret !== true) finish(ret || null);
   });
   return {
-    ctx, stored, actionCalls, fetchCalls, notifyCalls, alarmCalls, senders, message, rawMessage,
+    ctx, stored, actionCalls, fetchCalls, notifyCalls, alarmCalls, tabMessages, senders, message, rawMessage,
+    setTabs: (list) => { tabs = clone(list || []); },
     setStatus: (p) => { statusPayload = p; statusStatus = 200; failStatus = false; },
     setStatus404: () => { statusPayload = null; statusStatus = 404; failStatus = false; },
     setOffline: () => { failStatus = true; },
@@ -391,6 +392,37 @@ const req = [{ key: 'version:1001:file:choose', modelId: '101', versionId: '1001
   nf = await w.message('notifyTaskDone', { key: 'version:1002', phase: 'done', task_id: 't9' });
   assert.equal(nf.skipped, true);
   ok('通知失败不写去重：浏览器拒绝后可重试，成功后才记账');
+
+  // 14. 心跳：按模型去重、只查过期项、结果写回缓存；新鲜缓存心跳零请求零广播
+  w = worker();
+  w.setTabs([
+    { id: 11, windowId: 1, url: 'https://civitai.red/models/101?modelVersionId=1001' },
+    { id: 12, windowId: 1, url: 'https://civitai.red/models/101?modelVersionId=1001' },
+    { id: 13, windowId: 1, url: 'https://civitai.red/models/102?modelVersionId=1002' },
+  ]);
+  w.setStatus(payload([
+    backend(),
+    backend({ model_id: '102', version_id: '1002', version_matched: true,
+      local: Object.assign({}, backend().local, { version_id: '1002', version_name: 'v2.0', model_name: 'Demo2' }) }),
+  ]));
+  const onAlarmHb = (w.senders['alarms.onAlarm'] || [])[0];
+  assert(onAlarmHb, 'alarms.onAlarm 应已注册');
+  onAlarmHb({ name: 'cft-status-heartbeat' });
+  assert(await until(() => w.stored.cftModelStatusV1 && w.stored.cftModelStatusV1.entries['version:1002']),
+    '心跳查询结果应合并写回状态缓存');
+  await sleep(120);
+  const hbCalls = () => w.fetchCalls.filter((c) => c.url.includes('/api/model/status'));
+  assert.equal(hbCalls().length, 1, '一次心跳只打一次桥');
+  assert.deepEqual(hbCalls()[0].body.items.map((i) => i.model_id + ':' + i.version_id).sort(),
+    ['101:1001', '102:1002'], '同模型多标签应去重后再请求');
+  const pushes = () => w.tabMessages.filter(([, m]) => m && m.type === 'modelStatusPush');
+  assert.equal(pushes().length, 3, '只向状态被更新的 3 个模型标签推送，实际 ' + pushes().length);
+  const reqBefore = hbCalls().length, pushBefore = pushes().length;
+  onAlarmHb({ name: 'cft-status-heartbeat' });
+  await sleep(150);
+  assert.equal(hbCalls().length, reqBefore, '缓存全部新鲜时心跳不应再打桥');
+  assert.equal(pushes().length, pushBefore, '缓存全部新鲜时心跳不应再广播页面消息');
+  ok('心跳：同模型多标签去重、只查过期项、写回缓存，新鲜缓存零请求零广播');
 
   console.log(`\n${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

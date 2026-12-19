@@ -8,13 +8,13 @@
 
 > 免费的 Civitai / HuggingFace 模型下载与本地模型管理工作台；本仓库是保留本地功能并同步上游兼容改进的 fork。
 
-![Version](https://img.shields.io/badge/version-2.13.9-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.8.7-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
+![Version](https://img.shields.io/badge/version-2.13.10-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.8.8-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
 
-[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.9](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.9) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
+[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.10](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.10) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
 
 ## 当前工作台
 
-**本地稳定轨：桌面 2.13.9 · Chrome 扩展 2.8.7 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
+**本地稳定轨：桌面 2.13.10 · Chrome 扩展 2.8.8 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
 
 | 能力 | 当前功能 |
 | --- | --- |
@@ -27,7 +27,7 @@
 | ComfyUI 选图 / LoRA | [图像选择器](comfyui_plugins/cft-image-picker/README.md)从参考图库/资源库选图；[LoRA 选择器](comfyui_plugins/cft-lora-picker/README.md)可视化搜索、多选和展开标准链 |
 | 模型处置 | 持久标记永久买断（¥）与 Early Access 未解锁（E），扩展列表/徽章/弹层同步显示，EA 到期自动回落 |
 | 工作流分析 | 解析 ComfyUI JSON/PNG、Forge/A1111 参数、提示词和模型引用；2D 连线与 3D 沙盘只读展示 |
-| 扩展工作台 | 当前页/批量标签页提交、本机下载状态、侧栏、更新检查、完成通知、归档与参考图收藏；弹层聚合列表页统计，可一键发送本页未下载，资源库按 80 条服务端分页 |
+| 扩展工作台 | 当前页/批量标签页提交、本机下载状态、侧栏、更新检查、完成通知、归档与参考图收藏；模型列表每张可见卡片显示下载状态徽章，底部聚合条可一键发送本页未下载；多模型标签页隐藏时停表、心跳只查过期模型；资源库按 80 条服务端分页 |
 | AI 接入 | MCP、OpenAPI、SSE、CLI、webhook、Skill 与 HTTP；本机桥接、最小权限和显式确认边界 |
 | 外观与性能 | 亮暗主题、字体回退、卡片外观、快捷键、四档性能、前后台降占用与缓存 |
 
@@ -63,7 +63,7 @@
 
 Release 同时附带两款扩展 ZIP，`manifest.json` 在压缩包根目录。**扩展 ZIP 文件名固定不带版本号**：`CivitaiFreeTool-ChromeExtension.zip` / `CivitaiFreeTool-FirefoxExtension.zip`；版本看 Release tag 和包内 manifest。
 
-- **Chrome / Edge 2.8.7**：首次把 Chrome 包解压到长期保留的固定位置，在 `chrome://extensions` 启用开发者模式后「加载已解压的扩展程序」。更新时覆盖同一目录，再点扩展卡片的「重新加载」，不必移除重加。
+- **Chrome / Edge 2.8.8**：首次把 Chrome 包解压到长期保留的固定位置，在 `chrome://extensions` 启用开发者模式后「加载已解压的扩展程序」。更新时覆盖同一目录，再点扩展卡片的「重新加载」，不必移除重加。
 - **固定 ID/key**：`chrome-extension/manifest.json` 的 `key` 保留，扩展 ID 始终为 `cljlgpakghbofcdjbimchcmefdfnfdii`，换目录、换机器或从源码树加载都不变；旧版无 `key` 扩展迁移那一次仍需先移除旧条目。
 - **Firefox 1.9.3**：当前包未签名，通过 `about:debugging` 临时加载；长期安装需要 Mozilla 签名，不宣称已签名永久扩展。
 - 软件运行后，可发送当前模型页，或从当前/全部窗口勾选模型页批量发送；状态、更新检查、通知与归档能力以两款浏览器各自权限边界为准。

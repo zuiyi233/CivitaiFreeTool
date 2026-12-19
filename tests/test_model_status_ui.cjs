@@ -292,7 +292,12 @@ const statusContentInit = () => {
       const histText = await page.textContent('#pageHistoryList');
       assert(histText.includes('Seen But Not Downloaded') && !histText.includes('Alpha seen'), histText);
       page.on('dialog', (d) => d.accept());
-      await page.locator('#pageHistoryPanel').evaluate((el) => { el.open = true; });
+      // 「更多工具」是折叠的 <details>，页面历史面板嵌在里面；测试里把两层都展开再点清除
+      await page.locator('#pageHistoryPanel').evaluate((el) => {
+        let p = el.parentElement;
+        while (p) { if (p.tagName === 'DETAILS') p.open = true; p = p.parentElement; }
+        el.open = true;
+      });
       await page.locator('#clearPageHistory').click();
       await page.waitForFunction(() => window.__store.cftPageHistoryV1
         && Object.keys(window.__store.cftPageHistoryV1.items).length === 0);

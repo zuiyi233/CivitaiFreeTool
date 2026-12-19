@@ -1,8 +1,20 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.9）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.10）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.13.9），Chrome 2.8.7 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.13.10），Chrome 2.8.8 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## v2.13.10：模型列表卡片状态徽章与多标签页降耗（2026-12-19）
+
+> 桌面端 2.13.9 → 2.13.10；Chrome 扩展 2.8.7 → 2.8.8；Firefox 扩展 1.9.3 版本轨不变，固定扩展 ID/key 不变。
+
+- **列表卡片状态徽章（Chrome 2.8.8）**：适配当前 Civitai 卡片 DOM，识别 `[data-card-hover]` 的圆角外框而不是内层内容区；作者行可见时贴作者名右侧，作者行隐藏/裁剪/放不下时自动退回卡片顶部居中绝对定位（避开右上角站点按钮），每张可见卡片只留一枚徽章。
+- **视口闸门兜底**：滚动停下后若 IntersectionObserver 超过 400ms 没回报（内滚动容器/虚拟列表/浏览器节流），按实际几何位置审计补挂/清理徽章；正常 IO 工作时仍保持零额外布局读取。
+- **多标签页降耗（Chrome 2.8.8）**：隐藏模型页不再注册/保留 5s/15s/1s 定时器与 body 观察者，隐藏期间的缓存变更不触发 DOM 扫描；列表脚本在非目标页不响应缓存变更，路径探测降为 3s 慢速兜底。
+- **后台心跳**：2 分钟心跳按 TTL 只查过期/缺失模型，同模型多标签去重后一次查询；结果合并写回状态缓存，只给被更新状态的标签页设徽章和推送，不再每轮遍历全部标签页。
+- **桌面端 2.13.10**：重新打包桌面 EXE，纳入 2.13.9 之后的模型页时间筛选/状态原地更新、下载历史可信时间与替换检测、翻译总超时/输入契约/partial 协议等审计修复。
+- **验证**：新增 `tests/test_extension_idle_cost.cjs`；`test_content_list_perf.cjs`、`test_content_viewport_gate.cjs`、`test_model_status_background.cjs`、`test_model_status_ui.cjs`、`test_extension_batch.cjs` 全绿。无头浏览器访问真实 C 站本轮被 Cloudflare 验证页拦截，卡片 DOM 以先前抓取结构 fixture 验证，待浏览器刷新扩展后目视复核。
+- **发布**：六个附件由 `scripts/build_release_assets.py` 从干净提交生成；Chrome 扩展 ZIP 文件名不带版本号，固定 ID `cljlgpakghbofcdjbimchcmefdfnfdii` 与 key 不变。
 
 ## v2.13.9：运行日志、诊断面板与扩展 2.8.7 收口（2026-12-12）
 
