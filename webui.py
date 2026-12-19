@@ -20,7 +20,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.10"
+APP_VERSION = "2.13.11"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
@@ -282,6 +282,7 @@ import example_media
 import job_engine
 import ext_state
 import model_dispositions
+import model_trials
 import model_dossier
 import model_index
 import model_integrity
@@ -1355,6 +1356,9 @@ class Api:
         _set_model_status = getattr(browser_bridge, "set_model_status_handler", None)
         if callable(_set_model_status):
             _set_model_status(self.model_status)
+        _set_model_trial = getattr(browser_bridge, "set_model_trial_handler", None)
+        if callable(_set_model_trial):
+            _set_model_trial(self.set_model_trial_mark)
         # 扩展状态上收（docs/ext-state-contract.md）：旧桥没有这个 setter 时同样只关端点
         _set_ext_state = getattr(browser_bridge, "set_ext_state_handlers", None)
         if callable(_set_ext_state):
@@ -7198,6 +7202,27 @@ class Api:
                     vid = self._status_id(m.group(1))
         return mid, vid
 
+    @staticmethod
+    def _status_word_list(*values):
+        for val in values:
+            if isinstance(val, (list, tuple)):
+                out = [str(x).strip()[:120] for x in val if str(x).strip()]
+                if out:
+                    return out[:30]
+            elif isinstance(val, str) and val.strip():
+                return [val.strip()[:120]]
+        return []
+
+    @staticmethod
+    def _status_ts_seconds(value):
+        try:
+            stamp = float(value or 0)
+        except (TypeError, ValueError):
+            return 0
+        if stamp > 1e12:
+            stamp /= 1000.0
+        return int(stamp) if stamp > 0 else 0
+
     @classmethod
     def _status_row_ids(cls, row):
         """模型库扫描行 → (model_id, version_id)，兼容驼峰/下划线/嵌套 version。"""
@@ -7351,15 +7376,32 @@ class Api:
                 out.append(sha)
             return out
 
+        hist_index = self._download_history_index()
         for row in list(self.model_rows or []):
             mid, vid = self._status_row_ids(row)
             info = row.get("info") if isinstance(row.get("info"), dict) else {}
+            row_path = row.get("path") or ""
+            path_key = os.path.normcase(os.path.abspath(str(row_path))) if row_path else ""
+            hist_stamp, replaced = self._trusted_download_time(hist_index.get(path_key) if path_key else None, row)
+            try:
+                row_mtime = float(row.get("mtime") or 0)
+            except (TypeError, ValueError):
+                row_mtime = 0.0
+            if row_mtime > 1e12:
+                row_mtime /= 1000.0
+            down_at = float(hist_stamp or row_mtime or 0)
+            down_src = "history" if hist_stamp else ("mtime" if down_at > 0 else "")
             rec = {"source": "library", "model_id": mid, "version_id": vid,
-                   "path": row.get("path") or "", "size": row.get("size") or 0,
+                   "path": row_path, "size": row.get("size") or 0,
                    "model_name": row.get("civitai_name") or row.get("name") or "",
                    "version_name": row.get("ver") or "", "base_model": row.get("base") or "",
                    "base_model_family": model_routing.base_model_family(row.get("base") or ""),
-                   "finished_at": row.get("mtime") or 0}
+                   "model_type": row.get("type") or row.get("type_filter") or "",
+                   "trained_words": self._status_word_list(row.get("trainedWords"), info.get("trainedWords"),
+                                                           info.get("trained_words")),
+                   "finished_at": row.get("mtime") or 0,
+                   "downloaded_at": down_at, "downloaded_src": down_src,
+                   "downloaded_replaced": bool(replaced)}
             if vid:
                 lib_by_ver.setdefault(vid, []).append(rec)
             if mid:
@@ -7383,7 +7425,12 @@ class Api:
                    "version_name": row.get("versionName") or ver.get("name") or "",
                    "base_model": base_raw,
                    "base_model_family": model_routing.base_model_family(base_raw),
-                   "finished_at": row.get("finished_at") or row.get("updated_at") or 0}
+                   "model_type": row.get("modelType") or meta.get("type") or "",
+                   "trained_words": self._status_word_list(row.get("trainedWords"), meta.get("trainedWords"),
+                                                           meta.get("trained_words"), ver.get("trainedWords")),
+                   "finished_at": row.get("finished_at") or row.get("updated_at") or 0,
+                   "downloaded_at": self._status_ts_seconds(row.get("finished_at") or row.get("updated_at") or 0),
+                   "downloaded_src": "history", "downloaded_replaced": False}
             if vid:
                 hist_by_ver.setdefault(vid, []).append(rec)
             if mid:
@@ -7456,15 +7503,30 @@ class Api:
                     g = groups[key] = {"version_id": vid, "version_name": e.get("version_name") or "",
                                        "model_name": e.get("model_name") or "", "base_model": e.get("base_model") or "",
                                        "base_model_family": e.get("base_model_family") or "",
+                                       "model_type": e.get("model_type") or "",
+                                       "trained_words": list(e.get("trained_words") or []),
                                        "source": e.get("source") or "", "paths": [], "entries": [],
-                                       "size": 0, "finished_at": 0}
+                                       "size": 0, "finished_at": 0, "downloaded_at": 0.0,
+                                       "downloaded_src": "", "downloaded_replaced": False}
                     order.append(key)
+                if not g.get("model_type") and e.get("model_type"):
+                    g["model_type"] = e.get("model_type") or ""
+                if not g.get("trained_words") and e.get("trained_words"):
+                    g["trained_words"] = list(e.get("trained_words") or [])
                 p = e.get("path") or e.get("file_path") or ""
                 if p and p not in g["paths"]:
                     g["paths"].append(p)
                 g["entries"].append(e)
                 g["size"] = max(int(g["size"] or 0), int(e.get("size") or 0))
                 g["finished_at"] = max(int(g["finished_at"] or 0), int(e.get("finished_at") or 0))
+                dl_at = float(e.get("downloaded_at") or 0)
+                if dl_at > float(g.get("downloaded_at") or 0):
+                    g["downloaded_at"] = dl_at
+                    g["downloaded_src"] = e.get("downloaded_src") or ""
+                elif not g.get("downloaded_src") and e.get("downloaded_src"):
+                    g["downloaded_src"] = e.get("downloaded_src") or ""
+                if e.get("downloaded_replaced"):
+                    g["downloaded_replaced"] = True
                 if not g.get("version_name") and e.get("version_name"):
                     g["version_name"] = e.get("version_name")
                 if not g.get("model_name") and e.get("model_name"):
@@ -7494,9 +7556,14 @@ class Api:
                     "version_name": group.get("version_name") or "", "model_name": group.get("model_name") or "",
                     "base_model": group.get("base_model") or "",
                     "base_model_family": group.get("base_model_family") or "",
+                    "model_type": group.get("model_type") or "",
+                    "trained_words": list(group.get("trained_words") or []),
                     "path": group.get("path") or "",
                     "paths": list(group.get("paths") or []), "file_count": len(group.get("paths") or []),
-                    "size": int(group.get("size") or 0), "exists": bool(group.get("exists"))}
+                    "size": int(group.get("size") or 0), "exists": bool(group.get("exists")),
+                    "downloaded_at": int(float(group.get("downloaded_at") or 0)),
+                    "downloaded_src": group.get("downloaded_src") or "",
+                    "downloaded_replaced": bool(group.get("downloaded_replaced"))}
 
         results = []
         disp_all = model_dispositions.all_records()
@@ -7666,11 +7733,21 @@ class Api:
                                        for g in local_versions):
                 local_versions.insert(0, exact_group)
 
+            local_dl_at = int(float((local or {}).get("downloaded_at") or 0))
+            trial = model_trials.trial_view(
+                (local or {}).get("path") or "", local_dl_at,
+                exists=bool((local or {}).get("exists")),
+                downloaded_state=state in ("downloaded", "update_available", "other_version"),
+                now=now_ts) if local else None
+
             results.append({
                 "model_id": mid, "version_id": vid, "state": state,
                 "version_matched": bool(vid and exact_alive),
                 "matched": matched,
                 "local": local, "local_versions": local_versions,
+                "downloaded_at": local_dl_at,
+                "downloaded_src": (local or {}).get("downloaded_src") or "",
+                "trial": trial,
                 "download": download, "history": history_view,
                 "update": update, "reason": reason,
                 "disposition": disposition,
@@ -7684,6 +7761,54 @@ class Api:
                 "updates": {"checked_at": int(self._updates.get("checked_at") or 0),
                             "available": bool(upd_count), "records": upd_count},
                 "items": results}
+
+    def _trial_allowed_paths(self):
+        """试跑标记只认本机模型库 / 已完成下载历史里的路径，不接受任意路径。"""
+        paths = set()
+        rows = list(getattr(self, "model_rows", None) or [])
+        scan_rows = list((getattr(self, "mm_scan_state", None) or {}).get("rows") or [])
+        for row in rows + scan_rows:
+            if not isinstance(row, dict):
+                continue
+            key = model_trials.normalize_path(row.get("path"))
+            if key:
+                paths.add(key)
+        dl = getattr(self, "dl", None)
+        if dl is not None:
+            try:
+                history = dl.get_history() or []
+            except Exception:
+                history = []
+            for row in history:
+                if not isinstance(row, dict) or row.get("status") != downloader.ST_DONE:
+                    continue
+                p = row.get("file_path") or os.path.join(row.get("dest_dir") or "", row.get("filename") or "")
+                key = model_trials.normalize_path(p)
+                if key:
+                    paths.add(key)
+        return paths
+
+    def get_model_trial_marks(self):
+        """桌面资源库读取共享试跑标记（localStorage 旧数据由前端首次导入）。"""
+        return {"ok": True, "marks": model_trials.all_marks()}
+
+    def import_model_trial_marks(self, marks):
+        """把旧版桌面 localStorage 里的试跑标记一次性合并到共享状态。"""
+        return model_trials.import_marks(marks)
+
+    def set_model_trial_mark(self, path, done=True):
+        """桌面页面与扩展共用的试跑标记写入口；返回写入后的状态。"""
+        raw = str(path or "").strip()
+        if not raw:
+            return {"ok": False, "msg": "路径无效"}
+        key = model_trials.normalize_path(raw)
+        allowed = self._trial_allowed_paths()
+        if key not in allowed and key not in model_trials.all_marks():
+            return {"ok": False, "msg": "只能标记模型库或下载历史里的本地模型"}
+        result = model_trials.set_mark(raw, bool(done))
+        if result.get("ok"):
+            result["path"] = raw
+        return result
 
     def library_check(self, version_id):
         """模型库检查：version_id 转 str 比较；先缓存后磁盘（注释注明性能特征）"""

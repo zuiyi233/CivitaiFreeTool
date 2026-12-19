@@ -260,6 +260,28 @@ chrome-extension/
 - 视口闸门：IntersectionObserver 正常时视口外不读几何；IO 超过 400ms 未回报（内滚动/虚拟列表/节流）时
   在滚动停下后做一次几何审计兜底；隐藏标签页停止路径定时器与扫描。
 
+### 5.4.2 列表工作台与共享试跑状态（Chrome 2.9.0）
+
+- **共享试跑标记**：桌面端新增 `model_trial_marks.json`（`model_trials.py`）与
+  `POST /api/model/trial`（仅扩展 Origin 可写，路径只允许模型库/已完成下载历史，已标记路径允许取消）。
+  `/api/model/status` 条目新增 `downloaded_at`、`downloaded_src`、`trial{done,marked_at,pending,recent}`、
+  `local.model_type`、`local.trained_words`。桌面资源库首次启动会把旧 `localStorage` 镜像合并导入后端，
+  窗口重新聚焦/可见时 4 秒节流回读共享标记；保存进行中不拉取旧快照，保存失败仍显式回滚并提示。
+- **今日下载 / 待测**：列表底部筛选条新增「今日下载」「待测」计数与过滤；卡片徽章追加小标签
+  （今日 / 待测 / 已测，可组合「今日·待测」）；popup 与侧栏顶部汇总、弹层列表页卡片同步显示。
+  隐藏标签页的 `storage.onChanged` 始终刷新内存缓存，仅跳过 DOM 扫描。
+- **徽章快捷面板**：点击卡片徽章（或键盘 Enter/Space）弹出单例面板，展示状态、本地版本/类型/底模、
+  大小、路径、下载时间、试跑状态；动作含打开目录（`revealPath`）、复制触发词（`local.trained_words`）、
+  下载新版（`update.latest_url`）、标记已测/改回待测（`modelTrialSet` 写回共享状态并同步本页徽章/筛选）。
+- **多选提交篮子**：列表页卡片左上角提供勾选框，选择保存在 `sessionStorage`（按 pathname 区分），
+  底部状态条显示「提交所选 (N)」「清空」；提交前展示确认预检（总数、状态分布、已知大小、类型与前 8 项标题），
+  确认后经 `cft-batch-start` 一次提交（上限 500）。原有「发送未下载」保持无确认行为。
+- **站点自检与诊断**：列表脚本记录链接/卡片/徽章/近视口已知数；当链接≥4 但只识别出 ≤1 张卡片（`drift`）
+  或附近有已知状态却 0 枚徽章（`no-badges`）时，底栏显示「适配异常 · 复制诊断」按钮（仅异常时显示）。
+  `pageHealth` 附带 `site` 字段；popup/sidepanel 新增「扩展诊断」折叠区，可一键复制版本、页面脚本就绪、
+  站点自检、状态缓存、最近心跳与错误摘要（不含 Cookie / API Key / 页面正文）。后台新增 `extDiagnostics` 只读消息。
+- 修正：`#cft-selection-bar button[hidden]` 此前会被作者样式 `display:inline-flex` 覆盖，现已显式隐藏。
+
 ### 5.5 弹层
 
 - 行徽章：`✓ 已下载` / `⬆ 有更新` / `⏳ 下载中 42%` / `◐ 其他版本` / `↓ 未下载` / `? 未知`；
@@ -301,6 +323,8 @@ README 明确这条能力边界。
   `tests/test_model_status_background.cjs`（bg 在线/离线/旧桌面端/缓存消息/提交即标下载中）、
   `tests/test_model_status_ui.cjs`（真 Chromium：弹层徽章/筛选/只选未下载/新版发送 + content 胶囊/点击刷新/storage 推送/路由移除）、
   `tests/test_firefox_parity.cjs`（共享模块逐字节 + Firefox 弹层状态/离线缓存）、
+  `tests/test_extension_list_workspace.cjs`（Chrome 2.9.0：今日/待测筛选、快捷面板、选择篮预检、站点自检与窄屏）、
+  `tests/test_model_trials.py`（共享试跑持久化/导入/失败回滚/API 权限/桥 Origin 校验）、
   `tests/test_popup_integration.cjs` 与 `tests/test_extension_batch.cjs`（原有列表/发送/任务区不退化）。
 - 手工/真浏览器：模型页胶囊可见不遮挡；popup 打开后 3 秒内出现状态；关闭 CFT 后显示离线缓存
   而不是“未下载”；有更新的行能发出 `modelVersionId=<新版本>`。

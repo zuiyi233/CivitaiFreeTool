@@ -82,6 +82,7 @@ _ext_config_patch_fn = None   # def (patch) -> dict {ok, config, warnings}
 _ext_history_append_fn = None  # def (records) -> dict {ok, total, changed}
 _ext_history_get_fn = None    # def (limit) -> dict {total, records}
 _model_status_fn = None    # def status(items, include_updates=True) -> dict
+_model_trial_fn = None     # def set_trial(path, done) -> dict（共享试跑标记）
 _reveal_fn = None          # def reveal(path) -> dict（扩展「打开所在目录」；只认桌面端已登记路径）
 _cover_fn = None           # def cover(k, edge) -> {body, etag, ...}（封面字节端点，只认已登记 token）
 # 资源库媒体流（GET /api/media）：可读根目录由 webui.Api 注入，桥层不 import webui
@@ -511,6 +512,12 @@ def set_model_status_handler(fn):
     """
     global _model_status_fn
     _model_status_fn = fn
+
+
+def set_model_trial_handler(fn):
+    """注册共享试跑标记写入口（webui.Api.set_model_trial_mark）。"""
+    global _model_trial_fn
+    _model_trial_fn = fn
 
 
 def set_cover_handler(fn):
@@ -2260,6 +2267,33 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(500, {"ok": False, "msg": "状态查询返回格式异常"}, origin)
         return self._json(200, {"ok": True, **result} if result.get("ok") is not False else result, origin)
 
+    def _handle_model_trial(self, origin):
+        """POST /api/model/trial：扩展把模型标记为已测/改回待测（共享状态）。"""
+        if origin and not _EXT_ORIGIN_RE.match(origin):
+            return self._json(403, {"ok": False, "msg": "只接受浏览器扩展的试跑标记"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 16384)) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict):
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        path = data.get("path")
+        if not isinstance(path, str) or not path.strip() or len(path) > 4096:
+            return self._json(400, {"ok": False, "msg": "path 必须是非空字符串"}, origin)
+        fn = _model_trial_fn
+        if fn is None:
+            return self._json(503, {"ok": False, "msg": "试跑标记服务未就绪，请升级 CFT"}, origin)
+        done = data.get("done", True) is not False
+        try:
+            result = fn(path.strip(), done) or {}
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": "保存试跑标记失败: %s" % str(e)[:120]}, origin)
+        if not isinstance(result, dict):
+            return self._json(500, {"ok": False, "msg": "试跑标记返回格式异常"}, origin)
+        return self._json(200 if result.get("ok") is True else 400, result, origin)
+
     def _handle_ext_logs_get(self, origin):
         """GET /api/ext/logs：支持包读取扩展脱敏日志，不返回网页正文/Cookie/Key。"""
         import config
@@ -3005,6 +3039,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._handle_ext_logs_post(origin)
         if path == "/api/model/status":
             return self._handle_model_status(origin)
+        if path == "/api/model/trial":
+            return self._handle_model_trial(origin)
         if path.startswith("/api/reference/"):
             return self._reference(origin, "POST")
         if path != "/api/download":

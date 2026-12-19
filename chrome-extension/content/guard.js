@@ -107,6 +107,10 @@
         listStatus: window.__cftListStatusReady === true,
         imageBadge: window.__cftImageBadgeReady === true,
       },
+      site: (function () {
+        try { return typeof window.__cftListHealth === 'function' ? window.__cftListHealth() : null; }
+        catch (_) { return null; }
+      })(),
       errors: errors.slice(0, 5),
     };
   }

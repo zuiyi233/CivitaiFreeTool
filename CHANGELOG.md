@@ -1,8 +1,21 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.10）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.11）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.13.10），Chrome 2.8.8 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.13.11），Chrome 2.9.0 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## v2.13.11：扩展列表工作台 · 今日下载/待测 · 快捷操作与多选提交（Chrome 2.9.0）（2026-12-19）
+
+> 桌面端 2.13.10 → 2.13.11；Chrome 扩展 2.8.8 → 2.9.0；Firefox 扩展保持 1.9.3，固定扩展 ID/key 不变。
+
+- **共享试跑状态（桌面 + 扩展）**：新增 `model_trials.py` / `model_trial_marks.json` 与 `POST /api/model/trial`；桌面资源库旧 `localStorage` 标记首次启动合并导入，窗口切回时 4 秒节流回读；保存进行中不拉旧快照，失败显式回滚并提示。`/api/model/status` 增加 `downloaded_at`、`downloaded_src`、`trial`、`local.model_type` 与 `local.trained_words`，扩展缓存与徽章同步这些字段。
+- **今日下载 / 待测进入列表与弹层（Chrome 2.9.0）**：列表底部筛选条新增「今日下载」「待测」计数与过滤；卡片徽章追加「今日 / 待测 / 已测」小标签（可组合「今日·待测」）；popup 与侧栏顶部汇总、列表页卡片同步显示。隐藏标签页的 `storage.onChanged` 始终更新内存缓存，切回前台直接使用最新值；同时修复 `#cft-selection-bar button[hidden]` 被作者样式覆盖的问题。
+- **卡片徽章快捷操作面板（Chrome 2.9.0）**：点击徽章（或 Enter/Space）打开单例面板，展示状态、本地版本/类型/底模、大小、路径、下载时间与试跑状态；可打开目录、复制触发词、下载新版、标记已测/改回待测（写回桌面共享状态并即时刷新本页徽章、计数与筛选）。
+- **列表页多选提交篮子与预检（Chrome 2.9.0）**：卡片左上角勾选框（`sessionStorage` 按页面保存，最多 500）；底栏「提交所选 (N)」/「清空」，提交前确认预检汇总状态分布、已知大小、类型与前 8 项标题；确认后一次提交 `cft-batch-start`；保留原「发送未下载」无确认行为。
+- **站点改版自检与扩展诊断（Chrome 2.9.0）**：列表脚本记录链接/卡片/徽章/近视口已知数；识别失败（`drift`）或有已知状态却 0 徽章（`no-badges`）时底栏显示「适配异常 · 复制诊断」；`pageHealth` 附带 `site`；popup/侧栏新增「扩展诊断」折叠区，可复制版本、脚本就绪、站点自检、缓存与最近心跳摘要（不含 Cookie / API Key / 页面正文）；后台新增只读 `extDiagnostics` 消息。
+- **审计与关联修复**：试跑标记落盘失败回滚内存状态；快捷面板关闭时复位 `aria-expanded`；侧栏补齐列表摘要/状态条/诊断区；共享 `lib/model-status.js` 已同步到 Firefox 1.9.3 轨并更新哈希清单。
+- **验证**：新增 `tests/test_extension_list_workspace.cjs`（今日/待测筛选、快捷面板、选择篮预检、320px 窄屏、站点自检）与 `tests/test_model_trials.py`（持久化/导入/失败回滚/API 白名单/桥 Origin）；相关既有回归与全量测试通过。真实 C 站无头访问仍受 Cloudflare 验证页限制，卡片 DOM 以 fixture 回归为准，待浏览器重载扩展后目视验收。
+- **发布**：桌面 2.13.11 EXE 重新构建并替换本机；Chrome 2.9.0 扩展同步到本机长期目录；六个附件由 `scripts/build_release_assets.py` 从干净提交生成，扩展 ZIP 文件名不带版本号，固定 ID `cljlgpakghbofcdjbimchcmefdfnfdii` 与 key 不变。
 
 ## v2.13.10：模型列表卡片状态徽章与多标签页降耗（2026-12-19）
 

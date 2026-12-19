@@ -2634,15 +2634,20 @@ function mmMasonryColumns(root){
 }
 // ===== 下载时间筛选 / 分组 / 试跑标记 =====
 const MM_TRIAL_STORAGE_KEY = "cft-model-trial-marks-v1";
+const MM_TRIAL_MIGRATED_KEY = "cft-model-trial-marks-migrated-v2";
 const MM_TRIAL_RECENT_MS = 14 * 86400000;
 let mmTrialMarksCache = null;
+let mmTrialBackendSeen = false;
+let mmTrialReloadAt = 0;
+let mmTrialSaveSeq = 0;
+let mmTrialInFlight = 0;
+const mmTrialSaveTokens = {};
 function mmNormalizeTrialKey(path) {
   const raw = String(path || "");
   if (!raw) return "";
   return typeof normalizedModelPath === "function" ? normalizedModelPath(raw) : raw.replace(/\\/g, "/").toLowerCase();
 }
-function mmTrialMarks() {
-  if (mmTrialMarksCache) return mmTrialMarksCache;
+function mmReadTrialMirror() {
   const data = {};
   try {
     const parsed = JSON.parse(localStorage.getItem(MM_TRIAL_STORAGE_KEY) || "{}");
@@ -2653,8 +2658,64 @@ function mmTrialMarks() {
       }
     }
   } catch (_) {}
-  mmTrialMarksCache = data;
   return data;
+}
+function mmTrialMarks() {
+  if (mmTrialMarksCache) return mmTrialMarksCache;
+  mmTrialMarksCache = mmReadTrialMirror();
+  return mmTrialMarksCache;
+}
+function mmApplyTrialMarksFromBackend(rawMarks) {
+  const clean = {};
+  if (rawMarks && typeof rawMarks === "object" && !Array.isArray(rawMarks)) {
+    for (const [k, v] of Object.entries(rawMarks)) {
+      const key = mmNormalizeTrialKey(k);
+      const n = Number(v);
+      if (key && Number.isFinite(n) && n > 0) clean[key] = n;
+    }
+  }
+  const prev = mmTrialMarksCache || mmReadTrialMirror();
+  const changed = JSON.stringify(prev) !== JSON.stringify(clean);
+  mmTrialMarksCache = clean;
+  try { localStorage.setItem(MM_TRIAL_STORAGE_KEY, JSON.stringify(clean)); } catch (_) {}
+  return changed;
+}
+function mmRefreshTrialUiAfterSync() {
+  mmViewCache.clear();
+  if ($("#page-models")?.classList.contains("active")) {
+    try { applyMmFilter(); } catch (_) {}
+  }
+}
+async function mmInitTrialMarks() {
+  let res = null;
+  try { res = await api.call("get_model_trial_marks"); } catch (_) { return; }
+  if (!res || res.ok !== true || !res.marks || typeof res.marks !== "object") return;
+  mmTrialBackendSeen = true;
+  let migrated = false;
+  try { migrated = localStorage.getItem(MM_TRIAL_MIGRATED_KEY) === "1"; } catch (_) {}
+  if (!migrated) {
+    const mirror = mmReadTrialMirror();
+    if (Object.keys(mirror).length) {
+      try {
+        const imported = await api.call("import_model_trial_marks", mirror);
+        if (imported && imported.ok === true && imported.marks && typeof imported.marks === "object") res = imported;
+      } catch (_) {}
+    }
+    try { localStorage.setItem(MM_TRIAL_MIGRATED_KEY, "1"); } catch (_) {}
+  }
+  if (mmApplyTrialMarksFromBackend(res.marks)) mmRefreshTrialUiAfterSync();
+}
+async function mmReloadTrialMarks() {
+  if (!mmTrialBackendSeen) return;
+  // 本地保存还没落地时不拉旧快照，避免把刚切换的标记瞬间覆盖回去
+  if (mmTrialInFlight > 0) return;
+  const now = Date.now();
+  if (now - mmTrialReloadAt < 4000) return;
+  mmTrialReloadAt = now;
+  let res = null;
+  try { res = await api.call("get_model_trial_marks"); } catch (_) { return; }
+  if (!res || res.ok !== true || !res.marks || typeof res.marks !== "object") return;
+  if (mmApplyTrialMarksFromBackend(res.marks)) mmRefreshTrialUiAfterSync();
 }
 function mmIsModelTrialed(path) {
   const key = mmNormalizeTrialKey(path);
@@ -2731,6 +2792,7 @@ function mmSetModelTrialed(path, done) {
   const key = mmNormalizeTrialKey(path);
   if (!key) return false;
   const marks = mmTrialMarks();
+  const prev = { ...marks };
   const next = { ...marks };
   if (done) {
     next[key] = Date.now();
@@ -2743,6 +2805,7 @@ function mmSetModelTrialed(path, done) {
   } else {
     delete next[key];
   }
+  // 先写本地镜像：磁盘/配额写不进时保持原来的显式失败与回滚，不先动内存状态
   try {
     localStorage.setItem(MM_TRIAL_STORAGE_KEY, JSON.stringify(next));
   } catch (_) {
@@ -2752,6 +2815,20 @@ function mmSetModelTrialed(path, done) {
   mmTrialMarksCache = next;
   mmViewCache.clear();
   if ($("#page-models")?.classList.contains("active")) mmRefreshTrialBadgeDom(path);
+  // 共享状态写回桌面后端（扩展读取同一份）；旧环境/测试替身没有该方法时退化为仅 localStorage
+  const seq = ++mmTrialSaveSeq;
+  mmTrialSaveTokens[key] = seq;
+  mmTrialInFlight++;
+  Promise.resolve().then(() => api.call("set_model_trial_mark", path, done)).then((res) => {
+    if (res && res.ok === false) throw new Error(res.msg || "save failed");
+  }).catch(() => {
+    if (mmTrialSaveTokens[key] !== seq) return;
+    mmTrialMarksCache = prev;
+    try { localStorage.setItem(MM_TRIAL_STORAGE_KEY, JSON.stringify(prev)); } catch (_) {}
+    mmViewCache.clear();
+    if ($("#page-models")?.classList.contains("active")) mmRefreshTrialBadgeDom(path);
+    setStatus(CFTI18n.t("models.trialState.saveFailed"));
+  }).then(() => { mmTrialInFlight = Math.max(0, mmTrialInFlight - 1); });
   return true;
 }
 function mmModelTrialBadge(r) {
@@ -2771,6 +2848,11 @@ window.addEventListener("cft:language-changed", () => {
   if ($("#page-models")?.classList.contains("active")) {
     try { applyMmFilter(); } catch (_) {}
   }
+});
+// 扩展/另一个页面改了试跑标记后，切回桌面窗口时同步一次（只在模型页启用）
+window.addEventListener("focus", () => { if (mmTrialBackendSeen) mmReloadTrialMarks(); });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && mmTrialBackendSeen && $("#page-models")?.classList.contains("active")) mmReloadTrialMarks();
 });
 function mmRowDownloadTs(r) {
   const n = Number((r && (r.downloaded_at || r.mtime)) || 0);
@@ -7185,6 +7267,7 @@ async function updateDlScheduleHint() {
 
 async function init() {
   state.cfg = await api.call("get_config");
+  await mmInitTrialMarks();
   refreshApiKeyGates();
   window.__ready = true;
   refreshDlTarget();

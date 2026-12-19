@@ -28,19 +28,28 @@
     { key: 'all', label: '全部' },
     { key: 'not_downloaded', label: '未下载' },
     { key: 'downloaded', label: '已下载' },
-    { key: 'update_available', label: '有更新' }
+    { key: 'update_available', label: '有更新' },
+    { key: 'today', label: '今日下载' },
+    { key: 'trial_pending', label: '待测' }
   ];
   var FILTER_BAR_ID = 'cft-selection-bar';
   var FILTER_HIDDEN_CLASS = 'cft-filtered-out';
+  var PICK_CLASS = 'cft-pick';
+  var BASKET_STORE_PREFIX = 'cft-model-pick-v1:';
   var selectionFilter = 'all';
   var ioSeen = false;      // IntersectionObserver 是否至少回调过一次（信任 nearCards 的前提）
   var lastIoAt = 0;        // 最近一次 IO 回调时间：滚动后 400ms 内 IO 已回报就不再强制读几何
   var auditTimer = 0;      // 视口几何兜底审计
   var selectionBar = null;
   var sendingBatch = false;    // 本页未下载批量提交进行中
+  var sendingBasket = false;   // 选择篮提交进行中
   var refreshingStatus = false; // 手动重查进行中
   var barNoteTimer = 0;
   var lastAnchors = [], lastEntries = {};
+  var selectedBasket = new Map();
+  var basketLoadedFor = '';
+  var quickPanel = null, quickAnchor = null, quickState = null;
+  var lastScanHealth = { at: 0, anchors: 0, cards: 0, badges: 0, knownNear: 0, status: 'none', kind: '' };
 
   function uniqueCards(anchors) {
     var cards = new Map();
@@ -52,17 +61,112 @@
     return cards;
   }
 
+  function infoForCard(card, anchors) {
+    var first = null, versioned = null;
+    for (var i = 0; i < anchors.length; i++) {
+      var a = anchors[i];
+      if (!a || !a.info) continue;
+      if (a.card !== card && !(card && card.contains && card.contains(a.anchor))) continue;
+      if (!first) first = a.info;
+      if (String(a.info.key).indexOf('version:') === 0) { versioned = a.info; break; }
+    }
+    return versioned || first;
+  }
+
+  function basketKeyOf(info) {
+    if (!info) return '';
+    return 'm:' + String(info.modelId || '') + '|v:' + String(info.versionId || '');
+  }
+
+  function entryForBasketItem(item, entries) {
+    if (!item) return null;
+    var map = entries || lastEntries || {};
+    return map[item.infoKey] || (item.versionId && map['version:' + item.versionId])
+      || (item.modelId && map['model:' + item.modelId]) || null;
+  }
+
+  function refreshBasketEntries(entries) {
+    if (!selectedBasket || !selectedBasket.size) return;
+    selectedBasket.forEach(function (item) {
+      var e = entryForBasketItem(item, entries);
+      if (!e) return;
+      item.state = e.state || item.state || '';
+      if (e.local) {
+        if (e.local.model_name) item.title = e.local.model_name;
+        if (e.local.size) item.size = Number(e.local.size) || 0;
+        if (e.local.model_type) item.type = e.local.model_type;
+        if (e.local.path) item.path = e.local.path;
+      }
+    });
+  }
+
+  function basketStorage() {
+    try { return sessionStorage; } catch (_) { return null; }
+  }
+
+  function loadBasket() {
+    var p = pathname();
+    if (basketLoadedFor === p) return;
+    basketLoadedFor = p;
+    selectedBasket = new Map();
+    var store = basketStorage();
+    if (!store) return;
+    try {
+      var raw = JSON.parse(store.getItem(BASKET_STORE_PREFIX + p) || '[]');
+      if (Array.isArray(raw)) {
+        for (var i = 0; i < raw.length && selectedBasket.size < 500; i++) {
+          var it = raw[i];
+          if (!it || !it.key || !it.url) continue;
+          selectedBasket.set(String(it.key), {
+            key: String(it.key), infoKey: String(it.infoKey || ''), url: String(it.url),
+            modelId: String(it.modelId || ''), versionId: String(it.versionId || ''),
+            title: String(it.title || '').slice(0, 160), state: String(it.state || ''),
+            size: Number(it.size) || 0, type: String(it.type || ''), path: String(it.path || ''),
+          });
+        }
+      }
+    } catch (_) { /* 存储坏了就当空篮子 */ }
+  }
+
+  function saveBasket() {
+    var store = basketStorage();
+    if (!store) return;
+    try {
+      var rows = [];
+      selectedBasket.forEach(function (it) { rows.push(it); });
+      if (!rows.length) store.removeItem(BASKET_STORE_PREFIX + pathname());
+      else store.setItem(BASKET_STORE_PREFIX + pathname(), JSON.stringify(rows.slice(0, 500)));
+    } catch (_) { /* 忽略 */ }
+  }
+
   function selectionCounts(anchors, entries) {
-    var counts = { all: 0, not_downloaded: 0, downloaded: 0, update_available: 0, unknown: 0 };
+    var counts = { all: 0, not_downloaded: 0, downloaded: 0, update_available: 0, today: 0, trial_pending: 0, unknown: 0 };
     var cards = uniqueCards(anchors);
+    var now = Date.now();
     cards.forEach(function (info) {
       counts.all++;
       var entry = info ? entries[info.key] : null;
       var state = entry && entry.state;
       if (state && Object.prototype.hasOwnProperty.call(counts, state)) counts[state]++;
       else counts.unknown++;
+      if (entry && MS && MS.trialFlagsOf) {
+        var flags = MS.trialFlagsOf(entry, { now: now });
+        if (flags.today) counts.today++;
+        if (flags.pending) counts.trial_pending++;
+      }
     });
     return counts;
+  }
+
+  function cardMatchesFilter(entry, filter, now) {
+    if (filter === 'all') return true;
+    if (!entry || !entry.state) return false;
+    if (filter === 'today' || filter === 'trial_pending') {
+      if (!MS || !MS.trialFlagsOf) return false;
+      var flags = MS.trialFlagsOf(entry, { now: now || Date.now() });
+      return filter === 'today' ? flags.today : flags.pending;
+    }
+    return entry.state === filter;
   }
 
   function renderSelectionBar(anchors, entries) {
@@ -80,7 +184,7 @@
     }
     selectionBar.title = counts.unknown
       ? '有 ' + counts.unknown + ' 个模型状态未知，不计入筛选；滚动到附近会继续查询'
-      : '按本机 CFT 的下载状态筛选当前模型列表；右侧可重查本页或发送未下载';
+      : '按本机 CFT 的下载状态筛选当前模型列表；右侧可重查本页、发送未下载或提交所选';
     var refreshBtn = selectionBar.querySelector('[data-cft-refresh]');
     if (refreshBtn) {
       refreshBtn.disabled = refreshingStatus || !(anchors || []).length;
@@ -94,6 +198,23 @@
       sendBtn.disabled = sendingBatch || sendCount === 0;
       sendBtn.textContent = sendingBatch ? '提交中…' : '发送未下载 (' + sendCount + ')';
       sendBtn.setAttribute('aria-busy', sendingBatch ? 'true' : 'false');
+    }
+    var basketSend = selectionBar.querySelector('[data-cft-basket-send]');
+    var basketClear = selectionBar.querySelector('[data-cft-basket-clear]');
+    var picked = selectedBasket ? selectedBasket.size : 0;
+    if (basketSend) {
+      basketSend.hidden = picked === 0;
+      basketSend.disabled = sendingBasket || picked === 0;
+      basketSend.textContent = sendingBasket ? '提交所选中…' : '提交所选 (' + picked + ')';
+      basketSend.setAttribute('aria-busy', sendingBasket ? 'true' : 'false');
+    }
+    if (basketClear) basketClear.hidden = picked === 0;
+    selectionBar.dataset.selected = String(picked);
+    var healthBtn = selectionBar.querySelector('[data-cft-health]');
+    if (healthBtn) {
+      var bad = lastScanHealth && (lastScanHealth.status === 'drift' || lastScanHealth.status === 'no-badges');
+      healthBtn.hidden = !bad;
+      healthBtn.title = bad ? (lastScanHealth.hint || '站点卡片结构可能已改版，点击复制诊断信息') : '';
     }
   }
 
@@ -185,12 +306,561 @@
     }
   }
 
-  function applySelectionFilter(anchors, entries) {
+  function sendUrlsToCft(urls, cb) {
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+        cb(false, '扩展上下文不可用，请刷新页面');
+        return;
+      }
+      chrome.runtime.sendMessage({ type: 'cft-batch-start', urls: urls }, function (r) {
+        try { void chrome.runtime.lastError; } catch (_) {}
+        cb(!!(r && r.ok === true), (r && r.msg) || '扩展未响应');
+      });
+    } catch (e) {
+      cb(false, '扩展上下文已失效，请刷新页面');
+    }
+  }
+
+  function submitBasket() {
+    if (sendingBasket) return;
+    var items = [];
+    selectedBasket.forEach(function (it) { items.push(it); });
+    if (!items.length) { setBarNote('还没有勾选要提交的模型'); return; }
+    var urls = items.slice(0, 500).map(function (it) { return it.url; });
+    sendingBasket = true;
+    renderSelectionBar(lastAnchors, lastEntries);
+    setBarNote('正在提交所选 ' + urls.length + ' 个到 CFT…');
+    sendUrlsToCft(urls, function (ok, msg) {
+      sendingBasket = false;
+      if (ok) {
+        selectedBasket.clear();
+        saveBasket();
+        syncPickButtons();
+        renderSelectionBar(lastAnchors, lastEntries);
+        setBarNote('已提交所选 ' + urls.length + ' 个到 CFT');
+      } else {
+        renderSelectionBar(lastAnchors, lastEntries);
+        setBarNote('提交失败：' + msg);
+      }
+    });
+  }
+
+  function basketItemState(item) {
+    var e = entryForBasketItem(item, lastEntries);
+    return (e && e.state) || item.state || '';
+  }
+
+  function cardTitleOf(card) {
+    try {
+      var node = card && card.querySelector && card.querySelector('h1,h2,h3,h4,[data-testid*="title"],a[href*="/models/"]');
+      var text = String((node && node.textContent) || (card && card.textContent) || '').replace(/\s+/g, ' ').trim();
+      return text.slice(0, 120);
+    } catch (_) { return ''; }
+  }
+
+  function toggleBasketForInfo(card, info) {
+    if (!info) return;
+    var key = basketKeyOf(info);
+    if (!key) return;
+    if (selectedBasket.has(key)) {
+      selectedBasket.delete(key);
+    } else {
+      if (selectedBasket.size >= 500) { setBarNote('最多勾选 500 个模型'); return; }
+      var entry = lastEntries[info.key] || null;
+      var local = entry && entry.local;
+      selectedBasket.set(key, {
+        key: key, infoKey: info.key, url: info.url,
+        modelId: String(info.modelId || ''), versionId: String(info.versionId || ''),
+        title: (local && local.model_name) || cardTitleOf(card) || ('模型 ' + info.modelId),
+        state: (entry && entry.state) || '', size: Number(local && local.size) || 0,
+        type: (local && local.model_type) || '', path: (local && local.path) || '',
+      });
+    }
+    saveBasket();
+    syncPickButtons();
+    renderSelectionBar(lastAnchors, lastEntries);
+  }
+
+  function syncPickButtons() {
+    try {
+      var nodes = document.querySelectorAll('.' + PICK_CLASS);
+      for (var i = 0; i < nodes.length; i++) updatePickButton(nodes[i]);
+    } catch (_) { /* 忽略 */ }
+  }
+
+  function updatePickButton(btn) {
+    if (!btn) return;
+    var info = btn.__cftInfo;
+    var key = basketKeyOf(info);
+    var picked = !!(key && selectedBasket.has(key));
+    btn.classList.toggle('selected', picked);
+    btn.setAttribute('aria-pressed', picked ? 'true' : 'false');
+    btn.textContent = picked ? '✓' : '';
+    var tip = picked ? '取消选择此模型' : '选择此模型（加入批量提交篮子）';
+    btn.title = tip;
+    btn.setAttribute('aria-label', tip + (info && info.modelId ? '：模型 ' + info.modelId : ''));
+  }
+
+  function ensurePickButton(card, info) {
+    if (!card || !info) return null;
+    ensureCardPosition(card);
+    var btn = null;
+    try { btn = card.querySelector('.' + PICK_CLASS); } catch (_) {}
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = PICK_CLASS;
+      btn.setAttribute('data-cft-pick', '1');
+      btn.addEventListener('click', function (ev) {
+        try { ev.preventDefault(); ev.stopPropagation(); } catch (_) {}
+        toggleBasketForInfo(btn.__cftCard, btn.__cftInfo);
+      });
+      card.appendChild(btn);
+    }
+    btn.__cftCard = card;
+    btn.__cftInfo = info;
+    updatePickButton(btn);
+    return btn;
+  }
+
+  function ensurePickButtons(anchors) {
+    if (pageKind(pathname()) !== 'list') { clearPicks(); return; }
+    loadBasket();
     var cards = uniqueCards(anchors || []);
     cards.forEach(function (info, card) {
+      var primary = infoForCard(card, anchors) || info;
+      ensurePickButton(card, primary);
+    });
+  }
+
+  function clearPicks() {
+    try {
+      var nodes = document.querySelectorAll('.' + PICK_CLASS);
+      for (var i = 0; i < nodes.length; i++) {
+        var card = nodes[i].__cftCard || nodes[i].parentElement;
+        try { nodes[i].remove(); } catch (_) {}
+        if (card) clearCardPosition(card);
+      }
+    } catch (_) {}
+  }
+
+  function openBasketConfirm() {
+    closeBasketConfirm();
+    var items = [];
+    selectedBasket.forEach(function (it) { items.push(it); });
+    if (!items.length) return;
+    refreshBasketEntries(lastEntries);
+    var byState = { downloaded: 0, not_downloaded: 0, update_available: 0, other_version: 0, downloading: 0, unknown: 0 };
+    var knownBytes = 0, typeCounts = {};
+    for (var i = 0; i < items.length; i++) {
+      var e = entryForBasketItem(items[i], lastEntries);
+      var st = (e && e.state) || items[i].state || 'unknown';
+      if (Object.prototype.hasOwnProperty.call(byState, st)) byState[st]++; else byState.unknown++;
+      if (e && e.local && e.local.size) knownBytes += Number(e.local.size) || 0;
+      var t = (e && e.local && e.local.model_type) || items[i].type;
+      if (t) typeCounts[t] = (typeCounts[t] || 0) + 1;
+    }
+    var overlay = document.createElement('div');
+    overlay.id = 'cft-basket-confirm';
+    overlay.className = 'cft-confirm-overlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', '确认提交所选模型');
+    var box = document.createElement('div');
+    box.className = 'cft-confirm-box';
+    var title = document.createElement('h3');
+    title.className = 'cft-confirm-title';
+    title.textContent = '确认提交所选模型';
+    box.appendChild(title);
+    var summary = document.createElement('p');
+    summary.className = 'cft-confirm-summary';
+    var parts = ['已选 ' + items.length + ' 个模型'];
+    var stateLabels = { not_downloaded: '未下载', downloaded: '已下载', update_available: '有更新', other_version: '其他版本', downloading: '下载中', unknown: '未知' };
+    var stateBits = [];
+    Object.keys(byState).forEach(function (k) { if (byState[k]) stateBits.push(stateLabels[k] + ' ' + byState[k]); });
+    if (stateBits.length) parts.push(stateBits.join(' / '));
+    if (knownBytes > 0) parts.push('本地已有 ' + fmtSizeShort(knownBytes));
+    summary.textContent = parts.join(' · ');
+    box.appendChild(summary);
+    var types = Object.keys(typeCounts);
+    if (types.length) {
+      var tp = document.createElement('p');
+      tp.className = 'cft-confirm-meta';
+      tp.textContent = '类型：' + types.slice(0, 6).map(function (k) { return k + ' ×' + typeCounts[k]; }).join('，');
+      box.appendChild(tp);
+    }
+    var list = document.createElement('ul');
+    list.className = 'cft-confirm-list';
+    items.slice(0, 8).forEach(function (it) {
+      var li = document.createElement('li');
+      var state = basketItemState(it);
+      li.textContent = (it.title || it.url) + ' · ' + (stateLabels[state] || '状态未知');
+      li.title = it.url;
+      list.appendChild(li);
+    });
+    box.appendChild(list);
+    if (items.length > 8) {
+      var more = document.createElement('p');
+      more.className = 'cft-confirm-meta';
+      more.textContent = '…… 还有 ' + (items.length - 8) + ' 个';
+      box.appendChild(more);
+    }
+    var note = document.createElement('p');
+    note.className = 'cft-confirm-note';
+    note.textContent = '确认后只把链接提交给 CFT 下载队列，不会自动删除或移动本地文件。';
+    box.appendChild(note);
+    var actions = document.createElement('div');
+    actions.className = 'cft-confirm-actions';
+    var cancel = document.createElement('button');
+    cancel.type = 'button'; cancel.className = 'cft-confirm-cancel'; cancel.textContent = '取消';
+    cancel.addEventListener('click', function (ev) { ev.stopPropagation(); closeBasketConfirm(); });
+    var ok = document.createElement('button');
+    ok.type = 'button'; ok.className = 'cft-confirm-ok'; ok.setAttribute('data-cft-basket-confirm', '1');
+    ok.textContent = '确认提交 ' + Math.min(items.length, 500) + ' 个';
+    ok.addEventListener('click', function (ev) { ev.stopPropagation(); closeBasketConfirm(); submitBasket(); });
+    actions.appendChild(cancel); actions.appendChild(ok);
+    box.appendChild(actions);
+    overlay.appendChild(box);
+    overlay.addEventListener('click', function (ev) { if (ev.target === overlay) closeBasketConfirm(); });
+    document.body.appendChild(overlay);
+    try { ok.focus(); } catch (_) {}
+    document.addEventListener('keydown', onBasketConfirmKey, true);
+  }
+
+  function onBasketConfirmKey(ev) {
+    if (ev && ev.key === 'Escape') { try { ev.preventDefault(); ev.stopPropagation(); } catch (_) {} closeBasketConfirm(); }
+  }
+
+  function closeBasketConfirm() {
+    var old = document.getElementById('cft-basket-confirm');
+    if (old) { try { old.remove(); } catch (_) {} }
+    try { document.removeEventListener('keydown', onBasketConfirmKey, true); } catch (_) {}
+  }
+
+  function fmtSizeShort(n) {
+    var v = Number(n) || 0;
+    if (!v) return '-';
+    var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return (i ? v.toFixed(1) : v) + ' ' + u[i];
+  }
+
+  function fmtLocalTime(sec) {
+    var n = Number(sec) || 0;
+    if (!n) return '未知';
+    var d = new Date(n > 1e12 ? n : n * 1000);
+    if (isNaN(d.getTime())) return '未知';
+    var p = function (x) { return String(x).padStart(2, '0'); };
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text);
+    } catch (_) {}
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+      return Promise.resolve();
+    } catch (_) { return Promise.reject(new Error('copy failed')); }
+  }
+
+  function siteHealth() {
+    var active = lastScanHealth || {};
+    return Object.assign({ ok: true, selected: selectedBasket ? selectedBasket.size : 0,
+      filters: selectionFilter }, active);
+  }
+
+  function siteDiagText() {
+    var h = siteHealth();
+    var ver = '';
+    try { ver = chrome.runtime.getManifest().version || ''; } catch (_) {}
+    var lines = [
+      'CFT 扩展诊断',
+      '扩展版本: ' + (ver || '?'),
+      '页面: ' + pathname() + '（' + (pageKind(pathname()) || 'other') + '）',
+      '适配状态: ' + (h.status || 'unknown'),
+      '模型链接: ' + (h.anchors || 0) + '，卡片: ' + (h.cards || 0) + '，已挂徽章: ' + (h.badges || 0),
+      '已选篮子: ' + (h.selected || 0) + '，筛选: ' + (h.filters || 'all'),
+    ];
+    if (document.hidden) lines.push('页面可见性: 隐藏');
+    return lines.join('\n');
+  }
+
+  function updateSiteHealth(anchors, entries, nearKeys) {
+    try {
+      var cards = uniqueCards(anchors);
+      var badges = document.querySelectorAll('.' + BADGE_CLASS).length;
+      var knownNear = 0, knownAny = 0;
+      var keys = {};
+      for (var k in entries) if (entries[k] && entries[k].state && entries[k].state !== 'unknown') keys[k] = 1;
+      for (var nk in nearKeys) if (keys[nk]) knownNear++;
+      for (var ek in keys) knownAny++;
+      var status = 'ok';
+      var hint = '';
+      if (!anchors.length) status = 'none';
+      else if (pageKind(pathname()) === 'list' && anchors.length >= 4 && cards.size <= 1) {
+        status = 'drift';
+        hint = '页面有 ' + anchors.length + ' 个模型链接，但只识别出 ' + cards.size + ' 张卡片，站点结构可能已改版；点击复制诊断信息。';
+      } else if (pageKind(pathname()) === 'list' && knownNear > 0 && badges === 0) {
+        status = 'no-badges';
+        hint = '附近有 ' + knownNear + ' 个已知状态模型，但卡片上没有挂出徽章，站点结构可能已改版；点击复制诊断信息。';
+      }
+      lastScanHealth = { at: Date.now(), anchors: anchors.length, cards: cards.size, badges: badges,
+        knownNear: knownNear, knownAny: knownAny, status: status, hint: hint, kind: pageKind(pathname()) };
+      if (selectionBar && selectionBar.isConnected) {
+        var hb = selectionBar.querySelector('[data-cft-health]');
+        if (hb) {
+          var bad = status === 'drift' || status === 'no-badges';
+          hb.hidden = !bad;
+          hb.title = bad ? hint : '';
+        }
+      }
+    } catch (e) { warn('updateSiteHealth failed', e); }
+  }
+
+  function copySiteDiagnostics() {
+    var text = siteDiagText();
+    return copyText(text).then(function () {
+      setBarNote('已复制站点诊断信息');
+    }).catch(function () {
+      setBarNote('复制失败：' + text.replace(/\s+/g, ' ').slice(0, 120));
+    });
+  }
+
+  // ---------- 卡片快捷操作面板（点击徽章弹出；不悬停触发、不读布局直到点击） ----------
+  function closeQuickPanel() {
+    if (quickAnchor) { try { quickAnchor.setAttribute('aria-expanded', 'false'); } catch (_) {} }
+    if (quickPanel) { try { quickPanel.remove(); } catch (_) {} }
+    quickPanel = null;
+    quickAnchor = null;
+    quickState = null;
+    try { document.removeEventListener('click', onQuickOutside, true); document.removeEventListener('keydown', onQuickKey, true); } catch (_) {}
+  }
+
+  function onQuickOutside(ev) {
+    if (!quickPanel) return;
+    var t = ev && ev.target;
+    if (quickPanel.contains(t)) return;
+    if (quickAnchor && quickAnchor.isConnected && quickAnchor.contains && quickAnchor.contains(t)) return;
+    closeQuickPanel();
+  }
+
+  function onQuickKey(ev) {
+    if (ev && ev.key === 'Escape') { try { ev.preventDefault(); ev.stopPropagation(); } catch (_) {} closeQuickPanel(); }
+  }
+
+  function quickButton(text, cls, handler, disabled, title) {
+    var b = document.createElement('button');
+    b.type = 'button'; b.className = 'cft-qp-btn ' + (cls || ''); b.textContent = text;
+    b.disabled = !!disabled;
+    if (title) b.title = title;
+    b.addEventListener('click', function (ev) {
+      try { ev.preventDefault(); ev.stopPropagation(); } catch (_) {}
+      handler(b);
+    });
+    return b;
+  }
+
+  function setQuickMsg(text, isErr) {
+    if (!quickPanel) return;
+    var m = quickPanel.querySelector('.cft-qp-msg');
+    if (!m) return;
+    m.textContent = text || '';
+    m.classList.toggle('err', !!isErr);
+  }
+
+  function applyTrialResponse(r, path) {
+    if (!r || r.ok !== true) return false;
+    var entries = r.entries && typeof r.entries === 'object' ? r.entries : null;
+    if (entries) {
+      for (var k in entries) if (entries[k]) lastEntries[k] = entries[k];
+    }
+    var done = r.done === true, markedAt = Number(r.marked_at) || 0, now = Date.now();
+    if (MS && MS.updateTrialInCache && quickState && quickState.key) {
+      var tmp = MS.updateTrialInCache({ version: 1, entries: { [quickState.key]: lastEntries[quickState.key] || quickState.entry } },
+        path, done, markedAt, now);
+      if (tmp && tmp.cache && tmp.cache.entries[quickState.key]) lastEntries[quickState.key] = tmp.cache.entries[quickState.key];
+    }
+    if (cachePromise && MS && MS.updateTrialInCache) {
+      cachePromise = cachePromise.then(function (c) {
+        try { return c ? MS.updateTrialInCache(c, path, done, markedAt, now).cache : c; } catch (_) { return c; }
+      });
+    }
+    if (quickState) quickState.entry = lastEntries[quickState.key] || quickState.entry;
+    if (quickState) quickState.card && (quickState.card.__cftListBadge && (quickState.card.__cftListBadge.__cftEntry = lastEntries[quickState.key] || quickState.entry));
+    if (lastAnchors.length) {
+      applyEntries(lastAnchors, lastEntries);
+      applySelectionFilter(lastAnchors, lastEntries);
+    }
+    return true;
+  }
+
+  function renderQuickPanel() {
+    if (!quickState || !quickAnchor) return;
+    var st = quickState;
+    var entry = lastEntries[st.key] || st.entry || null;
+    if (!entry) { closeQuickPanel(); return; }
+    var lab = MS && MS.labelOf ? MS.labelOf(entry, { offline: !!(entry && entry.offline) }) : { badge: '', short: '', text: '', title: '' };
+    var local = entry.local && typeof entry.local === 'object' ? entry.local : null;
+    var flags = MS && MS.trialFlagsOf ? MS.trialFlagsOf(entry, { now: Date.now() }) : { today: false, done: false, pending: false };
+    if (quickPanel) { try { quickPanel.remove(); } catch (_) {} }
+    quickPanel = document.createElement('div');
+    quickPanel.id = 'cft-quick-panel';
+    quickPanel.className = 'cft-quick-panel';
+    quickPanel.setAttribute('role', 'dialog');
+    quickPanel.setAttribute('aria-label', '模型快捷操作');
+    var head = document.createElement('div');
+    head.className = 'cft-qp-head';
+    var title = document.createElement('strong');
+    title.textContent = (local && local.model_name) || cardTitleOf(st.card) || ('模型 ' + (st.modelId || ''));
+    title.title = title.textContent;
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button'; closeBtn.className = 'cft-qp-close'; closeBtn.textContent = '×';
+    closeBtn.setAttribute('aria-label', '关闭快捷操作');
+    closeBtn.addEventListener('click', function (ev) { ev.stopPropagation(); closeQuickPanel(); });
+    head.appendChild(title); head.appendChild(closeBtn);
+    quickPanel.appendChild(head);
+
+    var statusRow = document.createElement('div');
+    statusRow.className = 'cft-qp-status';
+    var stateBadge = document.createElement('span');
+    stateBadge.className = 'cft-qp-state dl-' + (entry.state || 'unknown');
+    stateBadge.textContent = (lab.badge ? lab.badge + ' ' : '') + (lab.short || lab.text || '状态未知');
+    statusRow.appendChild(stateBadge);
+    if (flags.today) { var ft = document.createElement('span'); ft.className = 'cft-qp-flag today'; ft.textContent = '今日下载'; statusRow.appendChild(ft); }
+    if (flags.done) { var fd = document.createElement('span'); fd.className = 'cft-qp-flag done'; fd.textContent = '已测'; statusRow.appendChild(fd); }
+    else if (flags.pending) { var fp = document.createElement('span'); fp.className = 'cft-qp-flag pending'; fp.textContent = '待测'; statusRow.appendChild(fp); }
+    quickPanel.appendChild(statusRow);
+
+    var meta = document.createElement('div');
+    meta.className = 'cft-qp-meta';
+    var lines = [];
+    if (local) {
+      var ver = [local.version_name || '', local.model_type || '', local.base_model || ''].filter(Boolean).join(' · ');
+      if (ver) lines.push('版本：' + ver);
+      if (local.size) lines.push('文件：' + fmtSizeShort(local.size));
+      var dl = Number(entry.downloaded_at || local.downloaded_at) || 0;
+      if (dl > 0) lines.push('下载时间：' + fmtLocalTime(dl) + (entry.downloaded_src === 'history' || local.downloaded_src === 'history' ? '（历史记录）' : ''));
+      if (local.path) lines.push('本地：' + local.path);
+      lines.push('试跑：' + (flags.done ? '已测' : flags.pending ? '待测' : '未标记'));
+    } else if (entry.update && entry.update.latest_name) {
+      lines.push('最新版本：' + entry.update.latest_name);
+    } else {
+      lines.push('本机还没有这个模型的下载记录');
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var row = document.createElement('div');
+      row.className = 'cft-qp-meta-row' + (lines[i].indexOf('本地：') === 0 ? ' path' : '');
+      row.textContent = lines[i];
+      if (lines[i].indexOf('本地：') === 0) row.title = lines[i].slice(3);
+      meta.appendChild(row);
+    }
+    quickPanel.appendChild(meta);
+
+    var actions = document.createElement('div');
+    actions.className = 'cft-qp-actions';
+    var words = local && Array.isArray(local.trained_words) ? local.trained_words.filter(Boolean) : [];
+    if (local && local.path) {
+      actions.appendChild(quickButton('打开目录', '', function () {
+        try {
+          chrome.runtime.sendMessage({ __cft: true, to: 'bg', type: 'revealPath', payload: { path: local.path } }, function (r) {
+            try { void chrome.runtime.lastError; } catch (_) {}
+            setQuickMsg(r && r.ok === true ? '已打开所在目录' : ('打开失败：' + ((r && r.msg) || 'CFT 未响应')), !(r && r.ok === true));
+          });
+        } catch (_) { setQuickMsg('打开失败：扩展上下文不可用', true); }
+      }, false, '在资源管理器里打开这个模型所在目录'));
+    }
+    if (words.length) {
+      actions.appendChild(quickButton('复制触发词', '', function () {
+        copyText(words.join(', ')).then(function () { setQuickMsg('已复制 ' + words.length + ' 个触发词'); })
+          .catch(function () { setQuickMsg('复制失败，请手动复制', true); });
+      }, false, words.join(', ')));
+    }
+    var latestUrl = '';
+    if (entry.update && entry.update.latest_url) latestUrl = entry.update.latest_url;
+    if (entry.state === 'update_available' && latestUrl) {
+      actions.appendChild(quickButton('下载新版', 'primary', function (btn) {
+        btn.disabled = true;
+        setQuickMsg('正在提交新版…');
+        sendUrlsToCft([latestUrl], function (ok, msg) {
+          btn.disabled = false;
+          setQuickMsg(ok ? '已提交新版到 CFT' : ('提交失败：' + msg), !ok);
+        });
+      }, false, '把最新版本提交到 CFT 下载队列'));
+    }
+    if (local && local.path) {
+      var trialLabel = flags.done ? '改回待测' : '标记已测';
+      actions.appendChild(quickButton(trialLabel, flags.done ? '' : 'primary', function (btn) {
+        btn.disabled = true;
+        try {
+          chrome.runtime.sendMessage({ __cft: true, to: 'bg', type: 'modelTrialSet',
+            payload: { path: local.path, done: !flags.done } }, function (r) {
+            try { void chrome.runtime.lastError; } catch (_) {}
+            btn.disabled = false;
+            if (r && r.ok === true) {
+              applyTrialResponse(r, local.path);
+              renderQuickPanel();
+              setQuickMsg(r.done ? '已标记为已测' : '已改回待测');
+              setBarNote(r.done ? '已标记为已测' : '已改回待测');
+            } else {
+              setQuickMsg('保存失败：' + ((r && r.msg) || '扩展未响应'), true);
+            }
+          });
+        } catch (_) { btn.disabled = false; setQuickMsg('保存失败：扩展上下文不可用', true); }
+      }, false, flags.done ? '改回待测状态' : '标记为已测（不再出现在待测筛选）'));
+    }
+    if (!actions.children.length) {
+      var empty = document.createElement('div'); empty.className = 'cft-qp-meta-row'; empty.textContent = '暂无可执行的本地操作';
+      actions.appendChild(empty);
+    }
+    quickPanel.appendChild(actions);
+    var msg = document.createElement('div');
+    msg.className = 'cft-qp-msg'; msg.setAttribute('role', 'status');
+    quickPanel.appendChild(msg);
+    document.body.appendChild(quickPanel);
+    // 定位：锚点下方/上方，限制在视口内
+    try {
+      var ar = quickAnchor.getBoundingClientRect();
+      var vw = window.innerWidth || document.documentElement.clientWidth || 1000;
+      var vh = window.innerHeight || document.documentElement.clientHeight || 700;
+      var pw = quickPanel.offsetWidth || 300, ph = quickPanel.offsetHeight || 240;
+      var left = Math.max(8, Math.min(ar.left, vw - pw - 8));
+      var top = ar.bottom + 8;
+      if (top + ph > vh - 8) top = Math.max(8, ar.top - ph - 8);
+      quickPanel.style.left = left + 'px';
+      quickPanel.style.top = top + 'px';
+    } catch (_) {}
+  }
+
+  function openQuickPanel(card, entry, key, modelId, anchorEl) {
+    closeQuickPanel();
+    quickState = { card: card, entry: entry, key: key, modelId: modelId, anchor: anchorEl };
+    quickAnchor = anchorEl;
+    renderQuickPanel();
+    try {
+      if (anchorEl) { anchorEl.setAttribute('aria-expanded', 'true'); }
+      document.addEventListener('click', onQuickOutside, true);
+      document.addEventListener('keydown', onQuickKey, true);
+    } catch (_) {}
+  }
+
+  function ensureCardPosition(card) {
+    try {
+      if (card && getComputedStyle(card).position === 'static') {
+        card.style.position = 'relative';
+        card.dataset.cftListPos = '1';
+      }
+    } catch (_) {}
+  }
+
+  function applySelectionFilter(anchors, entries) {
+    var cards = uniqueCards(anchors || []);
+    var now = Date.now();
+    cards.forEach(function (info, card) {
       var entry = info ? entries[info.key] : null;
-      var state = entry && entry.state;
-      var show = selectionFilter === 'all' || state === selectionFilter;
+      var show = cardMatchesFilter(entry, selectionFilter, now);
       if (card.classList.contains(FILTER_HIDDEN_CLASS) === show) {
         card.classList.toggle(FILTER_HIDDEN_CLASS, !show);
       }
@@ -249,6 +919,38 @@
       sendBtn.addEventListener('click', function () { sendNotDownloaded(); });
       selectionBar.appendChild(sendBtn);
 
+      var basketSend = document.createElement('button');
+      basketSend.type = 'button';
+      basketSend.className = 'cft-bar-send cft-bar-basket-send';
+      basketSend.setAttribute('data-cft-basket-send', '1');
+      basketSend.title = '提交卡片左上角勾选的模型（提交前会展示确认预检）';
+      basketSend.textContent = '提交所选';
+      basketSend.hidden = true;
+      basketSend.addEventListener('click', function () { openBasketConfirm(); });
+      selectionBar.appendChild(basketSend);
+
+      var basketClear = document.createElement('button');
+      basketClear.type = 'button';
+      basketClear.className = 'cft-bar-refresh cft-bar-basket-clear';
+      basketClear.setAttribute('data-cft-basket-clear', '1');
+      basketClear.title = '清空已勾选的模型';
+      basketClear.textContent = '清空';
+      basketClear.hidden = true;
+      basketClear.addEventListener('click', function () {
+        selectedBasket.clear(); saveBasket(); syncPickButtons();
+        renderSelectionBar(lastAnchors, lastEntries); setBarNote('已清空所选');
+      });
+      selectionBar.appendChild(basketClear);
+
+      var healthBtn = document.createElement('button');
+      healthBtn.type = 'button';
+      healthBtn.className = 'cft-bar-health';
+      healthBtn.setAttribute('data-cft-health', '1');
+      healthBtn.textContent = '适配异常 · 复制诊断';
+      healthBtn.hidden = true;
+      healthBtn.addEventListener('click', function () { void copySiteDiagnostics(); });
+      selectionBar.appendChild(healthBtn);
+
       var note = document.createElement('span');
       note.className = 'cft-bar-note';
       note.setAttribute('role', 'status');
@@ -263,6 +965,9 @@
   }
 
   function removeSelectionBar() {
+    closeBasketConfirm();
+    closeQuickPanel();
+    clearPicks();
     if (selectionBar && selectionBar.isConnected) {
       try { selectionBar.remove(); } catch (_) {}
     }
@@ -565,6 +1270,7 @@
 
   function clearCardPosition(card) {
     try {
+      if (card && card.querySelector && card.querySelector('.' + PICK_CLASS)) return;
       if (card && card.dataset && card.dataset.cftListPos === '1') {
         card.style.position = '';
         delete card.dataset.cftListPos;
@@ -660,20 +1366,62 @@
       b = document.createElement('span');
       b.className = BADGE_CLASS;
       b.dataset.cftListStatus = '1';
+      b.setAttribute('role', 'button');
+      b.setAttribute('tabindex', '0');
+      b.setAttribute('aria-haspopup', 'dialog');
+      b.setAttribute('aria-expanded', 'false');
+      b.addEventListener('click', function (ev) {
+        try { ev.preventDefault(); ev.stopPropagation(); } catch (_) {}
+        if (b.__cftEntry) openQuickPanel(b.__cftCard, b.__cftEntry, b.__cftKey, b.__cftModelId, b);
+      });
+      b.addEventListener('keydown', function (ev) {
+        if (!ev) return;
+        if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Spacebar') {
+          try { ev.preventDefault(); ev.stopPropagation(); } catch (_) {}
+          if (b.__cftEntry) openQuickPanel(b.__cftCard, b.__cftEntry, b.__cftKey, b.__cftModelId, b);
+        }
+      });
       card.__cftListBadge = b;
     }
     b.__cftOwnerCard = card;
+    b.__cftEntry = entry;
+    b.__cftKey = key;
+    b.__cftModelId = modelId;
+    b.__cftCard = card;
     if (key) b.dataset.cftKey = key;
     if (modelId) b.dataset.cftModelId = modelId;
     // 先填文本与基础样式再做可见性判定：新徽章宽高为 0 会被误判成“放不下”而永远退回绝对定位
+    var flags = MS.trialFlagsOf ? MS.trialFlagsOf(entry, { now: Date.now() }) : null;
+    var flagParts = [];
+    if (flags && flags.today) flagParts.push('今日');
+    if (flags && flags.done) flagParts.push('已测');
+    else if (flags && flags.pending) flagParts.push('待测');
+    var flagText = flagParts.join('·');
     var text = lab.badge + ' ' + lab.short;
-    if (b.textContent !== text) b.textContent = text;
-    b.title = lab.title || lab.text;
-    b.className = BADGE_CLASS + ' dl-' + lab.state + (lab.offline ? ' offline' : '');
+    if (!b.__cftText) {
+      b.textContent = '';
+      b.__cftText = document.createTextNode('');
+      b.appendChild(b.__cftText);
+      b.__cftFlag = document.createElement('span');
+      b.__cftFlag.className = 'cft-ms-flag';
+      b.appendChild(b.__cftFlag);
+    }
+    if (b.__cftText.nodeValue !== text) b.__cftText.nodeValue = text;
+    b.__cftFlag.textContent = flagText;
+    b.__cftFlag.hidden = !flagText;
+    b.__cftFlag.className = 'cft-ms-flag' + (flagText === '今日' ? ' just-today' : flagText.indexOf('待测') >= 0 ? ' pending' : flagText.indexOf('已测') >= 0 ? ' done' : '');
+    var baseTitle = lab.title || lab.text || '';
+    var extraTip = '点击查看快捷操作';
+    b.title = baseTitle ? baseTitle + '\n' + extraTip : extraTip;
+    b.setAttribute('aria-label', text + (flagText ? ' ' + flagText : '') + '，' + extraTip);
+    b.className = BADGE_CLASS + ' clickable dl-' + lab.state + (lab.offline ? ' offline' : '');
     var inline = placeBadge(card, b);
-    var nextClass = BADGE_CLASS + (inline ? ' inline' : '') + ' dl-' + lab.state
+    var nextClass = BADGE_CLASS + ' clickable' + (inline ? ' inline' : '') + ' dl-' + lab.state
       + (lab.offline ? ' offline' : '');
     if (b.className !== nextClass) b.className = nextClass;
+    if (quickPanel && quickState && quickState.card === card && quickState.key === key) {
+      quickState.entry = entry;
+    }
   }
 
   function collectAnchors() {
@@ -856,8 +1604,16 @@
     if (!isTarget()) { clearAll(); return; }
     if (document.hidden) return;          // 后台标签页不做 DOM 扫描；切到前台由 visibilitychange 补
     var anchors = collectAnchors();
-    if (!anchors.length) return;
+    if (!anchors.length) {
+      if (pageKind(pathname()) === 'list') {
+        lastAnchors = []; lastEntries = {};
+        updateSiteHealth([], {}, {});
+        renderSelectionBar([], {});
+      }
+      return;
+    }
     ensureSelectionBar();
+    ensurePickButtons(anchors);
     observeCards(anchors);
     var cache = await loadCache();
     var scanStarted = nowMs();
@@ -879,8 +1635,10 @@
     }
     lastAnchors = anchors;
     lastEntries = entries;
+    refreshBasketEntries(entries);
     applyEntries(anchors, entries);
     applySelectionFilter(anchors, entries);
+    updateSiteHealth(anchors, entries, nearKeys);
     noteScanCost(scanStarted, anchors.length, Object.keys(nearKeys).length);
     if (!missing.length || querying || document.hidden) return;
     var requested = missing.slice(0, MAX_QUERY).map(function (m) {
@@ -898,8 +1656,10 @@
       if (result && result.ok === true && result.byKey) {
         for (var k in result.byKey) if (result.byKey[k]) entries[k] = result.byKey[k];
         lastEntries = entries;
+        refreshBasketEntries(entries);
         applyEntries(anchors, entries);
         applySelectionFilter(anchors, entries);
+        updateSiteHealth(anchors, entries, nearKeys);
       }
     } catch (e) { warn('status query failed', e); }
     finally { querying = false; }
@@ -942,8 +1702,8 @@
     if (!node || node.nodeType !== 1) return false;
     var el = node;
     try {
-      if (el.id === FILTER_BAR_ID) return false;
-      if (el.classList && el.classList.contains(BADGE_CLASS)) return false;
+      if (el.id === FILTER_BAR_ID || el.id === 'cft-quick-panel' || el.id === 'cft-basket-confirm') return false;
+      if (el.classList && (el.classList.contains(BADGE_CLASS) || el.classList.contains(PICK_CLASS))) return false;
       var tag = String(el.tagName || '').toUpperCase();
       if (IGNORE_TAGS[tag]) return false;
       // 叶子节点（图片、占位块、文本容器）不可能含模型链接：直接判否，省掉 matches/querySelector
@@ -1045,7 +1805,10 @@
       urls.push(a.info.url);
     }
     return { ok: true, path: pathname(), total: uniqueCards(lastAnchors).size,
-      counts: counts, notDownloaded: urls.slice(0, 500) };
+      counts: counts, notDownloaded: urls.slice(0, 500),
+      today: counts.today || 0, trialPending: counts.trial_pending || 0,
+      selected: selectedBasket ? selectedBasket.size : 0,
+      health: siteHealth() };
   }
 
   function init() {
@@ -1056,9 +1819,9 @@
         if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
           chrome.storage.onChanged.addListener(function (changes, area) {
             if (area !== 'local' || !changes || !changes[CACHE_KEY]) return;
-            // 非目标页/隐藏标签页只更新内存缓存，不扫描 DOM、不排队
-            if (!isTarget() || document.hidden) return;
+            // 缓存始终同步到内存（隐藏标签页切回前台时可直接用最新值），只跳过 DOM 扫描与排队
             cachePromise = MS ? Promise.resolve(MS.sanitizeCache(changes[CACHE_KEY].newValue)) : null;
+            if (!isTarget() || document.hidden) return;
             scheduleScan();
           });
         }
@@ -1094,6 +1857,7 @@
         }
       } catch (_) {}
       scheduleRouteTimer();
+      try { window.__cftListHealth = siteHealth; } catch (_) {}
       window.__cftListStatusReady = true;
     } catch (e) { warn('init failed', e); }
   }

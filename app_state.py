@@ -46,6 +46,7 @@ STATE_FILES = (
     ("model_watch.json", "模型更新订阅", "dict"),
     ("extension_logs.json", "扩展诊断日志", "dict"),
     ("model_dispositions.json", "模型处置标记", "dict"),
+    ("model_trial_marks.json", "模型试跑标记", "dict"),
     ("jobs.json", "作业中心", "dict"),
     ("repair_sessions.json", "修复会话勾选", "dict"),
     ("storage_move_journal.json", "迁移日志", "dict"),

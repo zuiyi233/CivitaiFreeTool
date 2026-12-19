@@ -1,0 +1,244 @@
+/* 模型列表工作台：今日/待测筛选、徽章快捷面板、多选篮子、站点自检（Playwright fixture）。 */
+const fs = require('fs'), path = require('path'), assert = require('assert/strict');
+const root = path.resolve(__dirname, '..');
+const pwPath = process.env.PLAYWRIGHT_PATH || path.join(root, '.tools', 'node_modules', 'playwright');
+process.env.PLAYWRIGHT_BROWSERS_PATH = process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(root, '.tools', 'ms-playwright');
+let chromium;
+try { ({ chromium } = require(pwPath)); }
+catch (e) { console.log('SKIP 列表工作台：playwright 不可用：' + e.message); process.exit(0); }
+const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+
+function cardsHtml() {
+  return Array.from({ length: 4 }, (_, i) => {
+    const id = i + 1;
+    return '<article class="card" data-model="' + id + '" style="height:150px;border:1px solid #ccc">'
+      + '<a href="https://civitai.com/models/' + id + '">model ' + id + '</a></article>';
+  }).join('');
+}
+
+function installChromeMock() {
+  const now = Date.now();
+  const todaySec = Math.floor(now / 1000) - 30;
+  const oldSec = Math.floor(now / 1000) - 5 * 86400;
+  const entries = {
+    'model:1': {
+      key: 'model:1', modelId: '1', versionId: '', state: 'downloaded', matched: 'model', checkedAt: now,
+      downloaded_at: todaySec, downloaded_src: 'history',
+      local: { model_id: 1, version_id: 101, version_name: 'v1', model_name: 'Alpha 模型', model_type: 'Checkpoint',
+        base_model: 'SDXL 1.0', size: 2147483648, exists: true, path: 'L:\\Models\\alpha.safetensors',
+        downloaded_at: todaySec, trained_words: ['alpha_style', 'portrait'] },
+      trial: { done: false, marked_at: 0, pending: true, recent: true },
+    },
+    'model:2': {
+      key: 'model:2', modelId: '2', versionId: '', state: 'not_downloaded', matched: 'none', checkedAt: now,
+    },
+    'model:3': {
+      key: 'model:3', modelId: '3', versionId: '', state: 'update_available', matched: 'version', checkedAt: now,
+      downloaded_at: oldSec, downloaded_src: 'library',
+      local: { model_id: 3, version_id: 301, version_name: 'v1', model_name: 'Beta LoRA', model_type: 'LORA',
+        base_model: 'SDXL 1.0', size: 188743680, exists: true, path: 'L:\\Models\\beta.safetensors',
+        downloaded_at: oldSec, trained_words: ['beta_trigger'] },
+      update: { has_update: true, latest_url: 'https://civitai.com/api/download/models/399', latest_name: 'v2' },
+      trial: { done: false, marked_at: 0, pending: true, recent: true },
+    },
+    'model:4': {
+      key: 'model:4', modelId: '4', versionId: '', state: 'downloaded', matched: 'model', checkedAt: now,
+      downloaded_at: oldSec, downloaded_src: 'history',
+      local: { model_id: 4, version_id: 401, version_name: 'v1', model_name: 'Gamma 模型', model_type: 'Checkpoint',
+        size: 1073741824, exists: true, path: 'L:\\Models\\gamma.safetensors', downloaded_at: oldSec, trained_words: [] },
+      trial: { done: true, marked_at: now - 1000, pending: false, recent: true },
+    },
+  };
+  window.__entries = entries;
+  window.__cache = { version: 1, savedAt: now, entries };
+  window.__sent = [];
+  window.__copied = '';
+  window.__listener = null;
+  try { Object.defineProperty(navigator, 'clipboard', { value: { writeText(t) { window.__copied = String(t); return Promise.resolve(); } } }); } catch (_) {}
+  window.chrome = {
+    runtime: {
+      lastError: null,
+      getManifest() { return { version: '2.9.0' }; },
+      sendMessage(msg, cb) {
+        window.__sent.push(msg);
+        const reply = (v) => { if (typeof cb === 'function') setTimeout(() => cb(v), 0); };
+        if (msg && msg.type === 'modelStatusQuery') {
+          const byKey = {};
+          for (const item of (msg.payload && msg.payload.items) || []) {
+            if (window.__entries[item.key]) byKey[item.key] = window.__entries[item.key];
+          }
+          reply({ ok: true, byKey });
+          return;
+        }
+        if (msg && msg.type === 'modelTrialSet') {
+          const p = msg.payload || {};
+          const done = p.done !== false;
+          const marked = done ? Math.floor(Date.now() / 1000) : 0;
+          const changed = {};
+          for (const k of Object.keys(window.__entries)) {
+            const e = window.__entries[k];
+            if (e.local && e.local.path === p.path) {
+              e.trial = { done, marked_at: marked, pending: !done, recent: true };
+              changed[k] = e;
+            }
+          }
+          window.__cache.entries = window.__entries;
+          reply({ ok: true, path: p.path, done, marked_at: marked, entries: changed, touched: Object.keys(changed) });
+          return;
+        }
+        if (msg && msg.type === 'revealPath') { reply({ ok: true }); return; }
+        if (msg && msg.type === 'cft-batch-start') { reply({ ok: true, msg: 'ok' }); return; }
+        if (msg && msg.type === 'extDiagnostics') {
+          reply({ ok: true, version: '2.9.0', cache: { entries: 4, downloaded: 3, today: 1, pending: 2 },
+            diag: { lastRefreshAt: Date.now(), lastRefreshOk: true, lastRefreshReason: 'heartbeat', lastRefreshQueried: 1, lastRefreshCount: 2 }, inFlight: false });
+          return;
+        }
+        reply({ ok: true });
+      },
+      onMessage: { addListener(fn) { window.__listener = fn; } },
+    },
+    storage: {
+      local: {
+        get(key, cb) { cb({ cftModelStatusV1: window.__cache }); },
+        set(value, cb) { if (typeof cb === 'function') cb(); },
+      },
+      onChanged: { addListener(fn) { window.__storageListener = fn; } },
+    },
+  };
+}
+
+async function load(page, html) {
+  await page.route('https://civitai.com/**', (route) => route.fulfill({
+    status: 200, contentType: 'text/html', body: '<!doctype html><body style="margin:0">' + html + '</body>',
+  }));
+  await page.addInitScript(installChromeMock);
+  await page.goto('https://civitai.com/models');
+  await page.addScriptTag({ content: read('chrome-extension/lib/model-status.js') });
+  await page.addScriptTag({ content: read('chrome-extension/content/list-status.js') });
+  await page.waitForSelector('#cft-selection-bar', { timeout: 15000 });
+}
+
+(async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1000, height: 900 } });
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await load(page, cardsHtml());
+    await page.waitForFunction(() => document.querySelectorAll('.cft-list-status').length === 4, null, { timeout: 15000 });
+    const filterCount = (key) => page.locator('#cft-selection-bar [data-cft-filter="' + key + '"] .cft-filter-count').textContent();
+    assert.equal(await filterCount('today'), '1', '今日下载计数');
+    assert.equal(await filterCount('trial_pending'), '2', '待测计数');
+    assert.equal(await filterCount('downloaded'), '2');
+    assert.equal(await filterCount('not_downloaded'), '1');
+
+    const badgeText = (model) => page.evaluate((m) => {
+      const b = document.querySelector('article[data-model="' + m + '"] .cft-list-status');
+      return b ? b.textContent : '';
+    }, model);
+    assert.ok((await badgeText(1)).includes('今日') && (await badgeText(1)).includes('待测'), '1 号徽章带今日与待测：' + await badgeText(1));
+    assert.ok((await badgeText(4)).includes('已测'), '4 号徽章带已测：' + await badgeText(4));
+    assert.ok(!(await badgeText(2)).includes('待测'), '未下载不显示待测');
+    assert.equal(await page.locator('#cft-selection-bar [data-cft-basket-send]').isVisible(), false, '未勾选时不显示提交所选');
+    assert.equal(await page.locator('#cft-selection-bar [data-cft-health]').isVisible(), false, '健康时不显示适配告警');
+
+    await page.click('#cft-selection-bar [data-cft-filter="today"]');
+    await page.waitForFunction(() => document.querySelectorAll('.card:not(.cft-filtered-out)').length === 1);
+    assert.equal(await page.locator('.card:not(.cft-filtered-out)').getAttribute('data-model'), '1');
+    await page.click('#cft-selection-bar [data-cft-filter="trial_pending"]');
+    await page.waitForFunction(() => document.querySelectorAll('.card:not(.cft-filtered-out)').length === 2);
+    await page.click('#cft-selection-bar [data-cft-filter="all"]');
+    await page.waitForFunction(() => document.querySelectorAll('.card.cft-filtered-out').length === 0);
+    console.log('OK 今日下载 / 待测筛选计数与徽章小标签');
+
+    // 快捷面板：打开目录 / 复制触发词 / 标记已测
+    await page.click('article[data-model="1"] .cft-list-status');
+    await page.waitForSelector('#cft-quick-panel', { timeout: 5000 });
+    let panelText = await page.locator('#cft-quick-panel').textContent();
+    assert.ok(panelText.includes('Alpha 模型') && panelText.includes('Alpha 模型') && panelText.includes('L:\\Models\\alpha.safetensors'), '面板应显示标题与本地路径：' + panelText);
+    assert.ok(panelText.includes('今日下载') && panelText.includes('待测'), '面板应显示今日/待测标记');
+    await page.click('#cft-quick-panel button:has-text("打开目录")');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'revealPath' && m.payload && m.payload.path === 'L:\\Models\\alpha.safetensors'));
+    await page.click('#cft-quick-panel button:has-text("复制触发词")');
+    await page.waitForFunction(() => /alpha_style/.test(window.__copied));
+    assert.ok((await page.locator('#cft-quick-panel').textContent()).includes('2 个触发词'));
+    await page.click('#cft-quick-panel button:has-text("标记已测")');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'modelTrialSet' && m.payload && m.payload.done === true));
+    await page.waitForFunction(() => {
+      const b = document.querySelector('article[data-model="1"] .cft-list-status');
+      return b && b.textContent.includes('已测') && !b.textContent.includes('待测');
+    }, null, { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector('#cft-quick-panel button') && /改回待测/.test(document.querySelector('#cft-quick-panel').textContent));
+    assert.equal(await filterCount('trial_pending'), '1', '标记已测后待测计数减一');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.getElementById('cft-quick-panel'));
+
+    // 快捷面板：有更新项直接下载新版
+    await page.click('article[data-model="3"] .cft-list-status');
+    await page.waitForSelector('#cft-quick-panel');
+    await page.click('#cft-quick-panel button:has-text("下载新版")');
+    await page.waitForFunction(() => window.__sent.some((m) => m.type === 'cft-batch-start' && Array.isArray(m.urls) && m.urls[0] === 'https://civitai.com/api/download/models/399'));
+    await page.keyboard.press('Escape');
+    console.log('OK 徽章快捷操作面板：打开目录、复制触发词、标记已测、下载新版');
+
+    // 多选篮子 + 确认预检
+    await page.click('article[data-model="2"] .cft-pick');
+    await page.click('article[data-model="3"] .cft-pick');
+    await page.waitForFunction(() => document.querySelector('#cft-selection-bar [data-cft-basket-send]').textContent === '提交所选 (2)');
+    assert.equal(await page.locator('.cft-pick.selected').count(), 2);
+    assert.equal(await page.evaluate(() => location.pathname), '/models', '点勾选框不能导航');
+    await page.click('#cft-selection-bar [data-cft-basket-send]');
+    await page.waitForSelector('#cft-basket-confirm');
+    const confirmText = await page.locator('#cft-basket-confirm').textContent();
+    assert.ok(confirmText.includes('已选 2 个模型') && confirmText.includes('未下载 1') && confirmText.includes('有更新 1'), '预检汇总：' + confirmText);
+    assert.ok(confirmText.includes('Beta LoRA'), '预检应列出模型标题：' + confirmText);
+    const before = await page.evaluate(() => window.__sent.filter((m) => m.type === 'cft-batch-start').length);
+    await page.click('#cft-basket-confirm [data-cft-basket-confirm]');
+    await page.waitForFunction((n) => window.__sent.filter((m) => m.type === 'cft-batch-start').length > n, before);
+    const sent = await page.evaluate(() => window.__sent.filter((m) => m.type === 'cft-batch-start').pop());
+    assert.deepEqual(sent.urls.sort(), ['https://civitai.com/models/2', 'https://civitai.com/models/3']);
+    await page.waitForFunction(() => document.querySelector('#cft-selection-bar').dataset.selected === '0');
+    assert.equal(await page.locator('.cft-pick.selected').count(), 0);
+    assert.equal(await page.locator('#cft-selection-bar [data-cft-basket-send]').isVisible(), false, '提交后隐藏提交所选');
+    console.log('OK 列表多选篮子与发送预检');
+
+    const summary = await page.evaluate(() => new Promise((resolve) => {
+      window.__listener({ __cft: true, to: 'content', type: 'listSummary' }, null, resolve);
+    }));
+    assert.equal(summary.ok, true);
+    assert.equal(summary.today, 1);
+    assert.equal(summary.trialPending, 1, '已测后只剩 3 号待测');
+    assert.equal(summary.counts.update_available, 1);
+    assert.equal(summary.health.status, 'ok');
+    assert.equal(await page.evaluate(() => window.__cftListHealth().status), 'ok');
+    assert.ok(await page.evaluate(() => window.__cftListHealth().badges >= 3));
+
+    await page.setViewportSize({ width: 320, height: 900 });
+    await page.waitForTimeout(150);
+    const narrow = await page.evaluate(() => {
+      const bar = document.getElementById('cft-selection-bar');
+      const rect = bar.getBoundingClientRect();
+      return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, left: rect.left, right: rect.right, vw: document.documentElement.clientWidth };
+    });
+    assert.ok(narrow.doc <= 0 && narrow.left >= 0 && narrow.right <= narrow.vw + 0.5, '320px 不应溢出：' + JSON.stringify(narrow));
+    assert.equal(errors.length, 0, '脚本错误：' + errors.join('\n'));
+    console.log('OK 列表摘要、健康自检与 320px 窄屏');
+
+    // 站点改版自检：4 个模型链接落在同一个大容器（卡片识别失败）
+    const page2 = await browser.newPage({ viewport: { width: 1000, height: 900 } });
+    const errors2 = [];
+    page2.on('pageerror', (error) => errors2.push(error.message));
+    const flat = Array.from({ length: 4 }, (_, i) => '<a href="https://civitai.com/models/' + (i + 1) + '">flat ' + (i + 1) + '</a> ').join('');
+    await load(page2, flat);
+    await page2.waitForFunction(() => document.querySelectorAll('[data-cft-health]').length === 1 && !document.querySelector('[data-cft-health]').hidden, null, { timeout: 15000 });
+    const health = await page2.evaluate(() => window.__cftListHealth());
+    assert.equal(health.status, 'drift', JSON.stringify(health));
+    assert.ok(health.anchors === 4 && health.cards <= 1, JSON.stringify(health));
+    await page2.click('[data-cft-health]');
+    await page2.waitForFunction(() => /CFT 扩展诊断/.test(window.__copied) && /drift/.test(window.__copied));
+    assert.equal(errors2.length, 0, '自检页脚本错误：' + errors2.join('\n'));
+    console.log('OK 站点改版自检告警与一键复制诊断');
+  } finally {
+    await browser.close();
+  }
+})().catch((e) => { console.error(e); process.exit(1); });

@@ -68,6 +68,80 @@ globalThis.CFT = globalThis.CFT || {};
     return STATE_LIST.indexOf(value) >= 0 ? value : STATES.UNKNOWN;
   }
 
+  function normalizePath(value) {
+    return str(value).replace(/\\/g, '/').trim().toLowerCase();
+  }
+
+  function isSameLocalDay(ms, nowMs) {
+    const a = new Date(num(ms)), b = new Date(num(nowMs) || Date.now());
+    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth()
+      && a.getDate() === b.getDate();
+  }
+
+  // 试跑 / 今日下载标记：桌面端返回 trial + downloaded_at；旧缓存/旧桌面端缺字段时不乱猜。
+  function trialFlagsOf(entry, opts) {
+    const e = entry || {};
+    const t = e.trial && typeof e.trial === 'object' ? e.trial : {};
+    const o = opts || {};
+    const nowMs = num(o.now) || Date.now();
+    const local = e.local && typeof e.local === 'object' ? e.local : null;
+    const dlSec = num(e.downloaded_at) || num(local && local.downloaded_at);
+    const downloadedState = e.state === STATES.DOWNLOADED || e.state === STATES.UPDATE
+      || e.state === STATES.OTHER;
+    const exists = !!local && local.exists !== false;
+    const recent = dlSec > 0 && (nowMs / 1000 - dlSec) <= 14 * 86400 && (nowMs / 1000 - dlSec) >= -86400;
+    const today = dlSec > 0 && isSameLocalDay(dlSec * 1000, nowMs) && downloadedState && exists;
+    const done = t.done === true;
+    const pending = !done && downloadedState && exists
+      && (t.pending === true || (t.pending === undefined && recent));
+    return { today, done, pending, recent, marked_at: num(t.marked_at), downloaded_at: dlSec };
+  }
+
+  function trialSummary(entries, opts) {
+    const o = opts || {};
+    const nowMs = num(o.now) || Date.now();
+    const seen = new Set();
+    const out = { today: 0, pending: 0, done: 0 };
+    for (const e of Array.isArray(entries) ? entries : []) {
+      if (!e || typeof e !== 'object') continue;
+      const key = str(e.key) || (keyOf(e.modelId, e.versionId) || (e.local && str(e.local.path)));
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const f = trialFlagsOf(e, { now: nowMs });
+      if (f.today) out.today++;
+      if (f.pending) out.pending++;
+      if (f.done) out.done++;
+    }
+    return out;
+  }
+
+  // 桌面 /api/model/trial 写完后的扩展缓存同步：按本地路径匹配所有同路径条目。
+  function updateTrialInCache(rawCache, targetPath, done, markedAt, now) {
+    const cache = sanitizeCache(rawCache);
+    const want = normalizePath(targetPath);
+    const ts = num(now) || Date.now();
+    const touched = [];
+    if (!want) return { cache, touched };
+    for (const key of Object.keys(cache.entries)) {
+      const e = cache.entries[key];
+      if (!e || !e.local || normalizePath(e.local.path) !== want) continue;
+      const dlSec = num(e.downloaded_at) || num(e.local.downloaded_at);
+      const recent = dlSec > 0 && (ts / 1000 - dlSec) <= 14 * 86400 && (ts / 1000 - dlSec) >= -86400;
+      const downloadedState = e.state === STATES.DOWNLOADED || e.state === STATES.UPDATE
+        || e.state === STATES.OTHER;
+      e.trial = {
+        done: done === true,
+        marked_at: num(markedAt),
+        pending: done !== true && downloadedState && e.local.exists !== false && recent,
+        recent,
+      };
+      e.seenAt = ts;
+      touched.push(key);
+    }
+    cache.savedAt = ts;
+    return { cache, touched };
+  }
+
   function clock(ts) {
     const n = num(ts);
     if (!n) return '';
@@ -92,6 +166,15 @@ globalThis.CFT = globalThis.CFT || {};
     // EA 到期后就是普通未下载：桌面端与扩展两侧都做降级（缓存里的旧条目没有新响应也能纠正）。
     if (state === STATES.EA && disposition && disposition.deadline
         && disposition.deadline * 1000 <= now) state = STATES.NOT;
+    const trialRaw = r.trial && typeof r.trial === 'object' ? r.trial : null;
+    const trial = trialRaw ? {
+      done: trialRaw.done === true,
+      marked_at: num(trialRaw.marked_at),
+      pending: trialRaw.pending === true,
+      recent: trialRaw.recent === true,
+    } : null;
+    const localObj = r.local && typeof r.local === 'object' ? r.local : null;
+    const downloaded_at = num(r.downloaded_at) || num(localObj && localObj.downloaded_at);
     return {
       key,
       modelId,
@@ -99,8 +182,11 @@ globalThis.CFT = globalThis.CFT || {};
       state,
       matched: str(r.matched || 'none'),
       versionMatched: r.version_matched === true,
-      local: r.local && typeof r.local === 'object' ? r.local : null,
+      local: localObj,
       localVersions: Array.isArray(r.local_versions) ? r.local_versions : [],
+      downloaded_at,
+      downloaded_src: str(r.downloaded_src || (localObj && localObj.downloaded_src) || ''),
+      trial,
       download: r.download && typeof r.download === 'object' ? r.download : null,
       history: r.history && typeof r.history === 'object' ? r.history : null,
       update: r.update && typeof r.update === 'object' ? r.update : null,
@@ -403,6 +489,10 @@ globalThis.CFT = globalThis.CFT || {};
         lines.push('本地：' + v + (local.path ? ' · ' + local.path : ''));
         if (local.exists === false) lines.push('本地记录存在，但文件已不在');
       }
+      const tf = trialFlagsOf(entry, opts);
+      if (tf.today) lines.push('下载时间：今日');
+      if (tf.done) lines.push('试跑状态：已测');
+      else if (tf.pending) lines.push('试跑状态：待测（14 天内下载且未标记已测）');
       if (entry.history && entry.history.file_exists === false) lines.push('下载历史：文件已不在原路径');
       if (entry.update) {
         if (entry.update.has_update) {
@@ -488,6 +578,7 @@ globalThis.CFT = globalThis.CFT || {};
     keyOf, stateOf, normalizeItem, normalizeResponse, offlineResponse,
     buildItem, buildItems, hashesOf, sanitizeCache, mergeCache, getEntry,
     isStale, ttlOf, applyToRows,
+    normalizePath, isSameLocalDay, trialFlagsOf, trialSummary, updateTrialInCache,
     labelOf, categoryOf, filterRows, summaryOf, clock, keyFor,
   };
 })(globalThis);

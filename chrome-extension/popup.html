@@ -16,7 +16,7 @@
 <div class="list-page-stats"><strong id="listPageTotal">正在读取本页模型…</strong><span id="listPageCounts" class="muted"></span></div>
 <button id="listSendNotDownloaded" class="primary" type="button" disabled>发送本页未下载</button>
 <button id="listRefreshSummary" class="quiet" type="button" title="重新读取页面里的状态徽章统计">刷新统计</button>
-<p id="listPageHint" class="muted">统计来自页面里的状态徽章；滚动列表会继续补查附近的模型。重查与筛选在页面底部的状态条上。</p>
+<p id="listPageHint" class="muted">统计来自页面里的状态徽章；今日下载/待测可在页面底部状态条筛选，勾选卡片左上角可批量提交。滚动列表会继续补查附近的模型。</p>
 </div><p id="sideLocal" class="muted" data-state="unknown" aria-live="polite" hidden></p><button id="sendCurrent" class="primary" disabled>发送当前页到 CFT</button>
 <button id="btnArchive" class="primary" disabled>一键归档到本地</button><p id="archiveNote" class="muted" hidden></p><p id="archiveStatus" class="muted" hidden></p>
 <section id="depPanel" hidden aria-label="当前页依赖"><div class="tools"><h3>当前页依赖</h3><button id="depCheck" class="quiet" type="button">检查</button></div><p id="depStatus" class="muted"></p><div id="depList"></div><div class="tools"><button id="depSend" class="primary" type="button" disabled>在桌面端补齐</button></div></section></section>
@@ -122,5 +122,6 @@
 </section>
 <p id="feedback" role="status" aria-live="polite"></p><details id="results" hidden><summary id="resultSummary"></summary><div id="resultList"></div></details>
 <button id="clearResults" hidden>清除提交记录（允许重新发送）</button>
+<details id="extDiagPanel" class="ext-diag-panel"><summary>扩展诊断</summary><pre id="extDiagText"></pre><div class="tools"><button id="extDiagCopy" class="quiet" type="button">复制诊断信息</button><span id="extDiagStatus" class="muted" role="status"></span></div></details>
 <details id="aboutPanel"><summary>说明与隐私</summary><footer>列表只列 C 站模型页，非 C 站／CDN／列表页被筛掉的数量写在列表下方那几行里；只读取标签页标题和链接，不读取网页内容。<br/>下载状态来自本机 CFT 的模型库、下载历史与任务队列；离线时显示上次缓存并标「离线」，不会把“没查到”说成“未下载”。<br/>提交后可关闭小窗；下载状态会记在扩展里，重开小窗还能看到。<br/>「一键归档」把当前模型页的封面/配图/评论等存档到本地归档目录。<br/>「批量归档」先批量把选中页的模型文件加入 CFT 下载，再逐页归档图片/提示词，最后统一抓取评论；可关闭小窗后台继续。<br/>「当前页依赖」只读页面 URL、模型/版本 ID 与标题；检查本地状态通过本机 CFT，交给桌面端后仍由你在依赖面板确认，不会直接下载。「收集全部 C 站标签页依赖」最多读取 50 个 C 站模型/图片页的 URL、标题与模型/版本 ID，跨页去重后一次交接；不读正文、Cookie 或 API Key。</footer></details>
 </main><script src="tabs-common.js"></script><script src="lib/page-deps.js"></script><script src="lib/tabrows.js"></script><script src="lib/enrich.js"></script><script src="lib/model-status.js"></script><script src="lib/evidence.js"></script><script src="popup.js"></script></body></html>

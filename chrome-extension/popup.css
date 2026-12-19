@@ -189,6 +189,12 @@ body.side-panel #sideLocal[data-state="unknown"]{color:var(--dim)}
 .panel-help p{margin:5px 0 0;line-height:1.45}
 .count-pill{display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:17px;padding:0 5px;margin-left:3px;border:1px solid var(--line);border-radius:999px;background:var(--soft);color:var(--accent);font-size:10px;font-weight:600;vertical-align:middle}
 #aboutPanel{margin-top:14px;border-top:1px solid var(--line);padding-top:9px}
+.ext-diag-panel{margin-top:12px;padding-top:8px;border-top:1px solid var(--line)}
+.ext-diag-panel>summary{color:var(--dim);font-size:11px;cursor:pointer}
+.ext-diag-panel pre{margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px;background:rgba(127,127,127,.08);
+  font:10px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto}
+.ext-diag-panel .tools{align-items:center;flex-wrap:wrap}
+.ext-diag-panel #extDiagStatus{font-size:10px;overflow-wrap:anywhere}
 #aboutPanel>summary{color:var(--dim);font-size:11px}
 #aboutPanel footer{margin:8px 0 0;padding-top:0;border:0}
 @media (max-width:360px){

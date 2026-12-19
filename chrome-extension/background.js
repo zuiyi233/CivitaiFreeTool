@@ -486,6 +486,20 @@ function scheduleStatusBadges(delayMs) {
 const STATUS_HEARTBEAT_ALARM = 'cft-status-heartbeat';
 const STATUS_TAB_LIMIT = 60;   // 一次最多查这么多标签；桥侧上限 500，这里先按实际用量收口
 let _statusRefreshInFlight = null;
+const _diagState = {
+  startedAt: Date.now(), lastRefreshAt: 0, lastRefreshOk: null, lastRefreshReason: '',
+  lastRefreshCount: 0, lastRefreshQueried: 0, lastRefreshTabs: 0,
+};
+function noteRefreshDiag(out, reason) {
+  try {
+    _diagState.lastRefreshAt = Date.now();
+    _diagState.lastRefreshOk = !out || out.ok !== false;
+    _diagState.lastRefreshReason = (out && out.reason) || reason || '';
+    _diagState.lastRefreshCount = Number(out && out.count) || 0;
+    _diagState.lastRefreshQueried = Number(out && out.queried) || 0;
+    _diagState.lastRefreshTabs = Number(out && out.tabs) || 0;
+  } catch (_) {}
+}
 
 function ensureStatusAlarm() {
   if (!ext.alarms) return;
@@ -516,7 +530,11 @@ function collectOpenModelTabs() {
 function refreshOpenTabsStatus(reason) {
   if (_statusRefreshInFlight) return _statusRefreshInFlight;
   return collectOpenModelTabs().then((items) => {
-    if (!items.length) return { ok: true, count: 0, reason: reason || '' };
+    if (!items.length) {
+      const emptyOut = { ok: true, count: 0, reason: reason || '' };
+      noteRefreshDiag(emptyOut, reason);
+      return emptyOut;
+    }
     const run = readStatusCache().then(async (cache) => {
       const now = Date.now();
       // 心跳只查过期/缺失的模型；同模型多标签去重，结果合并回状态缓存（storage 变更会通知各标签页）
@@ -545,7 +563,7 @@ function refreshOpenTabsStatus(reason) {
         tabs: staleTabs.length, reason: reason || '' };
     });
     _statusRefreshInFlight = run.catch(() => ({ ok: false, count: items.length, reason: reason || '' }))
-      .then((out) => { _statusRefreshInFlight = null; return out; });
+      .then((out) => { _statusRefreshInFlight = null; noteRefreshDiag(out, reason); return out; });
     return _statusRefreshInFlight;
   });
 }
@@ -753,6 +771,31 @@ async function handleModelStatusQuery(payload, sender) {
     error: result.error || '',
   };
 }
+async function handleModelTrialSet(payload) {
+  const p = (payload && typeof payload === 'object') ? payload : {};
+  const path = String(p.path || '').trim();
+  if (!path) return { ok: false, msg: '缺少本地模型路径' };
+  const done = p.done !== false;
+  let r;
+  try {
+    r = await bridgeFetch('/api/model/trial', {
+      method: 'POST', timeoutMs: 6000, body: { path, done },
+    });
+  } catch (_) {
+    return { ok: false, msg: 'CFT 未连接，无法保存试跑标记' };
+  }
+  const d = r.data || {};
+  if (r.status === 404) return { ok: false, msg: '桌面端版本过旧，不支持试跑标记（需升级 CFT）' };
+  if (r.status === 503) return { ok: false, msg: d.msg || '桌面端试跑标记服务未就绪，请升级 CFT' };
+  if (!(r.httpOk && d.ok)) return { ok: false, msg: d.msg || ('保存试跑标记失败（HTTP ' + r.status + '）') };
+  const now = Date.now();
+  const cache = await readStatusCache();
+  const updated = MS.updateTrialInCache(cache, path, done, Number(d.marked_at) || 0, now);
+  await writeStatusCache(updated.cache);
+  const entries = {};
+  for (const key of updated.touched) if (updated.cache.entries[key]) entries[key] = updated.cache.entries[key];
+  return { ok: true, path, done, marked_at: Number(d.marked_at) || 0, entries, touched: updated.touched };
+}
 async function handleModelStatusCache(payload) {
   const p = (payload && typeof payload === 'object') ? payload : {};
   const cache = await readStatusCache();
@@ -765,6 +808,30 @@ async function handleModelStatusCache(payload) {
   const entries = {};
   for (const key of keys) if (cache.entries[key]) entries[key] = cache.entries[key];
   return { ok: true, at: cache.savedAt || 0, entries };
+}
+
+async function handleExtDiagnostics() {
+  const cache = await readStatusCache();
+  let version = '';
+  try { version = ext.runtime.getManifest().version || ''; } catch (_) {}
+  const entries = cache.entries || {};
+  const now = Date.now();
+  let downloaded = 0, today = 0, pending = 0;
+  for (const key of Object.keys(entries)) {
+    const e = entries[key];
+    if (!e) continue;
+    if (e.state === 'downloaded' || e.state === 'update_available' || e.state === 'other_version') downloaded++;
+    let f = null;
+    try { f = MS.trialFlagsOf ? MS.trialFlagsOf(e, { now }) : null; } catch (_) {}
+    if (f) { if (f.today) today++; if (f.pending) pending++; }
+  }
+  return {
+    ok: true, version,
+    diag: Object.assign({}, _diagState),
+    cache: { savedAt: Number(cache.savedAt) || 0, entries: Object.keys(entries).length,
+      downloaded, today, pending },
+    inFlight: !!_statusRefreshInFlight,
+  };
 }
 
 // ---- 页面级历史：只记 C 站模型页 URL/标题/时间，仅本地；与下载历史无关 ----
@@ -1954,6 +2021,16 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           break;
         case 'modelStatusCache':
           respond(await handleModelStatusCache(payload));
+          break;
+        case 'extDiagnostics':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleExtDiagnostics()
+            : { ok: false, msg: '拒绝来源不明的诊断请求' });
+          break;
+        case 'modelTrialSet':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleModelTrialSet(payload)
+            : { ok: false, msg: '拒绝来源不明的试跑标记请求' });
           break;
         case 'checkModelUpdates':
           respond(sender && sender.id === ext.runtime.id

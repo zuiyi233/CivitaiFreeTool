@@ -15,7 +15,7 @@ const FILTER_KEY = 'cftExtFiltersV1';   // 只持久化筛选/排序，不持久
 const FILTER_IDS = ['fType', 'fBase', 'fState', 'fSub', 'fDl', 'sort'];
 const HISTORY_KEY = 'cftPageHistoryV1';   // 页面级历史：只看过哪些模型页，与下载历史无关
 let tabs = [], rows = [], selected = new Set(), seenKeys = new Set(), firstRows = true, active = null, job = null, online = false, busy = false, refreshSerial = 0;
-let currentPage = null, currentTitle = '', listPageTabId = null;
+let currentPage = null, currentTitle = '', listPageTabId = null, diagTextCache = '';
 let depState = { loading: false, checked: false, sending: false, sent: false,
   refs: [], items: [], warnings: [], status: '', selected: new Set(), libraryReady: true };
 let depBatchState = { active: false, loading: false, sending: false, sent: false,
@@ -3250,10 +3250,14 @@ async function refreshStatusStrip() {
     const summary = await contentMessage(tab.id, { type: 'listSummary' });
     if (summary && summary.ok === true) {
       const counts = summary.counts || {};
-      text.textContent = '本页 ' + (summary.total || 0) + ' 个模型 · 未下载 ' + (counts.not_downloaded || 0)
+      const today = Number(summary.today != null ? summary.today : counts.today) || 0;
+      const pending = Number(summary.trialPending != null ? summary.trialPending : counts.trial_pending) || 0;
+      text.textContent = '本页 ' + (summary.total || 0) + ' 个模型'
+        + (today ? ' · 今日下载 ' + today : '') + (pending ? ' · 待测 ' + pending : '')
+        + ' · 未下载 ' + (counts.not_downloaded || 0)
         + ' · 已下载 ' + (counts.downloaded || 0) + (counts.update_available ? ' · 有更新 ' + counts.update_available : '');
       strip.hidden = false;
-      strip.title = '来自页面里的状态徽章；点页面底部工具条可重查或发送未下载';
+      strip.title = '来自页面里的状态徽章；点页面底部工具条可重查、筛选今日下载/待测或提交所选';
       return;
     }
     text.textContent = '模型列表页 · 页面脚本未响应';
@@ -3297,8 +3301,11 @@ async function refreshListPageBox() {
     return;
   }
   const counts = summary.counts || {};
-  total.textContent = (summary.total || 0) + ' 个模型';
-  countsEl.textContent = '未下载 ' + (counts.not_downloaded || 0)
+  const today = Number(summary.today != null ? summary.today : counts.today) || 0;
+  const pending = Number(summary.trialPending != null ? summary.trialPending : counts.trial_pending) || 0;
+  total.textContent = (summary.total || 0) + ' 个模型' + (summary.selected ? ' · 已选 ' + summary.selected : '');
+  countsEl.textContent = '今日下载 ' + today + ' · 待测 ' + pending
+    + ' · 未下载 ' + (counts.not_downloaded || 0)
     + ' · 已下载 ' + (counts.downloaded || 0)
     + (counts.update_available ? ' · 有更新 ' + counts.update_available : '')
     + (counts.unknown ? ' · 未知 ' + counts.unknown : '');
@@ -3348,6 +3355,11 @@ async function checkPageHealth() {
     if (Array.isArray(health.errors) && health.errors.length) {
       lastError = String((health.errors[0] && health.errors[0].message) || '');
     }
+    const site = health.site;
+    if (!message && site && (site.status === 'drift' || site.status === 'no-badges')) {
+      message = site.hint || '站点卡片结构可能已改版：已识别到模型链接，但卡片徽章没有正常显示。';
+      if (!lastError) lastError = '站点适配自检：' + site.status;
+    }
   }
   if (!message) {
     box.hidden = true;
@@ -3361,6 +3373,106 @@ async function checkPageHealth() {
   if (btnPage) btnPage.hidden = false;
   if (btnExt) btnExt.hidden = false;
 }
+
+function pathnameOfUrl(url) {
+  try { return new URL(String(url || '')).pathname || ''; } catch (_) { return ''; }
+}
+
+function fmtDiagTime(ms) {
+  const n = Number(ms) || 0;
+  if (!n) return '-';
+  try { return new Date(n).toLocaleString('zh-CN', { hour12: false }); } catch (_) { return String(n); }
+}
+
+async function buildDiagnostics() {
+  let tab = null;
+  try { [tab] = await ext.tabs.query({ active: true, currentWindow: true }); } catch (_) {}
+  const onCft = !!(tab && CFT_PAGE_URL_RE.test(String(tab.url || '')));
+  const health = onCft ? await pageHealthPing(tab.id) : null;
+  let diag = null;
+  try {
+    diag = await ext.runtime.sendMessage({ __cft: true, to: 'bg', type: 'extDiagnostics' });
+  } catch (_) { diag = null; }
+  const lines = ['CFT 扩展诊断'];
+  let manifestVersion = '';
+  try { manifestVersion = (ext.runtime.getManifest() || {}).version || ''; } catch (_) {}
+  lines.push('扩展版本: ' + ((diag && diag.version) || manifestVersion || '?'));
+  if (!tab) lines.push('当前页面: 无活动标签页');
+  else if (!onCft) lines.push('当前页面: 非 C 站页面（' + pageKindOfUrl(tab.url || '') + '）');
+  else {
+    lines.push('当前页面: ' + pageKindOfUrl(tab.url || '') + '（' + pathnameOfUrl(tab.url || '') + '）');
+    if (!health) lines.push('页面脚本: 未响应（刷新页面或重载扩展）');
+    else {
+      lines.push('页面脚本: 已响应 · 脚本版本 ' + (health.version || '?') + ' · 类型 ' + (health.kind || '?'));
+      const ready = health.ready || {};
+      const readyNames = Object.keys(ready).filter((k) => ready[k] === true);
+      lines.push('已就绪模块: ' + (readyNames.join(', ') || '无'));
+      const site = health.site || null;
+      if (site) {
+        lines.push('站点适配自检: ' + (site.status || 'unknown')
+          + ' · 链接 ' + (site.anchors || 0) + ' · 卡片 ' + (site.cards || 0)
+          + ' · 徽章 ' + (site.badges || 0) + ' · 已选 ' + (site.selected || 0));
+      } else {
+        lines.push('站点适配自检: 未运行（非列表页或列表脚本未就绪）');
+      }
+      if (Array.isArray(health.errors) && health.errors.length) {
+        const e0 = health.errors[0] || {};
+        lines.push('页面脚本错误: ' + health.errors.length + ' 条 · ' + String(e0.message || '').slice(0, 80));
+      }
+    }
+  }
+  if (diag && diag.ok === true) {
+    const c = diag.cache || {};
+    lines.push('状态缓存: ' + (c.entries || 0) + ' 条 · 已下载 ' + (c.downloaded || 0)
+      + ' · 今日 ' + (c.today || 0) + ' · 待测 ' + (c.pending || 0));
+    const d = diag.diag || {};
+    if (d.lastRefreshAt) {
+      lines.push('最近状态心跳: ' + fmtDiagTime(d.lastRefreshAt) + ' · ' + (d.lastRefreshOk ? '成功' : '失败')
+        + ' · 原因 ' + (d.lastRefreshReason || '-') + ' · 查询 ' + (d.lastRefreshQueried || 0)
+        + ' · 标签 ' + (d.lastRefreshCount || 0));
+    } else {
+      lines.push('最近状态心跳: 尚未运行');
+    }
+  } else {
+    lines.push('后台诊断: 无响应');
+  }
+  return { text: lines.join('\n'), health, diag, tab, onCft };
+}
+
+async function refreshDiagnostics() {
+  const pre = $('extDiagText'), statusEl = $('extDiagStatus');
+  if (!pre && !statusEl) return;
+  try {
+    const out = await buildDiagnostics();
+    diagTextCache = out.text;
+    if (pre) pre.textContent = out.text;
+    if (statusEl) statusEl.textContent = '';
+  } catch (e) {
+    diagTextCache = 'CFT 扩展诊断\n生成诊断信息失败：' + (e && e.message ? e.message : e);
+    if (pre) pre.textContent = diagTextCache;
+  }
+}
+
+$('extDiagCopy')?.addEventListener('click', async () => {
+  const statusEl = $('extDiagStatus');
+  if (!diagTextCache) await refreshDiagnostics();
+  const text = diagTextCache || '';
+  if (!text) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text);
+    else {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+    }
+    if (statusEl) statusEl.textContent = '已复制诊断信息（不含 Cookie / API Key / 页面正文）';
+  } catch (_) {
+    if (statusEl) statusEl.textContent = '复制失败，请打开诊断详情手动复制';
+  }
+});
+$('extDiagPanel')?.addEventListener('toggle', () => {
+  if ($('extDiagPanel') && $('extDiagPanel').open) void refreshDiagnostics();
+});
 
 $('pageHealthReloadPage')?.addEventListener('click', async () => {
   try {
