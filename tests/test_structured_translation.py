@@ -115,24 +115,24 @@ class StructuredTranslation(unittest.TestCase):
 
     def test_fenced_code_is_untouched(self):
         source = 'Hello\n```python\nx = "Do not translate"\n```\n- World'
-        with patch.object(translator, '_mymemory', side_effect=lambda text: '译' + text):
+        with patch.object(translator, '_mymemory', side_effect=lambda text, timeout=10: '译' + text):
             self.assertEqual(translator.translate(source), '译Hello\n```python\nx = "Do not translate"\n```\n- 译World')
 
     def test_markdown_delimiters_and_link_destination_are_untouched(self):
-        with patch.object(translator, '_mymemory', side_effect=lambda text: '译' + text):
+        with patch.object(translator, '_mymemory', side_effect=lambda text, timeout=10: '译' + text):
             self.assertEqual(translator.translate('**Hello** [World](https://example.test/a?q=1)\n- *Item*'),
                              '**译Hello** [译World](https://example.test/a?q=1)\n- *译Item*')
 
     def test_html_preserves_tags_links_and_code(self):
         source='<h2>Title</h2><p>First <strong>bold</strong>.</p><ul><li>A</li><li>B</li></ul><a href="https://example.com/?a=1&amp;b=2">Link</a><pre>x=1</pre>'
-        with patch.object(translator,'_mymemory',side_effect=lambda x:'译'+x):
+        with patch.object(translator,'_mymemory',side_effect=lambda x, timeout=10:'译'+x):
             result=translator.translate(source)
         self.assertIn('<h2>译Title</h2>',result)
         self.assertIn('<li>译A</li><li>译B</li>',result)
         self.assertIn('href="https://example.com/?a=1&amp;b=2"',result)
         self.assertIn('<pre>x=1</pre>',result)
     def test_plain_lines_indent_and_bullets(self):
-        with patch.object(translator,'_mymemory',side_effect=lambda x:'译'+x):
+        with patch.object(translator,'_mymemory',side_effect=lambda x, timeout=10:'译'+x):
             self.assertEqual(translator.translate('# Title\n\n  - Item\nhttps://example.com'), '# 译Title\n\n  - 译Item\nhttps://example.com')
     def test_failure_preserves_original(self):
         with patch.object(translator,'_mymemory',side_effect=RuntimeError('secret')):
@@ -171,6 +171,36 @@ class StructuredTranslation(unittest.TestCase):
                 self.assertEqual(translator.translate('Hello', cfg=cfg, strict=True), '你好')
                 req = network.return_value.open.call_args.args[0]
                 self.assertIsNone(req.get_header(auth_header), req.headers)
+
+    def test_mymemory_chunks_share_total_deadline(self):
+        clock = [100.0]
+        calls = []
+        def fake_mymemory(text, timeout=10):
+            calls.append((len(text), timeout))
+            clock[0] += 6
+            return "译"
+        with patch.object(translator, '_mymemory', side_effect=fake_mymemory), \
+                patch.object(translator.time, 'monotonic', side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(RuntimeError, '^translation.failed$'):
+                translator.translate('a' * 1000, timeout=10, strict=True)
+                self.assertEqual(len(calls), 2)
+        self.assertEqual([length for length, _ in calls], [450, 450])
+        self.assertEqual([timeout for _, timeout in calls], [10.0, 4.0])
+
+    def test_baidu_chunks_share_total_deadline(self):
+        clock = [200.0]
+        calls = []
+        def fake_baidu(text, appid, key, timeout=10):
+            calls.append((len(text), timeout))
+            clock[0] += 6
+            return "译"
+        with patch.object(translator, 'baidu_translate', side_effect=fake_baidu), \
+                patch.object(translator.time, 'monotonic', side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(RuntimeError, '^translation.failed$'):
+                translator.translate('b' * 1000, appid='id', key='key', timeout=10, strict=True)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([length for length, _ in calls], [450, 450])
+        self.assertEqual([timeout for _, timeout in calls], [10.0, 4.0])
 
     def test_remote_empty_key_is_rejected_before_network(self):
         cfg = {'translation_provider': 'custom', 'translation_protocol': 'chat',

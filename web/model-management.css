@@ -83,9 +83,17 @@ html[data-theme=dark_endfield] .dedup-contours{filter:invert(1);opacity:.10}
 @media(max-width:700px){.dedup-run{flex-wrap:nowrap}.dedup-run>div{flex:1;min-width:0}.dedup-run>.btn{width:150px}.dedup-run p{font-size:11px}}
 
 /* 模型下载时间筛选 / 分组视图 / 待测试跑标记 */
-.mm-time-custom{display:inline-flex;align-items:center;gap:4px;min-width:0}
+.mm-time-custom{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0;max-width:100%}
 .mm-time-custom[hidden]{display:none!important}
-.mm-time-custom .input{width:auto;min-width:0;height:28px;padding:2px 6px;font-size:12px}
+.mm-time-custom .input{width:auto;min-width:0;height:28px;padding:2px 6px;font-size:12px;flex:0 1 auto}
+.mm-time-custom .input[aria-invalid="true"]{border-color:var(--danger,#d9534f)}
+.mm-time-error{font-size:11px;line-height:1.35;color:var(--danger,#d9534f);white-space:normal;overflow-wrap:anywhere;min-width:0;max-width:100%}
+html[data-endfield=true] .ef-model-filter-panel>.mm-row3{flex-wrap:wrap!important}
+html[data-endfield=true] .ef-model-filter-panel .mm-time-custom{flex:1 1 100%;min-width:0}
+@media(max-width:900px){html[data-endfield=true] .ef-model-filter-popup[open]>.ef-model-filter-panel{flex-wrap:wrap!important}html[data-endfield=true] .ef-model-filter-panel>.mm-row3{flex:1 1 100%!important;width:100%}}
+@media(max-width:700px){.mm-time-custom{flex:1 1 100%;width:100%}.mm-time-custom .input{flex:1 1 130px}.mm-time-error{flex:1 1 100%}}
+@media(max-width:480px){.mm-time-custom .input{flex:1 1 100%}}
+.mm-time-error[hidden]{display:none!important}
 .mm-time-summary{padding:6px 16px;font-size:12px;color:var(--text-dim);border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--surface) 55%,transparent)}
 .mm-time-summary[hidden]{display:none!important}
 #mmTable tbody tr.mm-group-row td{padding:7px 12px;font-size:12px;font-weight:700;color:var(--text-dim);background:color-mix(in srgb,var(--surface) 62%,transparent);border-top:1px solid var(--border);border-bottom:1px solid var(--border);cursor:default}
@@ -102,3 +110,4 @@ html[data-theme=dark_endfield] .dedup-contours{filter:invert(1);opacity:.10}
 #mmTable .ml-1{display:flex;align-items:center;gap:4px;min-width:0}
 #mmTable .ml-1>.ml-name-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mm-trial-badge{flex:none}
+#mmTable td.c-time[data-download-replaced="true"]{text-decoration:underline dotted;text-underline-offset:2px}

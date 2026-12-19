@@ -52,6 +52,34 @@ class TranslateTextsTest(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertEqual(out["failed"], 1)
 
+    def test_invalid_inputs_are_rejected_before_translator(self):
+        cases = [
+            ("not-a-list", None),
+            ([], None),
+            (["a"] * 21, None),
+            (["hello", 1], None),
+            (["x" * 4001], None),
+            (["hello", None], None),
+            ([("a", "b")], None),
+        ]
+        for texts, _ in cases:
+            with self.subTest(texts=str(texts)[:30]):
+                with patch.object(webui.translator, "translate") as translate:
+                    out = json.loads(self.api().translate_texts(texts))
+                self.assertFalse(out["ok"])
+                self.assertTrue(out["desktop"])
+                self.assertEqual(out["msg"], "translation.invalid_input")
+                self.assertNotIn("items", out)
+                translate.assert_not_called()
+
+    def test_input_bounds_allow_twenty_items_and_4000_chars(self):
+        texts = ["Hello"] + ["x" * 4000] * 19
+        with patch.object(webui.translator, "translate", side_effect=lambda text, **kw: "译") as translate:
+            out = json.loads(self.api().translate_texts(texts))
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(out["items"]), 20)
+        self.assertEqual(translate.call_count, 20)
+
     def test_chinese_and_blank_texts_are_not_sent_to_provider(self):
         with patch.object(webui.translator, "translate") as translate:
             out = json.loads(self.api().translate_texts(["你好", "", "   "]))

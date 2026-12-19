@@ -668,8 +668,9 @@ def _build_tools():
         "cft_translate_text", "Translate display text",
         "Translate 1-20 short display strings to Simplified Chinese through the configured "
         "translation provider. Read-only: no model/file/workflow writes. Returns translations "
-        "in input order and fails explicitly when the provider is unavailable; never returns "
-        "the original as a successful translation. Use only for display metadata such as model "
+        "in input order. On partial provider failure it returns partial=true with failed_indexes; "
+        "failed items remain source text and must not be treated as translated. It fails explicitly "
+        "when the provider is unavailable; never returns the original as a successful translation. Use only for display metadata such as model "
         "descriptions and tags, never for UI catalog strings, filenames, trigger words, prompts "
         "or workflow reference values.",
         "core", "translate_text", annotations=_READ_NET,
@@ -1122,7 +1123,8 @@ routes them into ComfyUI folders, manages the local model library, and indexes C
 - Do not request inline images with text-only models. Use `cft_describe_model`,
   `cft_browse_gallery` and `cft_analyze_workflow` for metadata instead.
 - Display metadata translation: `cft_translate_text` is read-only and returns `items` in order.
-  If it fails, show the failure; never treat the original as a translated string.
+  If it fails, show the failure; never treat the original as a translated string. When `partial=true`,
+  `failed_indexes` lists entries kept as source text.
 - Keep payloads small: use `limit`, `fields`, `compact=true`, and avoid `full=true`.
 
 ## Recipes

@@ -50,7 +50,28 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   assert.equal(await page.locator('#mmTimeSummary').isVisible(),true);
   assert((await page.locator('#mmTimeSummary').textContent()).includes('2'));
   assert.equal(await page.locator('#mmTimeCustom').isVisible(),false);
-  ok('今天下载筛选 + 表格按日期/类型分组 + 汇总条');
+  const todayStatus=await page.locator('#statusText').textContent();
+  assert(todayStatus.includes('下载时间')&&todayStatus.includes('2'),'statusText='+todayStatus);
+  // 隐藏额外列后分组头 colspan 跟随可见列数，恢复列后同步还原
+  const colspanInfo=await page.evaluate(()=>{
+   localStorage.setItem('mm_hidden_cols',JSON.stringify(['cname','hash','size']));
+   localStorage.setItem('mm_hidden_cols_v','3');
+   mmApplyCols();
+   const ths=[...document.querySelectorAll('#mmTable thead th[data-col]')];
+   return {expected:ths.filter(th=>!['cname','hash','size'].includes(th.dataset.col)).length,spans:[...document.querySelectorAll('#mmTable tbody tr.mm-group-row > td')].map(td=>td.colSpan)};
+  });
+  assert.equal(colspanInfo.spans.length,2);
+  assert(colspanInfo.spans.every(n=>n===colspanInfo.expected),JSON.stringify(colspanInfo));
+  const restoredInfo=await page.evaluate(()=>{
+   localStorage.setItem('mm_hidden_cols',JSON.stringify(['cname','hash']));
+   mmApplyCols();
+   const ths=[...document.querySelectorAll('#mmTable thead th[data-col]')];
+   return {expected:ths.filter(th=>!['cname','hash'].includes(th.dataset.col)).length,spans:[...document.querySelectorAll('#mmTable tbody tr.mm-group-row > td')].map(td=>td.colSpan)};
+  });
+  assert.equal(restoredInfo.spans.length,2);
+  assert(restoredInfo.spans.every(n=>n===restoredInfo.expected),JSON.stringify(restoredInfo));
+  ok('今天下载筛选 + 表格按日期/类型分组 + 汇总条 + 状态栏');
+  ok('隐藏/恢复列后分组头 colspan 动态跟随可见列数');
   // 列表时间列优先显示 downloaded_at
   await page.evaluate(({today})=>{const r=state.display.find(x=>x.name==='TodayCkpt.safetensors');r.mtime=100;r.downloaded_at=today;applyMmFilter();},await page.evaluate(()=>({today:window.__timeTs.today})));
   assert.equal(await page.locator('#mmTable tbody tr .c-time').first().textContent(),await page.evaluate(()=>fmtTime(window.__timeTs.today)));
@@ -70,22 +91,70 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   await page.locator('#mmTimeTo').fill(yestKey);await page.locator('#mmTimeTo').dispatchEvent('change');
   assert.deepEqual(await page.evaluate(()=>state.display.map(r=>r.name)),['YestLora.safetensors']);
   ok('自定义起止日期筛选');
+  // 自定义日期清空：不筛选、不显示汇总/状态；起止颠倒：显示错误、aria-invalid、不过滤
+  await page.locator('#mmTimeFrom').fill('');await page.locator('#mmTimeFrom').dispatchEvent('change');
+  await page.locator('#mmTimeTo').fill('');await page.locator('#mmTimeTo').dispatchEvent('change');
+  assert.equal(await page.evaluate(()=>state.display.length),5);
+  assert.equal(await page.locator('#mmTimeSummary').isVisible(),false);
+  assert.equal(await page.locator('#mmTimeError').isVisible(),false);
+  assert.equal(await page.locator('#statusText').textContent(),'');
+  const todayKey=await page.evaluate(()=>mmDateKeyOf(new Date(window.__timeTs.today*1000)));
+  await page.locator('#mmTimeFrom').fill(todayKey);await page.locator('#mmTimeFrom').dispatchEvent('change');
+  await page.locator('#mmTimeTo').fill(yestKey);await page.locator('#mmTimeTo').dispatchEvent('change');
+  assert.equal(await page.evaluate(()=>state.display.length),5);
+  assert.equal(await page.locator('#mmTimeSummary').isVisible(),false);
+  assert.equal(await page.locator('#mmTimeError').isVisible(),true);
+  assert.equal(await page.locator('#mmTimeError').textContent(),await page.evaluate(()=>CFTI18n.t('models.time.invalidRange')));
+  assert.equal(await page.locator('#mmTimeFrom').getAttribute('aria-invalid'),'true');
+  assert.equal(await page.locator('#mmTimeTo').getAttribute('aria-invalid'),'true');
+  assert.equal(await page.locator('#statusText').textContent(),'');
+  await page.locator('#mmTimeFrom').fill(yestKey);await page.locator('#mmTimeFrom').dispatchEvent('change');
+  assert.equal(await page.locator('#mmTimeError').isVisible(),false);
+  assert.equal(await page.locator('#mmTimeFrom').getAttribute('aria-invalid'),'false');
+  assert.deepEqual(await page.evaluate(()=>state.display.map(r=>r.name)),['YestLora.safetensors']);
+  assert.equal(await page.locator('#mmTimeSummary').isVisible(),true);
+  ok('自定义日期空值/起止颠倒校验与状态清理');
+  // 重下过筛选
+  await page.evaluate(()=>{state.models.find(r=>r.name==='TodayLora.safetensors').downloaded_redownloaded=true;state.mmTimeF='redl';document.querySelector('#mmTimeF').value='redl';applyMmFilter();});
+  assert.deepEqual(await page.evaluate(()=>state.display.map(r=>r.name)),['TodayLora.safetensors']);
+  assert.equal(await page.locator('#mmTimeCustom').isVisible(),false);
+  assert.equal(await page.locator('#mmTimeSummary').isVisible(),true);
+  assert((await page.locator('#mmTimeSummary').textContent()).includes('重下过'));
+  assert((await page.locator('#statusText').textContent()).includes('重下过'));
+  await page.evaluate(()=>{state.models.find(r=>r.name==='TodayLora.safetensors').downloaded_redownloaded=false;});
+  ok('重下过的模型筛选');
   // 瀑布流分组
   await chooseFilter('#mmTimeF','today');
   await page.locator('#mmViewMasonry').click();
   await page.waitForFunction(()=>{const r=document.querySelector('#mmMasonry');return r.dataset.rendering==='false'&&r.querySelectorAll('.ms-card').length===2&&r.querySelectorAll('.ms-group-header').length===2;});
   assert.equal(await page.locator('#mmMasonry .ms-group-header').count(),2);
   ok('瀑布流视图按日期/类型分组');
-  // 待测徽标：时间筛选下今天行显示待测；点击切换已测并持久化
+  // 待测徽标：时间筛选下今天行显示待测；键盘切换已测原地更新、保留焦点与 DOM
   await page.locator('#mmViewList').click();
   await page.waitForFunction(()=>state.mmView==='list'&&document.querySelectorAll('#mmTable tbody tr.mm-group-row').length===2);
   assert.equal(await page.locator('#mmTable .mm-trial-badge.pending').count(),2);
-  await page.locator('#mmTable .mm-trial-badge.pending').first().click();
-  await page.waitForFunction(()=>document.querySelectorAll('#mmTable .mm-trial-badge.done').length===1&&document.querySelectorAll('#mmTable .mm-trial-badge.pending').length===1);
+  await page.evaluate(()=>{window.__badgeBtn=document.querySelector('#mmTable .mm-trial-badge.pending');window.__badgeRow=window.__badgeBtn.closest('tr');});
+  await page.locator('#mmTable .mm-trial-badge.pending').first().focus();
+  await page.keyboard.press('Space');
+  await page.waitForFunction(()=>window.__badgeBtn.classList.contains('done'));
+  const badgeState=await page.evaluate(()=>({
+   sameBtn:document.contains(window.__badgeBtn),
+   sameRow:document.contains(window.__badgeRow),
+   focused:document.activeElement===window.__badgeBtn,
+   pressed:window.__badgeBtn.getAttribute('aria-pressed'),
+   aria:window.__badgeBtn.getAttribute('aria-label'),
+   rows:document.querySelectorAll('#mmTable tbody tr[data-path]').length,
+  }));
+  assert.equal(badgeState.sameBtn,true);
+  assert.equal(badgeState.sameRow,true);
+  assert.equal(badgeState.focused,true);
+  assert.equal(badgeState.pressed,'true');
+  assert(badgeState.aria.includes('试跑状态')&&badgeState.aria.includes('已测'));
+  assert.equal(badgeState.rows,2);
   const marks=await page.evaluate(()=>JSON.parse(localStorage.getItem('cft-model-trial-marks-v1')||'{}'));
   assert.equal(Object.keys(marks).length,1);
   const storedKey=Object.keys(marks)[0];assert(storedKey.includes('todayckpt.safetensors'));
-  ok('待测标记显示、点击切换已测并写入 localStorage');
+  ok('待测徽标键盘切换原地更新、保留焦点与行 DOM');
   // 清除时间筛选：全部 5 行、无分组行；已测徽标保留，旧模型不显示待测，14 天内回退/历史模型显示待测
   await chooseFilter('#mmTimeF','');
   assert.equal(await page.evaluate(()=>state.display.length),5);
@@ -94,7 +163,34 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   assert.equal(await page.locator('#mmTable .mm-trial-badge.done').count(),1);
   assert.equal(await page.locator('#mmTable tbody tr[data-path*="OldLora"] .mm-trial-badge').count(),0);
   assert.equal(await page.locator('#mmTable .mm-trial-badge.pending').count(),3);
-  ok('清除筛选恢复全部模型，已测保留、旧模型不显示待测');
+  assert.equal(await page.locator('#statusText').textContent(),'');
+  ok('清除筛选恢复全部模型，已测保留、旧模型不显示待测，时间状态不残留');
+  // 文件下载后被替换：时间列带来源标识与替换提示
+  await page.evaluate(()=>{
+   const r=state.models.find(x=>x.name==='TodayCkpt.safetensors');
+   Object.assign(r,{downloaded_replaced:true,downloaded_src:'mtime'});
+   applyMmFilter();
+  });
+  const replacedCell=page.locator('#mmTable tbody tr[data-path*="TodayCkpt"] td.c-time');
+  assert.equal(await replacedCell.getAttribute('data-download-replaced'),'true');
+  assert.equal(await replacedCell.getAttribute('data-download-src'),'mtime');
+  assert.equal(await replacedCell.getAttribute('data-tip'),await page.evaluate(()=>CFTI18n.t('models.time.srcReplaced')));
+  await page.evaluate(()=>{
+   const r=state.models.find(x=>x.name==='TodayCkpt.safetensors');
+   Object.assign(r,{downloaded_replaced:false,downloaded_src:'history'});
+   applyMmFilter();
+  });
+  assert.equal(await page.locator('#mmTable tbody tr[data-path*="TodayCkpt"] td.c-time').getAttribute('data-download-replaced'),null);
+  ok('下载后被替换的时间列标识与 tooltip');
+  // 语言切换后动态状态与分组重绘
+  await chooseFilter('#mmTimeF','today');
+  await page.evaluate(()=>{CFTI18n.apply('en');window.dispatchEvent(new CustomEvent('cft:language-changed',{detail:{locale:'en'}}));});
+  await page.waitForFunction(()=>document.querySelector('#statusText').textContent.includes('Download time:'));
+  assert((await page.locator('#mmTimeSummary').textContent()).includes('Checkpoints'));
+  await page.evaluate(()=>{CFTI18n.apply('zh-CN');window.dispatchEvent(new CustomEvent('cft:language-changed',{detail:{locale:'zh-CN'}}));});
+  await page.waitForFunction(()=>document.querySelector('#statusText').textContent.includes('下载时间'));
+  await chooseFilter('#mmTimeF','');
+  ok('切换语言后时间筛选状态与分组文案同步更新');
   // 公开标记 API 与筛选切换重置页码
   await page.evaluate(()=>{window.CFTModelTrial.markDone('D:/Demo/models/OldLora.safetensors');state.mmPage=5;});
   assert.equal(await page.evaluate(()=>window.CFTModelTrial.isDone('D:/Demo/models/OldLora.safetensors')),true);
@@ -122,6 +218,23 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   await chooseFilter('#mmTimeF','');
   assert.equal(await page.locator('#mmTable tbody tr[data-path*="OldLora"] .mm-trial-badge.done').count(),1);
   ok('工作流试跑完成自动回写已测标记并刷新卡片徽标');
+  // localStorage 写入失败：状态回滚、徽标不变、明确提示
+  const failState=await page.evaluate(()=>{
+   const row=state.models.find(r=>r.name==='TodayLora.safetensors');
+   const root=[...document.querySelectorAll('#mmTable tbody tr[data-path]')].find(tr=>tr.dataset.path===row.path);
+   const btn=root&&root.querySelector('.mm-trial-badge');
+   if(!btn) return {missing:true};
+   const original=Storage.prototype.setItem;
+   Storage.prototype.setItem=function(k,v){if(k==='cft-model-trial-marks-v1')throw new Error('quota');return original.call(this,k,v);};
+   try{window.CFTModelTrial.markDone(row.path);}finally{Storage.prototype.setItem=original;}
+   return {done:window.CFTModelTrial.isDone(row.path),sameBtn:root.contains(btn)&&btn.classList.contains('pending'),
+    status:document.querySelector('#statusText').textContent,toast:document.querySelector('#toast')?.textContent||''};
+  });
+  assert.equal(failState.missing,undefined,JSON.stringify(failState));
+  assert.equal(failState.done,false);
+  assert.equal(failState.sameBtn,true);
+  assert(failState.status.includes('无法保存待测标记'),failState.status);
+  ok('localStorage 写入失败时徽标回滚并明确提示');
   await page.setViewportSize({width:420,height:850});await page.waitForTimeout(120);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
   ok('窄窗口模型列表无横向溢出');

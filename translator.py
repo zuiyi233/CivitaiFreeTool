@@ -239,7 +239,6 @@ def _ai_batch(texts, cfg, timeout):
 
 def _timed_ai_batch(texts, cfg, timeout):
     """批量翻译的耗时与成败只进运行日志，不带原文、模型名或凭据。"""
-    import time
     provider, _base, _model = provider_config(cfg)
     started = time.monotonic()
     ok = False
@@ -284,19 +283,32 @@ def translate(text, appid=None, key=None, timeout=30, cfg=None, strict=False):
                 m = re.match(r"^(\s*(?:[-*+] |#{1,6} |> |\d+[.)] )?)(.*?)(\s*)$", value, re.S)
                 if m and m[2]: slots.append((i, m[2], m[1], m[3]))
         texts = [s[1] for s in slots]
+        deadline = time.monotonic() + max(0.1, float(timeout))
+
+        def remaining_budget():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("translation.timeout")
+            return remaining
+
         if provider in PROVIDERS:
             output = []
-            deadline = time.monotonic() + max(0.1, float(timeout))
             for batch in _batch_segments(texts):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise ValueError("translation.timeout")
-                output.extend(_timed_ai_batch(batch, cfg, remaining))
+                output.extend(_timed_ai_batch(batch, cfg, remaining_budget()))
         elif provider in ("mymemory", "baidu"):
             output = []
             for value in texts:
-                fn = (lambda s: baidu_translate(s, appid or cfg.get("baidu_appid"), key or cfg.get("baidu_key"), timeout=timeout)) if provider == "baidu" else _mymemory
-                output.append("".join(fn(value[i:i+450]) or value[i:i+450] for i in range(0, len(value), 450)))
+                chunks = []
+                for i in range(0, len(value), 450):
+                    chunk = value[i:i+450]
+                    remaining = remaining_budget()
+                    if provider == "baidu":
+                        translated = baidu_translate(chunk, appid or cfg.get("baidu_appid"), key or cfg.get("baidu_key"), timeout=remaining)
+                    else:
+                        translated = _mymemory(chunk, timeout=remaining)
+                    chunks.append(translated or chunk)
+                    remaining_budget()
+                output.append("".join(chunks))
         else:
             raise ValueError("translation.provider")
         result = doc.parts if doc else parts
@@ -310,12 +322,22 @@ def translate(text, appid=None, key=None, timeout=30, cfg=None, strict=False):
         return text
 
 
-@lru_cache(maxsize=512)
-def _mymemory(text):
+def _mymemory_fetch(text, timeout):
     url = "https://api.mymemory.translated.net/get?q=%s&langpair=en|zh-CN" % urllib.parse.quote(text)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=max(0.05, float(timeout))) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     if data.get("responseStatus", 200) != 200:
         raise RuntimeError("translation.quota")
     return html.unescape((data.get("responseData") or {}).get("translatedText") or "")
+
+
+@lru_cache(maxsize=512)
+def _mymemory_cached(text):
+    return _mymemory_fetch(text, 10)
+
+
+def _mymemory(text, timeout=10):
+    if float(timeout) >= 10:
+        return _mymemory_cached(text)
+    return _mymemory_fetch(text, timeout)

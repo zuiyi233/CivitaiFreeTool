@@ -506,11 +506,9 @@ async def _handle_translate(request):
     except Exception:
         return web.json_response({"ok": False, "msg": "bad body"}, status=400)
     texts = body.get("texts")
-    if not isinstance(texts, list) or not 1 <= len(texts) <= 20:
-        return web.json_response({"ok": False, "msg": "texts 需为 1-20 条字符串"}, status=400)
-    texts = [t[:4000] for t in texts if isinstance(t, str)]
-    if not texts:
-        return web.json_response({"ok": False, "msg": "texts 为空"}, status=400)
+    if (not isinstance(texts, list) or not 1 <= len(texts) <= 20
+            or any(not isinstance(t, str) or len(t) > 4000 for t in texts)):
+        return web.json_response({"ok": False, "msg": "texts 需为 1-20 条字符串（每条不超过 4000 字）"}, status=400)
     loop = asyncio.get_running_loop()
     result = await loop.run_in_executor(None, desktop_bridge.translate, texts)
     ok, data = result[0], result[1]
@@ -518,9 +516,13 @@ async def _handle_translate(request):
     if not ok:
         return web.json_response({"ok": False, "desktop": False, "msg": data})
     payload = {"ok": True, "items": data}
-    if meta.get("partial"):
-        payload.update({"partial": True, "failed": int(meta.get("failed") or 0),
-                        "failed_indexes": meta.get("failed_indexes") or []})
+    failed = meta.get("failed")
+    indexes = meta.get("failed_indexes")
+    if (meta.get("partial") and type(failed) is int and 0 < failed < len(data)
+            and isinstance(indexes, list) and len(indexes) == failed
+            and len(set(indexes)) == failed
+            and all(type(i) is int and 0 <= i < len(data) for i in indexes)):
+        payload.update({"partial": True, "failed": failed, "failed_indexes": indexes})
     return web.json_response(payload)
 
 

@@ -252,6 +252,52 @@ class RouteTests(unittest.TestCase):
         self.assertTrue(route["data"]["ok"])
         self.assertEqual(route["data"]["items"], ["你好"])
 
+    def test_translate_rejects_invalid_payloads(self):
+        for payload in ({"texts": "Hello"}, {"texts": []}, {"texts": ["a"] * 21},
+                        {"texts": [1]}, {"texts": ["Hello", None]}, {"texts": ["x" * 4001]}):
+            with self.subTest(payload=str(payload)[:40]):
+                route = self.call("POST", "/cft/translate", payload)
+                self.assertEqual(route["status"], 400)
+                self.assertFalse(route["data"]["ok"])
+
+    def test_translate_bridge_rejects_malformed_partial(self):
+        bridge = self.routes_lora.desktop_bridge
+        cases = [
+            {"ok": True, "items": ["你好"]},
+            {"ok": True, "items": ["你好", 1]},
+            {"ok": False, "items": ["你好", "World"], "failed": True, "failed_indexes": [1]},
+            {"ok": False, "items": ["你好", "World"], "failed": 1, "failed_indexes": [0, 0]},
+            {"ok": False, "items": ["你好", "World"], "failed": 1, "failed_indexes": [2]},
+            {"ok": False, "items": ["你好", "World"], "failed": 1, "failed_indexes": [1, 0]},
+            {"ok": False, "items": ["你好", "World"], "failed": 0, "failed_indexes": []},
+            {"ok": False, "items": ["你好", "World"], "failed": 2, "failed_indexes": [0, 1]},
+            {"ok": False, "items": "你好", "failed": 1, "failed_indexes": [1]},
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw), patch.object(bridge, "_rpc", return_value=json.dumps(raw)):
+                ok, data = bridge.translate(["Hello", "World"])
+                self.assertFalse(ok)
+                self.assertIsInstance(data, str)
+                self.assertTrue("翻译返回格式异常" in data or "翻译服务不可用" in data)
+
+    def test_translate_route_ignores_malformed_partial_meta(self):
+        bridge = self.routes_lora.desktop_bridge
+        cases = [
+            {"partial": True, "failed": 1, "failed_indexes": [0, 0]},
+            {"partial": True, "failed": 2, "failed_indexes": [0, 1]},
+            {"partial": True, "failed": True, "failed_indexes": [1]},
+            {"partial": True, "failed": 1, "failed_indexes": [2]},
+            {"partial": True, "failed": 1},
+        ]
+        for meta in cases:
+            with self.subTest(meta=meta), patch.object(
+                    bridge, "translate", return_value=(True, ["你好", "World"], meta)):
+                route = self.call("POST", "/cft/translate", {"texts": ["Hello", "World"]})
+                self.assertTrue(route["data"]["ok"])
+                self.assertNotIn("partial", route["data"])
+                self.assertNotIn("failed_indexes", route["data"])
+                self.assertEqual(route["data"]["items"], ["你好", "World"])
+
     def test_translate_partial_failure_returns_items_and_failed_count(self):
         bridge = self.routes_lora.desktop_bridge
         partial = {"ok": False, "items": ["你好", "World"], "failed": 1,
@@ -295,6 +341,14 @@ class ImageRouteTests(RouteTests):
         self.assertEqual(lib["data"]["src"], "output")
         self.assertEqual(lib["data"]["total"], 1)
         self.assertEqual(lib["data"]["items"][0]["src"], "output")
+
+    def test_translate_rejects_invalid_payloads(self):
+        for payload in ({"texts": "Hello"}, {"texts": []}, {"texts": ["a"] * 21},
+                        {"texts": [1]}, {"texts": ["x" * 4001]}):
+            with self.subTest(payload=str(payload)[:40]):
+                route = self.call("POST", "/cftimg/translate", payload)
+                self.assertEqual(route["status"], 400)
+                self.assertFalse(route["data"]["ok"])
 
     def test_collect_missing_file_is_explicit(self):
         out = self.call("POST", "/cftimg/collect", {"items": [

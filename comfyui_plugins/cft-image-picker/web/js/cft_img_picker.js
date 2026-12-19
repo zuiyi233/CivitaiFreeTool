@@ -65,10 +65,17 @@ async function translateText(text) {
   if (!source.trim()) return "";
   if (ZH_CACHE.has(source)) return ZH_CACHE.get(source);
   try {
+    const chunks = [];
+    for (let i = 0; i < source.length; i += 4000) chunks.push(source.slice(i, i + 4000));
+    if (chunks.length > 20) return "";
     const r = await fetch("/cftimg/translate", {
-      method: "POST", body: JSON.stringify({ texts: [source] }) });
+      method: "POST", body: JSON.stringify({ texts: chunks }) });
     const d = await r.json();
-    if (d?.ok && d.items?.[0]) { ZH_CACHE.set(source, d.items[0]); return d.items[0]; }
+    if (d?.ok && !d.partial && Array.isArray(d.items) && d.items.length === chunks.length
+        && d.items.every((item) => typeof item === "string")) {
+      const translated = d.items.join("");
+      if (translated) { ZH_CACHE.set(source, translated); return translated; }
+    }
     return "";
   } catch { return ""; }
 }

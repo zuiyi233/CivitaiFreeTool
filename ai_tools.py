@@ -1142,13 +1142,27 @@ def execute_tool(name, arguments, api, ctx, dispatch_fn):
                                         "msg": "翻译服务未返回结果",
                                         "hint": "检查桌面端「设置 → 翻译」；不要把原文当译文",
                                         "detail": failure.get("msg")}, t0)
-            if not isinstance(data, dict) or data.get("ok") is not True:
+            if not isinstance(data, dict):
+                return _err(name, 502, {"code": "internal_error",
+                                        "msg": "翻译服务未返回结果",
+                                        "hint": "检查桌面端「设置 → 翻译」；不要把原文当译文"}, t0)
+            items = data.get("items")
+            if data.get("ok") is not True:
+                failed = data.get("failed")
+                indexes = data.get("failed_indexes")
+                if (isinstance(items, list) and len(items) == len(texts)
+                        and all(isinstance(v, str) for v in items)
+                        and type(failed) is int and 0 < failed < len(texts)
+                        and isinstance(indexes, list) and len(indexes) == failed
+                        and len(set(indexes)) == failed
+                        and all(type(i) is int and 0 <= i < len(texts) for i in indexes)):
+                    return _ok(name, {"items": items, "partial": True, "failed": failed,
+                                      "failed_indexes": indexes}, t0=t0)
                 return _err(name, 502, {"code": "network_error",
                                         "msg": "翻译服务失败，不能把原文冒充译文",
                                         "hint": "检查桌面端「设置 → 翻译」；调用方应显示失败而不是原文",
-                                        "desktop": bool(data.get("desktop")) if isinstance(data, dict) else False}, t0)
-            items = data.get("items")
-            if not isinstance(items, list) or len(items) != len(texts):
+                                        "desktop": bool(data.get("desktop"))}, t0)
+            if not isinstance(items, list) or len(items) != len(texts) or any(not isinstance(v, str) for v in items):
                 return _err(name, 502, {"code": "internal_error",
                                         "msg": "翻译返回条数不匹配"}, t0)
             return _ok(name, {"items": items}, t0=t0)

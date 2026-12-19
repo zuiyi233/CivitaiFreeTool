@@ -114,6 +114,51 @@ class AiToolsTest(unittest.TestCase):
         self.assertTrue(out["desktop"])
         self.assertNotIn("data", out)
 
+    def test_translate_text_returns_validated_partial(self):
+        class Api:
+            def translate_texts(self, texts):
+                return json.dumps({"ok": False, "desktop": True, "msg": "translation.partial",
+                                   "items": ["你好", "World"], "failed": 1, "failed_indexes": [1]})
+
+        st, out = ai_tools.execute_tool(
+            "cft_translate_text", {"texts": ["Hello", "World"]}, Api(), {}, FakeDispatch())
+        self.assertEqual(st, 200, out)
+        self.assertEqual(out["data"], {"items": ["你好", "World"], "partial": True,
+                                       "failed": 1, "failed_indexes": [1]})
+
+    def test_translate_text_rejects_malformed_partial(self):
+        cases = [
+            {"ok": False, "items": ["你好", "World"], "failed": 1, "failed_indexes": [0, 0]},
+            {"ok": False, "items": ["你好", "World"], "failed": 1, "failed_indexes": [2]},
+            {"ok": False, "items": ["你好", "World"], "failed": True, "failed_indexes": [1]},
+            {"ok": False, "items": ["你好", "World"], "failed": 0, "failed_indexes": []},
+            {"ok": False, "items": ["你好", "World"], "failed": 2, "failed_indexes": [0, 1]},
+            {"ok": False, "items": ["你好"], "failed": 1, "failed_indexes": [1]},
+            {"ok": False, "items": ["你好", None], "failed": 1, "failed_indexes": [1]},
+            {"ok": False, "msg": "translation.failed"},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                class Api:
+                    def translate_texts(self, texts):
+                        return json.dumps(payload)
+
+                st, out = ai_tools.execute_tool(
+                    "cft_translate_text", {"texts": ["Hello", "World"]}, Api(), {}, FakeDispatch())
+                self.assertEqual(st, 502, out)
+                self.assertEqual(out["code"], "network_error")
+                self.assertNotIn("data", out)
+
+    def test_translate_text_rejects_desktop_invalid_input(self):
+        class Api:
+            def translate_texts(self, texts):
+                return json.dumps({"ok": False, "desktop": True, "msg": "translation.invalid_input"})
+
+        st, out = ai_tools.execute_tool(
+            "cft_translate_text", {"texts": ["Hello"]}, Api(), {}, FakeDispatch())
+        self.assertEqual(st, 502)
+        self.assertEqual(out["code"], "network_error")
+
     def test_translate_text_rejects_empty_and_non_string_inputs(self):
         for texts in ([], [""], [1], ["a"] * 21, ["a" * 4001]):
             with self.subTest(texts=texts):

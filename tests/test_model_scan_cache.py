@@ -143,6 +143,86 @@ class DownloadTimestampTests(unittest.TestCase):
         history.append({"status": "done", "file_path": path, "finished_at": 1766200000})
         self.assertEqual(api._scan_rows_payload()[0]["downloaded_at"], 1766200000)
 
+    def test_history_index_is_cached_by_downloader_revision(self):
+        path = os.path.join("D:", "models", "loras", "new.safetensors")
+        history = [{"status": "done", "file_path": path, "finished_at": 1766000000, "total": 100}]
+
+        class DL:
+            history_revision = 1
+
+            def __init__(self):
+                self.calls = 0
+
+            def get_history(self):
+                self.calls += 1
+                return list(history)
+
+        dl = DL()
+        api = webui.Api.__new__(webui.Api)
+        api.dl = dl
+        api.mm_scan_state = {"rows": [{"path": path, "name": "new", "size": 100, "mtime": 1700000000}]}
+        api.model_rows = api.mm_scan_state["rows"]
+        self.assertEqual(api._scan_rows_payload()[0]["downloaded_at"], 1766000000)
+        self.assertEqual(api._scan_rows_payload()[0]["downloaded_at"], 1766000000)
+        self.assertEqual(dl.calls, 1)
+
+        history.append({"status": "done", "file_path": path, "finished_at": 1766100000, "total": 100})
+        dl.history_revision = 2
+        row = api._scan_rows_payload()[0]
+        self.assertEqual(dl.calls, 2)
+        self.assertEqual(row["downloaded_at"], 1766100000)
+        self.assertTrue(row["downloaded_redownloaded"])
+        self.assertEqual(api._scan_rows_payload()[0]["downloaded_at"], 1766100000)
+        self.assertEqual(dl.calls, 2)
+
+    def test_replaced_file_falls_back_to_mtime_and_marks_flags(self):
+        path = os.path.join("D:", "models", "loras", "new.safetensors")
+        history = [{"status": "done", "file_path": path, "finished_at": 1766000000, "total": 100}]
+        api = self.api(history)
+        api.mm_scan_state = {"rows": [{"path": path, "name": "new", "size": 100, "mtime": 1766000000}]}
+        api.model_rows = api.mm_scan_state["rows"]
+        trusted = api._scan_rows_payload()[0]
+        self.assertEqual(trusted["downloaded_src"], "history")
+        self.assertEqual(trusted["downloaded_at"], 1766000000)
+        self.assertFalse(trusted["downloaded_replaced"])
+        self.assertFalse(trusted["downloaded_redownloaded"])
+
+        # 同路径文件大小与历史 total 不一致：视为下载后被替换，回退 mtime
+        api.mm_scan_state["rows"][0].update(size=200, mtime=1766500000)
+        replaced = api._scan_rows_payload()[0]
+        self.assertTrue(replaced["downloaded_replaced"])
+        self.assertEqual(replaced["downloaded_src"], "mtime")
+        self.assertEqual(replaced["downloaded_at"], 1766500000)
+
+        # 文件 mtime 晚于 finished_at 超过允许偏差（120 秒）同样视为替换
+        api.mm_scan_state["rows"][0].update(size=100, mtime=1766000121)
+        late = api._scan_rows_payload()[0]
+        self.assertTrue(late["downloaded_replaced"])
+        self.assertEqual(late["downloaded_src"], "mtime")
+        self.assertEqual(late["downloaded_at"], 1766000121)
+
+        api.mm_scan_state["rows"][0].update(mtime=1766000100)
+        skew = api._scan_rows_payload()[0]
+        self.assertFalse(skew["downloaded_replaced"])
+        self.assertEqual(skew["downloaded_src"], "history")
+
+    def test_redownloaded_counts_only_valid_done_rows(self):
+        path = os.path.join("D:", "models", "loras", "twice.safetensors")
+        history = [
+            {"status": "done", "file_path": path, "finished_at": 1766000000, "total": 100},
+            {"status": "error", "file_path": path, "finished_at": 1766050000, "total": 100},
+            {"status": "done", "file_path": path, "finished_at": 1766100000, "total": 100},
+            {"status": "done", "file_path": path, "finished_at": 1766200000,
+             "verification_status": "mismatch", "total": 100},
+            {"status": "done", "file_path": path, "finished_at": 1766300000000, "total": 100},
+        ]
+        api = self.api(history)
+        api.mm_scan_state = {"rows": [{"path": path, "name": "twice", "size": 100, "mtime": 1700000000}]}
+        api.model_rows = api.mm_scan_state["rows"]
+        row = api._scan_rows_payload()[0]
+        self.assertTrue(row["downloaded_redownloaded"])
+        self.assertEqual(row["downloaded_at"], 1766300000.0)
+
     def test_library_page_recent_sort_uses_downloaded_at(self):
         newer_file = os.path.join("D:", "models", "loras", "a.safetensors")
         newer_download = os.path.join("D:", "models", "loras", "b.safetensors")

@@ -188,6 +188,7 @@ class Downloader:
         self._loaded = False
         self.history = {str(row["id"]): row for row in config.load_history()
                         if isinstance(row, dict) and row.get("id")}
+        self.history_revision = 0
         # 已删除历史记录的墓碑：拦住 in-flight 的 _notify 在 pop 之后把同一行写回来。
         # OrderedDict 当有界有序集合用（只留最近 2000 个 id）。
         self._dropped_history = OrderedDict()
@@ -297,7 +298,8 @@ class Downloader:
                     self._pause_events.pop(key, None)
                     self._cancel_events.pop(key, None)
                     dropped_tasks.append(key)
-                self.history.pop(key, None)
+                if self.history.pop(key, None) is not None:
+                    self.history_revision = int(getattr(self, "history_revision", 0)) + 1
                 self._dropped_history[key] = None   # 拦住 in-flight 的 _notify 把记录写回
                 self._dropped_history.move_to_end(key)
                 removed.append(key)
@@ -886,7 +888,7 @@ class Downloader:
             # 记录刚被用户删除，而这条任务的 _notify 还在路上：不能再写回来
             return
         previous = self.history.get(task.id, {})
-        self.history[task.id] = {
+        row = {
             **previous,
             "id": task.id, "filename": task.filename, "dest_dir": task.dest_dir,
             "file_path": os.path.join(task.dest_dir, task.filename),
@@ -919,6 +921,9 @@ class Downloader:
             "routed_dir": (task.info or {}).get("routed_dir", ""),
             "route_reason": (task.info or {}).get("route_reason", ""),
         }
+        if row != previous:
+            self.history[task.id] = row
+            self.history_revision = int(getattr(self, "history_revision", 0)) + 1
 
     def get_history(self):
         with self._lock:
@@ -932,10 +937,14 @@ class Downloader:
             for task in self.tasks:
                 if os.path.normcase(os.path.abspath(os.path.join(task.dest_dir, task.filename))) == old:
                     task.dest_dir, task.filename = os.path.dirname(new_path), os.path.basename(new_path)
+            changed = False
             for row in self.history.values():
                 current = row.get("file_path") or os.path.join(row.get("dest_dir", ""), row.get("filename", ""))
                 if os.path.normcase(os.path.abspath(current)) == old:
                     row.update(file_path=new_path, dest_dir=os.path.dirname(new_path), filename=os.path.basename(new_path))
+                    changed = True
+            if changed:
+                self.history_revision = int(getattr(self, "history_revision", 0)) + 1
         self.save_tasks()
 
     # ---------- 内部 ----------

@@ -30,6 +30,9 @@ MAX_MODEL_SCAN_CACHE_BYTES = 64 * 1024 * 1024
 # translate_texts 被插件 RPC 以 60 秒超时调用；桌面端总预算留出回传余量，
 # 避免 plain 协议逐条串行时插件先超时、桌面线程还被占住。
 TRANSLATE_TEXTS_BUDGET_SECONDS = 45.0
+TRANSLATE_TEXTS_MAX_ITEMS = 20
+TRANSLATE_TEXTS_MAX_CHARS = 4000
+DOWNLOAD_HISTORY_MTIME_SKEW_SECONDS = 120.0
 
 from functools import wraps
 
@@ -4396,6 +4399,7 @@ class Api:
                         "_folder_rel": f['rel'],
                         "type_filter": category, "type_source": category_source,
                         "path": f["path"], "name": f["name"], "size": f["size"],
+                        "_path_key": os.path.normcase(os.path.abspath(str(f["path"]))),
                         "mtime": f.get("mtime") or 0,
                         "type": meta.get("type", ""),
                         "base": meta.get("baseModel") or meta.get("base_model", ""),
@@ -4551,16 +4555,21 @@ class Api:
                 "roots": list(self.mm_scan_state.get("roots") or [])}
 
     def _download_history_index(self):
-        """已完成下载的落盘路径 -> 最近一次完成时间（epoch 秒）。
+        """已完成下载的落盘路径 -> {stamp, size, count}，按下载历史 revision 缓存。
 
         只认 status=done 且哈希校验不是 mismatch 的历史行；路径按 normcase+abspath
-        匹配（relocate 会同步更新历史行 file_path）。同一文件重复下载取最新一次，
-        这样「今天下载」能把重新下载的旧文件也算进来。
+        匹配（relocate 会同步更新历史行 file_path）。同一文件重复下载取最新一次并记录
+        成功次数，供「重下过的模型」筛选；不直接改扫描缓存快照。
         """
-        index = {}
         downloader_obj = getattr(self, "dl", None)
         if downloader_obj is None:
-            return index
+            return {}
+        revision = getattr(downloader_obj, "history_revision", None)
+        cached = getattr(self, "_download_history_cache", None)
+        if (revision is not None and isinstance(cached, tuple) and cached[0] is downloader_obj
+                and cached[1] == revision):
+            return cached[2]
+        index = {}
         try:
             history = downloader_obj.get_history()
         except Exception:
@@ -4574,34 +4583,76 @@ class Api:
                 stamp = float(row.get("finished_at") or row.get("updated_at") or 0)
             except (TypeError, ValueError):
                 continue
+            if stamp > 1e12:
+                stamp /= 1000.0
             if stamp <= 0:
                 continue
             path = row.get("file_path") or os.path.join(row.get("dest_dir") or "", row.get("filename") or "")
             if not path:
                 continue
             key = os.path.normcase(os.path.abspath(str(path)))
-            if stamp > index.get(key, 0):
-                index[key] = stamp
+            try:
+                size = int(float(row.get("total") or 0))
+            except (TypeError, ValueError):
+                size = 0
+            item = index.get(key)
+            if item is None:
+                index[key] = {"stamp": stamp, "size": max(0, size), "count": 1}
+            else:
+                item["count"] += 1
+                if stamp > item["stamp"]:
+                    item["stamp"] = stamp
+                    item["size"] = max(0, size)
+        if revision is not None:
+            self._download_history_cache = (downloader_obj, revision, index)
         return index
+
+    @staticmethod
+    def _trusted_download_time(hist, row):
+        """返回 (可信历史完成时间, 是否检测到下载后文件被改/被替换)。"""
+        if not hist:
+            return 0.0, False
+        stamp = float(hist.get("stamp") or 0)
+        hist_size = int(hist.get("size") or 0)
+        try:
+            row_size = int(row.get("size") or 0)
+        except (TypeError, ValueError):
+            row_size = 0
+        if hist_size > 0 and row_size > 0 and hist_size != row_size:
+            return 0.0, True
+        try:
+            mtime = float(row.get("mtime") or 0)
+        except (TypeError, ValueError):
+            mtime = 0.0
+        if mtime > 1e12:
+            mtime /= 1000.0
+        if mtime > 0 and stamp > 0 and mtime > stamp + DOWNLOAD_HISTORY_MTIME_SKEW_SECONDS:
+            return 0.0, True
+        return stamp, False
 
     def _scan_rows_payload(self):
         """资源库精简行（内部共用）：网页/扩展/插件读到的字段保持一份定义。
 
         downloaded_at 在读取时从下载历史动态合入（而不是写进扫描缓存快照），
         新下载/重下/移动后无需等待重新扫描即可看到可信下载时间；没有历史记录的
-        旧文件回退到文件 mtime，并用 downloaded_src 标明来源。
+        旧文件回退到文件 mtime，并用 downloaded_src 标明来源。历史记录与当前
+        文件大小/修改时间明显冲突时视为下载后被替换，同样回退 mtime。
         """
         history_index = self._download_history_index()
         rows = []
         for r in self.mm_scan_state.get('rows', self.model_rows):
             path = r.get("path", "")
             mtime = r.get("mtime") or 0
-            hist_stamp = history_index.get(os.path.normcase(os.path.abspath(str(path)))) if path else None
+            path_key = r.get("_path_key") or (os.path.normcase(os.path.abspath(str(path))) if path else "")
+            hist = history_index.get(path_key) if path_key else None
+            hist_stamp, replaced = self._trusted_download_time(hist, r)
             rows.append({
                 "path": path, "name": r.get("name", ""),
                 "size": r.get("size", 0), "mtime": mtime,
                 "downloaded_at": hist_stamp if hist_stamp else mtime,
                 "downloaded_src": "history" if hist_stamp else ("mtime" if mtime else ""),
+                "downloaded_replaced": replaced,
+                "downloaded_redownloaded": bool(hist and int(hist.get("count") or 0) > 1),
                 "type": r.get("type", ""), "base": r.get("base", ""),
                 "type_filter": r.get("type_filter") or model_filters.model_category(r.get("type"), r.get("path"))[0],
                 "type_source": r.get("type_source", ""),
@@ -16554,7 +16605,10 @@ class Api:
         翻译失败必须显式返回 ok=false，绝不能把原文冒充译文；调用方据此提示用户。
         上限 20 条 / 单条 4000 字，避免把整篇简介塞进一次调用。
         """
-        items = [value[:4000] for value in (texts or []) if isinstance(value, str)][:20]
+        if (not isinstance(texts, list) or not 1 <= len(texts) <= TRANSLATE_TEXTS_MAX_ITEMS
+                or any(not isinstance(value, str) or len(value) > TRANSLATE_TEXTS_MAX_CHARS for value in texts)):
+            return json.dumps({"ok": False, "desktop": True, "msg": "translation.invalid_input"}, ensure_ascii=False)
+        items = list(texts)
         out, failed_indexes = [], []
         deadline = time.monotonic() + TRANSLATE_TEXTS_BUDGET_SECONDS
         for index, text in enumerate(items):

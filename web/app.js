@@ -2112,6 +2112,7 @@ function renderMm() {
   const listKey=mmViewStamp(rows)+'|'+(grouped?'g':'f');if(tbody.dataset.cacheKey===listKey&&tbody.dataset.rendering==='false'&&tbody.children.length){mmSyncCachedSelection(tbody);mmApplyCols();return;}tbody.dataset.cacheKey=listKey;
   const rowHtml = (r, i) => {
     const rel = root ? r.path.replace(root.replace(/\\/g, "/"), "").replace(/^\//, "") : r.path;
+    const timeTipKey = r.downloaded_src === "history" ? "models.time.srcHistory" : (r.downloaded_replaced ? "models.time.srcReplaced" : "models.time.srcMtime");
     return '<tr '+(window.CFTModelCards?.cardAttributes(r)||'')+' data-idx="' + (i+(window.CFTModelManagement?.offset()||0)) + '" data-path="' + esc(r.path) + '" class="' + (state.mmChecked.has(r.path) ? "sel-row" : "") + (normalizedModelPath(state.historyFocusPath)===normalizedModelPath(r.path)?" history-focus":"") + '">' +
       '<td class="cell-sel" data-col="sel">' + (state.mmChecked.has(r.path) ? '<span class="cbox on"></span>' : '<span class="cbox"></span>') + "</td>" +
       "<td class='c-name' data-col='name'><div class='ml-wrap'>" +
@@ -2127,11 +2128,11 @@ function renderMm() {
       "<td class='c-ver' data-col='ver'>" + esc(r.ver || "-") + "</td>" +
       "<td data-col='update'>" + ((r.upd && (r.upd.has_update || r.upd.other_base)) ? '<span class="st-mini upd">' + _icon("alert") + '有更新</span>' : (r.upd ? '<span class="st-mini ok">' + _icon("check") + '已最新</span>' : '<span class="st-mini none">未检查</span>')) + "</td>" +
       "<td data-col='hash'>" + esc(r.hash || "-") + "</td>" +
-      "<td data-col='size'>" + fmtSize(r.size) + "</td><td class='c-time' data-col='mtime' data-tip='" + esc(CFTI18n.t(r.downloaded_src === "history" ? "models.time.srcHistory" : "models.time.srcMtime")) + "'>" + fmtTime(mmRowDownloadTs(r)) + "</td>" +
+      "<td data-col='size'>" + fmtSize(r.size) + "</td><td class='c-time' data-col='mtime' data-download-src='" + esc(r.downloaded_src || "") + "'" + (r.downloaded_replaced ? " data-download-replaced='true'" : "") + " data-tip='" + esc(CFTI18n.t(timeTipKey)) + "'>" + fmtTime(mmRowDownloadTs(r)) + "</td>" +
       "<td class='c-path' data-col='path' data-full='" + esc(rel.replace(/[^\\/]+$/, "")) + "' data-tip='" + esc(r.path) + "'>" + esc(short(rel.replace(/[^\\/]+$/, ""), 26) || "\\") + "</td></tr>";
   };
   const listVersion=mmMasonryRenderVersion;let listOffset=0,lastListGroup=null;tbody.replaceChildren();tbody.dataset.rendering='true';if(rows.length>32){const height=({1:42,2:58,3:78})[document.documentElement.dataset.modelListSize]||78;tbody.style.minHeight=(rows.length*(height+8)+25)+'px';}mmStartThumbs(tbody);
-  const appendRows=()=>{if(listVersion!==mmMasonryRenderVersion||state.mmView!=='list')return;const end=Math.min(rows.length,listOffset+8),part=document.createElement('tbody');let chunkHtml="";for(let i=listOffset;i<end;i++){const r=rows[i];if(grouped){const gk=mmGroupKey(r);if(gk!==lastListGroup){chunkHtml+=mmGroupHeaderHtml(r,groupCounts,true);lastListGroup=gk;}}chunkHtml+=rowHtml(r,i);}part.innerHTML=chunkHtml;const created=[...part.children];tbody.append(...created);const hiddenRows=new Set(JSON.parse($('#mmTable').dataset.hiddenColumns||'[]'));for(const row of created){if(!row.dataset.path)continue;for(const td of row.querySelectorAll('[data-col]'))if(hiddenRows.has(td.dataset.col))td.style.display='none';mmObserveThumbs(row);}listOffset=end;
+  const appendRows=()=>{if(listVersion!==mmMasonryRenderVersion||state.mmView!=='list')return;const end=Math.min(rows.length,listOffset+8),part=document.createElement('tbody');let chunkHtml="";for(let i=listOffset;i<end;i++){const r=rows[i];if(grouped){const gk=mmGroupKey(r);if(gk!==lastListGroup){chunkHtml+=mmGroupHeaderHtml(r,groupCounts,true,mmVisibleColSpan());lastListGroup=gk;}}chunkHtml+=rowHtml(r,i);}part.innerHTML=chunkHtml;const created=[...part.children];tbody.append(...created);const hiddenRows=new Set(JSON.parse($('#mmTable').dataset.hiddenColumns||'[]'));for(const row of created){if(!row.dataset.path)continue;for(const td of row.querySelectorAll('[data-col]'))if(hiddenRows.has(td.dataset.col))td.style.display='none';mmObserveThumbs(row);}listOffset=end;
     if(listOffset<rows.length)requestAnimationFrame(appendRows);else{tbody.dataset.rendering='false';tbody.style.minHeight='';window.dispatchEvent(new Event('cft:model-layout-ready'));if($('#mmTableWrap'))$('#mmTableWrap').scrollTop=_scT;}
   };appendRows();
   tbody.querySelectorAll("td[data-col]:not([data-col=sel]):not([data-col=name]):not([data-col=path])").forEach(td=>td.title=td.textContent.trim());
@@ -2495,20 +2496,29 @@ function mmSizeColumns(hidden) {
   });
   table.style.minWidth = Math.ceil(minimum) + "px";
 }
-function mmApplyCols() {
+const MM_DEFAULT_HIDDEN_COLS = ["cname", "hash"];   // 只收起「C站模型名」「哈希」；大小/时间/路径都保留（信息密度优先）
+function mmHiddenColsSet() {
   let hidden = [];
-  const DEFAULT_HIDDEN = ["cname", "hash"];   // 只收起「C站模型名」「哈希」；大小/时间/路径都保留（信息密度优先）
   try {
     // v2 迁移：早期版本默认藏得太多（fixed 布局下会留下空槽 → 右侧一片空白），升级时重置一次
     if (localStorage.getItem("mm_hidden_cols_v") !== "3") {
-      hidden = DEFAULT_HIDDEN.slice();
+      hidden = MM_DEFAULT_HIDDEN_COLS.slice();
       localStorage.setItem("mm_hidden_cols", JSON.stringify(hidden));
       localStorage.setItem("mm_hidden_cols_v", "3");
     } else {
       hidden = JSON.parse(localStorage.getItem("mm_hidden_cols") || "[]");
     }
-  } catch (e) { hidden = DEFAULT_HIDDEN.slice(); }
-  const hs = new Set(hidden);
+  } catch (e) { hidden = MM_DEFAULT_HIDDEN_COLS.slice(); }
+  if (!Array.isArray(hidden)) hidden = MM_DEFAULT_HIDDEN_COLS.slice();
+  return new Set(hidden);
+}
+function mmVisibleColSpan() {
+  const hs = mmHiddenColsSet();
+  const ths = Array.from(document.querySelectorAll("#mmTable thead th[data-col]"));
+  return Math.max(1, ths.length ? ths.filter((th) => !hs.has(th.dataset.col)).length : 11 - hs.size);
+}
+function mmApplyCols() {
+  const hs = mmHiddenColsSet();
   $('#mmTable').dataset.hiddenColumns=JSON.stringify([...hs]);
   // 档位只调整模型信息单元格；类型/基础/版本/更新/大小/时间/路径依用户列设置保留。
   // 表头与数据行必须用同一份清单、同步隐藏（否则表头 A 位置/数据 B 位置）
@@ -2526,6 +2536,8 @@ function mmApplyCols() {
     cg.innerHTML = ths.filter((th) => !hs.has(th.dataset.col))
       .map((th) => '<col class="c-' + th.dataset.col + '"/>').join("");
   }
+  const visibleSpan = Math.max(1, ths.filter((th) => !hs.has(th.dataset.col)).length);
+  document.querySelectorAll("#mmTable tbody tr.mm-group-row > td").forEach((td) => { td.colSpan = visibleSpan; });
   // 「缩略图」是伪列（缩略图在模型信息单元格里，没有独立 <col>）：用表上的 class 控制
   const tbl = document.getElementById("mmTable");
   if (tbl) {tbl.classList.toggle("no-thumb", hs.has("thumb")); mmSizeColumns(hs);}
@@ -2648,35 +2660,105 @@ function mmIsModelTrialed(path) {
   const key = mmNormalizeTrialKey(path);
   return !!(key && mmTrialMarks()[key]);
 }
-function mmSetModelTrialed(path, done) {
+function mmTrialBadgeLabel(done) {
+  return CFTI18n.t(done ? "models.trialState.done" : "models.trialState.pending");
+}
+function mmTrialBadgeTip(done) {
+  return CFTI18n.t(done ? "models.trialState.markPending" : "models.trialState.markDone");
+}
+function mmTrialBadgeAria(done) {
+  return CFTI18n.t("models.trialState.ariaLabel") + " · " + mmTrialBadgeLabel(done);
+}
+function mmTrialBadgeMarkup(path, done) {
+  const label = mmTrialBadgeLabel(done);
+  const tip = mmTrialBadgeTip(done);
+  const aria = mmTrialBadgeAria(done);
+  return '<button type="button" class="mm-trial-badge ' + (done ? "done" : "pending") + '" data-model-trial-toggle="' + esc(path) + '" aria-pressed="' + (done ? "true" : "false") + '" aria-label="' + esc(aria) + '" data-tip="' + esc(tip) + '" title="' + esc(tip) + '">' + _icon(done ? "check" : "clock") + esc(label) + "</button>";
+}
+function mmTrialBadgeShouldShow(path, done) {
+  if (done) return true;
+  if (mmGroupActive()) return true;
+  const key = mmNormalizeTrialKey(path);
+  const row = (state.display || state.models || []).find((r) => r && mmNormalizeTrialKey(r.path) === key);
+  const stamp = row ? mmRowDownloadTs(row) * 1000 : 0;
+  return stamp > 0 && (Date.now() - stamp) <= MM_TRIAL_RECENT_MS;
+}
+function mmUpdateTrialBadgeButton(btn, done) {
+  if (!btn) return;
+  const tip = mmTrialBadgeTip(done);
+  btn.classList.toggle("done", done);
+  btn.classList.toggle("pending", !done);
+  btn.setAttribute("aria-pressed", done ? "true" : "false");
+  btn.setAttribute("aria-label", mmTrialBadgeAria(done));
+  btn.setAttribute("data-tip", tip);
+  btn.setAttribute("title", tip);
+  btn.innerHTML = _icon(done ? "check" : "clock") + esc(mmTrialBadgeLabel(done));
+}
+function mmRefreshTrialBadgeRoot(root, path, done) {
+  if (!root || !root.querySelector) return;
+  const btn = root.querySelector("[data-model-trial-toggle]");
+  if (!mmTrialBadgeShouldShow(path, done)) {
+    if (!btn) return;
+    const hadFocus = document.activeElement === btn || btn.contains(document.activeElement);
+    btn.remove();
+    if (hadFocus && typeof root.focus === "function") {
+      if (!root.hasAttribute || !root.hasAttribute("tabindex")) root.setAttribute?.("tabindex", "-1");
+      try { root.focus({ preventScroll: true }); } catch (_) {}
+    }
+    return;
+  }
+  if (btn) { mmUpdateTrialBadgeButton(btn, done); return; }
+  const isRow = root.matches?.("tr[data-path]");
+  const host = isRow ? root.querySelector(".ml-1") : root.querySelector(".ms-titles");
+  if (host) host.insertAdjacentHTML("beforeend", mmTrialBadgeMarkup(path, done));
+}
+function mmRefreshTrialBadgeDom(path) {
   const key = mmNormalizeTrialKey(path);
   if (!key) return;
+  const done = mmIsModelTrialed(path);
+  const roots = Array.from(document.querySelectorAll("#mmTable tbody tr[data-path], #mmMasonry .ms-card"))
+    .filter((el) => mmNormalizeTrialKey(el.dataset.path || "") === key);
+  for (const root of roots) mmRefreshTrialBadgeRoot(root, path, done);
+  try {
+    if (typeof mmVirtFragments !== "undefined" && mmVirtFragments?.size) {
+      for (const [savedPath, saved] of mmVirtFragments) {
+        if (mmNormalizeTrialKey(savedPath) === key && saved?.frag) mmRefreshTrialBadgeRoot(saved.frag, path, done);
+      }
+    }
+  } catch (_) {}
+}
+function mmSetModelTrialed(path, done) {
+  const key = mmNormalizeTrialKey(path);
+  if (!key) return false;
   const marks = mmTrialMarks();
+  const next = { ...marks };
   if (done) {
-    marks[key] = Date.now();
-    const entries = Object.entries(marks);
+    next[key] = Date.now();
+    const entries = Object.entries(next);
     if (entries.length > 4000) {
       entries.sort((a, b) => b[1] - a[1]);
-      for (const k of Object.keys(marks)) delete marks[k];
-      for (const [k, v] of entries.slice(0, 4000)) marks[k] = v;
+      for (const k of Object.keys(next)) delete next[k];
+      for (const [k, v] of entries.slice(0, 4000)) next[k] = v;
     }
   } else {
-    delete marks[key];
+    delete next[key];
   }
-  try { localStorage.setItem(MM_TRIAL_STORAGE_KEY, JSON.stringify(marks)); } catch (_) {}
-  ++mmFilterRevision;
+  try {
+    localStorage.setItem(MM_TRIAL_STORAGE_KEY, JSON.stringify(next));
+  } catch (_) {
+    setStatus(CFTI18n.t("models.trialState.saveFailed"));
+    return false;
+  }
+  mmTrialMarksCache = next;
   mmViewCache.clear();
-  if ($("#page-models")?.classList.contains("active")) renderMm();
+  if ($("#page-models")?.classList.contains("active")) mmRefreshTrialBadgeDom(path);
+  return true;
 }
 function mmModelTrialBadge(r) {
   if (!r || !r.path) return "";
   const done = mmIsModelTrialed(r.path);
-  const stamp = mmRowDownloadTs(r) * 1000;
-  const recent = stamp > 0 && (Date.now() - stamp) <= MM_TRIAL_RECENT_MS;
-  if (!done && !recent && !mmGroupActive()) return "";
-  const label = CFTI18n.t(done ? "models.trialState.done" : "models.trialState.pending");
-  const tip = CFTI18n.t(done ? "models.trialState.markPending" : "models.trialState.markDone");
-  return '<button type="button" class="mm-trial-badge ' + (done ? "done" : "pending") + '" data-model-trial-toggle="' + esc(r.path) + '" aria-pressed="' + (done ? "true" : "false") + '" aria-label="' + esc(tip) + '" data-tip="' + esc(tip) + '" title="' + esc(tip) + '">' + _icon(done ? "check" : "clock") + esc(label) + "</button>";
+  if (!mmTrialBadgeShouldShow(r.path, done)) return "";
+  return mmTrialBadgeMarkup(r.path, done);
 }
 window.CFTModelTrial = {
   isDone: mmIsModelTrialed,
@@ -2684,6 +2766,12 @@ window.CFTModelTrial = {
   markPending(path) { if (path && mmIsModelTrialed(path)) mmSetModelTrialed(path, false); },
   toggle(path) { mmSetModelTrialed(path, !mmIsModelTrialed(path)); },
 };
+window.addEventListener("cft:language-changed", () => {
+  mmViewCache.clear();
+  if ($("#page-models")?.classList.contains("active")) {
+    try { applyMmFilter(); } catch (_) {}
+  }
+});
 function mmRowDownloadTs(r) {
   const n = Number((r && (r.downloaded_at || r.mtime)) || 0);
   return Number.isFinite(n) && n > 0 ? n : 0;
@@ -2698,29 +2786,41 @@ function mmParseDateInput(value) {
 function mmDateKeyOf(d) {
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 }
+function mmLocalDayBoundary(dateObj, dayOffset) {
+  return Math.floor(new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate() + (dayOffset || 0)).getTime() / 1000);
+}
 function mmLocalDayStart(dateObj) {
-  return Math.floor(new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate()).getTime() / 1000);
+  return mmLocalDayBoundary(dateObj, 0);
+}
+function mmTimeCustomError() {
+  if (state.mmTimeF !== "custom") return "";
+  const from = mmParseDateInput(state.mmTimeFrom), to = mmParseDateInput(state.mmTimeTo);
+  return from !== null && to !== null && from > to ? "models.time.invalidRange" : "";
 }
 function mmTimeRangeBounds() {
   const mode = state.mmTimeF || "";
-  if (!mode) return null;
-  const today = mmLocalDayStart(new Date()), DAY = 86400;
-  if (mode === "today") return [today, today + DAY];
-  if (mode === "yesterday") return [today - DAY, today];
-  if (mode === "3d") return [today - 2 * DAY, today + DAY];
-  if (mode === "7d") return [today - 6 * DAY, today + DAY];
-  if (mode === "30d") return [today - 29 * DAY, today + DAY];
+  if (!mode || mode === "redl") return null;
   if (mode === "custom") {
     const from = mmParseDateInput(state.mmTimeFrom), to = mmParseDateInput(state.mmTimeTo);
     if (from === null && to === null) return null;
-    return [from, to === null ? null : to + DAY];
+    if (from !== null && to !== null && from > to) return null;
+    return [from, to === null ? null : mmLocalDayBoundary(new Date(to * 1000), 1)];
   }
-  return null;
+  const offsets = { today: [0, 1], yesterday: [-1, 0], "3d": [-2, 1], "7d": [-6, 1], "30d": [-29, 1] }[mode];
+  if (!offsets) return null;
+  const now = new Date();
+  return [mmLocalDayBoundary(now, offsets[0]), mmLocalDayBoundary(now, offsets[1])];
 }
 function mmTimeFilterLabel() {
   const mode = state.mmTimeF || "";
   if (!mode) return "";
-  if (mode === "custom") return (state.mmTimeFrom || "…") + " – " + (state.mmTimeTo || "…");
+  if (mode === "custom") {
+    const from = mmParseDateInput(state.mmTimeFrom) !== null ? state.mmTimeFrom : "";
+    const to = mmParseDateInput(state.mmTimeTo) !== null ? state.mmTimeTo : "";
+    if (!from && !to) return "";
+    return (from || "…") + " – " + (to || "…");
+  }
+  if (mode === "redl") return CFTI18n.t("models.time.redownloaded");
   const key = { today: "models.time.today", yesterday: "models.time.yesterday", "3d": "models.time.last3", "7d": "models.time.last7", "30d": "models.time.last30" }[mode];
   return key ? CFTI18n.t(key) : mode;
 }
@@ -2746,8 +2846,12 @@ function mmGroupDateLabel(dateKey) {
 }
 function mmGroupKey(r) { return mmGroupDateKey(r) + "|" + mmTypeGroupKey(r); }
 function mmGroupActive() {
-  if (!state.mmTimeF) return false;
-  return state.mmTimeF !== "custom" || mmParseDateInput(state.mmTimeFrom) !== null || mmParseDateInput(state.mmTimeTo) !== null;
+  const mode = state.mmTimeF || "";
+  if (!mode) return false;
+  if (mode === "custom") {
+    return !mmTimeCustomError() && (mmParseDateInput(state.mmTimeFrom) !== null || mmParseDateInput(state.mmTimeTo) !== null);
+  }
+  return mode === "redl" || !!mmTimeRangeBounds();
 }
 function mmSortRowsForGroups(rows) {
   const typeOrder = { big: 0, lora: 1, other: 2 };
@@ -2762,14 +2866,15 @@ function mmGroupCounts(rows) {
   for (const r of rows) { const k = mmGroupKey(r); map.set(k, (map.get(k) || 0) + 1); }
   return map;
 }
-function mmGroupHeaderHtml(r, counts, asTableRow) {
+function mmGroupHeaderHtml(r, counts, asTableRow, colSpan) {
   const text = CFTI18n.t("models.group.header", {
     date: mmGroupDateLabel(mmGroupDateKey(r)),
     type: mmTypeGroupLabel(mmTypeGroupKey(r)),
     count: counts ? (counts.get(mmGroupKey(r)) || 0) : 0,
   });
+  const span = Math.max(1, Number(colSpan) || mmVisibleColSpan());
   return asTableRow
-    ? '<tr class="mm-group-row"><td colspan="11">' + esc(text) + "</td></tr>"
+    ? '<tr class="mm-group-row"><td colspan="' + span + '">' + esc(text) + "</td></tr>"
     : '<div class="ms-group-header" role="presentation">' + esc(text) + "</div>";
 }
 function mmToggleModelTrialed(path) { if (path) window.CFTModelTrial.toggle(path); }
@@ -2784,7 +2889,7 @@ function mmSecondaryName(r){
   const file = String(r.name || "");
   return file !== shown ? file : "";
 }
-function mmViewStamp(rows){return mmFilterRevision+'|'+JSON.stringify(rows.map(r=>[r.path,r.name,r.civitai_name,r.name_zh,r.base,r.ver,r.size,r.author,r.type,r.upd,r.has_cover,r.mtime,r.downloaded_at,r.downloaded_src,r.type_filter,r.risk]))+'|'+JSON.stringify(Object.fromEntries(Object.entries(state.cfg||{}).filter(([k])=>k.startsWith('model_')||k.startsWith('masonry_'))));}
+function mmViewStamp(rows){return (window.CFTI18n?.locale||'')+'|'+mmFilterRevision+'|'+JSON.stringify(rows.map(r=>[r.path,r.name,r.civitai_name,r.name_zh,r.base,r.ver,r.size,r.author,r.type,r.upd,r.has_cover,r.mtime,r.downloaded_at,r.downloaded_src,r.downloaded_replaced,r.downloaded_redownloaded,r.type_filter,r.risk]))+'|'+JSON.stringify(Object.fromEntries(Object.entries(state.cfg||{}).filter(([k])=>k.startsWith('model_')||k.startsWith('masonry_'))));}
 function mmSyncCachedSelection(root){for(const card of root.querySelectorAll('.ms-card')){const on=state.mmChecked.has(card.dataset.path);card.classList.toggle('checked',on);card.setAttribute('aria-selected',String(on));}for(const row of root.querySelectorAll('tr[data-path]'))row.classList.toggle('sel-row',state.mmChecked.has(row.dataset.path));$('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';}
 function renderMasonry(rows,restore={}) {
  $('#mmTableWrap').style.display='none';const root=$('#mmMasonry'),view=state.mmView,key=mmViewStamp(rows),version=++mmMasonryRenderVersion;
@@ -3509,6 +3614,7 @@ $("#mmTable tbody").addEventListener("click", (e) => {
 
 // 筛选
 let mmFilterTimer = null;
+let mmTimeStatusText = null;
 // 统一过滤：关键词 + 「只看有更新」
 function applyMmFilter() {
   // 只有过滤条件本身变化时才让缓存键失效。
@@ -3562,8 +3668,11 @@ function applyMmFilter() {
       return state.mmCoverF === "cover" ? has : !has;
     });
   }
+  const timeErrorKey = mmTimeCustomError();
   const timeRange = mmTimeRangeBounds();
-  if (timeRange) {
+  if (state.mmTimeF === "redl") {
+    rows = rows.filter((r) => !!r.downloaded_redownloaded);
+  } else if (timeRange) {
     rows = rows.filter((r) => {
       const ts = mmRowDownloadTs(r);
       return ts > 0 && (timeRange[0] === null || ts >= timeRange[0]) && (timeRange[1] === null || ts < timeRange[1]);
@@ -3571,6 +3680,15 @@ function applyMmFilter() {
   }
   const timeCustom = $("#mmTimeCustom");
   if (timeCustom) timeCustom.hidden = state.mmTimeF !== "custom";
+  const timeErrorEl = $("#mmTimeError");
+  if (timeErrorEl) {
+    timeErrorEl.textContent = timeErrorKey ? CFTI18n.t(timeErrorKey) : "";
+    timeErrorEl.hidden = !timeErrorKey;
+  }
+  for (const id of ["#mmTimeFrom", "#mmTimeTo"]) {
+    const el = $(id);
+    if (el) el.setAttribute("aria-invalid", timeErrorKey ? "true" : "false");
+  }
   state.display = rows.slice();
   // Selection belongs to the current visible result, never hidden rows.
   const visible=new Set(state.display.map(r=>r.path));
@@ -3582,9 +3700,9 @@ function applyMmFilter() {
   fillMmAuthorOptions();
   $("#mmUpdOnly")?.classList.toggle("active",!!state.mmUpdOnly);$("#mmUpdOnly")?.setAttribute("aria-pressed",String(!!state.mmUpdOnly));
   $("#mmPinnedOnly")?.classList.toggle("active",!!state.mmPinnedOnly);$("#mmPinnedOnly")?.setAttribute("aria-pressed",String(!!state.mmPinnedOnly));
+  const timeActive = mmGroupActive();
   const timeSummary = $("#mmTimeSummary");
-  if (timeSummary) {
-    if (mmGroupActive()) {
+  if (timeSummary && timeActive) {
       const totals = { big: 0, lora: 0, other: 0 };
       for (const r of state.display) totals[mmTypeGroupKey(r)] += 1;
       timeSummary.textContent = CFTI18n.t("models.time.summary", {
@@ -3592,14 +3710,19 @@ function applyMmFilter() {
         big: totals.big, lora: totals.lora, other: totals.other,
       });
       timeSummary.hidden = false;
-    } else {
+  } else if (timeSummary) {
       timeSummary.hidden = true;
       timeSummary.textContent = "";
-    }
   }
-  if (state.mmTimeF) setStatus(CFTI18n.t("models.time.status", { range: mmTimeFilterLabel(), count: state.display.length }));
-  else if (state.mmUpdOnly) setStatus("筛选：有更新的模型 " + state.display.length + " 个（点「有更新」可取消）");
-  else if (state.mmPinnedOnly) setStatus(CFTI18n.t("models.pinned")+" · "+state.display.length);
+  if (timeActive) {
+    mmTimeStatusText = CFTI18n.t("models.time.status", { range: mmTimeFilterLabel(), count: state.display.length });
+    setStatus(mmTimeStatusText);
+  } else {
+    if (mmTimeStatusText && $("#statusText")?.textContent === mmTimeStatusText) setStatus("");
+    mmTimeStatusText = null;
+    if (state.mmUpdOnly) setStatus("筛选：有更新的模型 " + state.display.length + " 个（点「有更新」可取消）");
+    else if (state.mmPinnedOnly) setStatus(CFTI18n.t("models.pinned")+" · "+state.display.length);
+  }
 }
 $("#mmFilter").addEventListener("input", () => {
   clearTimeout(mmFilterTimer);
