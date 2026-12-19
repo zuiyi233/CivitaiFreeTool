@@ -194,9 +194,19 @@ def translate(texts, timeout=60.0):
             raw = json.loads(raw)
         except ValueError:
             return False, "翻译返回格式异常"
-    if not isinstance(raw, dict) or raw.get("ok") is not True:
+    if not isinstance(raw, dict):
         return False, "翻译服务不可用（检查桌面端设置 → 翻译）"
     items = raw.get("items")
-    if not isinstance(items, list) or len(items) != len(texts or []):
+    expected = len(texts or [])
+    if raw.get("ok") is not True:
+        # 部分失败：桌面端仍返回同长 items（失败项保持原文）并列出 failed_indexes；
+        # 只有至少译出一条时才允许部分展示，全部失败仍按整体失败处理。
+        failed = raw.get("failed")
+        failed_indexes = raw.get("failed_indexes")
+        if (isinstance(items, list) and len(items) == expected and isinstance(failed, int)
+                and 0 < failed < expected and isinstance(failed_indexes, list)):
+            return True, items, {"partial": True, "failed": failed, "failed_indexes": failed_indexes}
+        return False, "翻译服务不可用（检查桌面端设置 → 翻译）"
+    if not isinstance(items, list) or len(items) != expected:
         return False, "翻译返回条数不匹配"
     return True, items

@@ -252,6 +252,25 @@ class RouteTests(unittest.TestCase):
         self.assertTrue(route["data"]["ok"])
         self.assertEqual(route["data"]["items"], ["你好"])
 
+    def test_translate_partial_failure_returns_items_and_failed_count(self):
+        bridge = self.routes_lora.desktop_bridge
+        partial = {"ok": False, "items": ["你好", "World"], "failed": 1,
+                   "failed_indexes": [1], "msg": "translation.partial"}
+        with patch.object(bridge, "_rpc", return_value=json.dumps(partial)):
+            ok, data, meta = bridge.translate(["Hello", "World"])
+        self.assertTrue(ok)
+        self.assertEqual(data, ["你好", "World"])
+        self.assertEqual(meta, {"partial": True, "failed": 1, "failed_indexes": [1]})
+        with patch.object(bridge, "translate",
+                          return_value=(True, ["你好", "World"],
+                                        {"partial": True, "failed": 1, "failed_indexes": [1]})):
+            route = self.call("POST", "/cft/translate", {"texts": ["Hello", "World"]})
+        self.assertTrue(route["data"]["ok"])
+        self.assertEqual(route["data"]["items"], ["你好", "World"])
+        self.assertTrue(route["data"]["partial"])
+        self.assertEqual(route["data"]["failed"], 1)
+        self.assertEqual(route["data"]["failed_indexes"], [1])
+
 
 class ImageRouteTests(RouteTests):
     def setUp(self):

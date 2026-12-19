@@ -321,7 +321,7 @@ const state = {
   coverCacheMulti: new Map(), // 瀑布流轮播帧缓存（path → [[src,isVideo],...]，视频帧多一格首帧静图 [mp4Src,true,posterSrc]）：get_covers_multi 批量预取，不影响单图链路
   mmSel: new Set(),
   mmSort: { col: "name", rev: false },
-  mmTypeF: "", mmBaseF: "", mmStF: "", mmFolderF: "", mmAuthorF: "", mmCoverF: "",   // Metro 筛选：底模 / 更新状态 / 文件夹 / 作者 / 封面
+  mmTypeF: "", mmTimeF: "", mmTimeFrom: "", mmTimeTo: "", mmBaseF: "", mmStF: "", mmFolderF: "", mmAuthorF: "", mmCoverF: "",   // Metro 筛选：类型 / 下载时间 / 底模 / 更新状态 / 文件夹 / 作者 / 封面
   mmUpdOnly: false,          // 只看有更新的模型（更新检测筛选）
   mmPinnedOnly: false,       // 只看收藏置顶的模型（与更新筛选独立）
   mmUpdItems: null,          // 更新检测结果（path → 记录），「更新」页面用
@@ -2080,7 +2080,7 @@ function renderMm() {
     rows.sort((a, b) => {
       let x, y;
       if (c === "size") { x = a.size || 0; y = b.size || 0; }
-      else if (c === "mtime") { x = a.mtime || 0; y = b.mtime || 0; }
+      else if (c === "mtime") { x = mmRowDownloadTs(a); y = mmRowDownloadTs(b); }
       else if (c === "name") { x = a.name.toLowerCase(); y = b.name.toLowerCase(); }
       else { x = String(a[c] || "").toLowerCase(); y = String(b[c] || "").toLowerCase(); }
       return x < y ? -1 : x > y ? 1 : 0;
@@ -2088,8 +2088,11 @@ function renderMm() {
     if (state.mmSort.rev) rows.reverse();
   }
   rows.sort((a,b)=>Number(isModelFavorite(b.path))-Number(isModelFavorite(a.path)));
+  const grouped = mmGroupActive();
+  if (grouped) mmSortRowsForGroups(rows);
   applyModelToolbarLock();
   state.display = rows.slice();  // 同步排序后的显示顺序（shift 区间 / data-idx 依赖）
+  const groupCounts = grouped ? mmGroupCounts(state.display) : null;
   rows = window.CFTModelManagement?.pageRows(rows) || rows;
   window.CFTModelCards?.configureView(state.mmView);
   if (state.mmView === "masonry" || state.mmView === "grid") {
@@ -2106,7 +2109,7 @@ function renderMm() {
   $("#mmMasonry").style.display = "none";
   const root = (state.cfg && state.cfg.models_dir) || "";
   const tbody = $("#mmTable tbody");
-  const listKey=mmViewStamp(rows);if(tbody.dataset.cacheKey===listKey&&tbody.dataset.rendering==='false'&&tbody.children.length){mmSyncCachedSelection(tbody);mmApplyCols();return;}tbody.dataset.cacheKey=listKey;
+  const listKey=mmViewStamp(rows)+'|'+(grouped?'g':'f');if(tbody.dataset.cacheKey===listKey&&tbody.dataset.rendering==='false'&&tbody.children.length){mmSyncCachedSelection(tbody);mmApplyCols();return;}tbody.dataset.cacheKey=listKey;
   const rowHtml = (r, i) => {
     const rel = root ? r.path.replace(root.replace(/\\/g, "/"), "").replace(/^\//, "") : r.path;
     return '<tr '+(window.CFTModelCards?.cardAttributes(r)||'')+' data-idx="' + (i+(window.CFTModelManagement?.offset()||0)) + '" data-path="' + esc(r.path) + '" class="' + (state.mmChecked.has(r.path) ? "sel-row" : "") + (normalizedModelPath(state.historyFocusPath)===normalizedModelPath(r.path)?" history-focus":"") + '">' +
@@ -2115,7 +2118,7 @@ function renderMm() {
         '<span class="ml-cover" aria-hidden="true"><img data-idx="' + (i+(window.CFTModelManagement?.offset()||0)) + '" data-path="' + esc(r.path) + '" class="thumb ml-thumb" alt=""/></span>' +
         (r.upd && r.upd.has_update ? modelUpdateBadge(r.upd,'mm-upd') : "") +
         '<div class="ml-txt">' +
-          '<div class="ml-1" data-tip="' + esc([r.name_zh, r.civitai_name, r.name].filter(Boolean).join(" · ")) + '">' + (isModelFavorite(r.path)?window.CFTModelCards.favoriteIcon():"")+esc(r.name_zh || r.civitai_name || r.name) + "</div>" +
+          '<div class="ml-1" data-tip="' + esc([r.name_zh, r.civitai_name, r.name].filter(Boolean).join(" · ")) + '"><span class="ml-name-text">' + (isModelFavorite(r.path)?window.CFTModelCards.favoriteIcon():"")+esc(r.name_zh || r.civitai_name || r.name) + "</span>" + mmModelTrialBadge(r) + "</div>" +
           (mmSecondaryName(r) ? '<div class="ml-2" data-tip="' + esc(CFTI18n.t("models.originalName")) + '">' + esc(mmSecondaryName(r)) + "</div>" : "") +
           ((r.author || (r.info && r.info.creator)) ? '<div class="ml-3">作者 ' + esc(r.author || (r.info && r.info.creator)) + "</div>" : "") +
         '<div class="ml-summary">'+esc([r.type_filter||r.type,r.base,r.ver,fmtSize(r.size)].filter(Boolean).join(" · "))+'</div></div></div></td>' +
@@ -2124,11 +2127,11 @@ function renderMm() {
       "<td class='c-ver' data-col='ver'>" + esc(r.ver || "-") + "</td>" +
       "<td data-col='update'>" + ((r.upd && (r.upd.has_update || r.upd.other_base)) ? '<span class="st-mini upd">' + _icon("alert") + '有更新</span>' : (r.upd ? '<span class="st-mini ok">' + _icon("check") + '已最新</span>' : '<span class="st-mini none">未检查</span>')) + "</td>" +
       "<td data-col='hash'>" + esc(r.hash || "-") + "</td>" +
-      "<td data-col='size'>" + fmtSize(r.size) + "</td><td class='c-time' data-col='mtime'>" + fmtTime(r.mtime) + "</td>" +
+      "<td data-col='size'>" + fmtSize(r.size) + "</td><td class='c-time' data-col='mtime' data-tip='" + esc(CFTI18n.t(r.downloaded_src === "history" ? "models.time.srcHistory" : "models.time.srcMtime")) + "'>" + fmtTime(mmRowDownloadTs(r)) + "</td>" +
       "<td class='c-path' data-col='path' data-full='" + esc(rel.replace(/[^\\/]+$/, "")) + "' data-tip='" + esc(r.path) + "'>" + esc(short(rel.replace(/[^\\/]+$/, ""), 26) || "\\") + "</td></tr>";
   };
-  const listVersion=mmMasonryRenderVersion;let listOffset=0;tbody.replaceChildren();tbody.dataset.rendering='true';if(rows.length>32){const height=({1:42,2:58,3:78})[document.documentElement.dataset.modelListSize]||78;tbody.style.minHeight=(rows.length*(height+8)+25)+'px';}mmStartThumbs(tbody);
-  const appendRows=()=>{if(listVersion!==mmMasonryRenderVersion||state.mmView!=='list')return;const end=Math.min(rows.length,listOffset+8),part=document.createElement('tbody');part.innerHTML=rows.slice(listOffset,end).map((r,i)=>rowHtml(r,listOffset+i)).join('');const created=[...part.children];tbody.append(...created);const hidden=new Set(JSON.parse($('#mmTable').dataset.hiddenColumns||'[]'));for(const row of created){for(const td of row.querySelectorAll('[data-col]'))if(hidden.has(td.dataset.col))td.style.display='none';mmObserveThumbs(row);}listOffset=end;
+  const listVersion=mmMasonryRenderVersion;let listOffset=0,lastListGroup=null;tbody.replaceChildren();tbody.dataset.rendering='true';if(rows.length>32){const height=({1:42,2:58,3:78})[document.documentElement.dataset.modelListSize]||78;tbody.style.minHeight=(rows.length*(height+8)+25)+'px';}mmStartThumbs(tbody);
+  const appendRows=()=>{if(listVersion!==mmMasonryRenderVersion||state.mmView!=='list')return;const end=Math.min(rows.length,listOffset+8),part=document.createElement('tbody');let chunkHtml="";for(let i=listOffset;i<end;i++){const r=rows[i];if(grouped){const gk=mmGroupKey(r);if(gk!==lastListGroup){chunkHtml+=mmGroupHeaderHtml(r,groupCounts,true);lastListGroup=gk;}}chunkHtml+=rowHtml(r,i);}part.innerHTML=chunkHtml;const created=[...part.children];tbody.append(...created);const hiddenRows=new Set(JSON.parse($('#mmTable').dataset.hiddenColumns||'[]'));for(const row of created){if(!row.dataset.path)continue;for(const td of row.querySelectorAll('[data-col]'))if(hiddenRows.has(td.dataset.col))td.style.display='none';mmObserveThumbs(row);}listOffset=end;
     if(listOffset<rows.length)requestAnimationFrame(appendRows);else{tbody.dataset.rendering='false';tbody.style.minHeight='';window.dispatchEvent(new Event('cft:model-layout-ready'));if($('#mmTableWrap'))$('#mmTableWrap').scrollTop=_scT;}
   };appendRows();
   tbody.querySelectorAll("td[data-col]:not([data-col=sel]):not([data-col=name]):not([data-col=path])").forEach(td=>td.title=td.textContent.trim());
@@ -2605,6 +2608,7 @@ function modelCardHtml(r,i,options={}){
       '<div class="ms-img-wrap" data-ph="loading"><img class="ms-img" data-idx="' + i + '" data-path="' + esc(r.path) + '" alt=""/><span class="model-underlight" aria-hidden="true"></span></div>' +
       '<div class="ms-info"><div class="ms-titles"><div class="ms-name" data-civitai-name="' + (_cn ? 'true' : 'false') + '">' + (isModelFavorite(r.path)?window.CFTModelCards.favoriteIcon():'') + esc(_disp) + "</div>" +
       (_sub ? '<div class="ms-sub">' + esc(_sub) + "</div>" : "") +
+      mmModelTrialBadge(r) +
       '</div><div class="ms-footer">' +
       (r.author ? '<div class="ms-author" title="' + esc(r.author) + '">作者：' + esc(r.author) + '</div>' : '') +
       '<div class="ms-meta">' + _risk + esc(_meta || (r.type || "-")) + "</div>" +
@@ -2616,6 +2620,160 @@ function mmMasonryColumns(root){
  const columns=getComputedStyle(root).gridTemplateColumns;
  return columns&&columns!=='none'?columns.split(' ').length:1;
 }
+// ===== 下载时间筛选 / 分组 / 试跑标记 =====
+const MM_TRIAL_STORAGE_KEY = "cft-model-trial-marks-v1";
+const MM_TRIAL_RECENT_MS = 14 * 86400000;
+let mmTrialMarksCache = null;
+function mmNormalizeTrialKey(path) {
+  const raw = String(path || "");
+  if (!raw) return "";
+  return typeof normalizedModelPath === "function" ? normalizedModelPath(raw) : raw.replace(/\\/g, "/").toLowerCase();
+}
+function mmTrialMarks() {
+  if (mmTrialMarksCache) return mmTrialMarksCache;
+  const data = {};
+  try {
+    const parsed = JSON.parse(localStorage.getItem(MM_TRIAL_STORAGE_KEY) || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        const n = Number(v);
+        if (k && Number.isFinite(n) && n > 0) data[k] = n;
+      }
+    }
+  } catch (_) {}
+  mmTrialMarksCache = data;
+  return data;
+}
+function mmIsModelTrialed(path) {
+  const key = mmNormalizeTrialKey(path);
+  return !!(key && mmTrialMarks()[key]);
+}
+function mmSetModelTrialed(path, done) {
+  const key = mmNormalizeTrialKey(path);
+  if (!key) return;
+  const marks = mmTrialMarks();
+  if (done) {
+    marks[key] = Date.now();
+    const entries = Object.entries(marks);
+    if (entries.length > 4000) {
+      entries.sort((a, b) => b[1] - a[1]);
+      for (const k of Object.keys(marks)) delete marks[k];
+      for (const [k, v] of entries.slice(0, 4000)) marks[k] = v;
+    }
+  } else {
+    delete marks[key];
+  }
+  try { localStorage.setItem(MM_TRIAL_STORAGE_KEY, JSON.stringify(marks)); } catch (_) {}
+  ++mmFilterRevision;
+  mmViewCache.clear();
+  if ($("#page-models")?.classList.contains("active")) renderMm();
+}
+function mmModelTrialBadge(r) {
+  if (!r || !r.path) return "";
+  const done = mmIsModelTrialed(r.path);
+  const stamp = mmRowDownloadTs(r) * 1000;
+  const recent = stamp > 0 && (Date.now() - stamp) <= MM_TRIAL_RECENT_MS;
+  if (!done && !recent && !mmGroupActive()) return "";
+  const label = CFTI18n.t(done ? "models.trialState.done" : "models.trialState.pending");
+  const tip = CFTI18n.t(done ? "models.trialState.markPending" : "models.trialState.markDone");
+  return '<button type="button" class="mm-trial-badge ' + (done ? "done" : "pending") + '" data-model-trial-toggle="' + esc(r.path) + '" aria-pressed="' + (done ? "true" : "false") + '" aria-label="' + esc(tip) + '" data-tip="' + esc(tip) + '" title="' + esc(tip) + '">' + _icon(done ? "check" : "clock") + esc(label) + "</button>";
+}
+window.CFTModelTrial = {
+  isDone: mmIsModelTrialed,
+  markDone(path) { if (path && !mmIsModelTrialed(path)) mmSetModelTrialed(path, true); },
+  markPending(path) { if (path && mmIsModelTrialed(path)) mmSetModelTrialed(path, false); },
+  toggle(path) { mmSetModelTrialed(path, !mmIsModelTrialed(path)); },
+};
+function mmRowDownloadTs(r) {
+  const n = Number((r && (r.downloaded_at || r.mtime)) || 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+function mmParseDateInput(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || "").trim());
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (d.getFullYear() !== Number(m[1]) || d.getMonth() !== Number(m[2]) - 1 || d.getDate() !== Number(m[3])) return null;
+  return Math.floor(d.getTime() / 1000);
+}
+function mmDateKeyOf(d) {
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+function mmLocalDayStart(dateObj) {
+  return Math.floor(new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate()).getTime() / 1000);
+}
+function mmTimeRangeBounds() {
+  const mode = state.mmTimeF || "";
+  if (!mode) return null;
+  const today = mmLocalDayStart(new Date()), DAY = 86400;
+  if (mode === "today") return [today, today + DAY];
+  if (mode === "yesterday") return [today - DAY, today];
+  if (mode === "3d") return [today - 2 * DAY, today + DAY];
+  if (mode === "7d") return [today - 6 * DAY, today + DAY];
+  if (mode === "30d") return [today - 29 * DAY, today + DAY];
+  if (mode === "custom") {
+    const from = mmParseDateInput(state.mmTimeFrom), to = mmParseDateInput(state.mmTimeTo);
+    if (from === null && to === null) return null;
+    return [from, to === null ? null : to + DAY];
+  }
+  return null;
+}
+function mmTimeFilterLabel() {
+  const mode = state.mmTimeF || "";
+  if (!mode) return "";
+  if (mode === "custom") return (state.mmTimeFrom || "…") + " – " + (state.mmTimeTo || "…");
+  const key = { today: "models.time.today", yesterday: "models.time.yesterday", "3d": "models.time.last3", "7d": "models.time.last7", "30d": "models.time.last30" }[mode];
+  return key ? CFTI18n.t(key) : mode;
+}
+function mmTypeGroupKey(r) {
+  const raw = String((r && (r.type_filter || r.type)) || "").toLowerCase();
+  if (raw === "checkpoint" || raw === "unet" || raw === "diffusionmodel" || raw === "diffusion_model") return "big";
+  if (raw === "lora" || raw === "locon" || raw === "lycoris" || raw === "loha" || raw === "lokr") return "lora";
+  return "other";
+}
+function mmTypeGroupLabel(key) {
+  return CFTI18n.t(key === "big" ? "models.group.big" : key === "lora" ? "models.group.lora" : "models.group.other");
+}
+function mmGroupDateKey(r) {
+  const ts = mmRowDownloadTs(r);
+  return ts > 0 ? mmDateKeyOf(new Date(ts * 1000)) : "unknown";
+}
+function mmGroupDateLabel(dateKey) {
+  if (dateKey === "unknown") return CFTI18n.t("models.group.unknownDate");
+  const now = new Date(), today = mmDateKeyOf(now), y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (dateKey === today) return CFTI18n.t("models.time.todayLabel");
+  if (dateKey === mmDateKeyOf(y)) return CFTI18n.t("models.time.yesterdayLabel");
+  return dateKey;
+}
+function mmGroupKey(r) { return mmGroupDateKey(r) + "|" + mmTypeGroupKey(r); }
+function mmGroupActive() {
+  if (!state.mmTimeF) return false;
+  return state.mmTimeF !== "custom" || mmParseDateInput(state.mmTimeFrom) !== null || mmParseDateInput(state.mmTimeTo) !== null;
+}
+function mmSortRowsForGroups(rows) {
+  const typeOrder = { big: 0, lora: 1, other: 2 };
+  return rows.sort((a, b) => {
+    const da = mmGroupDateKey(a), db = mmGroupDateKey(b);
+    if (da !== db) return da === "unknown" ? 1 : db === "unknown" ? -1 : (da < db ? 1 : -1);
+    return typeOrder[mmTypeGroupKey(a)] - typeOrder[mmTypeGroupKey(b)];
+  });
+}
+function mmGroupCounts(rows) {
+  const map = new Map();
+  for (const r of rows) { const k = mmGroupKey(r); map.set(k, (map.get(k) || 0) + 1); }
+  return map;
+}
+function mmGroupHeaderHtml(r, counts, asTableRow) {
+  const text = CFTI18n.t("models.group.header", {
+    date: mmGroupDateLabel(mmGroupDateKey(r)),
+    type: mmTypeGroupLabel(mmTypeGroupKey(r)),
+    count: counts ? (counts.get(mmGroupKey(r)) || 0) : 0,
+  });
+  return asTableRow
+    ? '<tr class="mm-group-row"><td colspan="11">' + esc(text) + "</td></tr>"
+    : '<div class="ms-group-header" role="presentation">' + esc(text) + "</div>";
+}
+function mmToggleModelTrialed(path) { if (path) window.CFTModelTrial.toggle(path); }
+
 const mmViewCache=new Map();let mmFilterRevision=0;let mmFilterSignature=null;
 // 缓存键只放真正影响卡片外观的字段；has_cover / mtime / type_filter 也要放，
 // 否则换封面或替换文件后不会重绘。
@@ -2626,18 +2784,18 @@ function mmSecondaryName(r){
   const file = String(r.name || "");
   return file !== shown ? file : "";
 }
-function mmViewStamp(rows){return mmFilterRevision+'|'+JSON.stringify(rows.map(r=>[r.path,r.name,r.civitai_name,r.name_zh,r.base,r.ver,r.size,r.author,r.type,r.upd,r.has_cover,r.mtime,r.type_filter,r.risk]))+'|'+JSON.stringify(Object.fromEntries(Object.entries(state.cfg||{}).filter(([k])=>k.startsWith('model_')||k.startsWith('masonry_'))));}
+function mmViewStamp(rows){return mmFilterRevision+'|'+JSON.stringify(rows.map(r=>[r.path,r.name,r.civitai_name,r.name_zh,r.base,r.ver,r.size,r.author,r.type,r.upd,r.has_cover,r.mtime,r.downloaded_at,r.downloaded_src,r.type_filter,r.risk]))+'|'+JSON.stringify(Object.fromEntries(Object.entries(state.cfg||{}).filter(([k])=>k.startsWith('model_')||k.startsWith('masonry_'))));}
 function mmSyncCachedSelection(root){for(const card of root.querySelectorAll('.ms-card')){const on=state.mmChecked.has(card.dataset.path);card.classList.toggle('checked',on);card.setAttribute('aria-selected',String(on));}for(const row of root.querySelectorAll('tr[data-path]'))row.classList.toggle('sel-row',state.mmChecked.has(row.dataset.path));$('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';}
 function renderMasonry(rows,restore={}) {
  $('#mmTableWrap').style.display='none';const root=$('#mmMasonry'),view=state.mmView,key=mmViewStamp(rows),version=++mmMasonryRenderVersion;
  const warmFrames=()=>requestAnimationFrame(()=>requestAnimationFrame(()=>{try{prefetchMultiForCards(_visibleMasonryCards());}catch(_){/* 预取失败不影响单图链路 */}}));
- if(root.dataset.rendering==='false'&&root.dataset.renderedView&&root.dataset.cacheKey===key&&root.dataset.renderedView!==view){window.CFTModelManagement?.releaseCards([...root.children]);const fragment=document.createDocumentFragment();fragment.append(...root.children);mmViewCache.set(root.dataset.renderedView,{key,fragment});}
+ if(root.dataset.rendering==='false'&&root.dataset.renderedView&&root.dataset.cacheKey===key&&root.dataset.renderedView!==view){window.CFTModelManagement?.releaseCards([...root.children].filter(el=>el.classList?.contains('ms-card')));const fragment=document.createDocumentFragment();fragment.append(...root.children);mmViewCache.set(root.dataset.renderedView,{key,fragment});}
  root.style.display='grid';
  if(root.dataset.renderedView===view&&root.dataset.cacheKey===key&&root.dataset.rendering==='false'&&root.children.length){mmSyncCachedSelection(root);window.CFTModelManagement?.ensureLayout();warmFrames();return;}
- const cached=mmViewCache.get(view);window.CFTModelManagement?.releaseCards([...root.children]);root.replaceChildren();mmStartThumbs(root);root.dataset.renderedView=view;root.dataset.cacheKey=key;
- if(cached?.key===key){root.append(cached.fragment);mmViewCache.delete(view);root.dataset.rendering='false';mmSyncCachedSelection(root);window.CFTModelManagement?.observeCards([...root.children]);mmStartThumbs(root);window.CFTModelCards?.observeCards();window.dispatchEvent(new Event('cft:model-layout-ready'));warmFrames();return;}
- let offset=0;root.dataset.rendering='true';
- const append=()=>{if(version!==mmMasonryRenderVersion||!['masonry','grid'].includes(state.mmView))return;const began=performance.now(),template=document.createElement('template');let end=offset;while(end<rows.length&&end<offset+6){const part=document.createElement('template');part.innerHTML=modelCardHtml(rows[end],end+(window.CFTModelManagement?.offset()||0),{checked:state.mmChecked.has(rows[end].path)});template.content.append(part.content);end++;if(performance.now()-began>=4)break;}const created=[...template.content.children];root.append(template.content);window.CFTModelManagement?.observeCards(created);
+ const cached=mmViewCache.get(view);window.CFTModelManagement?.releaseCards([...root.children].filter(el=>el.classList?.contains('ms-card')));root.replaceChildren();mmStartThumbs(root);root.dataset.renderedView=view;root.dataset.cacheKey=key;
+ if(cached?.key===key){root.append(cached.fragment);mmViewCache.delete(view);root.dataset.rendering='false';mmSyncCachedSelection(root);window.CFTModelManagement?.observeCards([...root.children].filter(el=>el.classList.contains('ms-card')));mmStartThumbs(root);window.CFTModelCards?.observeCards();window.dispatchEvent(new Event('cft:model-layout-ready'));warmFrames();return;}
+ let offset=0;root.dataset.rendering='true';const grouped=mmGroupActive(),groupCounts=grouped?mmGroupCounts(state.display):null;let lastMasonryGroup=null;
+ const append=()=>{if(version!==mmMasonryRenderVersion||!['masonry','grid'].includes(state.mmView))return;const began=performance.now(),template=document.createElement('template');let end=offset;while(end<rows.length&&end<offset+6){const row=rows[end];if(grouped){const gk=mmGroupKey(row);if(gk!==lastMasonryGroup){const ht=document.createElement('template');ht.innerHTML=mmGroupHeaderHtml(row,groupCounts,false);if(ht.content.firstElementChild)template.content.append(ht.content.firstElementChild);lastMasonryGroup=gk;}}const part=document.createElement('template');part.innerHTML=modelCardHtml(row,end+(window.CFTModelManagement?.offset()||0),{checked:state.mmChecked.has(row.path)});template.content.append(part.content);end++;if(performance.now()-began>=4)break;}const created=[...template.content.children].filter(el=>el.classList.contains('ms-card'));root.append(template.content);window.CFTModelManagement?.observeCards(created);
  offset=end;root.dataset.renderedCount=String(offset);if(offset<rows.length)requestAnimationFrame(append);else{root.dataset.rendering='false';window.CFTModelManagement?.ensureLayout();mmStartThumbs(root);window.CFTModelCards?.observeCards();window.dispatchEvent(new Event('cft:model-layout-ready'));if(restore.mv!==undefined&&$('#mmMasonryViewport'))$('#mmMasonryViewport').scrollTop=restore.mv;if(restore.m!==undefined)root.scrollTop=restore.m;warmFrames();}
  };append();$('#mmCheckLabel').textContent='已勾选 '+state.mmChecked.size+' 个';
 }
@@ -3271,6 +3429,8 @@ function mmQueueDetailPreview(path){mmCancelDetailPreview();mmDetailClickTimer=s
 document.addEventListener('keydown',e=>{if(e.key==='Escape')mmCancelDetailPreview();});
 // 瀑布流：单击卡片打开详情；勾选走卡片角标按钮
 $("#mmMasonry").addEventListener("click", (e) => {
+  const trial=e.target.closest("[data-model-trial-toggle]");
+  if(trial){e.preventDefault();mmToggleModelTrialed(trial.dataset.modelTrialToggle);return;}
   const favorite=e.target.closest("[data-model-favorite]");
   if(favorite){toggleModelFavorite(favorite.dataset.modelFavorite);return;}
   const chk = e.target.closest(".ms-check");
@@ -3305,8 +3465,10 @@ $("#mmMasonry").addEventListener("contextmenu",e=>{
 
 // 列表：单击主体勾选并更新详情；勾选格 / Ctrl / Shift 保留独立批量选择
 $("#mmTable tbody").addEventListener("click", (e) => {
+  const trial=e.target.closest("[data-model-trial-toggle]");
+  if(trial){e.preventDefault();mmToggleModelTrialed(trial.dataset.modelTrialToggle);return;}
   const tr = e.target.closest("tr");
-  if (!tr) return;
+  if (!tr || !tr.dataset.path) return;
   const path = tr.dataset.path;
   const checkboxClick=!!e.target.closest(".cell-sel");
   if(e.detail>1 && !checkboxClick){mmCancelDetailPreview();return;}
@@ -3354,7 +3516,7 @@ function applyMmFilter() {
   // 362 张卡片整体重建一遍（实测卡顿 700~860ms）。
   const signature = [
     ($("#mmFilter").value || "").trim().toLowerCase(),
-    state.mmTypeF, state.mmBaseF, state.mmAuthorF, state.mmFolderF, state.mmStF, state.mmCoverF,
+    state.mmTypeF, state.mmTimeF, state.mmTimeFrom, state.mmTimeTo, state.mmBaseF, state.mmAuthorF, state.mmFolderF, state.mmStF, state.mmCoverF,
     !!state.mmPinnedOnly, !!state.mmUpdOnly,
     !!(state.cfg || {}).model_pagination, Number((state.cfg || {}).model_page_size || 0),
   ].join("\u0001");
@@ -3400,6 +3562,15 @@ function applyMmFilter() {
       return state.mmCoverF === "cover" ? has : !has;
     });
   }
+  const timeRange = mmTimeRangeBounds();
+  if (timeRange) {
+    rows = rows.filter((r) => {
+      const ts = mmRowDownloadTs(r);
+      return ts > 0 && (timeRange[0] === null || ts >= timeRange[0]) && (timeRange[1] === null || ts < timeRange[1]);
+    });
+  }
+  const timeCustom = $("#mmTimeCustom");
+  if (timeCustom) timeCustom.hidden = state.mmTimeF !== "custom";
   state.display = rows.slice();
   // Selection belongs to the current visible result, never hidden rows.
   const visible=new Set(state.display.map(r=>r.path));
@@ -3411,7 +3582,23 @@ function applyMmFilter() {
   fillMmAuthorOptions();
   $("#mmUpdOnly")?.classList.toggle("active",!!state.mmUpdOnly);$("#mmUpdOnly")?.setAttribute("aria-pressed",String(!!state.mmUpdOnly));
   $("#mmPinnedOnly")?.classList.toggle("active",!!state.mmPinnedOnly);$("#mmPinnedOnly")?.setAttribute("aria-pressed",String(!!state.mmPinnedOnly));
-  if (state.mmUpdOnly) setStatus("筛选：有更新的模型 " + state.display.length + " 个（点「有更新」可取消）");
+  const timeSummary = $("#mmTimeSummary");
+  if (timeSummary) {
+    if (mmGroupActive()) {
+      const totals = { big: 0, lora: 0, other: 0 };
+      for (const r of state.display) totals[mmTypeGroupKey(r)] += 1;
+      timeSummary.textContent = CFTI18n.t("models.time.summary", {
+        range: mmTimeFilterLabel(), count: state.display.length,
+        big: totals.big, lora: totals.lora, other: totals.other,
+      });
+      timeSummary.hidden = false;
+    } else {
+      timeSummary.hidden = true;
+      timeSummary.textContent = "";
+    }
+  }
+  if (state.mmTimeF) setStatus(CFTI18n.t("models.time.status", { range: mmTimeFilterLabel(), count: state.display.length }));
+  else if (state.mmUpdOnly) setStatus("筛选：有更新的模型 " + state.display.length + " 个（点「有更新」可取消）");
   else if (state.mmPinnedOnly) setStatus(CFTI18n.t("models.pinned")+" · "+state.display.length);
 }
 $("#mmFilter").addEventListener("input", () => {
@@ -4944,7 +5131,7 @@ async function loadModelUsageInline(path, token) {
 
 async function revealManagedModel(path){
  switchPage('models');const key=normalizedModelPath(path),row=state.models.find(r=>normalizedModelPath(r.path)===key);
- if(row){$('#mmFilter').value='';for(const name of ['mmTypeF','mmBaseF','mmFolderF','mmAuthorF','mmStF','mmCoverF'])state[name]='';state.mmPinnedOnly=false;state.mmUpdOnly=false;applyMmFilter();const index=state.display.findIndex(r=>normalizedModelPath(r.path)===key);if(state.cfg.model_pagination)state.mmPage=Math.floor(Math.max(0,index)/(Number(state.cfg.model_page_size)||60))+1;state.historyFocusPath=row.path;state.mmChecked.add(row.path);state.mmSel=new Set([row.path]);renderMm();
+ if(row){$('#mmFilter').value='';for(const name of ['mmTypeF','mmTimeF','mmBaseF','mmFolderF','mmAuthorF','mmStF','mmCoverF'])state[name]='';state.mmTimeFrom='';state.mmTimeTo='';if($('#mmTimeF'))$('#mmTimeF').value='';if($('#mmTimeFrom'))$('#mmTimeFrom').value='';if($('#mmTimeTo'))$('#mmTimeTo').value='';if($('#mmTimeCustom'))$('#mmTimeCustom').hidden=true;state.mmPinnedOnly=false;state.mmUpdOnly=false;applyMmFilter();const index=state.display.findIndex(r=>normalizedModelPath(r.path)===key);if(state.cfg.model_pagination)state.mmPage=Math.floor(Math.max(0,index)/(Number(state.cfg.model_page_size)||60))+1;state.historyFocusPath=row.path;state.mmChecked.add(row.path);state.mmSel=new Set([row.path]);renderMm();
   await new Promise(resolve=>{const wait=()=>{const root=state.mmView==='list'?$('#mmTable tbody'):$('#mmMasonry');if(root?.dataset.rendering==='true'){requestAnimationFrame(wait);return;}const node=[...root.querySelectorAll('.ms-card,tr[data-path]')].find(n=>normalizedModelPath(n.dataset.path)===key);if(node){node.scrollIntoView({block:'center',inline:'nearest'});node.focus({preventScroll:true});}resolve();};requestAnimationFrame(wait);});}
  await showModelDetail(path);
 }
@@ -7364,6 +7551,11 @@ function bindMmMetro() {
         so = document.getElementById("mmSortF"), sd = document.getElementById("mmSortDir");
   const tf = document.getElementById("mmTypeF");
   if (tf) tf.addEventListener("change", () => { state.mmTypeF = tf.value; applyMmFilter(); });
+  const tmf = document.getElementById("mmTimeF");
+  if (tmf) tmf.addEventListener("change", () => { state.mmTimeF = tmf.value; state.mmPage = 1; applyMmFilter(); });
+  const tmFrom = document.getElementById("mmTimeFrom"), tmTo = document.getElementById("mmTimeTo");
+  if (tmFrom) tmFrom.addEventListener("change", () => { state.mmTimeFrom = tmFrom.value; state.mmPage = 1; applyMmFilter(); });
+  if (tmTo) tmTo.addEventListener("change", () => { state.mmTimeTo = tmTo.value; state.mmPage = 1; applyMmFilter(); });
   const ff = document.getElementById("mmFolderF");
   if (ff) ff.addEventListener("change", () => { state.mmFolderF = ff.value; applyMmFilter(); });
   if (bf) bf.addEventListener("change", () => { state.mmBaseF = bf.value; applyMmFilter(); });

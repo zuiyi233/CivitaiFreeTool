@@ -286,14 +286,20 @@ async def _handle_translate(request):
     texts = body.get("texts")
     if not isinstance(texts, list) or not 1 <= len(texts) <= 20:
         return web.json_response({"ok": False, "msg": "texts 需为 1-20 条字符串"}, status=400)
-    texts = [str(t)[:4000] for t in texts if isinstance(t, (str, int, float))]
+    texts = [t[:4000] for t in texts if isinstance(t, str)]
     if not texts:
         return web.json_response({"ok": False, "msg": "texts 为空"}, status=400)
     loop = asyncio.get_running_loop()
-    ok, data = await loop.run_in_executor(None, desktop_bridge.translate, texts)
+    result = await loop.run_in_executor(None, desktop_bridge.translate, texts)
+    ok, data = result[0], result[1]
+    meta = result[2] if len(result) > 2 and isinstance(result[2], dict) else {}
     if not ok:
         return web.json_response({"ok": False, "desktop": False, "msg": data})
-    return web.json_response({"ok": True, "items": data})
+    payload = {"ok": True, "items": data}
+    if meta.get("partial"):
+        payload.update({"partial": True, "failed": int(meta.get("failed") or 0),
+                        "failed_indexes": meta.get("failed_indexes") or []})
+    return web.json_response(payload)
 
 
 _MAX_CHECK_REFS = 300

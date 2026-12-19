@@ -98,5 +98,63 @@ class ScanNameAliasTests(unittest.TestCase):
                 self.assertEqual(self.scan(api)[0]["name_zh"], "白龙娘")
 
 
+class DownloadTimestampTests(unittest.TestCase):
+    """模型行的 downloaded_at 来自下载历史（可信），旧文件回退 mtime 并标明来源。"""
+
+    def api(self, history):
+        api = webui.Api.__new__(webui.Api)
+        api.cfg = {}
+        api.dl = type("DL", (), {"get_history": lambda self: history})()
+        return api
+
+    def test_downloaded_at_uses_done_history_and_falls_back_to_mtime(self):
+        downloaded = os.path.join("D:", "models", "loras", "new.safetensors")
+        legacy = os.path.join("D:", "models", "checkpoints", "old.safetensors")
+        history = [
+            {"status": "done", "file_path": downloaded, "finished_at": 1766000000,
+             "verification_status": "verified"},
+            {"status": "done", "file_path": downloaded, "finished_at": 1766100000,
+             "verification_status": "verified"},
+            {"status": "error", "file_path": downloaded, "finished_at": 1766200000},
+            {"status": "done", "file_path": downloaded, "finished_at": 1766300000,
+             "verification_status": "mismatch"},
+        ]
+        api = self.api(history)
+        api.mm_scan_state = {"rows": [
+            {"path": downloaded, "name": "new.safetensors", "size": 10, "mtime": 1700000000,
+             "type": "LORA", "type_filter": "LORA"},
+            {"path": legacy, "name": "old.safetensors", "size": 20, "mtime": 1700000100,
+             "type": "Checkpoint", "type_filter": "Checkpoint"},
+        ]}
+        api.model_rows = api.mm_scan_state["rows"]
+        rows = {row["path"]: row for row in api._scan_rows_payload()}
+        self.assertEqual(rows[downloaded]["downloaded_at"], 1766100000)
+        self.assertEqual(rows[downloaded]["downloaded_src"], "history")
+        self.assertEqual(rows[legacy]["downloaded_at"], 1700000100)
+        self.assertEqual(rows[legacy]["downloaded_src"], "mtime")
+
+    def test_history_changes_are_visible_without_rescanning(self):
+        path = os.path.join("D:", "models", "loras", "new.safetensors")
+        history = [{"status": "done", "file_path": path, "finished_at": 1766000000}]
+        api = self.api(history)
+        api.mm_scan_state = {"rows": [{"path": path, "name": "new", "mtime": 1700000000}]}
+        api.model_rows = api.mm_scan_state["rows"]
+        self.assertEqual(api._scan_rows_payload()[0]["downloaded_at"], 1766000000)
+        history.append({"status": "done", "file_path": path, "finished_at": 1766200000})
+        self.assertEqual(api._scan_rows_payload()[0]["downloaded_at"], 1766200000)
+
+    def test_library_page_recent_sort_uses_downloaded_at(self):
+        newer_file = os.path.join("D:", "models", "loras", "a.safetensors")
+        newer_download = os.path.join("D:", "models", "loras", "b.safetensors")
+        api = self.api([{"status": "done", "file_path": newer_download, "finished_at": 1766500000}])
+        api.mm_scan_state = {"rows": [
+            {"path": newer_file, "name": "a", "mtime": 1766400000, "type_filter": "LORA"},
+            {"path": newer_download, "name": "b", "mtime": 1600000000, "type_filter": "LORA"},
+        ]}
+        api.model_rows = api.mm_scan_state["rows"]
+        page = api.get_scan_library_page(0, 80, "", "", "recent")
+        self.assertEqual([row["name"] for row in page["rows"]], ["b", "a"])
+
+
 if __name__ == "__main__":
     unittest.main()

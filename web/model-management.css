@@ -81,3 +81,24 @@ html[data-endfield=true] #ctxMenu .ctx-item>span{min-width:0;overflow:hidden;tex
 @media(max-width:700px){.rename-dialog.dedup-dialog{padding:18px 16px 34px;gap:8px;height:calc((100dvh - 100px) / var(--ui-zoom-factor,1))}.dedup-header h2{font-size:21px}.dedup-run{flex-wrap:wrap;gap:8px}.dedup-run>.btn{width:180px}.dedup-dialog .dedup-selection{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.dedup-dialog .dedup-selection-action{max-width:none;width:100%;font-size:11px}.dedup-dialog .dedup-confirm{gap:16px}.dedup-dialog .dd-hint{font-size:11px}.dedup-header small{font-size:9px}}
 html[data-theme=dark_endfield] .dedup-contours{filter:invert(1);opacity:.10}
 @media(max-width:700px){.dedup-run{flex-wrap:nowrap}.dedup-run>div{flex:1;min-width:0}.dedup-run>.btn{width:150px}.dedup-run p{font-size:11px}}
+
+/* 模型下载时间筛选 / 分组视图 / 待测试跑标记 */
+.mm-time-custom{display:inline-flex;align-items:center;gap:4px;min-width:0}
+.mm-time-custom[hidden]{display:none!important}
+.mm-time-custom .input{width:auto;min-width:0;height:28px;padding:2px 6px;font-size:12px}
+.mm-time-summary{padding:6px 16px;font-size:12px;color:var(--text-dim);border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--surface) 55%,transparent)}
+.mm-time-summary[hidden]{display:none!important}
+#mmTable tbody tr.mm-group-row td{padding:7px 12px;font-size:12px;font-weight:700;color:var(--text-dim);background:color-mix(in srgb,var(--surface) 62%,transparent);border-top:1px solid var(--border);border-bottom:1px solid var(--border);cursor:default}
+#mmTable tbody tr.mm-group-row:hover td{background:color-mix(in srgb,var(--surface) 62%,transparent)}
+#mmMasonry .ms-group-header{grid-column:1/-1;display:flex;align-items:center;height:30px;padding:8px 2px 0;box-sizing:border-box;font-size:12px;font-weight:700;color:var(--text-dim);border-bottom:1px solid var(--border);overflow:hidden}
+#mmMasonry[data-model-view=masonry] .ms-group-header{grid-row:span 4}
+.mm-trial-badge{margin-inline-start:6px;padding:1px 7px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--text-dim);font:inherit;font-size:10px;line-height:1.6;cursor:pointer;vertical-align:middle}
+.mm-trial-badge:hover{border-color:var(--accent);color:var(--accent)}
+.mm-trial-badge.pending{color:#b26a00;border-color:color-mix(in srgb,#b26a00 45%,var(--border))}
+.mm-trial-badge.done{color:#1f8a4c;border-color:color-mix(in srgb,#1f8a4c 45%,var(--border))}
+.ms-titles .mm-trial-badge{display:inline-flex;margin:4px 0 0}
+.mm-trial-badge .ic{width:10px;height:10px;vertical-align:-1px;margin-inline-end:2px}
+.mm-trial-badge:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+#mmTable .ml-1{display:flex;align-items:center;gap:4px;min-width:0}
+#mmTable .ml-1>.ml-name-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mm-trial-badge{flex:none}

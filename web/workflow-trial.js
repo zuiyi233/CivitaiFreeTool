@@ -17,7 +17,7 @@
     else if (typeof window.setStatus === "function") window.setStatus(msg);
   };
   let dlg = null, mask = null, form = null, out = null, noteEl = null, runsEl = null;
-  let timer = 0, token = 0, trialId = "", busy = false, opener = null;
+  let timer = 0, token = 0, trialId = "", busy = false, opener = null, activeTrialPath = "";
 
   function stopPoll() { if (timer) { clearInterval(timer); timer = 0; } }
   function close() {
@@ -48,6 +48,7 @@
     token += 1;
     const cfg = (typeof state !== "undefined" && state.cfg) || {};
     const modelPath = String(path || "");
+    activeTrialPath = modelPath;
     const base = modelPath.split(/[\\/]/).pop() || "";
     const isCheckpoint = /\.(safetensors|ckpt)$/i.test(base) && /checkpoints?|checkpoint/i.test(modelPath);
     mask = document.createElement("div");
@@ -263,6 +264,7 @@
     const variants = variantPayload(a, b, count);
     if (variants) payload.variants = variants;
     if (!payload.checkpoint) { note(t("trial.checkpointRequired"), true); return; }
+    activeTrialPath = payload.path || activeTrialPath;
     busy = true;
     btn.disabled = true;
     cancelBtn.disabled = false;
@@ -305,7 +307,11 @@
         const record = data.record || {};
         note(record.status === "done" ? t("trial.completed") : (record.error || t("trial.finished")),
           record.status !== "done");
-        if (record.status === "done") say(t("trial.doneToast"));
+        if (record.status === "done") {
+          const donePath = record.model || value("path") || activeTrialPath;
+          if (donePath && window.CFTModelTrial) window.CFTModelTrial.markDone(donePath);
+          say(t("trial.doneToast"));
+        }
         loadRuns();
       }
     };

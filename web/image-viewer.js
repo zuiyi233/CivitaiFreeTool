@@ -359,7 +359,7 @@ async function openHistoryModel(item){
   if(request!==historyFocusRequest)return;
   if(!target){setStatus(item.file_exists===false?'历史信息已打开；本地文件不存在，无法定位模型卡片':'历史信息已打开；模型不在当前扫描结果中，请检查管理目录或隐藏文件夹');return;}
   if(!state.display.some(r=>normalizedModelPath(r.path)===normalizedModelPath(path))){
-    $('#mmFilter').value='';for(const name of ['mmTypeF','mmBaseF','mmFolderF','mmAuthorF','mmStF','mmCoverF'])state[name]='';state.mmPinnedOnly=false;state.mmUpdOnly=false;$('#mmUpdOnly')?.classList.remove('active');applyMmFilter();
+    $('#mmFilter').value='';for(const name of ['mmTypeF','mmTimeF','mmBaseF','mmFolderF','mmAuthorF','mmStF','mmCoverF'])state[name]='';state.mmTimeFrom='';state.mmTimeTo='';if($('#mmTimeF'))$('#mmTimeF').value='';if($('#mmTimeFrom'))$('#mmTimeFrom').value='';if($('#mmTimeTo'))$('#mmTimeTo').value='';if($('#mmTimeCustom'))$('#mmTimeCustom').hidden=true;state.mmPinnedOnly=false;state.mmUpdOnly=false;$('#mmUpdOnly')?.classList.remove('active');applyMmFilter();
   }
   if(state.cfg.model_pagination){
     state.mmPage=1;applyMmFilter();

@@ -32,6 +32,19 @@ class TranslateTextsTest(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertEqual(out["items"], ["你好", "World"])
         self.assertEqual(out["failed"], 1)
+        self.assertEqual(out["failed_indexes"], [1])
+        self.assertEqual(out["msg"], "translation.partial")
+        self.assertTrue(out["desktop"])
+
+    def test_total_budget_fails_remaining_items_without_calling_provider(self):
+        with patch.object(webui.time, "monotonic", side_effect=[0.0, 100.0]), \
+                patch.object(webui.translator, "translate") as translate:
+            out = json.loads(self.api().translate_texts(["Hello"]))
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["items"], ["Hello"])
+        self.assertEqual(out["failed_indexes"], [0])
+        self.assertEqual(out["msg"], "translation.failed")
+        translate.assert_not_called()
 
     def test_empty_model_output_is_a_failure(self):
         with patch.object(webui.translator, "translate", return_value=""):

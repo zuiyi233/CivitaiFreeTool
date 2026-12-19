@@ -1130,10 +1130,12 @@ def execute_tool(name, arguments, api, ctx, dispatch_fn):
                 return _err(name, 400, {"code": "invalid_argument",
                                         "msg": "texts 需为 1-20 条字符串",
                                         "hint": "只翻译显示用元数据，不要传文件名、触发词或工作流引用"}, t0)
-            texts = [str(value)[:4000] for value in raw_texts if isinstance(value, str)]
-            if len(texts) != len(raw_texts) or not all(value.strip() for value in texts):
+            texts = [value for value in raw_texts if isinstance(value, str)]
+            if (len(texts) != len(raw_texts) or not all(value.strip() for value in texts)
+                    or any(len(value) > 4000 for value in texts)):
                 return _err(name, 400, {"code": "invalid_argument",
-                                        "msg": "texts 只能包含非空字符串"}, t0)
+                                        "msg": "texts 只能包含 1-4000 字符的非空字符串",
+                                        "hint": "只翻译显示用元数据，不要传文件名、触发词或工作流引用"}, t0)
             data, failure = _api_json(api, "translate_texts", texts)
             if failure:
                 return _err(name, 502, {"code": "internal_error",

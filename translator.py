@@ -8,6 +8,9 @@ import hashlib
 import json
 import random
 import re
+import socket
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -156,18 +159,34 @@ def _ai_batch(texts, cfg, timeout):
     headers = {"Content-Type": "application/json"}
     if protocol == "plain":
         endpoint = base if base.endswith("/chat/completions") else base + "/chat/completions"
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        deadline = time.monotonic() + max(0.1, float(timeout))
         out = []
         for text in texts:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("translation.timeout")
             prompt = "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n" + text
             payload = {"model": model,
                        "messages": [{"role": "user", "content": prompt}],
                        "max_tokens": MAX_OUTPUT_TOKENS,
                        "temperature": 0.7, "top_p": 0.6}
-            data = _post_json(endpoint, payload, headers, timeout)
             try:
-                content = data["choices"][0]["message"]["content"].strip()
-            except (KeyError, IndexError, TypeError):
+                data = _post_json(endpoint, payload, headers, remaining)
+            except (TimeoutError, socket.timeout):
+                raise ValueError("translation.timeout") from None
+            except urllib.error.URLError as exc:
+                if isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
+                    raise ValueError("translation.timeout") from None
+                raise
+            try:
+                choice = data["choices"][0]
+                content = choice["message"]["content"].strip()
+            except (KeyError, IndexError, TypeError, AttributeError):
                 raise ValueError("translation.response") from None
+            if str(choice.get("finish_reason") or "").lower() == "length":
+                raise ValueError("translation.truncated")
             if not content:
                 raise ValueError("translation.response")
             out.append(content)
@@ -198,7 +217,13 @@ def _ai_batch(texts, cfg, timeout):
         raise ValueError("translation.protocol")
     data = _post_json(endpoint, payload, headers, timeout)
     if protocol == "chat":
-        content = data["choices"][0]["message"]["content"].strip()
+        try:
+            choice = data["choices"][0]
+            content = choice["message"]["content"].strip()
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise ValueError("translation.response") from None
+        if str(choice.get("finish_reason") or "").lower() == "length":
+            raise ValueError("translation.truncated")
     elif protocol == "responses":
         content = "".join(part.get("text", "") for item in data.get("output", []) if item.get("type") == "message" for part in item.get("content", []) if part.get("type") == "output_text").strip()
     elif protocol == "anthropic":
@@ -261,8 +286,12 @@ def translate(text, appid=None, key=None, timeout=30, cfg=None, strict=False):
         texts = [s[1] for s in slots]
         if provider in PROVIDERS:
             output = []
+            deadline = time.monotonic() + max(0.1, float(timeout))
             for batch in _batch_segments(texts):
-                output.extend(_timed_ai_batch(batch, cfg, timeout))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError("translation.timeout")
+                output.extend(_timed_ai_batch(batch, cfg, remaining))
         elif provider in ("mymemory", "baidu"):
             output = []
             for value in texts:

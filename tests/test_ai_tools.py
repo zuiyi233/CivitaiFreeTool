@@ -115,7 +115,7 @@ class AiToolsTest(unittest.TestCase):
         self.assertNotIn("data", out)
 
     def test_translate_text_rejects_empty_and_non_string_inputs(self):
-        for texts in ([], [""], [1], ["a"] * 21):
+        for texts in ([], [""], [1], ["a"] * 21, ["a" * 4001]):
             with self.subTest(texts=texts):
                 st, out = ai_tools.execute_tool(
                     "cft_translate_text", {"texts": texts}, None, {}, FakeDispatch())

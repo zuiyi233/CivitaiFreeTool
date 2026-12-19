@@ -47,6 +47,42 @@ class StructuredTranslation(unittest.TestCase):
         self.assertEqual([m['role'] for m in payload['messages']], ['user'])
         self.assertIn('Hello', payload['messages'][0]['content'])
 
+    def test_plain_protocol_sends_bearer_token_to_remote(self):
+        cfg = {'translation_provider': 'custom', 'translation_protocol': 'plain',
+               'translation_base_url': 'https://example.test/v1',
+               'translation_model': 'example-model', 'translation_api_key': 'test-only-token'}
+        with patch('urllib.request.build_opener') as network:
+            network.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps(
+                {'choices': [{'message': {'content': '你好'}, 'finish_reason': 'stop'}]}).encode()
+            self.assertEqual(translator.translate('Hello', cfg=cfg, strict=True), '你好')
+            req = network.return_value.open.call_args.args[0]
+        self.assertEqual(req.get_header('Authorization'), 'Bearer test-only-token')
+
+    def test_plain_protocol_rejects_truncated_output(self):
+        cfg = {'translation_provider': 'custom', 'translation_protocol': 'plain',
+               'translation_base_url': 'http://127.0.0.1:18080/v1',
+               'translation_model': 'Hy-MT3-1.8B-Q8_0.gguf', 'translation_api_key': ''}
+        with patch.object(translator, '_post_json', return_value={
+                'choices': [{'message': {'content': '半截'}, 'finish_reason': 'length'}]}):
+            with self.assertRaisesRegex(ValueError, '^translation.truncated$'):
+                translator._ai_batch(['Hello'], cfg, 5)
+            with self.assertRaisesRegex(RuntimeError, '^translation.failed$'):
+                translator.translate('Hello', cfg=cfg, strict=True)
+
+    def test_plain_protocol_enforces_total_deadline(self):
+        cfg = {'translation_provider': 'custom', 'translation_protocol': 'plain',
+               'translation_base_url': 'http://127.0.0.1:18080/v1',
+               'translation_model': 'Hy-MT3-1.8B-Q8_0.gguf', 'translation_api_key': ''}
+        calls = []
+        def fake_post(endpoint, payload, headers, timeout):
+            calls.append(timeout)
+            return {'choices': [{'message': {'content': '你好'}, 'finish_reason': 'stop'}]}
+        with patch.object(translator, '_post_json', side_effect=fake_post), \
+                patch.object(translator.time, 'monotonic', side_effect=[100.0, 100.0, 106.0]):
+            with self.assertRaisesRegex(ValueError, '^translation.timeout$'):
+                translator._ai_batch(['Hello', 'World'], cfg, 5)
+        self.assertEqual(len(calls), 1)
+
     def test_ai_batch_splits_by_context_budget(self):
         texts = ['a' * 1200] * 4
         batches = list(translator._batch_segments(texts))
