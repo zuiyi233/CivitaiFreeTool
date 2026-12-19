@@ -282,6 +282,15 @@ chrome-extension/
   站点自检、状态缓存、最近心跳与错误摘要（不含 Cookie / API Key / 页面正文）。后台新增 `extDiagnostics` 只读消息。
 - 修正：`#cft-selection-bar button[hidden]` 此前会被作者样式 `display:inline-flex` 覆盖，现已显式隐藏。
 
+### 5.4.3 第二批：HUD / 自动收尾 / 版本矩阵与离线徽章修复（Chrome 2.10.0）
+
+- **离线徽章修复**：`lib/model-status.js` 的 `mergeCache` 在后台离线/失败时不再写入 `unknown` 占位，保留上次真实状态并标记 `offline`；`isStale` 对离线条目恒为 `true`，桌面恢复后自动重查；离线 TTL 30 秒仅用于保留缓存。`list-status.js` 在离线扫描时把页面已有缓存条目统一标 `offline` 并以虚线显示，未缓存卡片不贴徽章；底栏增加离线提示 chip 与 10s→60s 指数退避重试，恢复在线后自动重查。
+- **常驻队列 HUD**：新增 `content/queue-hud.js`（manifest 两处 content_scripts 均注入，无新增权限）。在 C 站页面底部显示可折叠 `#cft-queue-hud`：在线/离线、活动数、平均进度、前 6 个任务的速度/大小/更新时间、统计信息及「打开 CFT」「刷新」按钮。后台新增 `handleQueueHudQuery`（1.5 秒合并缓存 `get_tasks`，最多 20 个非终态任务）与 `handleOpenCft`（优先聚焦已有 CFT 页面含 `/index.html` 与 hash，否则新开 47531 根地址）。隐藏页初始化时直接 return（零 DOM 零轮询），可见后注入、隐藏时停表、切回前台补查；单次请求 6 秒超时兜底。折叠状态记忆在 `cftQueueHudCollapsedV1`。
+- **下载完成后自动收尾（默认关闭）**：后台新增本地偏好 `cftAutoFinalizeV1`（默认 `{enabled:false, model:true, media:true, graceMs:3000}`）、待执行 `cftFinalizePendingV1`、最近结果 `cftLastFinalizeV1`、触发键 `cftFinalizeTriggersV1`（`key+phase+task_id` 去重，最多 100）与媒体原策略 `cftFinalizeMediaPrevV1`。`notifyTaskDone` 在通知之前排程模型收尾，仅 `done/library` 触发；到期 `finalizeModelTabs` 只匹配 `/models/<id>` 且已知版本时必须同 `modelVersionId`（无版本号页面不动），安全阀依次跳过 pinned/audible/active/窗口最后一页，关页后写最近记录并延迟推送标签页索引；绝不操作 `/api/download/...`。媒体页通过 `POST /api/ext/tabs/policy {auto_close:true}` 开启，先 GET 记录原策略，关闭或出错时恢复/重试；离线失败保留原值并由弹层在线重开时补恢复。`popup/sidepanel` 任务面板新增自动收尾开关与状态行（显示已开启/已关闭/等待收尾/最近收尾/媒体同步失败/待恢复/恢复失败）。
+- **详情页版本矩阵**：`content/model-page.js` 新增 `#cft-version-matrix`，读取 `location.origin + '/api/v1/models/<id>'`（10 秒超时、内存缓存 30 分钟、最多 50 版本），解析底模/大小/训练词并显示各版本状态徽章（含今日/待测）、底模、大小、版本 ID，当前版本高亮；支持下载/下载新版（`cft-batch-start`）、打开目录（`revealPath`）、切换当前版本链接与重查（清 API 缓存并强制刷新状态）。接口失败时回退页面 DOM 中的版本链接；状态查询与 API 错误分开显示，背景存储变更同步重绘但不重复请求。
+- **关联修复**：`guard.js` 健康字段新增 `queueHud`；`popup.js` 自动收尾保存失败时回滚勾选，在线重新打开时补恢复媒体策略；弹层/后台通知载荷补齐 `modelId/versionId/url`。
+- **测试**：`tests/test_model_status_background.cjs`（22 项：HUD 缓存/离线恢复/force、打开 CFT、finalize 默认关闭/开启/媒体先记后恢复/离线重试、模型安全阀、通知失败解耦与触发去重、离线缓存不写 unknown）、`tests/test_extension_second_batch_ui.cjs`（真 Chromium 5 组：HUD 隐藏零 DOM/折叠/离线恢复、版本矩阵 API 与回退、自动收尾开关与回滚、列表页离线徽章/恢复）、`tests/test_model_status_ui.cjs`（11 项，版本矩阵查询期望更新）。
+
 ### 5.5 弹层
 
 - 行徽章：`✓ 已下载` / `⬆ 有更新` / `⏳ 下载中 42%` / `◐ 其他版本` / `↓ 未下载` / `? 未知`；
@@ -324,6 +333,7 @@ README 明确这条能力边界。
   `tests/test_model_status_ui.cjs`（真 Chromium：弹层徽章/筛选/只选未下载/新版发送 + content 胶囊/点击刷新/storage 推送/路由移除）、
   `tests/test_firefox_parity.cjs`（共享模块逐字节 + Firefox 弹层状态/离线缓存）、
   `tests/test_extension_list_workspace.cjs`（Chrome 2.9.0：今日/待测筛选、快捷面板、选择篮预检、站点自检与窄屏）、
+  `tests/test_extension_second_batch_ui.cjs`（Chrome 2.10.0：队列 HUD、版本矩阵、自动收尾开关、列表离线徽章与恢复）、
   `tests/test_model_trials.py`（共享试跑持久化/导入/失败回滚/API 权限/桥 Origin 校验）、
   `tests/test_popup_integration.cjs` 与 `tests/test_extension_batch.cjs`（原有列表/发送/任务区不退化）。
 - 手工/真浏览器：模型页胶囊可见不遮挡；popup 打开后 3 秒内出现状态；关闭 CFT 后显示离线缓存

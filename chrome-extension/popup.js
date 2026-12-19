@@ -1072,6 +1072,7 @@ function notifyTerminal(item, cft) {
     const p = ext.runtime.sendMessage({ __cft: true, to: 'bg', type: 'notifyTaskDone', payload: {
       key: item.key, phase: cft.phase, name: item.name || '', task_id: cft.task_id || '',
       filename: cft.filename || '', dest_dir: cft.dest_dir || '',
+      modelId: item.modelId || '', versionId: item.versionId || '', url: item.url || '',
     } });
     if (p && typeof p.catch === 'function') p.catch(() => {});
   } catch (_) { /* 通知失败不影响任务跟踪 */ }
@@ -2954,6 +2955,88 @@ async function send(urls, pickedRows, opts) {
   catch(_){recordSubmission(urls.map(u=>({url:u,status:'offline',msg:'未收到扩展确认'})),pickedRows);$('feedback').textContent='未收到扩展确认，链接已保留；核对后可点「重新提交」，不会自动发送。';}
   finally{busy=false;updateButtons();}
 }
+async function sendFinalizeBg(type, payload) {
+  try {
+    const r = await ext.runtime.sendMessage({ __cft: true, to: 'bg', type, payload: payload || {} });
+    return r || { ok: false, msg: '扩展后台无响应' };
+  } catch (e) { return { ok: false, msg: String((e && e.message) || e) }; }
+}
+function finalizeClock(ts) {
+  const n = Number(ts);
+  if (!n) return '';
+  try { return new Date(n).toLocaleTimeString('zh-CN', { hour12: false }); } catch (_) { return ''; }
+}
+function renderFinalizeStatus(res) {
+  const el = $('finalizeStatus');
+  if (!el) return;
+  const prefs = (res && res.prefs) || {};
+  const parts = [];
+  if (prefs.enabled) {
+    const grace = Number(prefs.graceMs);
+    parts.push('已开启：' + (prefs.model !== false ? ('模型页完成后约 ' + Math.max(1, Math.round((Number.isFinite(grace) ? grace : 3000) / 1000)) + ' 秒关闭（跳过置顶/当前/发声/最后一页）') : '模型页不处理'));
+    if (prefs.media !== false) {
+      if (res && res.mediaSynced === false) parts.push('媒体页同步失败：' + (res.mediaMsg || 'CFT 未连接') + '（启动 CFT 后重开弹层会自动重试）');
+      else if (res && res.mediaSynced === true) parts.push('媒体页：已开启 CFT 自动清理策略');
+      else parts.push('媒体页：CFT 在线时自动同步清理策略');
+    }
+  } else {
+    parts.push('已关闭：不会自动关闭任何标签页');
+    if (res && res.mediaSynced === false) parts.push('媒体页恢复原策略失败：' + (res.mediaMsg || 'CFT 未连接') + '（启动 CFT 后重开弹层会自动重试）');
+    else if (res && res.mediaRestorePending) parts.push('媒体页原策略待恢复（CFT 在线后重开弹层会自动重试）');
+  }
+  const last = res && res.last;
+  if (last && last.at) {
+    parts.push('最近收尾：关闭 ' + (Number(last.closed) || 0) + ' 个模型页'
+      + (Number(last.skipped) ? '，跳过 ' + Number(last.skipped) + ' 个' : '')
+      + (Number(last.failed) ? '，失败 ' + Number(last.failed) : '')
+      + ' · ' + finalizeClock(last.at));
+  }
+  if (res && Number(res.pending) > 0) parts.push('等待收尾 ' + Number(res.pending) + ' 项');
+  el.textContent = parts.join(' · ');
+  el.hidden = !el.textContent;
+}
+async function loadFinalizePrefs(opts) {
+  const box = $('finalizeAuto');
+  if (!box) return;
+  const r = await sendFinalizeBg('finalizeGet', {});
+  if (!r || r.ok !== true) {
+    const st = $('finalizeStatus');
+    if (st) { st.textContent = '读取自动收尾设置失败：' + ((r && r.msg) || '扩展后台无响应'); st.hidden = false; }
+    return;
+  }
+  box.checked = !!(r.prefs && r.prefs.enabled);
+  renderFinalizeStatus(r);
+  // 扩展设置开启时，弹层打开且桌面端在线就把媒体自动清理策略补齐（上次离线时可能没同步成功）
+  if (!opts || opts.syncMedia !== false) {
+    if (box.checked && r.prefs && r.prefs.media !== false && online) {
+      const synced = await sendFinalizeBg('finalizeSet', { enabled: true, syncMedia: true });
+      if (synced && synced.ok === true) renderFinalizeStatus(Object.assign({}, synced, { last: r.last, pending: r.pending }));
+    } else if (!box.checked && r.mediaRestorePending && r.prefs && r.prefs.media !== false && online) {
+      // 关闭时如果正好离线，桌面端媒体策略还保持在“开启”：重开弹层在线时补一次恢复
+      const restored = await sendFinalizeBg('finalizeSet', { enabled: false, syncMedia: true });
+      if (restored && restored.ok === true) {
+        renderFinalizeStatus(Object.assign({}, restored, { last: r.last, pending: r.pending }));
+      }
+    }
+  }
+}
+async function onFinalizeToggle() {
+  const box = $('finalizeAuto');
+  if (!box) return;
+  const wanted = box.checked === true;
+  box.disabled = true;
+  const r = await sendFinalizeBg('finalizeSet', { enabled: wanted });
+  box.disabled = false;
+  if (!r || r.ok !== true) {
+    box.checked = !wanted;
+    const st = $('finalizeStatus');
+    if (st) { st.textContent = '保存失败：' + ((r && r.msg) || '扩展后台无响应'); st.hidden = false; }
+    return;
+  }
+  box.checked = !!(r.prefs && r.prefs.enabled);
+  const g = await sendFinalizeBg('finalizeGet', {});
+  renderFinalizeStatus(Object.assign({}, r, g && g.ok ? { last: g.last, pending: g.pending } : {}));
+}
 async function loadMediaCleanupPolicy() {
   const box = $('mediaCleanupAuto');
   if (!box) return;
@@ -3545,6 +3628,9 @@ document.addEventListener('DOMContentLoaded',async()=>{
     void refreshStatusStrip();
     await refreshMediaCleanup();
     await loadMediaCleanupPolicy();
+    const finalizeAuto = $('finalizeAuto');
+    if (finalizeAuto) finalizeAuto.onchange = onFinalizeToggle;
+    await loadFinalizePrefs();
   }
   catch(e){console.error('CFT 扩展初始化失败', e);$('feedback').textContent='扩展初始化失败，请重新加载';}
   startPolling();
@@ -3555,7 +3641,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) stopPolling();
   else {
-    startPolling(); status(); void checkPageHealth(); void refreshStatusStrip();
+    startPolling(); status(); void checkPageHealth(); void refreshStatusStrip(); void loadFinalizePrefs();
     if (!online) health();
     pollArchBatch();
     if ((taskState.items || []).length) { pollTasks(); startTaskPolling(); }

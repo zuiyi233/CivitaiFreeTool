@@ -106,6 +106,7 @@
         modelPage: window.__cftModelPageReady === true,
         listStatus: window.__cftListStatusReady === true,
         imageBadge: window.__cftImageBadgeReady === true,
+        queueHud: window.__cftQueueHudReady === true,
       },
       site: (function () {
         try { return typeof window.__cftListHealth === 'function' ? window.__cftListHealth() : null; }

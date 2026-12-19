@@ -1,8 +1,20 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.11）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.12）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.13.11），Chrome 2.9.0 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.13.12），Chrome 2.10.0 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## v2.13.12：扩展第二批 · 队列 HUD / 自动收尾 / 版本矩阵与离线徽章修复（Chrome 2.10.0）（2026-12-19）
+
+> 桌面端 2.13.11 → 2.13.12；Chrome 扩展 2.9.0 → 2.10.0；Firefox 扩展保持 1.9.3，固定扩展 ID/key 不变。桌面端本批只做版本同步与重新打包，新增能力集中在 Chrome 扩展。
+
+- **常驻下载队列 HUD（Chrome 2.10.0）**：C 站页面底部新增可折叠 `#cft-queue-hud`，显示桌面端在线/离线、活动数、平均进度、前 6 个任务的速度/大小/更新时间及统计，可「打开 CFT」「刷新」；隐藏标签页不创建 DOM、不轮询，可见后补查。后台 `get_tasks` 查询 1.5 秒合并缓存并最多返回 20 个非终态任务；`handleOpenCft` 优先聚焦已有 CFT 页面（含 `/index.html` 与 hash），否则新开 `http://127.0.0.1:47531/`。不新增扩展权限。
+- **下载完成后自动收尾（默认关闭）**：弹层/侧栏「下载任务」面板新增开关。下载进入 done/library 且过宽限期后，后台只关闭同模型同版本详情页（无版本号页面不动），并依次跳过置顶、正在发声、当前激活、窗口最后一页；绝不操作 `/api/download/...`。按 `key+phase+task_id` 去重避免重复关闭用户新开页。媒体页通过 `POST /api/ext/tabs/policy {auto_close:true}` 同步开启，先记录原策略，关闭或失败恢复；离线失败保留原值并在弹层在线重开时补恢复。通知失败不影响收尾排程，弹层显示最近结果与同步/恢复错误。
+- **详情页版本矩阵（Chrome 2.10.0）**：`model-page.js` 在模型详情页挂载 `#cft-version-matrix`，读取 `/api/v1/models/<id>`（10s 超时、30 分钟内存缓存、最多 50 版本），列出各版本状态徽章（今日/待测）、底模、大小与版本 ID，当前版本高亮；支持下载/下载新版、打开目录、切换版本与强制重查。接口失败时回退到页面 DOM 版本链接；API 与状态查询错误分开提示。
+- **列表徽章离线修复**：修复桌面端离线时把缓存条目写成 `unknown` 占位、导致截图里部分卡片显示「未下载」而其余卡片无徽章的问题。离线失败不再覆盖上次真实状态，改为保留真实状态并标记 `offline`（虚线徽章），桌面恢复后立即自动重查；未缓存卡片不贴假徽章；列表底栏增加离线提示与 10s→60s 指数退避重试，离线期间所有已显示缓存统一标离线；离线 TTL 30s 仅作保留。
+- **关联修复**：版本矩阵「重查」把 force 传入状态查询；`guard.js` 健康字段补充 `queueHud`；自动收尾保存失败回滚勾选；popup/后台通知载荷补齐 `modelId/versionId/url`；`lib/model-status.js` 同步到 Firefox 1.9.3 轨并更新共享清单哈希。
+- **验证**：`tests/test_model_status_background.cjs`（22 项）、`tests/test_extension_second_batch_ui.cjs`（真 Chromium 5 组：HUD、版本矩阵、自动收尾、列表离线恢复）、`tests/test_model_status_ui.cjs`（11 项）、`tests/test_extension_list_workspace.cjs`、`test_content_list_perf.cjs`、`test_extension_idle_cost.cjs`、`test_content_viewport_gate.cjs`、`test_extension_batch.cjs`、`test_extension_sources.cjs`、`test_firefox_parity.cjs` 及全量 pytest；真实 civitai.com 无头访问受 Cloudflare 验证页限制，卡片 DOM 与徽章以 fixture 回归和用户浏览器目视验收为准。
+- **发布**：桌面 2.13.12 EXE 与 Chrome 2.10.0 扩展重新构建并部署本机；六个附件由 `scripts/build_release_assets.py` 从干净提交生成，扩展 ZIP 文件名不带版本号。
 
 ## v2.13.11：扩展列表工作台 · 今日下载/待测 · 快捷操作与多选提交（Chrome 2.9.0）（2026-12-19）
 

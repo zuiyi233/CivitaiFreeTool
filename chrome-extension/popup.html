@@ -90,6 +90,11 @@
 <div class="tools"><button id="historyMore" class="quiet" type="button" hidden>加载更多</button></div>
 <p id="historyStatus" class="muted" aria-live="polite"></p>
 </details>
+<div class="finalize-box">
+<label><input id="finalizeAuto" type="checkbox"/> 下载完成后自动收尾标签页</label>
+<p class="muted" id="finalizeHint">默认关闭。开启后：模型页在下载完成宽限 3 秒后自动关闭；媒体页同步开启 CFT 的自动清理策略。置顶、当前、正在发声或窗口最后一页会跳过。</p>
+<p class="muted" id="finalizeStatus" role="status" hidden></p>
+</div>
 <button id="clearTasks" class="quiet">清除下载状态跟踪（不影响 CFT 里的任务）</button>
 </section>
 <section id="libraryPanel" hidden aria-label="本地资源库">

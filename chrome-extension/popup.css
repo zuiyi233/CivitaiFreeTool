@@ -380,3 +380,8 @@ body:not(.side-panel) #batchPanel .filter-panel{margin:4px 0}
 body:not(.side-panel) #batchPanel .select-row{margin:3px 0}
 body:not(.side-panel) #dlSummary{margin-top:1px;line-height:1.35}
 body:not(.side-panel) .batch-action-bar{bottom:0;margin-top:4px;padding-top:7px}
+/* ---- 下载完成后自动收尾标签页（默认关闭） ---- */
+.finalize-box{margin:10px 0;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.finalize-box label{display:flex;align-items:center;gap:6px;font-weight:600;cursor:pointer}
+.finalize-box p{margin:4px 0 0;font-size:11px;line-height:1.45}
+.finalize-box input:focus-visible{outline:2px solid currentColor;outline-offset:2px}

@@ -58,7 +58,7 @@ function installChromeMock() {
   window.chrome = {
     runtime: {
       lastError: null,
-      getManifest() { return { version: '2.9.0' }; },
+      getManifest() { return { version: '2.10.0' }; },
       sendMessage(msg, cb) {
         window.__sent.push(msg);
         const reply = (v) => { if (typeof cb === 'function') setTimeout(() => cb(v), 0); };
@@ -89,7 +89,7 @@ function installChromeMock() {
         if (msg && msg.type === 'revealPath') { reply({ ok: true }); return; }
         if (msg && msg.type === 'cft-batch-start') { reply({ ok: true, msg: 'ok' }); return; }
         if (msg && msg.type === 'extDiagnostics') {
-          reply({ ok: true, version: '2.9.0', cache: { entries: 4, downloaded: 3, today: 1, pending: 2 },
+          reply({ ok: true, version: '2.10.0', cache: { entries: 4, downloaded: 3, today: 1, pending: 2 },
             diag: { lastRefreshAt: Date.now(), lastRefreshOk: true, lastRefreshReason: 'heartbeat', lastRefreshQueried: 1, lastRefreshCount: 2 }, inFlight: false });
           return;
         }

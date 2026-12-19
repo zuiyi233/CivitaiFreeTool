@@ -331,17 +331,21 @@ const statusContentInit = () => {
       assert.equal(await page.getAttribute('#cft-status-chip', 'class'),
         'cft-status-chip cft-status-downloaded', '胶囊类名要带状态，样式才有颜色');
       const calls = await page.evaluate(() => window.__statusCalls);
-      assert.equal(calls.length, 1, '首屏只应自动查询一次：' + calls.length);
-      assert.equal(calls[0].items[0].versionId, '456', '查询要用页面里的版本 ID：' + JSON.stringify(calls[0]));
-      assert.equal(calls[0].refresh, 'auto');
+      const capsuleCalls = calls.filter((c) => c.badge !== false);
+      assert.equal(capsuleCalls.length, 1, '首屏胶囊只应自动查询一次：' + calls.length);
+      assert.equal(capsuleCalls[0].items[0].versionId, '456', '查询要用页面里的版本 ID：' + JSON.stringify(capsuleCalls[0]));
+      assert.equal(capsuleCalls[0].refresh, 'auto');
+      const matrixCalls = calls.filter((c) => c.badge === false);
+      assert(matrixCalls.length >= 1, '版本矩阵应以 badge:false 查询各版本状态');
 
       await page.evaluate(() => {
         window.__statusEntry = { state: 'update_available', update: { has_update: true, latest_name: 'v2' } };
       });
+      const beforeClick = await page.evaluate(() => window.__statusCalls.length);
       await page.locator('#cft-status-chip').click();
       await page.waitForFunction(() => document.querySelector('#cft-status-chip').dataset.state === 'update_available');
       assert((await page.textContent('#cft-status-chip')).includes('有更新'), await page.textContent('#cft-status-chip'));
-      assert.equal((await page.evaluate(() => window.__statusCalls)).length, 2, '点击胶囊要强制刷新一次');
+      assert.equal(await page.evaluate(() => window.__statusCalls.length), beforeClick + 1, '点击胶囊要强制刷新一次');
       ok('模型页胶囊：首屏自动查询并显示已下载，点击强制刷新后有更新状态即时变化');
 
       // 弹层/后台写缓存 → storage.onChanged 只读同步，不再打桥
@@ -370,7 +374,8 @@ const statusContentInit = () => {
       ok('模型页胶囊：storage 变更与 background 推送都能即时更新，且不额外请求本机桥');
 
       await page.evaluate(() => history.pushState({}, '', '/images/789'));
-      await page.waitForFunction(() => !document.querySelector('#cft-status-chip') && !document.querySelector('.cft-archive-btn'));
+      await page.waitForFunction(() => !document.querySelector('#cft-status-chip') && !document.querySelector('.cft-archive-btn')
+        && !document.querySelector('#cft-version-matrix'));
       assert.equal(errors.length, 0, '内容脚本错误：' + errors.join('\n'));
       await context.close();
       ok('离开模型页（SPA 路由）后胶囊与归档按钮都被移除，脚本 0 错误');

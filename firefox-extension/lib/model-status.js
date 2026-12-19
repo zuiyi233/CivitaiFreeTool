@@ -349,8 +349,9 @@ globalThis.CFT = globalThis.CFT || {};
       const fresh = resByKey[key];
       const prev = cache.entries[key] || null;
       // 整批失败（离线/超时）时后端没有给出任何事实：绝不能拿 offlineResponse 的占位
-      // unknown 覆盖上一次的真实状态，只能标 offline。
-      if (fresh && !(failed && prev)) {
+      // unknown 覆盖上一次的真实状态，只能标 offline；没缓存过的条目也不要写入占位，
+      // 否则会被当成“新鲜未知”缓存 5 分钟，桌面端恢复后也不会自动重查。
+      if (fresh && !failed) {
         const entry = Object.assign({}, prev || {}, fresh);
         entry.key = key;
         entry.seenAt = now;
@@ -386,6 +387,8 @@ globalThis.CFT = globalThis.CFT || {};
 
   function ttlOf(entry) {
     if (!entry) return TTL_DEFAULT_MS;
+    // 离线缓存是“旧结论”而不是新事实：缩短过期窗口，桌面端恢复后可尽快重查。
+    if (entry.offline) return 30 * 1000;
     if (entry.state === STATES.DOWNLOADING) return TTL_DOWNLOADING_MS;
     if (entry.state === STATES.PAID || entry.state === STATES.EA) return TTL_PAID_MS;
     return TTL_DEFAULT_MS;
@@ -394,6 +397,8 @@ globalThis.CFT = globalThis.CFT || {};
   function isStale(entry, now) {
     if (!entry) return true;
     const t = num(now) || Date.now();
+    // 离线条目不是新事实：桌面端恢复后下一次扫描应立即重查（列表页有 15s 冷却 + 退避，不会紧循环）
+    if (entry.offline) return true;
     return t - num(entry.checkedAt) > ttlOf(entry);
   }
 

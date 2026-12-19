@@ -20,6 +20,8 @@
   var VIEW_MARGIN_PX = 320;
   var QUERY_REPEAT_MS = 15000;
   var QUERY_NEW_KEYS_MS = 1200;
+  var OFFLINE_RETRY_BASE_MS = 10000;
+  var OFFLINE_RETRY_MAX_MS = 60000;
   var SCAN_MIN_GAP_MS = 700;      // 两次扫描的最小间隔：滚动/懒加载再密也不超过约 1.4 次/秒
   var IO_TRUST_FRAMES = 1;        // IO 至少回调过一次后，observed 且不在 nearCards 的卡片直接视为视口外
   var SCAN_SLOW_MS = 120;         // 单次扫描同步段超过这个时长就记一条诊断日志（30s 最多一条）
@@ -182,9 +184,16 @@
       button.classList.toggle('active', key === selectionFilter);
       button.setAttribute('aria-pressed', key === selectionFilter ? 'true' : 'false');
     }
-    selectionBar.title = counts.unknown
-      ? '有 ' + counts.unknown + ' 个模型状态未知，不计入筛选；滚动到附近会继续查询'
-      : '按本机 CFT 的下载状态筛选当前模型列表；右侧可重查本页、发送未下载或提交所选';
+    selectionBar.title = lastQueryOffline
+      ? 'CFT 未连接：仅显示离线缓存里的已知状态，未缓存卡片暂不贴徽章；正在自动重连'
+      : counts.unknown
+        ? '有 ' + counts.unknown + ' 个模型状态未知，不计入筛选；滚动到附近会继续查询'
+        : '按本机 CFT 的下载状态筛选当前模型列表；右侧可重查本页、发送未下载或提交所选';
+    var offlineBtn = selectionBar.querySelector('[data-cft-offline]');
+    if (offlineBtn) {
+      offlineBtn.hidden = !lastQueryOffline;
+      offlineBtn.title = 'CFT 未连接，只显示上次缓存的状态；点此立即重试（桌面端打开后也会自动恢复）';
+    }
     var refreshBtn = selectionBar.querySelector('[data-cft-refresh]');
     if (refreshBtn) {
       refreshBtn.disabled = refreshingStatus || !(anchors || []).length;
@@ -271,10 +280,17 @@
         applySelectionFilter(lastAnchors, lastEntries);
       } catch (e) { warn('refresh apply failed', e); }
       refreshingStatus = false;
+      lastQueryOffline = offline;
+      if (offline) {
+        offlineRetryCount += 1;
+        scheduleQueryRetry(Math.min(OFFLINE_RETRY_MAX_MS, OFFLINE_RETRY_BASE_MS * Math.pow(2, Math.min(4, offlineRetryCount - 1))));
+      } else {
+        offlineRetryCount = 0;
+      }
       renderSelectionBar(lastAnchors, lastEntries);
       var extra = infos.length > capped.length
         ? '（本页共 ' + infos.length + ' 个，先查前 ' + capped.length + ' 个）' : '';
-      setBarNote(offline ? '重查未完成：CFT 未连接或未响应' : ('已重查 ' + done + ' 个模型' + extra));
+      setBarNote(offline ? '重查未完成：CFT 未连接，将自动重试' : ('已重查 ' + done + ' 个模型' + extra));
     })();
   }
 
@@ -909,6 +925,22 @@
       refreshBtn.addEventListener('click', function () { refreshPageStatus(); });
       selectionBar.appendChild(refreshBtn);
 
+      var offlineBtn = document.createElement('span');
+      offlineBtn.className = 'cft-bar-offline';
+      offlineBtn.setAttribute('data-cft-offline', '1');
+      offlineBtn.setAttribute('role', 'button');
+      offlineBtn.setAttribute('tabindex', '0');
+      offlineBtn.textContent = 'CFT 未连接 · 离线缓存';
+      offlineBtn.hidden = true;
+      offlineBtn.addEventListener('click', function () { refreshPageStatus(); });
+      offlineBtn.addEventListener('keydown', function (ev) {
+        if (ev && (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Spacebar')) {
+          try { ev.preventDefault(); } catch (_) {}
+          refreshPageStatus();
+        }
+      });
+      selectionBar.appendChild(offlineBtn);
+
       var sendBtn = document.createElement('button');
       sendBtn.type = 'button';
       sendBtn.className = 'cft-bar-send';
@@ -986,6 +1018,7 @@
 
   var observer = null, scanTimer = 0, routeTimer = 0, armed = false, querying = false, handledPath = '';
   var lastQueryAt = 0, lastQuerySig = '', queryRetryTimer = 0, queryRetryAt = 0;
+  var lastQueryOffline = false, offlineRetryCount = 0;
   var lastScanAt = 0;
   var lastPerfLogAt = 0;
   var cardObserver = null, observedCards = null, nearCards = null;
@@ -1653,13 +1686,32 @@
     querying = true;
     try {
       var result = await bgQuery(requested);
-      if (result && result.ok === true && result.byKey) {
+      var offlineNow = !result || result.ok !== true || result.offline === true;
+      lastQueryOffline = offlineNow;
+      if (result && result.byKey) {
         for (var k in result.byKey) if (result.byKey[k]) entries[k] = result.byKey[k];
+        if (offlineNow) {
+          // 本批查询确认桌面端离线：页面上所有缓存结论都不是新鲜事实，统一标 offline（虚线）
+          for (var ek in entries) {
+            if (entries[ek] && !entries[ek].offline) entries[ek] = Object.assign({}, entries[ek], { offline: true });
+          }
+        }
         lastEntries = entries;
         refreshBasketEntries(entries);
         applyEntries(anchors, entries);
         applySelectionFilter(anchors, entries);
         updateSiteHealth(anchors, entries, nearKeys);
+      }
+      if (offlineNow) {
+        // 桌面端没开/刚重启：缓存过的继续显示离线徽章；没缓存过的下一次自动重查，
+        // 用户打开 CFT 后无需手动刷新页面就能补上徽章。
+        offlineRetryCount += 1;
+        scheduleQueryRetry(Math.min(OFFLINE_RETRY_MAX_MS,
+          OFFLINE_RETRY_BASE_MS * Math.pow(2, Math.min(4, offlineRetryCount - 1))));
+        renderSelectionBar(anchors, entries);
+      } else {
+        offlineRetryCount = 0;
+        renderSelectionBar(anchors, entries);
       }
     } catch (e) { warn('status query failed', e); }
     finally { querying = false; }
@@ -1756,6 +1808,8 @@
     if (queryRetryTimer) { clearTimeout(queryRetryTimer); queryRetryTimer = 0; queryRetryAt = 0; }
     lastQueryAt = 0;
     lastQuerySig = '';
+    lastQueryOffline = false;
+    offlineRetryCount = 0;
     ioSeen = false;
     lastIoAt = 0;
   }
@@ -1808,6 +1862,7 @@
       counts: counts, notDownloaded: urls.slice(0, 500),
       today: counts.today || 0, trialPending: counts.trial_pending || 0,
       selected: selectedBasket ? selectedBasket.size : 0,
+      offline: lastQueryOffline,
       health: siteHealth() };
   }
 

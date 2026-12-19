@@ -665,6 +665,445 @@
     } catch (e) { warn('ensureStatusChip failed', e); statusHandledPath = null; }
   }
 
+  /* ================= 详情页版本矩阵 =================
+   * 只读模型详情页：读公开模型 API 的版本清单 + 扩展状态缓存；不读取页面正文、Cookie。
+   * 面板固定在右上角，可收起；SPA 切换模型/版本时只更新高亮，不重复拉 API。
+   */
+  var VM_ID = 'cft-version-matrix';
+  var VM_MAX_VERSIONS = 50;
+  var VM_CACHE_MS = 30 * 60 * 1000;
+  var vmModelId = '', vmCollapsed = false, vmLoading = false, vmError = '', vmStatusError = '', vmOffline = false;
+  var vmVersions = [], vmEntries = {}, vmApiCache = {}, vmLoadSeq = 0, vmReqSeq = 0;
+  var vmPanel = null, vmToggle = null, vmRefreshBtn = null, vmBody = null;
+  var vmSummary = null, vmNote = null, vmList = null, vmMsg = null;
+
+  function vmSizeLabel(sizeKB) {
+    var kb = Number(sizeKB) || 0;
+    if (kb <= 0) return '';
+    if (kb >= 1048576) return (kb / 1048576).toFixed(2) + ' GB';
+    if (kb >= 1024) return (kb / 1024).toFixed(1) + ' MB';
+    return Math.round(kb) + ' KB';
+  }
+
+  function parseModelVersionsPayload(payload, fallbackModelId) {
+    var p = (payload && typeof payload === 'object') ? payload : {};
+    var raw = Array.isArray(p.modelVersions) ? p.modelVersions : [];
+    var out = [], seen = {};
+    for (var i = 0; i < raw.length && out.length < VM_MAX_VERSIONS; i++) {
+      var v = raw[i] && typeof raw[i] === 'object' ? raw[i] : {};
+      var id = String(v.id || '').replace(/[^0-9]/g, '');
+      if (!id || seen[id]) continue;
+      seen[id] = 1;
+      var files = Array.isArray(v.files) ? v.files : [];
+      var bestKB = 0;
+      for (var j = 0; j < files.length; j++) {
+        var kb = Number(files[j] && (files[j].sizeKB || files[j].size_kb)) || 0;
+        if (kb > bestKB) bestKB = kb;
+      }
+      out.push({
+        id: id,
+        name: String(v.name || ('版本 ' + id)).slice(0, 120),
+        baseModel: String(v.baseModel || '').slice(0, 80),
+        sizeLabel: vmSizeLabel(bestKB),
+        trainedWords: Array.isArray(v.trainedWords) ? v.trainedWords.slice(0, 20) : [],
+        downloadUrl: String(v.downloadUrl || ''),
+        earlyAccessEndsAt: v.earlyAccessEndsAt || null,
+        publishedAt: v.publishedAt || v.createdAt || null,
+      });
+    }
+    return out;
+  }
+
+  function vmCurrentVersionId() {
+    try {
+      var ids = getCivitaiIdsFromPage();
+      return String(ids.modelVersionId || '');
+    } catch (_) {
+      try { return String(parseCivitaiIdsFromUrl(safeLocationHref()).modelVersionId || ''); } catch (_) { return ''; }
+    }
+  }
+
+  function discoverDomVersions(modelId, currentVid) {
+    var found = {}, out = [];
+    function add(id, name) {
+      id = String(id || '').replace(/[^0-9]/g, '');
+      if (!id || found[id] || out.length >= VM_MAX_VERSIONS) return;
+      found[id] = 1;
+      out.push({ id: id, name: String(name || ('版本 ' + id)).trim().slice(0, 120),
+        baseModel: '', sizeLabel: '', trainedWords: [], downloadUrl: '', earlyAccessEndsAt: null, publishedAt: null });
+    }
+    if (currentVid) add(currentVid, '当前版本 ' + currentVid);
+    try {
+      var d = doc();
+      var nodes = d ? d.querySelectorAll('a[href*="modelVersionId="], option[value*="modelVersionId="]') : [];
+      for (var i = 0; i < nodes.length && out.length < VM_MAX_VERSIONS; i++) {
+        var n = nodes[i];
+        var raw = n.getAttribute('href') || n.getAttribute('value') || '';
+        var m = String(raw).match(/modelVersionId=(\d+)/);
+        if (!m) continue;
+        var text = String(n.textContent || '').replace(/\s+/g, ' ').trim();
+        add(m[1], text || ('版本 ' + m[1]));
+      }
+    } catch (_) {}
+    return out;
+  }
+
+  function getVmPanel() {
+    try {
+      var d = doc();
+      return (d && d.getElementById) ? d.getElementById(VM_ID) : null;
+    } catch (_) { return null; }
+  }
+
+  function removeVmPanel() {
+    var old = vmPanel || getVmPanel();
+    if (old) { try { old.remove(); } catch (_) {} }
+    vmPanel = null; vmToggle = null; vmRefreshBtn = null; vmBody = null;
+    vmSummary = null; vmNote = null; vmList = null; vmMsg = null;
+    vmModelId = ''; vmVersions = []; vmEntries = {}; vmLoading = false; vmError = ''; vmStatusError = ''; vmOffline = false;
+  }
+
+  function ensureVmDom() {
+    if (vmPanel && vmPanel.isConnected) return vmPanel;
+    var d = doc();
+    if (!d || !d.body) return null;
+    vmPanel = d.getElementById(VM_ID);
+    if (!vmPanel) {
+      vmPanel = d.createElement('section');
+      vmPanel.id = VM_ID;
+      vmPanel.setAttribute('aria-label', 'CFT 版本矩阵');
+      var head = d.createElement('div'); head.className = 'cft-vm-head';
+      vmToggle = d.createElement('button');
+      vmToggle.type = 'button'; vmToggle.className = 'cft-vm-toggle';
+      vmToggle.setAttribute('aria-expanded', 'true');
+      vmToggle.addEventListener('click', function () {
+        vmCollapsed = !vmCollapsed;
+        renderVersionMatrix();
+      });
+      vmRefreshBtn = d.createElement('button');
+      vmRefreshBtn.type = 'button'; vmRefreshBtn.className = 'cft-vm-refresh';
+      vmRefreshBtn.textContent = '重查'; vmRefreshBtn.title = '刷新版本清单与本机下载状态';
+      vmRefreshBtn.addEventListener('click', function () {
+        if (!vmModelId) return;
+        delete vmApiCache[vmModelId];
+        void loadVersionMatrix(vmModelId, true);
+      });
+      head.appendChild(vmToggle); head.appendChild(vmRefreshBtn);
+      vmBody = d.createElement('div'); vmBody.className = 'cft-vm-body';
+      vmSummary = d.createElement('div'); vmSummary.className = 'cft-vm-summary';
+      vmNote = d.createElement('div'); vmNote.className = 'cft-vm-note'; vmNote.hidden = true;
+      vmList = d.createElement('div'); vmList.className = 'cft-vm-list';
+      vmMsg = d.createElement('div'); vmMsg.className = 'cft-vm-msg'; vmMsg.setAttribute('role', 'status'); vmMsg.hidden = true;
+      vmBody.appendChild(vmSummary); vmBody.appendChild(vmNote); vmBody.appendChild(vmList); vmBody.appendChild(vmMsg);
+      vmPanel.appendChild(head); vmPanel.appendChild(vmBody);
+      d.body.appendChild(vmPanel);
+    } else {
+      vmToggle = vmPanel.querySelector('.cft-vm-toggle');
+      vmRefreshBtn = vmPanel.querySelector('.cft-vm-refresh');
+      vmBody = vmPanel.querySelector('.cft-vm-body');
+      vmSummary = vmPanel.querySelector('.cft-vm-summary');
+      vmNote = vmPanel.querySelector('.cft-vm-note');
+      vmList = vmPanel.querySelector('.cft-vm-list');
+      vmMsg = vmPanel.querySelector('.cft-vm-msg');
+    }
+    return vmPanel;
+  }
+
+  function setVmMsg(text, isError) {
+    if (!vmMsg) return;
+    vmMsg.textContent = text || '';
+    vmMsg.hidden = !text;
+    vmMsg.style.color = isError ? '#ffab91' : 'rgba(255,255,255,0.8)';
+  }
+
+  function versionEntry(vid) {
+    if (!MS || !MS.getEntry) return null;
+    return vmEntries['version:' + vid] || null;
+  }
+
+  function versionBadgeText(entry, opts) {
+    if (!entry) return vmLoading ? '查询中…' : '状态未知';
+    if (MS && MS.labelOf) {
+      var lab = MS.labelOf(entry, opts || {});
+      if (lab) {
+        var text = lab.badge + ' ' + lab.short;
+        var flags = MS.trialFlagsOf ? MS.trialFlagsOf(entry, { now: Date.now() }) : null;
+        if (flags) {
+          if (flags.done) text += ' · 已测';
+          else if (flags.pending) text += ' · 待测';
+          else if (flags.today) text += ' · 今日';
+        }
+        return text;
+      }
+    }
+    return entry.state === 'unknown' ? '状态未知' : String(entry.state || '状态未知');
+  }
+
+  function sendVersionUrls(urls, btn, v, opts) {
+    var o = opts || {};
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+        setVmMsg('提交失败：扩展上下文不可用，请刷新页面', true);
+        if (btn) btn.disabled = false;
+        return;
+      }
+      if (btn) btn.disabled = true;
+      setVmMsg(o.msg || '正在提交版本到 CFT…');
+      chrome.runtime.sendMessage({ type: 'cft-batch-start', urls: urls }, function (r) {
+        try { void chrome.runtime.lastError; } catch (_) {}
+        if (btn) btn.disabled = false;
+        var ok = !!(r && r.ok === true);
+        setVmMsg(ok ? ('已提交 ' + v.name + ' 到 CFT' + (r && r.msg ? '：' + r.msg : '')) : ('提交失败：' + ((r && r.msg) || '扩展未响应')), !ok);
+        if (ok) setTimeout(function () { try { if (!isPageHidden()) queryVersionStatuses(false); } catch (_) {} }, 1500);
+      });
+    } catch (_) {
+      if (btn) btn.disabled = false;
+      setVmMsg('提交失败：扩展上下文已失效，请刷新页面', true);
+    }
+  }
+
+  function revealVersionPath(path) {
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+        setVmMsg('打开失败：扩展上下文不可用', true);
+        return;
+      }
+      chrome.runtime.sendMessage({ __cft: true, to: 'bg', type: 'revealPath', payload: { path: path } }, function (r) {
+        try { void chrome.runtime.lastError; } catch (_) {}
+        if (!(r && r.ok === true)) setVmMsg('打开失败：' + ((r && r.msg) || 'CFT 未响应'), true);
+      });
+    } catch (_) { setVmMsg('打开失败：扩展上下文不可用', true); }
+  }
+
+  function renderVersionMatrix() {
+    if (!isModelPath(safePathname())) { removeVmPanel(); return; }
+    if (!ensureVmDom()) return;
+    var curVid = vmCurrentVersionId();
+    var label = vmLoading ? '版本矩阵 · 读取中…'
+      : (vmVersions.length ? '版本矩阵 · ' + vmVersions.length + ' 个版本' : '版本矩阵');
+    if (vmToggle) {
+      vmToggle.textContent = label;
+      vmToggle.setAttribute('aria-expanded', vmCollapsed ? 'false' : 'true');
+    }
+    if (vmBody) vmBody.hidden = vmCollapsed === true;
+    if (!vmSummary) return;
+    var counts = { downloaded: 0, update_available: 0, not_downloaded: 0, other_version: 0, downloading: 0, unknown: 0 };
+    var trial = { today: 0, pending: 0, done: 0 };
+    for (var s = 0; s < vmVersions.length; s++) {
+      var e = versionEntry(vmVersions[s].id);
+      if (!e || !e.state || e.state === 'unknown') counts.unknown++;
+      else if (counts[e.state] != null) counts[e.state]++;
+      else counts.unknown++;
+      if (e && MS && MS.trialFlagsOf) {
+        var f = MS.trialFlagsOf(e, { now: Date.now() });
+        if (f.today) trial.today++;
+        if (f.pending) trial.pending++;
+        if (f.done) trial.done++;
+      }
+    }
+    var parts = [];
+    if (vmLoading) parts.push('正在读取版本清单…');
+    else if (vmVersions.length) {
+      parts.push('已下载 ' + counts.downloaded);
+      if (counts.update_available) parts.push('有更新 ' + counts.update_available);
+      if (counts.downloading) parts.push('下载中 ' + counts.downloading);
+      if (counts.other_version) parts.push('其他版本 ' + counts.other_version);
+      parts.push('未下载 ' + counts.not_downloaded);
+      if (counts.unknown) parts.push('未知 ' + counts.unknown);
+      if (trial.today) parts.push('今日下载 ' + trial.today);
+      if (trial.pending) parts.push('待测 ' + trial.pending);
+    } else parts.push('暂无版本数据');
+    vmSummary.textContent = parts.join(' · ');
+    var noteParts = [];
+    if (vmError) noteParts.push(vmError);
+    if (vmStatusError) noteParts.push(vmStatusError);
+    if (vmOffline) noteParts.push('CFT 未连接：下面是上次缓存的状态，打开桌面端后可点「重查」');
+    var note = noteParts.join('；');
+    vmNote.textContent = note;
+    vmNote.hidden = !note;
+    if (!vmList) return;
+    vmList.replaceChildren();
+    if (!vmVersions.length) {
+      var empty = doc().createElement('div');
+      empty.className = 'cft-vm-summary';
+      empty.textContent = vmLoading ? '正在从 C 站读取版本列表…' : (vmError || '没有可显示的版本');
+      vmList.appendChild(empty);
+      return;
+    }
+    for (var i = 0; i < vmVersions.length; i++) {
+      var v = vmVersions[i];
+      var entry = versionEntry(v.id);
+      var offline = !!(entry && entry.offline);
+      var row = doc().createElement('div');
+      row.className = 'cft-vm-row' + (String(v.id) === curVid ? ' current' : '');
+      row.dataset.versionId = v.id;
+      var top = doc().createElement('div'); top.className = 'cft-vm-row-top';
+      var a = doc().createElement('a');
+      a.className = 'cft-vm-row-link';
+      var baseHref = '/models/' + vmModelId + '?modelVersionId=' + v.id;
+      a.href = baseHref;
+      a.textContent = v.name + (String(v.id) === curVid ? '（当前）' : '');
+      a.title = '切换到 ' + v.name;
+      var state = (entry && entry.state) || 'unknown';
+      var badge = doc().createElement('span');
+      badge.className = 'cft-vm-badge dl-' + state + (offline ? ' offline' : '');
+      badge.textContent = versionBadgeText(entry, { offline: offline });
+      badge.title = offline ? 'CFT 未连接：这是上次缓存的状态' : '本机下载状态';
+      top.appendChild(a); top.appendChild(badge);
+      row.appendChild(top);
+      var metaParts = [];
+      if (v.baseModel) metaParts.push(v.baseModel);
+      if (v.sizeLabel) metaParts.push(v.sizeLabel);
+      metaParts.push('版本 ' + v.id);
+      var meta = doc().createElement('div'); meta.className = 'cft-vm-row-meta';
+      meta.textContent = metaParts.join(' · ');
+      row.appendChild(meta);
+      var actions = doc().createElement('div'); actions.className = 'cft-vm-row-actions';
+      var latestUrl = (entry && entry.update && entry.update.latest_url) ? String(entry.update.latest_url) : '';
+      if (entry && entry.state === 'update_available' && latestUrl) {
+        var upd = doc().createElement('button'); upd.type = 'button'; upd.className = 'cft-vm-act primary';
+        upd.textContent = '下载新版';
+        upd.title = '把该版本的最新文件提交到 CFT';
+        upd.addEventListener('click', function (vv, url, b) { return function () { sendVersionUrls([url], b, vv, { msg: '正在提交新版…' }); }; }(v, latestUrl, upd));
+        actions.appendChild(upd);
+      } else if (!entry || ['not_downloaded', 'other_version', 'unknown'].indexOf(state) >= 0) {
+        var dl = doc().createElement('button'); dl.type = 'button'; dl.className = 'cft-vm-act primary';
+        dl.textContent = '下载';
+        dl.title = '把该版本提交到 CFT 下载队列';
+        dl.addEventListener('click', function (vv, b) {
+          return function () {
+            var url = location.origin + '/models/' + vmModelId + '?modelVersionId=' + vv.id;
+            sendVersionUrls([url], b, vv, { msg: '正在提交 ' + vv.name + '…' });
+          };
+        }(v, dl));
+        actions.appendChild(dl);
+      }
+      var localPath = entry && entry.local && entry.local.path ? String(entry.local.path) : '';
+      if (localPath) {
+        var dir = doc().createElement('button'); dir.type = 'button'; dir.className = 'cft-vm-act';
+        dir.textContent = '目录'; dir.title = '打开本地模型所在目录';
+        dir.addEventListener('click', function (p) { return function () { revealVersionPath(p); }; }(localPath));
+        actions.appendChild(dir);
+      }
+      if (actions.children.length) row.appendChild(actions);
+      vmList.appendChild(row);
+    }
+  }
+
+  function queryVersionStatuses(force) {
+    if (!vmModelId || !vmVersions.length || !MS) return;
+    var seq = ++vmReqSeq;
+    var modelId = vmModelId;
+    var items = vmVersions.slice(0, VM_MAX_VERSIONS).map(function (v) {
+      return { key: 'version:' + v.id, modelId: modelId, versionId: v.id,
+        url: location.origin + '/models/' + modelId + '?modelVersionId=' + v.id };
+    });
+    sendBgStatus({ items: items, refresh: force ? true : 'auto', badge: false }, function (r) {
+      if (seq !== vmReqSeq || modelId !== vmModelId) return;
+      if (!r) { vmOffline = true; vmStatusError = '扩展后台无响应，无法查询本机状态'; renderVersionMatrix(); return; }
+      var byKey = r.byKey && typeof r.byKey === 'object' ? r.byKey : {};
+      var items2 = Array.isArray(r.items) ? r.items : [];
+      for (var i = 0; i < items.length; i++) {
+        var key = items[i].key;
+        var e = byKey[key] || (items2[i] && items2[i].key === key ? items2[i] : null);
+        if (e) vmEntries[key] = e;
+      }
+      vmOffline = r.offline === true;
+      vmStatusError = '';
+      renderVersionMatrix();
+    });
+  }
+
+  function loadVersionMatrix(modelId, force) {
+    var seq = ++vmLoadSeq;
+    vmModelId = modelId;
+    vmLoading = true;
+    vmError = '';
+    vmStatusError = '';
+    vmOffline = false;
+    var cached = !force && vmApiCache[modelId];
+    if (cached && Date.now() - cached.at < VM_CACHE_MS) {
+      vmVersions = cached.versions.slice();
+      vmEntries = {};
+      vmLoading = false;
+      renderVersionMatrix();
+      queryVersionStatuses(!!force);
+      return Promise.resolve();
+    }
+    vmVersions = [];
+    renderVersionMatrix();
+    var url = location.origin + '/api/v1/models/' + encodeURIComponent(modelId);
+    var ctrl = null, timer = 0;
+    try { ctrl = new AbortController(); } catch (_) {}
+    if (ctrl) timer = setTimeout(function () { try { ctrl.abort(); } catch (_) {} }, 10000);
+    return fetch(url, { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' }, signal: ctrl ? ctrl.signal : undefined })
+      .then(function (res) {
+        if (!res || !res.ok) throw new Error('HTTP ' + ((res && res.status) || 0));
+        return res.json();
+      })
+      .then(function (data) {
+        if (timer) clearTimeout(timer);
+        if (seq !== vmLoadSeq || modelId !== vmModelId) return;
+        var list = parseModelVersionsPayload(data, modelId);
+        var curVid = vmCurrentVersionId();
+        if (curVid && !list.some(function (v) { return v.id === curVid; })) {
+          list.unshift({ id: curVid, name: '当前版本', baseModel: '', sizeLabel: '', trainedWords: [],
+            downloadUrl: '', earlyAccessEndsAt: null, publishedAt: null });
+        }
+        if (!list.length) throw new Error('模型 API 未返回版本');
+        vmApiCache[modelId] = { at: Date.now(), versions: list.slice() };
+        vmVersions = list;
+        vmEntries = {};
+        vmLoading = false;
+        renderVersionMatrix();
+        queryVersionStatuses(!!force);
+      })
+      .catch(function (err) {
+        if (timer) clearTimeout(timer);
+        if (seq !== vmLoadSeq || modelId !== vmModelId) return;
+        var fallback = discoverDomVersions(modelId, vmCurrentVersionId());
+        vmVersions = fallback;
+        vmEntries = {};
+        vmLoading = false;
+        vmError = fallback.length
+          ? '版本 API 读取失败，已按页面链接显示；状态可正常查询'
+          : ('版本列表读取失败：' + String((err && err.message) || err || '网络异常'));
+        renderVersionMatrix();
+        if (vmVersions.length) queryVersionStatuses(!!force);
+      });
+  }
+
+  function ensureVersionMatrix(force) {
+    var path = safePathname();
+    if (!isModelPath(path)) { if (vmPanel || getVmPanel()) removeVmPanel(); return; }
+    if (isPageHidden()) return;
+    var ids = getCivitaiIdsFromPage();
+    var mid = String(ids.modelId || '');
+    if (!mid) { var parsed = parseCivitaiIdsFromUrl(safeLocationHref()); mid = parsed.modelId; }
+    if (!mid) return;
+    if (vmModelId !== mid || (vmPanel && !vmPanel.isConnected)) {
+      vmReqSeq++;
+      vmEntries = {};
+      vmOffline = false;
+      vmError = '';
+      vmStatusError = '';
+      ensureVmDom();
+      void loadVersionMatrix(mid, !!force);
+      return;
+    }
+    if (ensureVmDom()) renderVersionMatrix();
+  }
+
+  function syncVmFromCache(cacheRaw) {
+    if (!vmModelId || !vmVersions.length || !MS || !MS.getEntry) return;
+    var changed = false;
+    for (var i = 0; i < vmVersions.length; i++) {
+      var e = MS.getEntry(cacheRaw, vmModelId, vmVersions[i].id);
+      if (e) { vmEntries['version:' + vmVersions[i].id] = e; changed = true; }
+    }
+    if (changed) renderVersionMatrix();
+  }
+
   function ensureArchiveButton(force) {
     var path = safePathname();
     // 快速早退：路由没变且状态已稳定（按钮在位 / 已确认该页无按钮）时一次 DOM 查询都不做
@@ -980,6 +1419,7 @@
   function runEnsure() {
     try { ensureArchiveButton(); } catch (e) { warn('ensure failed', e); }
     try { ensureStatusChip(); } catch (e) { warn('status ensure failed', e); }
+    try { ensureVersionMatrix(); } catch (e) { warn('version matrix ensure failed', e); }
   }
 
   // 弹层/后台写缓存后同步页面胶囊：只读 storage，不联网。
@@ -993,6 +1433,7 @@
     var ids = urlIds.modelVersionId ? urlIds : getCivitaiIdsFromPage();
     var entry = MS.getEntry(cacheRaw, ids.modelId, ids.modelVersionId);
     if (entry) renderStatus(entry);
+    try { syncVmFromCache(cacheRaw); } catch (_) {}
   }
   function onStatusStorage(changes, area) {
     try {

@@ -810,6 +810,90 @@ async function handleModelStatusCache(payload) {
   return { ok: true, at: cache.savedAt || 0, entries };
 }
 
+// ---- 常驻下载队列 HUD：所有页面共用一份短缓存，多个标签不会各自打桥 ----
+const QUEUE_HUD_TTL_MS = 1500;
+let _queueHudCache = null;
+let _queueHudInFlight = null;
+function _queueHudNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+async function handleQueueHudQuery(payload) {
+  const p = (payload && typeof payload === 'object') ? payload : {};
+  const now = Date.now();
+  if (!p.force && _queueHudCache && now - _queueHudCache.at < QUEUE_HUD_TTL_MS) return _queueHudCache;
+  if (_queueHudInFlight) return _queueHudInFlight;
+  const run = (async () => {
+    let r;
+    try {
+      r = await bridgeFetch('/api/rpc', { method: 'POST', timeoutMs: 3500,
+        body: { method: 'get_tasks', args: [] } });
+    } catch (_) {
+      return { ok: false, offline: true, at: now, error: 'CFT 未连接', tasks: [], counts: {} };
+    }
+    if (!(r.httpOk && r.data && !r.data.error && Array.isArray(r.data.result))) {
+      return { ok: false, offline: true, at: now,
+        error: String((r.data && (r.data.error || r.data.msg)) || ('HTTP ' + (r.status || 0))),
+        tasks: [], counts: {} };
+    }
+    const raw = r.data.result || [];
+    const counts = { pending: 0, downloading: 0, retrying: 0, paused: 0, error: 0, done: 0, other: 0 };
+    const active = [];
+    for (const t of raw) {
+      if (!t || typeof t !== 'object') continue;
+      const status = String(t.status || '').toLowerCase() || 'pending';
+      if (status in counts) counts[status] += 1; else counts.other += 1;
+      if (['done', 'error', 'canceled'].includes(status)) continue;
+      if (active.length >= 20) continue;
+      active.push({
+        id: String(t.id || t.task_id || '').slice(0, 64),
+        filename: String(t.filename || t.name || '下载任务').replace(/\s+/g, ' ').trim().slice(0, 160),
+        status: status.slice(0, 16),
+        progress: Math.max(0, Math.min(100, Math.round(_queueHudNumber(t.progress)))),
+        speed: _queueHudNumber(t.speed),
+        downloaded: _queueHudNumber(t.downloaded),
+        total: _queueHudNumber(t.total),
+        error: String(t.error || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+      });
+    }
+    return { ok: true, offline: false, at: now, tasks: active, counts };
+  })();
+  _queueHudInFlight = run.then((out) => {
+    _queueHudCache = out;
+    _queueHudInFlight = null;
+    return out;
+  }, () => {
+    _queueHudInFlight = null;
+    return { ok: false, offline: true, at: Date.now(), error: 'CFT 未连接', tasks: [], counts: {} };
+  });
+  return _queueHudInFlight;
+}
+function isCftTabUrl(url) {
+  if (typeof url !== 'string' || !url) return false;
+  try {
+    const u = new URL(url);
+    const base = new URL(BRIDGE);
+    return u.origin === base.origin && (u.pathname === '/' || u.pathname === '' || u.pathname === '/index.html');
+  } catch (_) { return false; }
+}
+async function handleOpenCft() {
+  try {
+    const tabs = await ext.tabs.query({});
+    const existing = (tabs || []).find((t) => t && isCftTabUrl(t.url));
+    if (existing && Number.isFinite(Number(existing.id))) {
+      await ext.tabs.update(existing.id, { active: true });
+      if (Number.isFinite(Number(existing.windowId)) && ext.windows && ext.windows.update) {
+        try { await ext.windows.update(existing.windowId, { focused: true }); } catch (_) {}
+      }
+      return { ok: true, focused: true };
+    }
+    const tab = await ext.tabs.create({ url: BRIDGE + '/' });
+    return { ok: true, focused: false, tabId: tab && tab.id };
+  } catch (e) {
+    return { ok: false, msg: String((e && e.message) || e) };
+  }
+}
+
 async function handleExtDiagnostics() {
   const cache = await readStatusCache();
   let version = '';
@@ -1056,6 +1140,243 @@ async function writeJson(key, value) {
   try { await ext.storage.local.set({ [key]: value }); } catch (_) {}
 }
 const _notifying = new Set();
+// ---- 下载完成后自动收尾标签页（默认关闭，安全阀：置顶/当前/发声/窗口最后一页跳过） ----
+const FINALIZE_PREFS_KEY = 'cftAutoFinalizeV1';
+const FINALIZE_LAST_KEY = 'cftLastFinalizeV1';
+const FINALIZE_PENDING_KEY = 'cftFinalizePendingV1';
+// 开启媒体自动清理前记住桌面端原有策略，关闭扩展开关时恢复，避免静默改掉桌面端自己的设置
+const FINALIZE_MEDIA_PREV_KEY = 'cftFinalizeMediaPrevV1';
+// 已完成过一次收尾排程的触发键（key+phase+task_id）：通知被拒/去重/重复轮询都不能重复排收尾
+const FINALIZE_TRIGGERS_KEY = 'cftFinalizeTriggersV1';
+const FINALIZE_ALARM = 'cft-auto-finalize';
+const DEFAULT_FINALIZE_PREFS = { enabled: false, model: true, media: true, graceMs: 3000 };
+let finalizeTimer = null;
+function normalizeFinalizePrefs(raw) {
+  const r = (raw && typeof raw === 'object') ? raw : {};
+  let grace = Number(r.graceMs);
+  if (!Number.isFinite(grace)) grace = DEFAULT_FINALIZE_PREFS.graceMs;
+  grace = Math.max(0, Math.min(60000, Math.round(grace)));
+  return {
+    enabled: r.enabled === true,
+    model: r.model !== false,
+    media: r.media !== false,
+    graceMs: grace,
+  };
+}
+async function readFinalizePrefs() {
+  try {
+    const raw = await ext.storage.local.get(FINALIZE_PREFS_KEY);
+    return normalizeFinalizePrefs(raw ? raw[FINALIZE_PREFS_KEY] : null);
+  } catch (_) { return normalizeFinalizePrefs(null); }
+}
+async function readFinalizeLast() {
+  try {
+    const raw = await ext.storage.local.get(FINALIZE_LAST_KEY);
+    return (raw && raw[FINALIZE_LAST_KEY] && typeof raw[FINALIZE_LAST_KEY] === 'object') ? raw[FINALIZE_LAST_KEY] : null;
+  } catch (_) { return null; }
+}
+async function handleFinalizeGet() {
+  const prefs = await readFinalizePrefs();
+  const pending = await readJson(FINALIZE_PENDING_KEY, []);
+  let mediaRestorePending = false;
+  try {
+    const saved = await ext.storage.local.get(FINALIZE_MEDIA_PREV_KEY);
+    mediaRestorePending = !!(saved && saved[FINALIZE_MEDIA_PREV_KEY] && typeof saved[FINALIZE_MEDIA_PREV_KEY] === 'object');
+  } catch (_) {}
+  return { ok: true, prefs, last: await readFinalizeLast(), pending: Array.isArray(pending) ? pending.length : 0,
+    mediaRestorePending };
+}
+async function readDesktopMediaAutoClose() {
+  try {
+    const r = await bridgeFetch('/api/ext/tabs/policy', { method: 'GET', timeoutMs: 3000 });
+    const d = r && r.data ? r.data : {};
+    const pol = d.policy && typeof d.policy === 'object' ? d.policy : null;
+    if (r && r.httpOk && d.ok === true && pol) return { known: true, autoClose: pol.auto_close === true };
+    return { known: false, autoClose: false };
+  } catch (_) { return { known: false, autoClose: false }; }
+}
+async function syncMediaAutoClose(enabled) {
+  try {
+    const r = await bridgeFetch('/api/ext/tabs/policy', { method: 'POST', timeoutMs: 4000, body: { auto_close: enabled === true } });
+    const d = r && r.data ? r.data : {};
+    if (r && r.httpOk && d.ok === true) return { synced: true, msg: '' };
+    return { synced: false, msg: String(d.msg || ('HTTP ' + ((r && r.status) || 0))) };
+  } catch (_) { return { synced: false, msg: 'CFT 未连接' }; }
+}
+async function clearFinalizePending() {
+  if (finalizeTimer) { clearTimeout(finalizeTimer); finalizeTimer = null; }
+  try { await ext.storage.local.set({ [FINALIZE_PENDING_KEY]: [] }); } catch (_) {}
+  try { if (ext.alarms) ext.alarms.clear(FINALIZE_ALARM); } catch (_) {}
+}
+async function handleFinalizeSet(payload) {
+  const p = (payload && typeof payload === 'object') ? payload : {};
+  const old = await readFinalizePrefs();
+  const next = normalizeFinalizePrefs(Object.assign({}, old, p));
+  try { await ext.storage.local.set({ [FINALIZE_PREFS_KEY]: next }); } catch (_) {
+    return { ok: false, msg: '无法保存自动收尾设置' };
+  }
+  if (!next.enabled) await clearFinalizePending();
+  let media = { synced: null, msg: '' };
+  if (next.media && (p.enabled !== undefined || p.syncMedia === true)) {
+    if (next.enabled) {
+      try {
+        const prev = await ext.storage.local.get(FINALIZE_MEDIA_PREV_KEY);
+        if (!prev || !prev[FINALIZE_MEDIA_PREV_KEY] || typeof prev[FINALIZE_MEDIA_PREV_KEY] !== 'object') {
+          const cur = await readDesktopMediaAutoClose();
+          if (cur.known) {
+            await ext.storage.local.set({ [FINALIZE_MEDIA_PREV_KEY]: { autoClose: cur.autoClose, at: Date.now() } });
+          }
+        }
+      } catch (_) {}
+      media = await syncMediaAutoClose(true);
+    } else if (p.enabled === false || p.syncMedia === true) {
+      try {
+        const saved = await ext.storage.local.get(FINALIZE_MEDIA_PREV_KEY);
+        const prev = saved && saved[FINALIZE_MEDIA_PREV_KEY];
+        if (prev && typeof prev === 'object') {
+          media = await syncMediaAutoClose(prev.autoClose === true);
+          if (media.synced) await ext.storage.local.remove(FINALIZE_MEDIA_PREV_KEY);
+        }
+      } catch (_) {}
+    }
+  }
+  return { ok: true, prefs: next, mediaSynced: media.synced, mediaMsg: media.msg };
+}
+function ensureFinalizeAlarm() {
+  try { if (ext.alarms) ext.alarms.create(FINALIZE_ALARM, { periodInMinutes: 0.5 }); } catch (_) {}
+}
+function scheduleFinalizeTimer(ms) {
+  if (finalizeTimer) { clearTimeout(finalizeTimer); finalizeTimer = null; }
+  finalizeTimer = setTimeout(function () {
+    finalizeTimer = null;
+    void runDueFinalizes();
+  }, Math.max(30, Number(ms) || 30));
+  try { if (finalizeTimer && finalizeTimer.unref) finalizeTimer.unref(); } catch (_) {}
+}
+function finalizeTargetOf(payload) {
+  const p = payload || {};
+  const key = String(p.key || '');
+  let modelId = String(p.modelId || '').replace(/[^0-9]/g, '');
+  let versionId = String(p.versionId || '').replace(/[^0-9]/g, '');
+  if (!modelId || !versionId) {
+    try {
+      const link = CftTabs.modelLink(p.url || '');
+      if (link) {
+        if (!modelId) modelId = link.id;
+        if (!versionId && link.version) versionId = link.version;
+      }
+    } catch (_) {}
+  }
+  let m = /^model:(\d+)/.exec(key);
+  if (m && !modelId) modelId = m[1];
+  m = /^version:(\d+)/.exec(key);
+  if (m) versionId = versionId || m[1];
+  return { modelId, versionId };
+}
+async function maybeScheduleModelFinalize(payload) {
+  const p = payload || {};
+  if (p.phase !== 'done' && p.phase !== 'library') return;
+  const prefs = await readFinalizePrefs();
+  if (!prefs.enabled || !prefs.model) return;
+  const target = finalizeTargetOf(p);
+  if (!target.modelId && !target.versionId) return;
+  const triggerKey = String(p.key || '') + ':' + String(p.phase) + ':' + String(p.task_id || '');
+  let triggers = [];
+  try { triggers = await readJson(FINALIZE_TRIGGERS_KEY, []); } catch (_) { triggers = []; }
+  triggers = Array.isArray(triggers) ? triggers.map(String) : [];
+  if (triggers.indexOf(triggerKey) >= 0) return;
+  let pending = [];
+  try { pending = await readJson(FINALIZE_PENDING_KEY, []); } catch (_) { pending = []; }
+  pending = Array.isArray(pending) ? pending.filter((x) => x && Number(x.dueAt) > 0) : [];
+  if (pending.some((x) => x.modelId === target.modelId && x.versionId === target.versionId)) return;
+  triggers.push(triggerKey);
+  try { await writeJson(FINALIZE_TRIGGERS_KEY, triggers.slice(-100)); } catch (_) { return; }
+  const now = Date.now();
+  pending.push({
+    id: 'fin-' + now + '-' + Math.random().toString(36).slice(2, 7),
+    kind: 'model', modelId: target.modelId, versionId: target.versionId,
+    name: String(p.name || p.filename || '').slice(0, 120),
+    taskId: String(p.task_id || '').slice(0, 64),
+    at: now, dueAt: now + prefs.graceMs,
+  });
+  try { await ext.storage.local.set({ [FINALIZE_PENDING_KEY]: pending.slice(-40) }); } catch (_) { return; }
+  ensureFinalizeAlarm();
+  const wait = Math.max(30, prefs.graceMs);
+  if (wait <= 60) void runDueFinalizes();
+  else scheduleFinalizeTimer(wait);
+}
+async function finalizeModelTabs(entry) {
+  let tabs = [];
+  try { tabs = await ext.tabs.query({}); } catch (_) { tabs = []; }
+  const all = Array.isArray(tabs) ? tabs : [];
+  const byWindow = new Map();
+  for (const t of all) {
+    if (!t || !Number.isFinite(Number(t.windowId))) continue;
+    byWindow.set(t.windowId, (byWindow.get(t.windowId) || 0) + 1);
+  }
+  const skipped = [], failed = [], closed = [];
+  for (const tab of all) {
+    if (!tab || !Number.isFinite(Number(tab.id)) || !tab.url) continue;
+    let u = null;
+    try { u = new URL(tab.url); } catch (_) { continue; }
+    // 只处理模型详情页，不碰 /api/download 直链页
+    if (!/^\/models\/[1-9]\d*(?:\/|$)/i.test(u.pathname)) continue;
+    const link = CftTabs.modelLink(tab.url);
+    if (!link) continue;
+    if (entry.modelId && link.id !== entry.modelId) continue;
+    // 已知下载版本时只关闭同一版本的标签页：没写版本号或停在别的版本的页面保持不动
+    if (entry.versionId && link.version !== entry.versionId) continue;
+    const reason = tab.pinned ? 'pinned'
+      : tab.audible ? 'audible'
+      : tab.active ? 'active'
+      : (byWindow.get(tab.windowId) || 0) <= 1 ? 'last_tab' : '';
+    if (reason) { skipped.push({ tabId: tab.id, reason }); continue; }
+    try {
+      if (!ext.tabs || typeof ext.tabs.remove !== 'function') throw new Error('no_remove');
+      await ext.tabs.remove(tab.id);
+      closed.push(tab.id);
+      byWindow.set(tab.windowId, Math.max(0, (byWindow.get(tab.windowId) || 1) - 1));
+    } catch (_) { failed.push({ tabId: tab.id, reason: 'remove_failed' }); }
+  }
+  const rec = {
+    at: Date.now(), kind: 'model', name: entry.name || '', modelId: entry.modelId || '', versionId: entry.versionId || '',
+    closed: closed.length, skipped: skipped.length, failed: failed.length,
+    closedIds: closed.slice(0, 10), skippedReasons: skipped.slice(0, 10), failedIds: failed.slice(0, 10),
+  };
+  try { await ext.storage.local.set({ [FINALIZE_LAST_KEY]: rec }); } catch (_) {}
+  if (closed.length) { try { scheduleTabIndexPush(300); } catch (_) {} }
+  return rec;
+}
+let _finalizeRunning = null;
+function runDueFinalizes() {
+  if (_finalizeRunning) return _finalizeRunning;
+  _finalizeRunning = (async () => {
+    let pending = [];
+    try { pending = await readJson(FINALIZE_PENDING_KEY, []); } catch (_) { pending = []; }
+    pending = Array.isArray(pending) ? pending.filter((x) => x && Number(x.dueAt) > 0) : [];
+    if (!pending.length) { try { if (ext.alarms) ext.alarms.clear(FINALIZE_ALARM); } catch (_) {} return []; }
+    const now = Date.now();
+    const due = pending.filter((x) => Number(x.dueAt) <= now);
+    const rest = pending.filter((x) => Number(x.dueAt) > now);
+    if (due.length) {
+      try { await ext.storage.local.set({ [FINALIZE_PENDING_KEY]: rest }); } catch (_) {}
+      for (const item of due) {
+        if (item.kind === 'model') {
+          try { await finalizeModelTabs(item); } catch (_) {}
+        }
+      }
+    }
+    if (rest.length) {
+      const nextAt = Math.min.apply(null, rest.map((x) => Number(x.dueAt)));
+      scheduleFinalizeTimer(nextAt - Date.now());
+    } else {
+      try { if (ext.alarms) ext.alarms.clear(FINALIZE_ALARM); } catch (_) {}
+    }
+    return due.length;
+  })();
+  return _finalizeRunning.finally(() => { _finalizeRunning = null; });
+}
+
 async function notifyTaskDone(payload) {
   const p = payload || {};
   if (!p.key || !p.phase) return { ok: false, msg: '缺少任务标识' };
@@ -1063,6 +1384,8 @@ async function notifyTaskDone(payload) {
   const key = String(p.key) + ':' + String(p.phase) + (p.task_id ? ':' + String(p.task_id) : '');
   if (_notifying.has(key)) return { ok: true, skipped: true };
   _notifying.add(key);
+  // 自动收尾与通知解耦：浏览器拒绝通知、去重跳过或重复轮询都不影响只排一次收尾
+  try { await maybeScheduleModelFinalize(p); } catch (_) {}
   try {
     const raw = await readJson(NOTIFIED_KEY, []);
     const list = Array.isArray(raw) ? raw.map(String) : [];
@@ -1178,7 +1501,8 @@ async function watchTasks() {
     }
     if (phase) {
       await notifyTaskDone({ key: itemKey, phase, name: it.name || '', task_id: (done && done.id) || (bad && bad.id) || '',
-        filename, dest_dir: dest });
+        filename, dest_dir: dest, modelId: mid, versionId: wantedVid || (done ? taskVersionId(done) : ''),
+        url: (link && link.url) || it.url || '' });
       doneSet.add(itemKey);
     }
   }
@@ -1194,6 +1518,7 @@ if (ext.alarms && ext.alarms.onAlarm) {
     if (alarm.name === TASK_WATCH_ALARM) void watchTasks();
     else if (alarm.name === TAB_INDEX_ALARM) void pushTabIndex();
     else if (alarm.name === STATUS_HEARTBEAT_ALARM) void refreshOpenTabsStatus('heartbeat');
+    else if (alarm.name === FINALIZE_ALARM) void runDueFinalizes();
   });
 }
 
@@ -2022,6 +2347,16 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
         case 'modelStatusCache':
           respond(await handleModelStatusCache(payload));
           break;
+        case 'queueHudQuery':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleQueueHudQuery(payload)
+            : { ok: false, offline: true, msg: '拒绝来源不明的队列查询', tasks: [], counts: {} });
+          break;
+        case 'openCft':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleOpenCft()
+            : { ok: false, msg: '拒绝来源不明的打开请求' });
+          break;
         case 'extDiagnostics':
           respond(sender && sender.id === ext.runtime.id
             ? await handleExtDiagnostics()
@@ -2080,6 +2415,14 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           respond(sender && sender.id === ext.runtime.id
             ? await notifyTaskDone(payload)
             : { ok: false, msg: '拒绝来源不明的通知请求' });
+          break;
+        case 'finalizeGet':
+          respond(await handleFinalizeGet());
+          break;
+        case 'finalizeSet':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleFinalizeSet(payload)
+            : { ok: false, msg: '拒绝来源不明的自动收尾设置' });
           break;
         default:
           respond({ ok: false, msg: '未知消息类型: ' + type });

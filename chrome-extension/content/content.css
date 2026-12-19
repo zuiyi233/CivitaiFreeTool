@@ -485,3 +485,165 @@
 .cft-confirm-actions .cft-confirm-ok { background: #1e88e5; border-color: #1e88e5; font-weight: 600; }
 .cft-confirm-actions .cft-confirm-ok:hover { background: #2b95ef; }
 .cft-confirm-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* ---------- 离线缓存提示（列表状态条） ---------- */
+#cft-selection-bar .cft-bar-offline {
+  padding: 5px 9px;
+  border-radius: 999px;
+  background: rgba(255, 167, 38, 0.2);
+  color: #ffd28a;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#cft-selection-bar .cft-bar-offline:hover { background: rgba(255, 167, 38, 0.34); }
+#cft-selection-bar .cft-bar-offline:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* ---------- 常驻下载队列 HUD ---------- */
+.cft-queue-hud {
+  position: fixed;
+  left: 12px;
+  bottom: 64px;
+  z-index: 2147483644;
+  width: 320px;
+  max-width: calc(100vw - 24px);
+  color: #fff;
+  font: 12px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  box-sizing: border-box;
+}
+.cft-queue-hud *, .cft-queue-hud *::before, .cft-queue-hud *::after { box-sizing: border-box; }
+.cft-queue-hud.collapsed { width: auto; max-width: calc(100vw - 24px); }
+.cft-hud-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 11px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: rgba(20, 25, 34, 0.92);
+  color: #fff;
+  font: inherit;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
+  cursor: pointer;
+}
+.cft-hud-head:hover { background: rgba(28, 35, 47, 0.96); }
+.cft-hud-head:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.cft-hud-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; background: #90a4ae; }
+.cft-hud-dot.active { background: #42a5f5; box-shadow: 0 0 0 2px rgba(66, 165, 245, 0.25); }
+.cft-hud-dot.idle { background: #66bb6a; }
+.cft-hud-dot.warn { background: #ffa726; }
+.cft-hud-dot.offline { background: #ef5350; }
+.cft-hud-title { font-weight: 600; white-space: nowrap; }
+.cft-hud-meta { color: rgba(255, 255, 255, 0.68); font-size: 11px; white-space: nowrap; }
+.cft-hud-body {
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  background: rgba(20, 25, 34, 0.95);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+}
+.cft-hud-body[hidden], .cft-hud-note[hidden] { display: none; }
+.cft-hud-actions { display: flex; gap: 6px; margin-bottom: 6px; }
+.cft-hud-actions button {
+  margin: 0; padding: 4px 9px; border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 7px; background: rgba(255, 255, 255, 0.08); color: #fff;
+  font: 11px/1.4 inherit; cursor: pointer;
+}
+.cft-hud-actions button:hover { background: rgba(255, 255, 255, 0.16); }
+.cft-hud-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.cft-hud-actions .cft-hud-open { background: #1e88e5; border-color: #1e88e5; font-weight: 600; }
+.cft-hud-actions .cft-hud-open:hover { background: #2b95ef; }
+.cft-hud-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; }
+.cft-hud-empty { padding: 4px 2px; color: rgba(255, 255, 255, 0.68); font-size: 11px; }
+.cft-hud-task { padding: 5px 6px; border-radius: 7px; background: rgba(255, 255, 255, 0.06); }
+.cft-hud-task-top { display: flex; justify-content: space-between; gap: 6px; align-items: baseline; }
+.cft-hud-file { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.cft-hud-state { flex: 0 0 auto; color: #90caf9; font-size: 10px; }
+.cft-hud-bar { height: 4px; margin: 4px 0 2px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); overflow: hidden; }
+.cft-hud-fill { display: block; height: 100%; border-radius: inherit; background: #42a5f5; }
+.cft-hud-task-meta { color: rgba(255, 255, 255, 0.68); font-size: 10px; overflow-wrap: anywhere; }
+.cft-hud-foot { margin-top: 6px; padding-top: 5px; border-top: 1px solid rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.65); font-size: 10px; }
+.cft-hud-note { margin-top: 5px; color: #ffcc80; font-size: 10px; }
+@media (max-width: 640px) {
+  .cft-queue-hud { bottom: 92px; left: 8px; max-width: calc(100vw - 16px); }
+}
+
+/* ---------- 模型详情页版本矩阵 ---------- */
+#cft-version-matrix {
+  position: fixed;
+  right: 16px;
+  top: 84px;
+  z-index: 2147483643;
+  width: 320px;
+  max-width: calc(100vw - 24px);
+  color: #fff;
+  font: 12px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  box-sizing: border-box;
+}
+#cft-version-matrix *, #cft-version-matrix *::before, #cft-version-matrix *::after { box-sizing: border-box; }
+.cft-vm-head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 7px 10px; border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px; background: rgba(20, 25, 34, 0.94);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
+}
+.cft-vm-toggle {
+  flex: 1; min-width: 0; margin: 0; padding: 0; border: 0; background: transparent;
+  color: #fff; font: inherit; font-weight: 600; text-align: left; cursor: pointer;
+}
+.cft-vm-toggle:focus-visible, .cft-vm-refresh:focus-visible, .cft-vm-act:focus-visible, .cft-vm-row-link:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.cft-vm-refresh {
+  margin: 0; padding: 3px 7px; border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08); color: #fff; font: 11px/1.4 inherit; cursor: pointer;
+}
+.cft-vm-body {
+  margin-top: 6px; padding: 8px; border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px; background: rgba(20, 25, 34, 0.95);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+  max-height: min(56vh, 520px); overflow: auto;
+}
+.cft-vm-body[hidden] { display: none; }
+.cft-vm-summary { margin-bottom: 6px; color: rgba(255, 255, 255, 0.78); font-size: 11px; }
+.cft-vm-note { margin-bottom: 6px; color: #ffcc80; font-size: 11px; }
+.cft-vm-note[hidden] { display: none; }
+.cft-vm-list { display: flex; flex-direction: column; gap: 5px; }
+.cft-vm-row {
+  padding: 6px; border-radius: 8px; background: rgba(255, 255, 255, 0.06);
+  border: 1px solid transparent;
+}
+.cft-vm-row.current { border-color: rgba(66, 165, 245, 0.8); background: rgba(66, 165, 245, 0.14); }
+.cft-vm-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.cft-vm-row-link {
+  color: #fff; text-decoration: none; font-weight: 600; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.cft-vm-row-link:hover { text-decoration: underline; }
+.cft-vm-badge {
+  flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; font-size: 10px; white-space: nowrap;
+  background: rgba(255, 255, 255, 0.14); color: rgba(255, 255, 255, 0.9);
+}
+.cft-vm-badge.dl-downloaded { background: rgba(67, 160, 71, 0.9); color: #fff; }
+.cft-vm-badge.dl-update_available { background: rgba(255, 167, 38, 0.95); color: #3a2200; }
+.cft-vm-badge.dl-downloading { background: rgba(30, 136, 229, 0.9); color: #fff; }
+.cft-vm-badge.dl-not_downloaded { background: rgba(255, 255, 255, 0.14); }
+.cft-vm-badge.dl-other_version { background: rgba(142, 36, 170, 0.8); color: #fff; }
+.cft-vm-badge.offline { border: 1px dashed rgba(255, 255, 255, 0.5); }
+.cft-vm-row-meta { margin-top: 2px; color: rgba(255, 255, 255, 0.66); font-size: 10px; overflow-wrap: anywhere; }
+.cft-vm-row-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.cft-vm-act {
+  margin: 0; padding: 3px 8px; border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08); color: #fff; font: 11px/1.4 inherit; cursor: pointer;
+}
+.cft-vm-act:hover { background: rgba(255, 255, 255, 0.16); }
+.cft-vm-act.primary { background: #1e88e5; border-color: #1e88e5; font-weight: 600; }
+.cft-vm-act.primary:hover { background: #2b95ef; }
+.cft-vm-act:disabled { opacity: 0.6; cursor: default; }
+.cft-vm-msg { margin-top: 6px; color: rgba(255, 255, 255, 0.8); font-size: 11px; }
+.cft-vm-msg[hidden] { display: none; }
+@media (max-width: 640px) {
+  #cft-version-matrix { right: 8px; left: 8px; top: auto; bottom: 132px; width: auto; max-width: none; }
+  .cft-vm-body { max-height: 36vh; }
+}
