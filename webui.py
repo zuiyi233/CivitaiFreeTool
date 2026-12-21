@@ -20,7 +20,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.12"
+APP_VERSION = "2.13.13"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
@@ -33,6 +33,9 @@ TRANSLATE_TEXTS_BUDGET_SECONDS = 45.0
 TRANSLATE_TEXTS_MAX_ITEMS = 20
 TRANSLATE_TEXTS_MAX_CHARS = 4000
 DOWNLOAD_HISTORY_MTIME_SKEW_SECONDS = 120.0
+# 批量重试 429 时按两两一组错峰放行，避免上百条任务同时冲击 C 站。
+DL_RETRY_STAGGER_THRESHOLD = 3
+DL_RETRY_STAGGER_SECONDS = 2.0
 
 from functools import wraps
 
@@ -3306,9 +3309,11 @@ class Api:
     def _task_row(self, t):
         """单个任务的展示行（get_tasks / 增量同步共用，避免两套字段漂移）。"""
         import download_binding
+        import download_diagnosis
         remaining = max(0, int(t.total or 0) - int(t.downloaded or 0))
         speed = max(0.0, float(t.speed or 0))
         eta_s = int(math.ceil(remaining / speed)) if t.status == "downloading" and speed > 0 and remaining > 0 else None
+        err_meta = download_diagnosis.task_meta(t.status, t.error, t.verification_status)
         return {
             "id": t.id, "task_id": t.id,
             "job_id": str((t.info or {}).get("job_id") or ""),
@@ -3320,6 +3325,9 @@ class Api:
             "routed_dir": (t.info or {}).get("routed_dir", ""),
             "route_reason": (t.info or {}).get("route_reason", ""),
             "hash_mismatch": t.status == downloader.ST_ERROR and "SHA256 校验失败" in t.error,
+            "error_category": err_meta["error_category"],
+            "error_label": err_meta["error_label"],
+            "retryable": err_meta["retryable"],
             # 完整性校验结果要能直接被 AI 读到：只有 hash_mismatch 分不清「校验通过」与「没校验」
             "expected_sha256": t.expected_sha256,
             "actual_sha256": t.actual_sha256,
@@ -3719,10 +3727,19 @@ class Api:
                 if info.get("meta",{}).get("info") or model_manager.find_info_file(path):
                     self._cache_history_task(SimpleNamespace(id=row["id"],filename=row["filename"],dest_dir=os.path.dirname(path),info=info))
 
-    def get_download_history(self, page=None, page_size=100, q="", limit=None, status="", enrich=True):
-        pending={t.id for t in getattr(self.dl,"tasks",[]) if t.status in (downloader.ST_PENDING,downloader.ST_DOWNLOADING,downloader.ST_RETRYING,downloader.ST_PAUSED)}
-        active=getattr(self.dl,"_active_ids",set());pending.update(active if isinstance(active,set) else [])
+    def _filter_download_history(self, q="", status="", category=""):
+        """历史行过滤的单一入口：先剔除仍在队列的活跃任务，再补错误分类与搜索条件。"""
+        import download_diagnosis
+        pending = {t.id for t in getattr(self.dl, "tasks", []) if t.status in (
+            downloader.ST_PENDING, downloader.ST_DOWNLOADING, downloader.ST_RETRYING, downloader.ST_PAUSED)}
+        active = getattr(self.dl, "_active_ids", set())
+        pending.update(active if isinstance(active, set) else [])
         all_items = [row for row in self.dl.get_history() if row.get("id") not in pending]
+        for row in all_items:
+            verification = row.get("verification_status") or ("mismatch" if row.get("hash_mismatch") else "")
+            row.update(download_diagnosis.task_meta(row.get("status"), row.get("error"), verification))
+            row["hash_mismatch"] = (row.get("status") == "error"
+                                    and (row.get("error_category") == "sha_mismatch" or bool(row.get("hash_mismatch"))))
         all_total = len(all_items)
         query = str(q or "").strip().lower()
         if query:
@@ -3730,12 +3747,22 @@ class Api:
             items = [row for row in all_items if query in " ".join(
                 str(part or "").lower() for part in (
                     row.get("filename"), row.get("modelName"), row.get("dest_dir"),
-                    labels.get(row.get("status"), ""), row.get("status"), row.get("error")))]
+                    labels.get(row.get("status"), ""), row.get("status"), row.get("error"),
+                    row.get("error_label"), row.get("error_category")))]
         else:
             items = all_items
         wanted_status = str(status or "").strip()
         if wanted_status:
             items = [row for row in items if row.get("status") == wanted_status]
+        wanted_category = str(category or "").strip()
+        if wanted_category == "retryable":
+            items = [row for row in items if row.get("retryable")]
+        elif wanted_category:
+            items = [row for row in items if row.get("error_category") == wanted_category]
+        return all_items, items, all_total
+
+    def get_download_history(self, page=None, page_size=100, q="", limit=None, status="", enrich=True, category=""):
+        all_items, items, all_total = self._filter_download_history(q, status, category)
         total = len(items)
         if limit is not None:
             try:
@@ -3770,7 +3797,19 @@ class Api:
                 except OSError: row["thumb_revision"] = 0
         return {"items": items, "total": total, "all_total": all_total,
                 "page": page_num, "page_size": size, "pages": pages,
-                "paged": page is not None, "error": self.dl.persistence_error}
+                "paged": page is not None, "error": self.dl.persistence_error,
+                "status": str(status or "").strip(), "category": str(category or "").strip()}
+
+    def get_download_history_ids(self, q="", status="", category="", limit=200):
+        """当前筛选条件下的历史 id（供「选择全部筛选结果」跨页使用，最多 200 条）。"""
+        _all, items, all_total = self._filter_download_history(q, status, category)
+        try:
+            limit_n = max(1, min(500, int(limit or 200)))
+        except (TypeError, ValueError, OverflowError):
+            limit_n = 200
+        ids = [str(row.get("id")) for row in items[:limit_n] if row.get("id")]
+        return {"ok": True, "ids": ids, "total": len(items), "all_total": all_total,
+                "truncated": len(items) > limit_n, "limit": limit_n}
 
     def dl_failure_report(self, limit=100):
         """只读下载失败诊断：归类历史错误并给出建议；不重试、不改任务、不联网。"""
@@ -4231,41 +4270,120 @@ class Api:
         return {"ok":ok,"msg":"队列顺序已保存；前面的等待任务优先，正在下载的任务不中断" if ok else "排序请求无效，任务未改变"}
 
     def dl_action(self, action, filenames=None, task_ids=None):
-        if action in ("start", "start_all", "retry") and not str((getattr(self,"cfg",None) or {}).get("api_key") or "").strip(): return False
-        tasks = [t for t in self.dl.tasks if (t.id in task_ids if task_ids is not None else t.filename in (filenames or []))]
-        if action == "start_all":
-            for t in list(self.dl.tasks):
-                if t.status in (downloader.ST_PENDING, downloader.ST_PAUSED, downloader.ST_ERROR):
-                    if t.status == downloader.ST_ERROR:
-                        self.dl.retry_task(t)
-                    else:
-                        self.dl.resume_task(t)
-            self.dl._ensure_workers()
-        elif action in ("pause_all", "remove_all"):
-            for t in list(self.dl.tasks):
-                if action == "pause_all":self.dl.pause_task(t)
-                else:self.dl.remove_task(t)
-        elif action == "start":
-            for t in tasks:
-                if t.status == downloader.ST_ERROR: self.dl.retry_task(t)
-                elif t.status == downloader.ST_PAUSED: self.dl.resume_task(t)
-                elif t.status == downloader.ST_PENDING: self.dl._ensure_workers()
-        elif action == "pause":
-            for t in tasks:
-                self.dl.pause_task(t)
-        elif action == "retry":
-            for t in tasks:
-                self.dl.retry_task(t)
-        elif action == "remove":
-            for t in tasks:
-                self.dl.remove_task(t)
-        elif action == "remove_completed":
+        """下载任务动作的唯一后端入口；批量调用返回逐项统计，旧调用方按真值判断仍兼容。"""
+        action = str(action or "").strip()
+        if action in ("start", "start_all", "retry", "retry_all") and not str((getattr(self, "cfg", None) or {}).get("api_key") or "").strip():
+            return False
+        if action == "remove_completed":
             return self.dl.clear_completed()
-        elif action == "clear_done":
+        if action == "clear_done":
             self.dl.clear_finished()
-        elif action == "save":
+            return True
+        if action == "save":
             return self.dl.save_tasks()
-        return True
+        base = action[:-4] if action.endswith("_all") else action
+        if base not in ("start", "pause", "retry", "remove", "archive"):
+            return False
+        if action.endswith("_all"):
+            tasks = list(self.dl.tasks)
+        elif task_ids is not None:
+            wanted = {str(item) for item in task_ids} if isinstance(task_ids, (list, tuple, set)) else set()
+            tasks = [t for t in self.dl.tasks if t.id in wanted]
+        else:
+            names = {str(item) for item in (filenames or [])}
+            tasks = [t for t in self.dl.tasks if t.filename in names]
+
+        result = {"ok": True, "action": action, "requested": len(tasks),
+                  "changed": 0, "skipped": 0, "failed": 0, "items": [],
+                  "staggered": False, "stagger_seconds": 0.0, "delayed": 0}
+        eligible = []
+        if base == "retry":
+            for t in tasks:
+                if t.status in (downloader.ST_ERROR, downloader.ST_CANCELED):
+                    eligible.append(t)
+                else:
+                    result["skipped"] += 1
+                    result["items"].append({"id": t.id, "filename": t.filename, "ok": False,
+                                            "skipped": True, "reason": "仅失败或已取消任务可重试"})
+            result["staggered"] = len(eligible) > DL_RETRY_STAGGER_THRESHOLD
+            if result["staggered"]:
+                result["stagger_seconds"] = DL_RETRY_STAGGER_SECONDS
+            for index, t in enumerate(eligible):
+                delay = (index // 2) * DL_RETRY_STAGGER_SECONDS if result["staggered"] else 0
+                try:
+                    if delay > 0:
+                        self.dl.retry_task(t, delay=delay)
+                        result["delayed"] += 1
+                    else:
+                        self.dl.retry_task(t)
+                    result["changed"] += 1
+                    result["items"].append({"id": t.id, "filename": t.filename, "ok": True,
+                                            "skipped": False, "delay_s": delay})
+                except Exception as exc:
+                    result["failed"] += 1
+                    result["items"].append({"id": t.id, "filename": t.filename, "ok": False,
+                                            "skipped": False, "reason": str(exc)[:120]})
+            return result
+
+        ensure_workers = False
+        for t in tasks:
+            status = getattr(t, "status", "")
+            if base == "start":
+                if status == downloader.ST_ERROR:
+                    self.dl.retry_task(t)
+                    result["changed"] += 1
+                elif status == downloader.ST_PAUSED:
+                    self.dl.resume_task(t)
+                    result["changed"] += 1
+                elif status == downloader.ST_PENDING:
+                    ensure_workers = True
+                    result["changed"] += 1
+                else:
+                    result["skipped"] += 1
+                    result["items"].append({"id": t.id, "filename": t.filename, "ok": False,
+                                            "skipped": True, "reason": "当前状态无需开始"})
+            elif base == "pause":
+                if status in (downloader.ST_DONE, downloader.ST_ERROR, downloader.ST_CANCELED, downloader.ST_PAUSED):
+                    result["skipped"] += 1
+                    result["items"].append({"id": t.id, "filename": t.filename, "ok": False,
+                                            "skipped": True, "reason": "当前状态不能暂停"})
+                    continue
+                self.dl.pause_task(t)
+                result["changed"] += 1
+            elif base == "remove":
+                try:
+                    removed = self.dl.remove_task(t)
+                    if isinstance(removed, dict) and removed.get("ok") is False:
+                        result["failed"] += 1
+                        result["items"].append({"id": t.id, "filename": t.filename, "ok": False,
+                                                "skipped": False, "reason": str(removed.get("msg") or "移除失败")})
+                    else:
+                        result["changed"] += 1
+                except Exception as exc:
+                    result["failed"] += 1
+                    result["items"].append({"id": t.id, "filename": t.filename, "ok": False,
+                                            "skipped": False, "reason": str(exc)[:120]})
+            elif base == "archive":
+                if status not in (downloader.ST_DONE, downloader.ST_ERROR, downloader.ST_CANCELED):
+                    result["skipped"] += 1
+                    result["items"].append({"id": t.id, "filename": t.filename, "ok": False,
+                                            "skipped": True, "reason": "仅已结束任务可移入历史"})
+                    continue
+                try:
+                    removed = self.dl.remove_task(t, cleanup_partial=False)
+                    if isinstance(removed, dict) and removed.get("ok") is False:
+                        result["failed"] += 1
+                        result["items"].append({"id": t.id, "filename": t.filename, "ok": False,
+                                                "skipped": False, "reason": str(removed.get("msg") or "移入历史失败")})
+                    else:
+                        result["changed"] += 1
+                except Exception as exc:
+                    result["failed"] += 1
+                    result["items"].append({"id": t.id, "filename": t.filename, "ok": False,
+                                            "skipped": False, "reason": str(exc)[:120]})
+        if ensure_workers:
+            self.dl._ensure_workers()
+        return result
 
     # ---------------- 模型管理 ----------------
     def _mark_models_dirty(self, reason=""):

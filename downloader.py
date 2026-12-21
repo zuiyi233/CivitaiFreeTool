@@ -223,7 +223,21 @@ class Downloader:
                 if task.status==ST_PENDING and task.id not in self._active_ids:self._queue.put(task)
         self.save_tasks();self._ensure_workers();return True
 
+    @staticmethod
+    def _cancel_retry_timer(task):
+        timer = getattr(task, "_retry_timer", None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+            try:
+                task._retry_timer = None
+            except Exception:
+                pass
+
     def remove_task(self, task, cleanup_partial=True):
+        self._cancel_retry_timer(task)
         with self._lock:
             if task not in self.tasks:
                 return {'ok': False, 'msg': '任务已不存在'}
@@ -610,6 +624,7 @@ class Downloader:
         self._notify(task)
 
     def pause_task(self, task):
+        self._cancel_retry_timer(task)
         ev = self._pause_events.get(task.id)
         if ev:
             ev.set()
@@ -622,6 +637,7 @@ class Downloader:
         # 仅当没有 worker 正在写该文件时恢复，避免双写 .part
         if task.id in self._active_ids:
             return
+        self._cancel_retry_timer(task)
         ev = self._pause_events.get(task.id)
         if ev:
             ev.clear()
@@ -631,9 +647,30 @@ class Downloader:
             self._ensure_workers()
             self._notify(task)
 
-    def retry_task(self, task):
+    def _wake_delayed_retry(self, task):
+        """批量重试的分批唤醒：只有仍处于等待重试的任务才重新入队。"""
+        if getattr(task, "_removed", False):
+            return
+        with self._lock:
+            if task not in self.tasks or task.status != ST_RETRYING or task.id in self._active_ids:
+                try:
+                    task._retry_timer = None
+                except Exception:
+                    pass
+                return
+            try:
+                task._retry_timer = None
+            except Exception:
+                pass
+            task.status = ST_PENDING
+            self._queue.put(task)
+        self._notify(task)
+        self._ensure_workers()
+
+    def retry_task(self, task, delay=0):
         if task.id in self._active_ids:
             return
+        self._cancel_retry_timer(task)
         task.status = ST_PENDING
         task.error = ""
         task.progress = 0.0
@@ -647,6 +684,22 @@ class Downloader:
         ev = self._pause_events.get(task.id)
         if ev:
             ev.clear()
+        try:
+            delay = max(0.0, min(3600.0, float(delay or 0)))
+        except (TypeError, ValueError):
+            delay = 0.0
+        if delay > 0:
+            # 批量重试先进入「等待重试」，由定时器按队列顺序放行，避免 131 条 429 同时冲击站点。
+            task.status = ST_RETRYING
+            timer = threading.Timer(delay, self._wake_delayed_retry, args=(task,))
+            timer.daemon = True
+            try:
+                task._retry_timer = timer
+            except Exception:
+                pass
+            timer.start()
+            self._notify(task)
+            return
         self._queue.put(task)
         self._ensure_workers()
         self._notify(task)

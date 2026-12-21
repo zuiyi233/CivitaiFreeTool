@@ -110,7 +110,7 @@ html body .download-tabs .btn:not(.active) { color: var(--text-dim); background:
 html body #page-dlmanager.active { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
 html body #page-dlmanager > .card { flex: 1 1 auto; min-height: 0; height: auto; }
 html body #dlQueuePanel:not([hidden]), html body #dlHistoryPanel:not([hidden]) { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
-html body #dlQueuePanel > .table-wrap, html body #dlHistoryPanel > .table-wrap { flex: 1 1 auto; min-height: 90px; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+html body #dlQueuePanel > .table-wrap, html body #dlHistoryPanel > .table-wrap { flex: 1 1 auto; min-height: 90px; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: var(--border) transparent; scroll-padding-top: 36px; }
 html body #dlQueuePanel > .table-wrap::-webkit-scrollbar, html body #dlHistoryPanel > .table-wrap::-webkit-scrollbar { width: 10px; height: 10px; }
 html body #dlQueuePanel > .table-wrap::-webkit-scrollbar-thumb, html body #dlHistoryPanel > .table-wrap::-webkit-scrollbar-thumb { border-width: 2px; border-radius: 5px; }
 html:not([data-endfield=true]) body #dlQueuePanel > .table-wrap > table > thead th, html:not([data-endfield=true]) body #dlHistoryPanel > .table-wrap > table > thead th { box-shadow: 0 1px 0 var(--border), 0 8px 14px -10px rgba(0, 0, 0, .5); }
@@ -637,3 +637,29 @@ html[data-native-material=true] body #libTagPop {background:color-mix(in srgb,va
 @media (max-width: 620px) { .audit-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .audit-sync-note { margin: 18px 0 6px; color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); line-height: 1.6; }
 .audit-sync-note.is-ok { color: var(--accent); }
+
+/* 下载管理筛选、批量回执与历史多选（经典主题） */
+.dl-filter-bar, .history-filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; min-width: 0; }
+.history-filter-bar { margin: 10px 0; }
+.dl-filter-search { flex: 1 1 220px; min-width: 150px; max-width: 100%; }
+.dl-filter-select { flex: 0 1 165px; min-width: 120px; max-width: 100%; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 7px 8px; font: inherit; font-size: calc(12px * var(--type-scale, 1)); }
+.dl-filter-count { color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); white-space: nowrap; }
+.dl-bulk-result { margin: 0 0 10px; padding: 8px 11px; border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--primary) 8%, var(--surface)); color: var(--text); font-size: calc(12px * var(--type-scale, 1)); line-height: 1.6; overflow-wrap: anywhere; }
+.dl-bulk-result[hidden] { display: none !important; }
+.dl-bulk-result.is-error { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 10%, var(--surface)); }
+.dl-empty-filter { padding: 28px 16px; text-align: center; color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1)); }
+.dl-empty-filter[hidden] { display: none !important; }
+#dlTable tbody tr.dl-row-hidden, #dlHistoryTable tbody tr.dl-row-hidden { display: none !important; }
+#dlHistoryTable th.c-file { position: relative; }
+#dlHistoryTable th.c-file input { vertical-align: middle; margin: 0 4px 2px 0; }
+#dlHistoryTable tr[data-history-id] { position: relative; }
+.history-select-wrap { display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; margin-right: 5px; cursor: pointer; }
+.history-select-wrap input, #dlHistoryTable th.c-file input { width: 15px; height: 15px; accent-color: var(--primary); cursor: pointer; }
+#dlHistoryTable tr[data-history-id].is-selected { background: color-mix(in srgb, var(--primary) 12%, var(--surface)) !important; }
+.dl-err-label { display: inline-block; margin-right: 4px; padding: 1px 5px; border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border)); border-radius: 4px; color: var(--danger); font-size: calc(10px * var(--type-scale, 1)); font-weight: 600; white-space: nowrap; }
+@media (max-width: 800px) {
+  .dl-filter-bar, .history-filter-bar { gap: 6px; }
+  .dl-filter-search { flex: 1 1 100%; }
+  .dl-filter-select { flex: 1 1 calc(50% - 6px); min-width: 0; }
+  .dl-filter-count { flex: 1 1 auto; white-space: normal; }
+}

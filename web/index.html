@@ -174,22 +174,89 @@
       <div class="btn-row" id="dlQueueActions">
         <button class="btn" id="dlStartSel" data-tip="只开始或继续选中的任务，不影响其它任务"><svg class="ic" viewBox="0 0 24 24"><use href="#i-play"/></svg>开始 / 继续</button>
         <button class="btn" id="dlPauseSel" data-tip="暂停选中的下载任务"><span class="emj">⏸️</span>暂停</button>
-        <button class="btn" id="dlRetrySel" data-tip="重试选中的失败任务"><span class="emj">🔄</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-refresh"/></svg>重试</button>
-        <button class="btn" id="dlRemoveSel"><span class="emj">🗑️</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-trash"/></svg>移除</button>
+        <button class="btn" id="dlRetrySel" data-tip="重试选中的失败任务；多选时自动分批放行"><span class="emj">🔄</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="downloads.retrySelected">重试</span></button>
+        <button class="btn" id="dlArchiveSel" data-tip="只把已结束任务移入下载历史，保留模型文件"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="downloads.archive">移入历史</span></button>
+        <button class="btn" id="dlRemoveSel"><span class="emj">🗑️</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-trash"/></svg><span data-i18n="downloads.removeSelected">移除</span></button>
         <button class="btn" id="dlRemoveCompleted" data-tip="只从任务列表移除已完成项；保留下载历史和模型文件，不影响其它状态"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-check"/></svg>移除已完成</button>
       </div>
+      <div class="dl-filter-bar" id="dlQueueFilters" role="search" aria-label="筛选下载任务" data-i18n-aria-label="downloads.queue.filterAria">
+        <input class="input dl-filter-search" id="dlQueueSearch" type="search" aria-label="搜索下载任务" placeholder="搜索文件名、模型名、保存路径或错误" data-i18n-aria-label="downloads.queue.searchAria" data-i18n-placeholder="downloads.queue.searchPlaceholder">
+        <select class="input dl-filter-select" id="dlQueueStatusFilter" aria-label="按状态筛选" data-i18n-aria-label="downloads.queue.statusAria">
+          <option value="all" data-i18n="downloads.queue.statusAll">全部状态</option>
+          <option value="active" data-i18n="downloads.queue.statusActive">进行中 / 等待</option>
+          <option value="error" data-i18n="downloads.queue.statusError">失败</option>
+          <option value="paused" data-i18n="downloads.queue.statusPaused">已暂停</option>
+          <option value="done" data-i18n="downloads.queue.statusDone">已完成</option>
+          <option value="canceled" data-i18n="downloads.queue.statusCanceled">已取消</option>
+        </select>
+        <select class="input dl-filter-select" id="dlQueueErrorCategoryFilter" aria-label="按失败原因筛选" data-i18n-aria-label="downloads.queue.categoryAria">
+          <option value="" data-i18n="downloads.queue.categoryAll">全部失败原因</option>
+          <option value="retryable" data-i18n="downloads.queue.categoryRetryable">可自动重试</option>
+          <option value="http_429" data-i18n="downloads.categories.http_429">HTTP 429 · 请求过多</option>
+          <option value="restricted" data-i18n="downloads.categories.restricted">付费 / 下载受限</option>
+          <option value="http_401" data-i18n="downloads.categories.http_401">HTTP 401 · 需要登录</option>
+          <option value="http_403" data-i18n="downloads.categories.http_403">HTTP 403 · 无权限</option>
+          <option value="http_404" data-i18n="downloads.categories.http_404">HTTP 404 · 资源不存在</option>
+          <option value="http_5xx" data-i18n="downloads.categories.http_5xx">HTTP 5xx · 服务端错误</option>
+          <option value="http_other" data-i18n="downloads.categories.http_other">其他 HTTP 错误</option>
+          <option value="network" data-i18n="downloads.categories.network">网络中断 / 超时</option>
+          <option value="sha_mismatch" data-i18n="downloads.categories.sha_mismatch">SHA256 不一致</option>
+          <option value="disk" data-i18n="downloads.categories.disk">磁盘空间不足</option>
+          <option value="rename_failed" data-i18n="downloads.categories.rename_failed">改名失败</option>
+          <option value="unknown" data-i18n="downloads.categories.unknown">未识别错误</option>
+        </select>
+        <select class="input dl-filter-select" id="dlQueueBatchFilter" aria-label="按提交批次筛选" data-i18n-aria-label="downloads.queue.batchAria">
+          <option value="" data-i18n="downloads.queue.batchAll">全部批次</option>
+        </select>
+        <span class="dl-filter-count" id="dlQueueFilteredCount" aria-live="polite"></span>
+        <button type="button" class="btn btn-sm" id="dlQueueFilterReset" data-i18n="downloads.queue.reset">重置筛选</button>
+      </div>
+      <p class="dl-bulk-result" id="dlBulkResult" role="status" aria-live="polite" hidden></p>
       <div class="table-wrap">
         <table class="grid" id="dlTable">
-          <thead><tr><th class="dl-check-col"><input type="checkbox" id="dlSelectAll" class="dl-task-check" aria-label="全选任务" title="全选 / 取消全选当前任务列表"/></th><th class="c-thumb">图</th><th class="c-file">文件名</th><th class="c-dest">保存到</th><th class="c-status dl-sortable" data-dl-sort="status" tabindex="0" aria-sort="ascending" title="按状态排序：活跃任务优先；再点切换为已完成优先">状态</th><th>进度</th><th>速度</th><th>大小</th><th class="c-err">错误</th></tr></thead>
+          <thead><tr><th class="dl-check-col"><input type="checkbox" id="dlSelectAll" class="dl-task-check" aria-label="全选任务" title="全选 / 取消全选当前筛选结果"/></th><th class="c-thumb">图</th><th class="c-file">文件名</th><th class="c-dest">保存到</th><th class="c-status dl-sortable" data-dl-sort="status" tabindex="0" aria-sort="ascending" title="按状态排序：活跃任务优先；再点切换为已完成优先">状态</th><th>进度</th><th>速度</th><th>大小</th><th class="c-err">错误</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
+      <div class="dl-empty-filter" id="dlQueueNoMatch" hidden data-i18n="downloads.queue.noMatch">当前筛选没有匹配的任务</div>
       <div class="detail" id="dlInfo"></div>
       </div>
       <div id="dlHistoryPanel" role="tabpanel" aria-labelledby="dlHistoryTab" hidden>
         <div class="history-toolbar"><input class="input" id="dlHistorySearch" type="search" aria-label="搜索下载历史" placeholder="搜索文件名、模型名、路径或状态"/><span id="dlHistoryCount" aria-live="polite"></span><button class="btn" id="dlFailureBtn" data-tip="把下载历史里的失败任务按网络、权限、限流、哈希不一致等原因归类，并给出处理建议；只读，不自动重试、不修改任务">失败诊断</button><button class="btn" id="dlAssetAudit" data-i18n-title="downloads.assetAuditHint" title="只读汇总资产状态、缺失、未校验、失败与同哈希副本；不删除或移动文件"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-shield"/></svg><span data-i18n="downloads.assetAudit">资产体检</span></button><button class="btn" id="dlHistoryRetryFailed" data-i18n-title="downloads.retryFailedHint" title="只重试当前页里能准确定位原文件的失败或取消记录" disabled><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="downloads.retryFailed">重试本页失败项</span><span class="history-retry-count" id="dlHistoryRetryCount" aria-hidden="true"></span></button><button class="btn" id="dlHistoryRefresh">刷新记录</button><button class="btn" id="dlHistoryClear" title="只删除记录与缩略图缓存，不删除模型文件">清空历史</button></div>
         <p class="history-warning" id="dlHistoryError" role="status" hidden></p>
-        <div class="table-wrap"><table class="grid" id="dlHistoryTable"><thead><tr><th class="c-file">文件 / 模型</th><th>结果</th><th>大小</th><th class="c-time">结束时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+        <div class="history-filter-bar" id="dlHistoryFilters" role="search">
+          <select class="input dl-filter-select" id="dlHistoryStatusFilter" aria-label="按状态筛选历史" data-i18n-aria-label="downloads.queue.statusAria">
+            <option value="all" data-i18n="downloads.queue.statusAll">全部状态</option>
+            <option value="error" data-i18n="downloads.queue.statusError">失败</option>
+            <option value="done" data-i18n="downloads.queue.statusDone">已完成</option>
+            <option value="canceled" data-i18n="downloads.queue.statusCanceled">已取消</option>
+          </select>
+          <select class="input dl-filter-select" id="dlHistoryCategoryFilter" aria-label="按失败原因筛选历史" data-i18n-aria-label="downloads.queue.categoryAria">
+            <option value="" data-i18n="downloads.queue.categoryAll">全部失败原因</option>
+            <option value="retryable" data-i18n="downloads.queue.categoryRetryable">可自动重试</option>
+            <option value="http_429" data-i18n="downloads.categories.http_429">HTTP 429 · 请求过多</option>
+            <option value="restricted" data-i18n="downloads.categories.restricted">付费 / 下载受限</option>
+            <option value="http_401" data-i18n="downloads.categories.http_401">HTTP 401 · 需要登录</option>
+            <option value="http_403" data-i18n="downloads.categories.http_403">HTTP 403 · 无权限</option>
+            <option value="http_404" data-i18n="downloads.categories.http_404">HTTP 404 · 资源不存在</option>
+            <option value="http_5xx" data-i18n="downloads.categories.http_5xx">HTTP 5xx · 服务端错误</option>
+            <option value="http_other" data-i18n="downloads.categories.http_other">其他 HTTP 错误</option>
+            <option value="network" data-i18n="downloads.categories.network">网络中断 / 超时</option>
+            <option value="sha_mismatch" data-i18n="downloads.categories.sha_mismatch">SHA256 不一致</option>
+            <option value="disk" data-i18n="downloads.categories.disk">磁盘空间不足</option>
+            <option value="rename_failed" data-i18n="downloads.categories.rename_failed">改名失败</option>
+            <option value="unknown" data-i18n="downloads.categories.unknown">未识别错误</option>
+          </select>
+          <button class="btn btn-sm" id="dlHistorySelectPage" data-i18n="downloads.selectPage">全选本页</button>
+          <button class="btn btn-sm" id="dlHistorySelectRetryable" data-i18n="downloads.selectRetryable">选可重试</button>
+          <button class="btn btn-sm" id="dlHistorySelectAllMatching" data-i18n="downloads.selectAllMatching">全选筛选结果</button>
+          <button class="btn btn-sm" id="dlHistorySelectionClear" data-i18n="downloads.clear">取消选择</button>
+          <button class="btn btn-sm" id="dlHistoryRetrySelected" disabled data-i18n="downloads.retrySelected">重试所选</button>
+          <button class="btn btn-sm" id="dlHistoryDeleteSelected" disabled data-i18n="downloads.deleteSelected">删除所选</button>
+          <span class="dl-filter-count" id="dlHistorySelectedCount" aria-live="polite"></span>
+        </div>
+        <p class="dl-bulk-result" id="dlHistoryBulkResult" role="status" aria-live="polite" hidden></p>
+        <div class="table-wrap"><table class="grid" id="dlHistoryTable"><thead><tr><th class="c-file"><input type="checkbox" id="dlHistorySelectAll" class="dl-task-check" aria-label="全选当前页历史记录"> 文件 / 模型</th><th>结果</th><th>大小</th><th class="c-time">结束时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
         <div class="history-pagination"><button class="btn" id="historyPrev">上一页</button><span id="historyPage"></span><button class="btn" id="historyNext">下一页</button></div>
       </div>
     </div>

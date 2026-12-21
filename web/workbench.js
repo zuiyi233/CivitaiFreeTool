@@ -86,6 +86,8 @@ let historyServerPaged = false;
 let historySearchTimer = 0;
 let historyRequest = 0;
 let historyRetryableIds = [];
+let historyPageIds=[];
+const historySelectedIds=new Set();
 let historyRenderSignature="";
 const historyThumbCache=new Map(),historyThumbRequests=new Map();
 
@@ -401,8 +403,10 @@ async function refreshDownloadHistory() {
   const request = ++historyRequest;
   const page = Math.max(1, historyPage);
   const query = ($("#dlHistorySearch")?.value || "").trim();
+  const statusFilter = $("#dlHistoryStatusFilter")?.value || "all";
+  const categoryFilter = $("#dlHistoryCategoryFilter")?.value || "";
   try {
-    const response = await api.call("get_download_history", page, 100, query);
+    const response = await api.call("get_download_history", page, 100, query, null, statusFilter === "all" ? "" : statusFilter, true, categoryFilter);
     if (request !== historyRequest) return;
     historyItems = Array.isArray(response) ? response : (response && response.items) || [];
     historyServerPaged = !!(response && response.paged === true);
@@ -431,19 +435,87 @@ function refreshDownloadHistoryIfVisible() {
   const panel = $("#dlHistoryPanel");
   return panel && !panel.hidden ? refreshDownloadHistory() : Promise.resolve();
 }
-function renderDownloadHistory() {
-  const q = ($("#dlHistorySearch").value || "").trim().toLowerCase();
-  const status = {done:"已完成", error:"失败", canceled:"已取消"};
+function historyT(key,vars){
+  if(window.CFTI18n&&window.CFTI18n.t)return window.CFTI18n.t(key,vars);
+  let text=key;if(vars)for(const [k,v] of Object.entries(vars))text=text.replaceAll("{"+k+"}",String(v));
+  return text;
+}
+function historyStatusLabel(status){
+  const key=status==="done"?"downloads.statusDone":status==="error"?"downloads.statusFailed":status==="canceled"?"downloads.statusCancelled":"";
+  return key?historyT(key):status;
+}
+function historyRowCategory(row){
+  if(!row)return "";
+  if(typeof row.error_category==="string")return row.error_category;
+  return typeof dlTaskCategory==="function"?dlTaskCategory(row):"";
+}
+function historyRowRetryable(row){
+  if(!row)return false;
+  if(typeof row.retryable==="boolean")return row.retryable;
+  return row.status==="error"||row.status==="canceled";
+}
+function historyFilteredRows(categoryOverride){
+  const q=($("#dlHistorySearch")?.value||"").trim().toLowerCase();
+  const statusFilter=$("#dlHistoryStatusFilter")?.value||"all";
+  const categoryFilter=categoryOverride!==undefined?categoryOverride:($("#dlHistoryCategoryFilter")?.value||"");
+  const statusLabels={done:historyStatusLabel("done"),error:historyStatusLabel("error"),canceled:historyStatusLabel("canceled")};
   const visibleHistory=historyItems.filter(row=>window.CFTDownloadPresentation?.includeHistory(row)!==false);
-  const rows = visibleHistory.filter(row => [row.filename, row.modelName, row.dest_dir, status[row.status], row.error].join(" ").toLowerCase().includes(q));
+  const rows=visibleHistory.filter(row=>{
+    const hay=[row.filename,row.modelName,row.dest_dir,statusLabels[row.status],row.status,row.error,row.error_label,row.error_category].join(" ").toLowerCase();
+    if(q&&!hay.includes(q))return false;
+    if(statusFilter!=="all"&&row.status!==statusFilter)return false;
+    if(categoryFilter==="retryable"){if(!historyRowRetryable(row))return false;}
+    else if(categoryFilter&&historyRowCategory(row)!==categoryFilter)return false;
+    return true;
+  });
+  return {q,statusFilter,categoryFilter,visibleHistory,rows};
+}
+function showHistoryBulkResult(message,isError){
+  const el=$("#dlHistoryBulkResult");
+  if(!el)return;
+  el.textContent=message||"";
+  el.classList.toggle("is-error",!!isError);
+  el.hidden=!message;
+}
+function syncHistorySelection(){
+  const ids=historySelectedIds;
+  const rows=[...document.querySelectorAll("#dlHistoryTable tbody tr[data-history-id]")];
+  for(const row of rows){
+    const selected=ids.has(String(row.dataset.historyId));
+    row.classList.toggle("is-selected",selected);
+    const box=row.querySelector("[data-history-check]");
+    if(box)box.checked=selected;
+  }
+  const pageIds=historyPageIds||[];
+  const checkedOnPage=pageIds.filter(id=>ids.has(id)).length;
+  const all=document.getElementById("dlHistorySelectAll");
+  if(all){
+    all.checked=pageIds.length>0&&checkedOnPage===pageIds.length;
+    all.indeterminate=checkedOnPage>0&&checkedOnPage<pageIds.length;
+    all.disabled=pageIds.length===0;
+  }
+  const count=ids.size;
+  const countEl=$("#dlHistorySelectedCount");
+  if(countEl)countEl.textContent=count?historyT("downloads.selectedCount",{count}):"";
+  const retrySel=document.getElementById("dlHistoryRetrySelected");
+  const delSel=document.getElementById("dlHistoryDeleteSelected");
+  if(retrySel)retrySel.disabled=!count;
+  if(delSel)delSel.disabled=!count;
+}
+function renderDownloadHistory() {
+  const {q,statusFilter,categoryFilter,visibleHistory,rows}=historyFilteredRows();
+  const status={done:historyStatusLabel("done"),error:historyStatusLabel("error"),canceled:historyStatusLabel("canceled")};
   const pages = historyServerPaged ? Math.max(1, historyPages) : Math.max(1, Math.ceil(rows.length / 100));
   historyPage = Math.max(1, Math.min(historyPage, pages));
-  const signature=JSON.stringify([historyPage,q,rows,historyServerPaged,historyTotal,historyAllTotal,pages,!!window.CFTDownloadPresentation,document.documentElement.dataset.endfield==='true',window.CFTDownloadPresentation?.groupSignature()]);
-  if(signature===historyRenderSignature&&$("#dlHistoryTable tbody").children.length)return;
+  const signature=JSON.stringify([historyPage,q,statusFilter,categoryFilter,rows,historyServerPaged,historyTotal,historyAllTotal,pages,!!window.CFTDownloadPresentation,document.documentElement.dataset.endfield==='true',window.CFTDownloadPresentation?.groupSignature()]);
+  if(signature===historyRenderSignature&&$("#dlHistoryTable tbody").children.length){syncHistorySelection();return;}
   historyRenderSignature=signature;
-  const renderHistoryRow = row =>
-    '<tr data-history-id="' + esc(row.id) + '" data-ef-complete="'+String(row.status==='done'&&row.verification_status!=='mismatch'&&!/SHA256 校验失败/.test(row.error||''))+'" data-history-group="'+esc(window.CFTDownloadPresentation?.groupKey(row).key||'legacy')+'"'+(window.CFTDownloadPresentation?.isGroupCollapsed(window.CFTDownloadPresentation.groupKey(row).key)?' hidden':'')+'><td class="c-file" title="' + esc(row.filename) + '"><div class="history-thumb" data-history-thumb="' + esc(row.id) + '">' + _icon('image') + '</div><div class="history-file-copy"><div class="history-file-name">' + esc(row.filename) + '</div><div class="history-file-meta"><div class="file-subpath" title="' + esc(row.dest_dir) + '">' + esc(row.dest_dir || "") + '</div>' + (row.modelName ? '<div class="history-model">' + esc(row.modelName) + '</div>' : "") + '</div></div></td><td><span class="history-result ' + esc(row.status) + '">' + esc(row.verification_status==='mismatch' || /SHA256 校验失败/.test(row.error||'') ? (row.manual_binding ? '已关联 · 校验不一致' : '已下载 · 校验不一致') : status[row.status] || row.status) + '</span>' + (row.error || row.partial_cleanup_error ? '<div class="history-error" title="' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '">' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '</div>' : "") + '</td><td>' + fmtSize(row.total || row.downloaded) + '</td><td>' + (row.finished_at ? fmtTime(row.finished_at) : '时间未记录') + '</td><td>' + (row.status !== 'done' ? '<button class="btn btn-tiny primary" data-i18n="downloads.retry" data-history-retry="' + esc(row.id) + '">' + _icon('refresh') + esc(CFTI18n.t('downloads.retry')) + '</button>' + (row.model_url ? '<button class="btn btn-tiny" data-history-site="' + esc(row.id) + '">' + _icon('external') + '打开 C 站</button>' : '') : '<button class="btn btn-tiny" data-history-open="' + esc(row.id) + '"' + (row.dest_dir ? "" : " disabled") + '>' + _icon("folder") + '打开目录</button><button class="btn btn-tiny" data-history-save="' + esc(row.id) + '"' + (row.file_exists === false || row.status !== 'done' ? ' disabled' : '') + '>' + _icon('folder') + '保存到…</button><button class="btn btn-tiny" data-history-site="' + esc(row.id) + '"' + (row.model_url ? '' : ' disabled') + '>' + _icon('external') + '打开 C 站</button><button class="btn btn-tiny" data-history-info="' + esc(row.id) + '">' + _icon('info') + '模型信息</button>') + '<button class="btn btn-tiny" data-history-evidence="' + esc(row.id) + '" title="' + esc(CFTI18n.t("downloads.evidenceHint")) + '">' + _icon('info') + esc(CFTI18n.t("downloads.evidence")) + '</button><button class="btn btn-tiny" data-history-del="' + esc(row.id) + '" title="只删除记录与缩略图缓存，不删除模型文件">' + _icon('trash') + '删除</button></td></tr>';
+  const renderHistoryRow = row => {
+    const selected=historySelectedIds.has(String(row.id));
+    return '<tr data-history-id="' + esc(row.id) + '"'+(selected?' class="is-selected"':'')+' data-ef-complete="'+String(row.status==='done'&&row.verification_status!=='mismatch'&&!/SHA256 校验失败/.test(row.error||''))+'" data-history-group="'+esc(window.CFTDownloadPresentation?.groupKey(row).key||'legacy')+'"'+(window.CFTDownloadPresentation?.isGroupCollapsed(window.CFTDownloadPresentation.groupKey(row).key)?' hidden':'')+'><td class="c-file" title="' + esc(row.filename) + '"><label class="history-select-wrap" title="选择此记录"><input type="checkbox" class="dl-task-check" data-history-check="' + esc(row.id) + '" aria-label="选择历史记录 ' + esc(row.filename) + '"' + (selected?' checked':'') + '/></label><div class="history-thumb" data-history-thumb="' + esc(row.id) + '">' + _icon('image') + '</div><div class="history-file-copy"><div class="history-file-name">' + esc(row.filename) + '</div><div class="history-file-meta"><div class="file-subpath" title="' + esc(row.dest_dir) + '">' + esc(row.dest_dir || "") + '</div>' + (row.modelName ? '<div class="history-model">' + esc(row.modelName) + '</div>' : "") + '</div></div></td><td><span class="history-result ' + esc(row.status) + '">' + esc(row.verification_status==='mismatch' || /SHA256 校验失败/.test(row.error||'') ? (row.manual_binding ? '已关联 · 校验不一致' : '已下载 · 校验不一致') : status[row.status] || row.status) + '</span>' + (row.error || row.partial_cleanup_error ? '<div class="history-error" title="' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '">' + esc([row.error,row.partial_cleanup_error].filter(Boolean).join("；")) + '</div>' : "") + '</td><td>' + fmtSize(row.total || row.downloaded) + '</td><td>' + (row.finished_at ? fmtTime(row.finished_at) : '时间未记录') + '</td><td>' + (row.status !== 'done' ? '<button class="btn btn-tiny primary" data-i18n="downloads.retry" data-history-retry="' + esc(row.id) + '">' + _icon('refresh') + esc(CFTI18n.t('downloads.retry')) + '</button>' + (row.model_url ? '<button class="btn btn-tiny" data-history-site="' + esc(row.id) + '">' + _icon('external') + '打开 C 站</button>' : '') : '<button class="btn btn-tiny" data-history-open="' + esc(row.id) + '"' + (row.dest_dir ? "" : " disabled") + '>' + _icon("folder") + '打开目录</button><button class="btn btn-tiny" data-history-save="' + esc(row.id) + '"' + (row.file_exists === false || row.status !== 'done' ? ' disabled' : '') + '>' + _icon('folder') + '保存到…</button><button class="btn btn-tiny" data-history-site="' + esc(row.id) + '"' + (row.model_url ? '' : ' disabled') + '>' + _icon('external') + '打开 C 站</button><button class="btn btn-tiny" data-history-info="' + esc(row.id) + '">' + _icon('info') + '模型信息</button>') + '<button class="btn btn-tiny" data-history-evidence="' + esc(row.id) + '" title="' + esc(CFTI18n.t("downloads.evidenceHint")) + '">' + _icon('info') + esc(CFTI18n.t("downloads.evidence")) + '</button><button class="btn btn-tiny" data-history-del="' + esc(row.id) + '" title="只删除记录与缩略图缓存，不删除模型文件">' + _icon('trash') + '删除</button></td></tr>';
+  };
   const pageRows=historyServerPaged ? rows : rows.slice((historyPage-1)*100,historyPage*100);
+  historyPageIds=pageRows.map(row=>String(row.id));
   historyRetryableIds = pageRows.filter(row => row.status === "error" || row.status === "canceled").map(row => row.id);
   const retryFailed = $("#dlHistoryRetryFailed");
   if (retryFailed) {
@@ -463,7 +535,7 @@ function renderDownloadHistory() {
     }
   }else historyHtml=pageRows.map(renderHistoryRow).join('');
   $("#dlHistoryTable tbody").innerHTML = historyHtml ||
-    '<tr><td colspan="5" class="history-empty">' + (q ? '没有匹配的历史记录' : '暂无下载历史。完成、失败、取消的任务会自动保留；收起队列不会删除它们。') + '</td></tr>';
+    '<tr><td colspan="5" class="history-empty">' + ((q||statusFilter!=="all"||categoryFilter) ? historyT('downloads.historyNoMatch') : '暂无下载历史。完成、失败、取消的任务会自动保留；收起队列不会删除它们。') + '</td></tr>';
   const thumbCells = [], thumbNeed = [];
   for (const cell of $("#dlHistoryTable").querySelectorAll("[data-history-thumb]")) {
     const item = historyItems.find(row => row.id === cell.dataset.historyThumb);
@@ -519,6 +591,79 @@ function renderDownloadHistory() {
   $("#historyPage").textContent = historyPage + " / " + pages;
   $("#historyPrev").disabled = historyPage === 1;
   $("#historyNext").disabled = historyPage >= pages;
+  syncHistorySelection();
+}
+async function historyRetryIds(ids,triggerButton,isPageButton){
+  const wanted=(ids||[]).map(String).filter(Boolean);
+  if(!wanted.length)return;
+  if(triggerButton)triggerButton.disabled=true;
+  try{
+    const result=await api.call("history_retry_many",wanted);
+    const queued=Number(result?.queued)||0,failed=Number(result?.failed)||0,skipped=Number(result?.skipped)||0;
+    if(Array.isArray(result?.items))result.items.forEach(item=>{if(item?.ok)historySelectedIds.delete(String(item.id));});
+    else if(queued>0&&queued>=wanted.length)wanted.forEach(id=>historySelectedIds.delete(id));
+    let msg;
+    if(queued)msg=(failed||skipped)?historyT("downloads.retryManyPartial",{done:queued,failed:failed+skipped}):historyT("downloads.retryManyDone",{count:queued});
+    else msg=result?.msg||historyT("common.failed");
+    setStatus(msg);showHistoryBulkResult(msg,queued===0);
+    await dlRefresh();
+    await refreshDownloadHistory();
+  }catch(e){
+    const msg=historyT("common.failed")+": "+String(e&&e.message?e.message:e);
+    setStatus(msg);showHistoryBulkResult(msg,true);
+  }finally{
+    if(triggerButton&&document.body.contains(triggerButton))triggerButton.disabled=isPageButton?!historyRetryableIds.length:!historySelectedIds.size;
+    syncHistorySelection();
+  }
+}
+async function historySelectMatchingIds(categoryOverride){
+  const q=($("#dlHistorySearch")?.value||"").trim();
+  const statusFilter=$("#dlHistoryStatusFilter")?.value||"all";
+  const category=categoryOverride!==undefined?categoryOverride:($("#dlHistoryCategoryFilter")?.value||"");
+  let ids=[],truncated=false,limit=200,total=0;
+  try{
+    const response=await api.call("get_download_history_ids",q,statusFilter==="all"?"":statusFilter,category,200);
+    if(response&&response.ok!==false&&Array.isArray(response.ids)){
+      ids=response.ids.map(String).filter(Boolean);truncated=!!response.truncated;limit=Number(response.limit)||200;total=Number(response.total)||ids.length;
+    }else throw Error("invalid ids response");
+  }catch(_){
+    const filters=historyFilteredRows(categoryOverride);
+    const source=filters.rows;
+    ids=source.map(row=>String(row.id)).filter(Boolean).slice(0,limit);
+    total=source.length;truncated=source.length>limit;
+  }
+  if(!ids.length){
+    showHistoryBulkResult(category==="retryable"?historyT("downloads.noRetryable"):historyT("downloads.historyNoMatch"),false);
+    return 0;
+  }
+  historySelectedIds.clear();
+  ids.forEach(id=>historySelectedIds.add(id));
+  syncHistorySelection();
+  showHistoryBulkResult(truncated?historyT("downloads.selectLimit",{limit,total}):"",false);
+  return ids.length;
+}
+async function historyDeleteSelectedIds(){
+  const ids=[...historySelectedIds];
+  if(!ids.length)return;
+  if(!(await confirmBox(historyT("downloads.deleteSelectedConfirm",{count:ids.length}))))return;
+  const button=document.getElementById("dlHistoryDeleteSelected");if(button)button.disabled=true;
+  try{
+    const result=await api.call("remove_download_history",null,ids,false,false);
+    const removed=Array.isArray(result?.removed)?result.removed.map(String):ids;
+    for(const id of removed){
+      historySelectedIds.delete(id);
+      historyThumbRequests.delete(id);
+      for(const key of [...historyThumbCache.keys()])if(key.startsWith(id+":"))historyThumbCache.delete(key);
+    }
+    const summary=historyT("downloads.deleteManyDone",{count:removed.length});
+    const msg=summary+(result?.msg?" · "+result.msg:"");
+    setStatus(msg);showHistoryBulkResult(summary,removed.length===0);
+    await refreshDownloadHistory();
+    if(typeof dlRefresh==="function")await dlRefresh();
+  }catch(e){
+    const msg=historyT("common.failed")+": "+String(e&&e.message?e.message:e);
+    setStatus(msg);showHistoryBulkResult(msg,true);
+  }finally{syncHistorySelection();}
 }
 function updateDownloadQueueCount() {
   $("#dlQueueTab").dataset.count = state.dlPresentedCount??state.dlTasks?.length??0;
@@ -717,9 +862,54 @@ function initializeWorkbench() {
   });
   $("#dlHistorySearch").addEventListener("input", () => {
     historyPage = 1;
+    historySelectedIds.clear();
     renderDownloadHistory();
     clearTimeout(historySearchTimer);
     historySearchTimer = setTimeout(refreshDownloadHistory, 180);
+  });
+  for(const id of ["dlHistoryStatusFilter","dlHistoryCategoryFilter"]){
+    $("#"+id)?.addEventListener("change",()=>{
+      historyPage=1;
+      historySelectedIds.clear();
+      showHistoryBulkResult("",false);
+      renderDownloadHistory();
+      clearTimeout(historySearchTimer);
+      historySearchTimer=setTimeout(refreshDownloadHistory,120);
+    });
+  }
+  $("#dlHistorySelectPage")?.addEventListener("click",()=>{
+    const pageIds=historyPageIds||[];
+    if(!pageIds.length)return;
+    const allSelected=pageIds.every(id=>historySelectedIds.has(id));
+    if(allSelected)pageIds.forEach(id=>historySelectedIds.delete(id));
+    else pageIds.forEach(id=>historySelectedIds.add(id));
+    syncHistorySelection();
+  });
+  $("#dlHistorySelectRetryable")?.addEventListener("click",async()=>{
+    const button=$("#dlHistorySelectRetryable");if(button)button.disabled=true;
+    try{await historySelectMatchingIds("retryable");}finally{if(button)button.disabled=false;}
+  });
+  $("#dlHistorySelectAllMatching")?.addEventListener("click",async()=>{
+    const button=$("#dlHistorySelectAllMatching");if(button)button.disabled=true;
+    try{await historySelectMatchingIds();}finally{if(button)button.disabled=false;}
+  });
+  $("#dlHistorySelectionClear")?.addEventListener("click",()=>{
+    historySelectedIds.clear();showHistoryBulkResult("",false);syncHistorySelection();
+  });
+  $("#dlHistorySelectAll")?.addEventListener("change",e=>{
+    const on=e.target.checked;
+    for(const id of historyPageIds||[]){if(on)historySelectedIds.add(id);else historySelectedIds.delete(id);}
+    syncHistorySelection();
+  });
+  $("#dlHistoryRetrySelected")?.addEventListener("click",async()=>{
+    await historyRetryIds([...historySelectedIds],$("#dlHistoryRetrySelected"),false);
+  });
+  $("#dlHistoryDeleteSelected")?.addEventListener("click",()=>historyDeleteSelectedIds());
+  $("#dlHistoryTable").addEventListener("change",e=>{
+    const box=e.target.closest("[data-history-check]");if(!box)return;
+    const id=String(box.dataset.historyCheck);
+    if(box.checked)historySelectedIds.add(id);else historySelectedIds.delete(id);
+    syncHistorySelection();
   });
   $("#dlHistoryRefresh").addEventListener("click", refreshDownloadHistory);
   $("#dlFailureBtn").addEventListener("click", () => {
@@ -740,23 +930,7 @@ function initializeWorkbench() {
   $("#dlHistoryRetryFailed")?.addEventListener("click", async () => {
     const ids = historyRetryableIds.slice();
     if (!ids.length) return;
-    const button = $("#dlHistoryRetryFailed");
-    button.disabled = true;
-    try {
-      const result = await api.call("history_retry_many", ids);
-      const queued = Number(result?.queued) || 0;
-      const failed = Number(result?.failed) || 0;
-      if (queued) setStatus(failed
-        ? CFTI18n.t("downloads.retryManyPartial", { done: queued, failed })
-        : CFTI18n.t("downloads.retryManyDone", { count: queued }));
-      else setStatus(result?.msg || CFTI18n.t("common.failed"));
-      await dlRefresh();
-      await refreshDownloadHistory();
-    } catch (e) {
-      setStatus(CFTI18n.t("common.failed") + ": " + String(e && e.message ? e.message : e));
-    } finally {
-      if (document.body.contains(button)) button.disabled = false;
-    }
+    await historyRetryIds(ids, $("#dlHistoryRetryFailed"), true);
   });
   $(".download-tabs").addEventListener("keydown", e => {
     if (e.target.getAttribute("role") !== "tab" || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
@@ -798,6 +972,7 @@ function initializeWorkbench() {
             "\n\n只删除记录和缩略图缓存，模型文件不会被删除；该任务也会从下载列表移除。"))) return;
         const result = await api.call("remove_download_history", id);
         setStatus(result?.msg || "历史记录已清理");
+        historySelectedIds.delete(String(id));
         historyThumbCache.delete(id + ":" + (item.thumb_revision || 0));
         await refreshDownloadHistory();
       } else if (button.hasAttribute("data-history-open")) {
@@ -822,6 +997,8 @@ function initializeWorkbench() {
     const result = await api.call("remove_download_history", null, null, true);
     setStatus(result?.msg || "下载历史已清空");
     historyThumbCache.clear();
+    historySelectedIds.clear();
+    showHistoryBulkResult("",false);
     await refreshDownloadHistory();
   });
 }

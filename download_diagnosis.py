@@ -143,7 +143,8 @@ def classify(error, verification_status=""):
     if status == "mismatch" or "sha256 校验失败" in lowered or "sha256 mismatch" in lowered:
         return "sha_mismatch"
     if any(key in lowered for key in (
-            "early access", "暂不可下载", "需要购买", "restricted", "not available for download")):
+            "early access", "暂不可下载", "需要购买", "需付费", "未解锁", "付费/未解锁",
+            "restricted", "not available for download")):
         return "restricted"
     if any(key in lowered for key in (
             "no space left", "磁盘空间不足", "not enough space", "errno 28", "空间不足")):
@@ -167,6 +168,22 @@ def classify(error, verification_status=""):
     if any(key in lowered for key in _NETWORK_KEYS):
         return "network"
     return "unknown"
+
+
+def task_meta(status, error="", verification_status=""):
+    """任务/历史行共用的错误分类字段；只有失败行带类别，取消行可直接重试。"""
+    state = str(status or "").strip().lower()
+    if state == "canceled":
+        return {"error_category": "", "error_label": "", "retryable": True}
+    if state != "error":
+        return {"error_category": "", "error_label": "", "retryable": False}
+    category = classify(error, verification_status)
+    meta = CATEGORIES.get(category, CATEGORIES["unknown"])
+    return {
+        "error_category": category,
+        "error_label": str(meta.get("label") or category),
+        "retryable": meta.get("retryable") is True,
+    }
 
 
 def _timestamp(row):

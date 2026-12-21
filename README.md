@@ -8,17 +8,17 @@
 
 > 免费的 Civitai / HuggingFace 模型下载与本地模型管理工作台；本仓库是保留本地功能并同步上游兼容改进的 fork。
 
-![Version](https://img.shields.io/badge/version-2.13.12-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.10.0-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
+![Version](https://img.shields.io/badge/version-2.13.13-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.10.0-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
 
-[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.12](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.12) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
+[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.13](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.13) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
 
 ## 当前工作台
 
-**本地稳定轨：桌面 2.13.12 · Chrome 扩展 2.10.0 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
+**本地稳定轨：桌面 2.13.13 · Chrome 扩展 2.10.0 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
 
 | 能力 | 当前功能 |
 | --- | --- |
-| 收集与归档 | 批量链接、批次限速与逐条对账、断点续传、并发下载、SHA256 校验、多文件版本选择、自动分类与下载历史；资产真相账本区分“已校验/有文件/失败” |
+| 收集与归档 | 批量链接、批次限速与逐条对账、断点续传、并发下载、SHA256 校验、多文件版本选择、自动分类与下载历史；下载管理支持按状态/失败原因/批次筛选、按类多选移除/归档与批量重试（大量 429 自动错峰放行），历史支持跨页多选与批量清理；资产真相账本区分“已校验/有文件/失败” |
 | 模型管理 | 多目录扫描、瀑布流/方格/列表、收藏筛选、改名翻译、移动整理、更新检查/白名单/订阅；新版本只通知，不自动下载 |
 | 空间与检索 | 存储中心按内容哈希预览跨目录重复副本，回收走系统回收站并可整批撤销；统一离线 FTS 覆盖模型提示词、媒体标签、工作流文本与下载失败原因，结果解释命中字段 |
 | 工作流复现 | 工作流环境锁记录节点包/节点 class/模型版本与 SHA256；导入只做差异预览，哈希不符不静默替换；迁移包可选保存工作流文件 |

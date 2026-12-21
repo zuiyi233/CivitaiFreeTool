@@ -22,9 +22,9 @@
  const acquirePrimary=document.createElement('div');acquirePrimary.className='rd-actions ef-transfer-primary';acquireActions.append(acquirePrimary);acquirePrimary.append(document.querySelector('#btnParse'));
  const queueActions=document.querySelector('#dlQueueActions');queueActions.classList.add('ef-transfer-toolbar');queueActions.setAttribute('aria-label','选中下载任务的操作');
  const selectionTools=document.createElement('div');selectionTools.className='ef-transfer-selection-tools';
- for(const [key,mode,glyph] of [['selectAll','all','check'],['invert','invert','refresh'],['clear','clear','x']]){const b=document.createElement('button');b.type='button';b.className='btn btn-sm';b.dataset.dlSelection=mode;const label=CFTI18n.t('downloads.'+key);b.innerHTML=typeof _icon==='function'?_icon(glyph):'';const text=document.createElement('span');text.dataset.i18n='downloads.'+key;text.textContent=label;b.append(text);b.addEventListener('click',()=>{for(const row of table.querySelectorAll('tbody tr[data-task-id]'))row.classList.toggle('sel-row',mode==='all'||mode==='invert'&&!row.classList.contains('sel-row'));syncDlSelection();});selectionTools.append(b);}
+ for(const [i18nKey,mode,glyph] of [['downloads.selectAll','all','check'],['downloads.invert','invert','refresh'],['downloads.clear','clear','x'],['downloads.selectRetryable','retryable','download']]){const b=document.createElement('button');b.type='button';b.className='btn btn-sm';b.dataset.dlSelection=mode;const label=CFTI18n.t(i18nKey);b.innerHTML=typeof _icon==='function'?_icon(glyph):'';const text=document.createElement('span');text.dataset.i18n=i18nKey;text.textContent=label;b.append(text);b.addEventListener('click',()=>{if(window.cftDlSelection?.action){window.cftDlSelection.action(mode);return;}for(const row of table.querySelectorAll('tbody tr[data-task-id]:not(.dl-row-hidden)'))row.classList.toggle('sel-row',mode==='all'||mode==='invert'&&!row.classList.contains('sel-row'));syncDlSelection();});selectionTools.append(b);}
  queueActions.append(selectionTools);
- const selectionHint=document.createElement('span');selectionHint.className='ef-transfer-selection-hint';selectionHint.textContent='点击任务选择，可多选 · 右键快捷操作';queueActions.append(selectionHint);
+ const selectionHint=document.createElement('span');selectionHint.className='ef-transfer-selection-hint';selectionHint.dataset.i18n='downloads.selectionHint';selectionHint.textContent=CFTI18n.t('downloads.selectionHint')||'点击任务选择，可多选 · 右键快捷操作';queueActions.append(selectionHint);
  const utilities=document.createElement('footer');utilities.id='dlQueueUtilities';utilities.className='ef-transfer-footer';utilities.innerHTML='<span class="ef-transfer-note">完成后自动归档 · 任务按点击切换选择，拖动左侧手柄排序</span><div class="ef-transfer-actions-main"></div>';queue.append(utilities);
  const hud=document.querySelector('#dlShowHud');
  const removeCompleted=document.getElementById('dlRemoveCompleted');
@@ -43,14 +43,10 @@
    if(ef){removeCompleted.remove();}
    else if(removeCompletedHome&&removeCompleted.parentElement!==removeCompletedHome)removeCompletedHome.append(removeCompleted);
   }
-  // 终末地任务行点击即选，没有勾选框；先摘掉全选框，离开主题时放回。
-  if(selectAll){
-   if(ef){selectAll.remove();}
-   else if(selectAllHome&&selectAll.parentElement!==selectAllHome)selectAllHome.append(selectAll);
-  }
+  // 终末地主题保留每行复选框与全选框，便于按筛选结果批量处理付费/429 等失败任务。
+  if(selectAll&&selectAllHome&&selectAll.parentElement!==selectAllHome)selectAllHome.append(selectAll);
   setHeadText(fileHead,ef?'模型信息':'文件名');setHeadText(destHead,ef?'保存位置':'保存到');
-  // 行内勾选框由 dlRefresh 按主题决定是否渲染；切主题后立即摘掉/补回，别等下一秒轮询。
-  if(ef)document.querySelectorAll('#dlTable tbody .dl-task-check').forEach(el=>el.remove());
+  // 行内勾选框始终渲染；旧行缺少时由 dlRefresh 的 syncDownloadRows 补齐。
   if(typeof dlRefresh==='function')dlRefresh();
  }
  syncThemeChrome();

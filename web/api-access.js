@@ -26,7 +26,7 @@ function apiKeyPrompt() {
   root.addEventListener('keydown',e=>{if(e.key==='Escape'){e.stopPropagation();closeApiKeyPrompt();}if(e.key==='Tab'){const buttons=[...root.querySelectorAll('button')],i=buttons.indexOf(document.activeElement);e.preventDefault();buttons[(i+(e.shiftKey?-1:1)+buttons.length)%buttons.length].focus();}});
 }
 function guardCivitaiAction(method,args) {
-  const protectedAction=CIVITAI_KEY_ACTIONS.has(method)||(method==='dl_action'&&['start','start_all','retry'].includes(args[0]));
+  const protectedAction=CIVITAI_KEY_ACTIONS.has(method)||(method==='dl_action'&&['start','start_all','retry','retry_all'].includes(args[0]));
   if(!protectedAction||hasCivitaiKey())return true;
   setStatus('请先填写并保存 Civitai API Key');apiKeyPrompt();return false;
 }

@@ -1481,7 +1481,7 @@ function syncDownloadRows(tbody,markup){
     const id=fresh.dataset.taskId,old=existing.get(id);let row=fresh;
     if(old){
       row=old;row.dataset.efProgress=fresh.dataset.efProgress;row.dataset.efComplete=fresh.dataset.efComplete;row.dataset.efStatus=fresh.dataset.efStatus;row.dataset.fn=fresh.dataset.fn;row.style.setProperty('--ef-progress',fresh.style.getPropertyValue('--ef-progress'));row.classList.toggle('sel-row',fresh.classList.contains('sel-row'));
-      [...fresh.children].forEach((cell,i)=>{const current=row.children[i],source=cell.outerHTML;if(i===0&&current){const input=current.querySelector('input'),newInput=cell.querySelector('input');if(input&&newInput)input.setAttribute('aria-label',newInput.getAttribute('aria-label'));current._downloadSource=source;return;}if(!current||current._downloadSource!==source){cell._downloadSource=source;if(current)current.replaceWith(cell);else row.append(cell);}});
+      [...fresh.children].forEach((cell,i)=>{const current=row.children[i],source=cell.outerHTML;if(i===0&&current){const input=current.querySelector('input'),newInput=cell.querySelector('input');if(input&&newInput)input.setAttribute('aria-label',newInput.getAttribute('aria-label'));else if(newInput&&!input){const controls=current.querySelector('.dl-check-controls');if(controls)controls.append(newInput.cloneNode(true));}else if(input&&!newInput)input.remove();current._downloadSource=source;return;}if(!current||current._downloadSource!==source){cell._downloadSource=source;if(current)current.replaceWith(cell);else row.append(cell);}});
     }else for(const cell of fresh.children)cell._downloadSource=cell.outerHTML;
     wanted.push(row);existing.delete(id);
   }
@@ -1514,6 +1514,128 @@ function dlToggleSort(key) {
   state.dlSort = { key, dir: current.key === key && current.dir !== -1 ? -1 : 1 };
   dlRefresh();
 }
+// 下载队列客户端筛选与可见行选择：全选/批量操作只作用于当前筛选结果，避免误操作隐藏任务。
+const dlQueueFilter={q:"",status:"all",category:"",batch:""};
+let dlQueueSearchTimer=0;
+function dlT(key,vars){
+  if(window.CFTI18n&&window.CFTI18n.t){
+    const value=window.CFTI18n.t(key,vars);
+    if(value&&value!==key)return value;
+  }
+  let text=key;
+  if(vars)for(const [k,v] of Object.entries(vars))text=text.replaceAll("{"+k+"}",String(v));
+  return text;
+}
+function dlTaskCategory(t){
+  if(!t)return "";
+  if(typeof t.error_category==="string")return t.error_category;
+  const err=String(t.error||"");
+  if(/HTTP\s*429/i.test(err))return "http_429";
+  if(/(需付费|未解锁|付费\/未解锁|paid|early access)/i.test(err))return "restricted";
+  if(/HTTP\s*401/i.test(err))return "http_401";
+  if(/HTTP\s*403/i.test(err))return "http_403";
+  if(/HTTP\s*404/i.test(err))return "http_404";
+  if(/HTTP\s*5\d\d/i.test(err))return "http_5xx";
+  if(/HTTP\s*\d/i.test(err))return "http_other";
+  if(/(网络|timeout|timed out|connection|reset|超时)/i.test(err))return "network";
+  return t.status==="error"?"unknown":"";
+}
+function dlTaskRetryable(t){
+  if(!t)return false;
+  if(typeof t.retryable==="boolean")return t.retryable;
+  if(t.status==="canceled")return true;
+  if(t.status!=="error")return false;
+  const cat=dlTaskCategory(t);
+  return ["http_429","http_5xx","http_other","network"].includes(cat);
+}
+function dlTaskBatchId(t){return String((t&&t.batch_id)||"").trim();}
+function dlTaskMatchesQueue(t){
+  if(!t)return true;
+  const f=dlQueueFilter;
+  if(f.status!=="all"){
+    const st=t.status||"";
+    if(f.status==="active"){if(!["pending","downloading","retrying"].includes(st))return false;}
+    else if(st!==f.status)return false;
+  }
+  if(f.category){
+    if(f.category==="retryable"){if(!dlTaskRetryable(t))return false;}
+    else if(dlTaskCategory(t)!==f.category)return false;
+  }
+  if(f.batch && dlTaskBatchId(t)!==f.batch)return false;
+  const q=f.q.trim().toLowerCase();
+  if(q){
+    const hay=[t.filename,t.model_name,t.dest_dir,t.routed_dir,t.error,t.error_label,t.error_category,t.id,t.batch_id,t.url].filter(Boolean).join(" ").toLowerCase();
+    if(!hay.includes(q))return false;
+  }
+  return true;
+}
+function rebuildDlBatchFilter(tasks){
+  const sel=document.getElementById("dlQueueBatchFilter");
+  if(!sel)return;
+  const groups=new Map();
+  for(const t of tasks||[]){
+    const id=dlTaskBatchId(t);if(!id)continue;
+    const g=groups.get(id)||{count:0,started:0};g.count++;
+    const started=Number(t.batch_started_at)||0;
+    if(started>g.started)g.started=started;
+    groups.set(id,g);
+  }
+  const entries=[...groups.entries()].sort((a,b)=>b[1].started-a[1].started);
+  const sig=entries.map(([id,g])=>id+":"+g.count+":"+g.started).join("|");
+  if(sel.dataset.filterSig===sig)return;
+  sel.dataset.filterSig=sig;
+  sel.replaceChildren();
+  const all=document.createElement("option");all.value="";all.dataset.i18n="downloads.queue.batchAll";all.textContent=dlT("downloads.queue.batchAll");sel.append(all);
+  for(const [id,g] of entries){
+    const opt=document.createElement("option");opt.value=id;
+    const stamp=g.started?new Date(g.started<1e12?g.started*1000:g.started):null;
+    const date=stamp&&!Number.isNaN(stamp.getTime())?stamp.toLocaleString([], {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}):id.slice(0,8);
+    opt.textContent=date+" · "+id.slice(0,8)+" ("+g.count+")";
+    sel.append(opt);
+  }
+  if(dlQueueFilter.batch&&!groups.has(dlQueueFilter.batch))dlQueueFilter.batch="";
+  sel.value=dlQueueFilter.batch;
+}
+function dlVisibleTaskRows(){return [...document.querySelectorAll("#dlTable tbody tr[data-task-id]:not(.dl-row-hidden)")];}
+function applyDlQueueFilter(){
+  const tasks=state.dlTasks||[];
+  const byId=new Map(tasks.map(t=>[String(t.id),t]));
+  const rows=[...document.querySelectorAll("#dlTable tbody tr[data-task-id]")];
+  let visible=0;
+  for(const row of rows){
+    const task=byId.get(String(row.dataset.taskId));
+    const show=!task||dlTaskMatchesQueue(task);
+    row.classList.toggle("dl-row-hidden",!show);
+    if(show)visible++;else row.classList.remove("sel-row");
+  }
+  const count=document.getElementById("dlQueueFilteredCount");
+  if(count)count.textContent=dlT("downloads.queue.showing",{shown:visible,total:rows.length});
+  const empty=document.getElementById("dlQueueNoMatch");
+  if(empty)empty.hidden=!(rows.length>0&&visible===0);
+  syncDlSelection();
+}
+function dlSelectionAction(mode){
+  const rows=dlVisibleTaskRows();
+  if(mode==="all"){rows.forEach(r=>r.classList.add("sel-row"));}
+  else if(mode==="invert"){rows.forEach(r=>r.classList.toggle("sel-row"));}
+  else if(mode==="clear"){document.querySelectorAll("#dlTable tbody tr.sel-row").forEach(r=>r.classList.remove("sel-row"));}
+  else if(mode==="retryable"){
+    document.querySelectorAll("#dlTable tbody tr.sel-row").forEach(r=>r.classList.remove("sel-row"));
+    const byId=new Map((state.dlTasks||[]).map(t=>[String(t.id),t]));
+    let picked=0;
+    rows.forEach(r=>{const t=byId.get(String(r.dataset.taskId));if(t&&(["error","canceled"].includes(t.status))&&dlTaskRetryable(t)){r.classList.add("sel-row");picked++;}});
+    if(!picked)showDlBulkResult("dlBulkResult",dlT("downloads.noRetryable"),false);
+  }
+  syncDlSelection();
+}
+function showDlBulkResult(elId,message,isError){
+  const el=document.getElementById(elId);
+  if(!el)return;
+  el.textContent=message||"";
+  el.classList.toggle("is-error",!!isError);
+  el.hidden=!message;
+}
+window.cftDlSelection={action:dlSelectionAction,sync:syncDlSelection,visibleRows:dlVisibleTaskRows,selectedIds:()=>dlSelectedIds()};
 let dlDragging=false,dlRefreshRequest=0,dlRenderSig="";
 // 下载页轮询：首屏全量一次，之后只拉 revision 之后的差量；页面不在前台/隐藏时完全不动。
 // 旧桌面端没有 get_task_updates 时自动退回 get_tasks，扩展/桥的旧调用方不受影响。
@@ -1577,7 +1699,7 @@ async function dlRefresh(forceFull=false) {
     // 每秒轮询不必重建 344 行：请求数据没变就跳过整表 HTML 解析与 DOM 比对。
     // 任务页不在前台时也不碰表格，只维护状态/计数/弹窗；回到页面时签名已不同就会补渲染。
     const endfield=document.documentElement.dataset.endfield==="true";
-    const renderSig=(state.dlSort?.key||"status")+":"+(state.dlSort?.dir||1)+":"+(endfield?1:0)+":"+presentedTasks.map(t=>[t.id,t.status,t.hash_mismatch?1:0,t.manual_binding?1:0,(Number(t.progress)||0).toFixed(1),Math.round(Number(t.speed)||0),Number(t.downloaded)||0,Number(t.total)||0,t.filename||"",t.dest_dir||"",t.routed_dir||"",t.error||"",(t.postprocess_errors||[]).map(e=>(e.stage||"")+":"+(e.error||"")).join("|"),t.visibility_warning||""].join("\u0001")).join("\u0002");
+    const renderSig=(state.dlSort?.key||"status")+":"+(state.dlSort?.dir||1)+":"+(endfield?1:0)+":"+presentedTasks.map(t=>[t.id,t.status,t.hash_mismatch?1:0,t.manual_binding?1:0,(Number(t.progress)||0).toFixed(1),Math.round(Number(t.speed)||0),Number(t.downloaded)||0,Number(t.total)||0,t.filename||"",t.dest_dir||"",t.routed_dir||"",t.error||"",t.error_label||"",t.error_category||"",t.retryable===true?1:0,t.batch_id||"",(t.postprocess_errors||[]).map(e=>(e.stage||"")+":"+(e.error||"")).join("|"),t.visibility_warning||""].join("\u0001")).join("\u0002");
     const pageActive=!!document.getElementById("page-dlmanager")?.classList.contains("active");
     if(!pageActive||document.hidden){
       if(typeof updateDownloadQueueCount==='function')updateDownloadQueueCount();
@@ -1598,7 +1720,7 @@ async function dlRefresh(forceFull=false) {
         ? "需付费/未解锁（HTTP 403）：C 站拒绝下载，确认已购买/解锁后点「重试/开始」"
         : t.error;
       const errCell = t.error
-        ? "<td class='c-err err-copy' title='点击复制完整报错'>" + esc(errText) + "</td>"
+        ? "<td class='c-err err-copy' title='点击复制完整报错'>" + (t.error_label ? "<span class='dl-err-label'>" + esc(t.error_label) + "</span> " : "") + esc(errText) + "</td>"
         : "<td class='c-err'></td>";
       // 收尾失败（元数据/封面/视频/旧版清理）：下载本体没问题，但库里可能缺信息，必须显式提示
       const pp = Array.isArray(t.postprocess_errors) ? t.postprocess_errors : [];
@@ -1628,14 +1750,15 @@ async function dlRefresh(forceFull=false) {
       const destCell = "<td class='c-dest cell-dest' data-task='" + esc(t.id) + "' title='" + esc(destTip) + "'><button type='button' class='dest-picker' aria-label='保存到 " + esc(destLeaf) + "'>" + _icon("folder") + "<span>" + esc(destLeaf) + "</span>" + _icon("chevron-down") + "</button></td>";
       const efProgress=Math.max(0,Math.min(100,t.status==='done'?100:Number(t.progress)||0));
       return '<tr data-ef-progress="'+efProgress+'" data-ef-complete="'+String(t.status==='done'&&!t.hash_mismatch)+'" data-ef-status="'+esc(t.status)+'" style="--ef-progress:'+efProgress+'%" data-task-id="'+esc(t.id)+'" tabindex="0" aria-selected="'+String(selPaths.has(t.id))+'" data-fn="' + esc(t.filename) + '" class="' + (selPaths.has(t.id) ? "sel-row" : "") + '">' +
-        '<td class="dl-check-col"><span class="dl-check-controls"><button type="button" class="dl-drag-handle" draggable="true" aria-label="拖动调整下载顺序" data-tip="拖动排序：前面的等待任务优先，不中断当前下载">'+ '<svg class="ic dl-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.7"/><circle cx="16" cy="6" r="1.7"/><circle cx="8" cy="12" r="1.7"/><circle cx="16" cy="12" r="1.7"/><circle cx="8" cy="18" r="1.7"/><circle cx="16" cy="18" r="1.7"/></svg>' +'</button>'+(endfield?'':'<input type="checkbox" class="dl-task-check" aria-label="选择下载任务 ' + esc(t.filename) + '"'+(selPaths.has(t.id)?' checked':'')+'/>')+'</span></td>' + "<td class='c-thumb'>" + thumb + "</td><td class='c-file'><div>" + esc(t.filename) + "</div>" +
+        '<td class="dl-check-col"><span class="dl-check-controls"><button type="button" class="dl-drag-handle" draggable="true" aria-label="拖动调整下载顺序" data-tip="拖动排序：前面的等待任务优先，不中断当前下载">'+ '<svg class="ic dl-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.7"/><circle cx="16" cy="6" r="1.7"/><circle cx="8" cy="12" r="1.7"/><circle cx="16" cy="12" r="1.7"/><circle cx="8" cy="18" r="1.7"/><circle cx="16" cy="18" r="1.7"/></svg>' +'</button>'+'<input type="checkbox" class="dl-task-check" aria-label="选择下载任务 ' + esc(t.filename) + '"'+(selPaths.has(t.id)?' checked':'')+'/></span></td>' + "<td class='c-thumb'>" + thumb + "</td><td class='c-file'><div>" + esc(t.filename) + "</div>" +
         (effFull ? '<div class="file-subpath" title="' + esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + '">' +
           esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + "</div>" : "") +
         "</td>" + destCell + "<td class='dl-task-status' data-ef-state='" + esc(t.hash_mismatch ? "error" : t.status) + "'>" + esc(st) + ppBadge + visBadge + (t.hash_mismatch && !t.manual_binding ? '<button type="button" class="btn btn-tiny" data-bind-download="' + esc(t.id) + '" data-tip="仅关联已保存的 C站信息，不修改文件、不代表通过校验">' + _icon('file') + '关联模型信息</button>' : '') + (["done", "error", "canceled"].includes(t.status) ? '<button class="btn btn-tiny task-archive" data-archive-task="' + esc(t.id) + '">' + _icon("clock") + '移入历史</button>' : "") + '<button type="button" class="btn btn-tiny task-evidence" data-dl-evidence="' + esc(t.id) + '" title="' + esc(_tr("downloads.evidenceHint")) + '">' + _icon("info") + esc(_tr("downloads.evidence")) + '</button>' + "</td><td>" + esc(prog) + "</td>" +
         "<td>" + esc(speed) + "</td><td>" + esc(size) + "</td>" + errCell + "</tr>";
     }).join("");
     syncDownloadRows(tbody,rowsHtml);
-    syncDlSelection();
+    rebuildDlBatchFilter(state.dlTasks||[]);
+    applyDlQueueFilter();
     dlSyncSortHeader();
     loadDlThumbs(state.dlTasks || []);
     dlRenderSig=renderSig;
@@ -1864,23 +1987,30 @@ $("#dlTable tbody").addEventListener("click", async (e) => {
     dlRefresh();
     return;
   }
+  const checkbox = e.target.closest('.dl-task-check');
+  if (checkbox) {
+    e.stopPropagation();
+    const row = checkbox.closest('tr[data-task-id]');
+    if (row) { row.classList.toggle('sel-row', checkbox.checked); syncDlSelection(); }
+    return;
+  }
   const tr = e.target.closest("tr");
   if (!tr) return;
-  if(e.target.closest('button,.dl-drag-handle,.err-copy'))return;
+  if(e.target.closest('button,.dl-drag-handle,.err-copy,.dl-task-check'))return;
   tr.classList.toggle("sel-row");
   syncDlSelection();
 });
 
 function dlSel() {
-  return Array.from($$("#dlTable tbody tr.sel-row")).map((r) => r.dataset.fn);
+  return dlVisibleTaskRows().filter((r) => r.classList.contains("sel-row")).map((r) => r.dataset.fn);
 }
 
-function dlSelectedIds(){return Array.from(document.querySelectorAll('#dlTable tbody tr.sel-row')).map(r=>r.dataset.taskId);}
+function dlSelectedIds(){return dlVisibleTaskRows().filter(r=>r.classList.contains('sel-row')).map(r=>r.dataset.taskId);}
 function syncDlSelection(){
-  const rows=[...document.querySelectorAll('#dlTable tbody tr[data-task-id]')];
+  const rows=dlVisibleTaskRows();
   const count=rows.filter(r=>r.classList.contains('sel-row')).length;
-  rows.forEach(r=>{
-    const selected=r.classList.contains('sel-row');
+  document.querySelectorAll('#dlTable tbody tr[data-task-id]').forEach(r=>{
+    const selected=!r.classList.contains('dl-row-hidden')&&r.classList.contains('sel-row');
     r.setAttribute('aria-selected',String(selected));
     const box=r.querySelector('.dl-task-check');
     if(box)box.checked=selected;
@@ -1891,14 +2021,30 @@ function syncDlSelection(){
     all.indeterminate=count>0&&count<rows.length;
     all.disabled=rows.length===0;
   }
-  for(const id of ['dlStartSel','dlPauseSel','dlRetrySel','dlRemoveSel']){const b=document.getElementById(id);if(b)b.disabled=!count;}
+  for(const id of ['dlStartSel','dlPauseSel','dlRetrySel','dlArchiveSel','dlRemoveSel']){const b=document.getElementById(id);if(b)b.disabled=!count;}
   const hint=document.querySelector('.ef-transfer-selection-hint');
-  if(hint)hint.textContent=count?'已选 '+count+' / '+rows.length+' 项':'点击任务选择，可多选 · 右键快捷操作';
+  if(hint)hint.textContent=count?dlT('downloads.selectedHint',{count,total:rows.length}):dlT('downloads.selectionHint');
 }
 document.getElementById('dlSelectAll')?.addEventListener('change',(e)=>{
   const on=e.target.checked;
-  document.querySelectorAll('#dlTable tbody tr[data-task-id]').forEach(r=>r.classList.toggle('sel-row',on));
+  dlVisibleTaskRows().forEach(r=>r.classList.toggle('sel-row',on));
   syncDlSelection();
+});
+const dlQueueSearch=document.getElementById('dlQueueSearch');
+dlQueueSearch?.addEventListener('input',()=>{
+  clearTimeout(dlQueueSearchTimer);
+  dlQueueSearchTimer=setTimeout(()=>{dlQueueFilter.q=dlQueueSearch.value||"";applyDlQueueFilter();},120);
+});
+document.getElementById('dlQueueStatusFilter')?.addEventListener('change',(e)=>{dlQueueFilter.status=e.target.value||"all";applyDlQueueFilter();});
+document.getElementById('dlQueueErrorCategoryFilter')?.addEventListener('change',(e)=>{dlQueueFilter.category=e.target.value||"";applyDlQueueFilter();});
+document.getElementById('dlQueueBatchFilter')?.addEventListener('change',(e)=>{dlQueueFilter.batch=e.target.value||"";applyDlQueueFilter();});
+document.getElementById('dlQueueFilterReset')?.addEventListener('click',()=>{
+  dlQueueFilter.q="";dlQueueFilter.status="all";dlQueueFilter.category="";dlQueueFilter.batch="";
+  if(dlQueueSearch)dlQueueSearch.value="";
+  const st=document.getElementById('dlQueueStatusFilter');if(st)st.value="all";
+  const cat=document.getElementById('dlQueueErrorCategoryFilter');if(cat)cat.value="";
+  const batch=document.getElementById('dlQueueBatchFilter');if(batch)batch.value="";
+  applyDlQueueFilter();
 });
 const dlStatusSort=document.querySelector('#dlTable thead th[data-dl-sort="status"]');
 if(dlStatusSort){
@@ -1907,15 +2053,49 @@ if(dlStatusSort){
 }
 $('#dlTable tbody').addEventListener('keydown',e=>{const row=e.target.closest('tr[data-task-id]');if(!row||e.target!==row||![' ','Enter'].includes(e.key))return;e.preventDefault();row.classList.toggle('sel-row');syncDlSelection();});
 async function dlAct(action) {
-  if (["start","pause","retry","remove"].includes(action) && !dlSelectedIds().length) {setStatus("请先点击选择下载任务");return;}
-  if(action==="remove" && !(await confirmBox("移除选中任务并清理未完成的 .part？已完成模型和历史保留。")))return;
-  const result = await api.call("dl_action", action, null, ["start_all","pause_all","remove_all","clear_done","remove_completed","save"].includes(action) ? null : dlSelectedIds());
-  if (action === "save") setStatus(result ? "任务及历史已保存" : "记录保存失败，请检查目录写入权限");
-  dlRefresh();
+  const selectedAction=["start","pause","retry","remove","archive"].includes(action);
+  if (selectedAction && !dlSelectedIds().length) {
+    const msg=dlT("downloads.needSelection");
+    setStatus(msg);showDlBulkResult("dlBulkResult",msg,true);return;
+  }
+  const ids=selectedAction?dlSelectedIds():null;
+  if(action==="remove" && !(await confirmBox(dlT("downloads.removeConfirm",{count:ids.length}))))return;
+  if(action==="archive" && !(await confirmBox(dlT("downloads.archiveConfirm",{count:ids.length}))))return;
+  let result;
+  try{
+    result = await api.call("dl_action", action, null, ["start_all","pause_all","remove_all","clear_done","remove_completed","save"].includes(action) ? null : ids);
+  }catch(e){
+    const msg=dlT("downloads.bulkFailed")+(e&&e.message?"："+e.message:"");
+    setStatus(msg);showDlBulkResult("dlBulkResult",msg,true);return;
+  }
+  if (action === "save") {
+    const ok=result!==false&&result!==null;
+    const msg=ok?"任务及历史已保存":"记录保存失败，请检查目录写入权限";
+    setStatus(msg);showDlBulkResult("dlBulkResult",msg,!ok);return;
+  }
+  if (result === false || result === null) {
+    const msg=dlT("downloads.bulkFailed");
+    setStatus(msg);showDlBulkResult("dlBulkResult",msg,true);
+    await dlRefresh();return;
+  }
+  if (result && typeof result === "object") {
+    const changed=Number(result.changed)||0,skipped=Number(result.skipped)||0,failed=Number(result.failed)||0;
+    let msg;
+    if(action==="retry"&&result.staggered)msg=dlT("downloads.retryStaggered",{changed,seconds:Number(result.stagger_seconds)||2});
+    else if(changed===0&&skipped>0&&failed===0)msg=dlT("downloads.bulkNoChange");
+    else msg=dlT("downloads.bulkDone",{changed,skipped,failed});
+    setStatus(msg);showDlBulkResult("dlBulkResult",msg,changed===0&&(failed>0||skipped>0));
+  } else {
+    const msg=dlT("downloads.bulkDoneSimple",{changed:ids?ids.length:0});
+    setStatus(msg);if(ids)showDlBulkResult("dlBulkResult",msg,false);
+  }
+  await dlRefresh();
+  if(["remove","archive","remove_completed"].includes(action)&&typeof refreshDownloadHistoryIfVisible==="function")refreshDownloadHistoryIfVisible();
 }
 $("#dlStartSel").addEventListener("click", () => dlAct("start"));
 $("#dlPauseSel").addEventListener("click", () => dlAct("pause"));
 $("#dlRetrySel").addEventListener("click", () => dlAct("retry"));
+$("#dlArchiveSel")?.addEventListener("click", () => dlAct("archive"));
 $("#dlRemoveSel").addEventListener("click", () => dlAct("remove"));
 $("#dlRemoveCompleted")?.addEventListener("click", async () => {
   const done=(state.dlTasks||[]).filter(t=>t.status==="done").length;
@@ -1962,7 +2142,10 @@ $("#ctxMenu").addEventListener("click", async (e) => {
   $("#ctxMenu").style.display = "none";
   const act = item.dataset.act;
   if (!t) return;
-  if(['dl_start','dl_pause','dl_retry'].includes(act)){await api.call('dl_action',act.slice(3),null,[t.id]);await dlRefresh();
+  if(['dl_start','dl_pause','dl_retry'].includes(act)){
+    const result=await api.call('dl_action',act.slice(3),null,[t.id]);
+    if(result&&typeof result==='object'&&result.changed===0&&result.skipped>0)setStatus(dlT('downloads.bulkNoChange'));
+    await dlRefresh();
   } else if (act === "dl_remove") {
     if(!(await confirmBox("移除此任务："+t.filename+"？未完成的 .part 会在写入停止后清理；已完成模型与历史保留。")))return;
     const result=await api.call("remove_download_task",t.id);
