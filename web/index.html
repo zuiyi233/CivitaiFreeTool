@@ -54,6 +54,7 @@
 <link rel="stylesheet" href="i18n.css"/>
 <link rel="stylesheet" href="jobs-center.css"/>
 <link rel="stylesheet" href="model-full-detail.css"/>
+<link rel="stylesheet" href="image-archive.css"/>
 </head>
 <body>
 <div id="startupStage" role="status" aria-live="polite"><section class="startup-poster"><div class="startup-stripe" aria-hidden="true"></div><header><img class="startup-wordmark" src="about-wordmark.svg" alt="CivitaiFreeTool 下载器"/><small>CFT / LOCAL WORKBENCH</small></header><div class="startup-copy"><span class="startup-kicker" aria-hidden="true">YOUR MODELS / YOUR WORKBENCH</span><h1><b data-i18n="startup.title">模型收藏，从这里开始</b><span aria-hidden="true">↗</span></h1><p data-i18n="startup.loading">正在连接本地服务与加载设置…</p><div class="startup-track" aria-hidden="true"><i></i></div><button type="button" hidden data-i18n="startup.retry">重新加载界面</button></div><img class="startup-character" src="about-character-v1.png" alt="" aria-hidden="true"/><footer aria-hidden="true">CIVITAI FREE TOOL <span>MODEL WORKBENCH</span></footer></section></div>
@@ -120,6 +121,7 @@
     <div class="nav-tabs" id="navTabs">
       <button class="nav-tab active" data-page="download" data-nav-icon="download">批量下载</button>
       <button class="nav-tab" data-page="dlmanager" data-nav-icon="list">下载管理</button>
+      <button class="nav-tab" data-page="images" data-nav-icon="image">图片归档</button>
       <button class="nav-tab" data-page="models" data-nav-icon="layers">模型管理</button>
       <button class="nav-tab" data-page="library" data-nav-icon="image">资源库</button>
       <button class="nav-tab" data-page="reference" data-nav-icon="pin">参考图</button>
@@ -258,6 +260,32 @@
         <p class="dl-bulk-result" id="dlHistoryBulkResult" role="status" aria-live="polite" hidden></p>
         <div class="table-wrap"><table class="grid" id="dlHistoryTable"><thead><tr><th class="c-file"><input type="checkbox" id="dlHistorySelectAll" class="dl-task-check" aria-label="全选当前页历史记录"> 文件 / 模型</th><th>结果</th><th>大小</th><th class="c-time">结束时间</th><th>操作</th></tr></thead><tbody></tbody></table></div>
         <div class="history-pagination"><button class="btn" id="historyPrev">上一页</button><span id="historyPage"></span><button class="btn" id="historyNext">下一页</button></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 图片归档：扩展 SAVE 徽章保存的单图资源 -->
+  <section class="page" id="page-images">
+    <div class="card">
+      <div class="ia-head">
+        <div class="title-row">
+          <h2 class="page-title" data-i18n="images.title">图片归档</h2>
+          <span class="status-pill" id="iaCount" aria-live="polite"></span>
+          <button class="btn btn-primary" id="iaRefresh" type="button" data-i18n-title="images.refresh"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="images.refresh">刷新</span></button>
+          <button class="btn" id="iaOpenDir" type="button" data-i18n-title="images.openDir"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="images.openDir">打开归档目录</span></button>
+        </div>
+        <p class="hint ia-path" id="iaPath"></p>
+      </div>
+      <div class="ia-toolbar">
+        <span class="ia-search-field"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-search"/></svg><input class="input" id="iaSearch" type="search" autocomplete="off" data-i18n-placeholder="images.searchPlaceholder" data-i18n-aria-label="images.searchAria"/></span>
+        <span class="dl-filter-count" id="iaVisibleCount" aria-live="polite"></span>
+      </div>
+      <p class="hint" id="iaStatus" role="status" hidden></p>
+      <div class="ia-grid" id="iaGrid" hidden></div>
+      <div class="ia-empty" id="iaEmpty" hidden>
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-image"/></svg>
+        <p data-i18n="images.empty">还没有归档的图片</p>
+        <p class="hint" data-i18n="images.emptyHint">在 C 站图片页点击 SAVE 徽章即可保存原图和生成数据；文件会出现在这里。</p>
       </div>
     </div>
   </section>
@@ -940,5 +968,6 @@
 <script src="endfield-sidebar.js"></script>
 <script src="model-full-detail.js"></script>
 <script src="translation-settings.js"></script>
+<script src="image-archive.js"></script>
 </body>
 </html>

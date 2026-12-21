@@ -354,7 +354,13 @@ function offscreen() {
     assert.equal(env.payload.imageId, '123');
     const noUrl = M.buildSaveSingleImageRequest({ imageId: 1, originalUrl: 'u', ext: 'jpg' }, undefined);
     assert.equal(noUrl.payload.pageUrl, '', '拿不到就留空，由 bg 用 sender.tab.url 兜底（绝不编造）');
-    ok('image-badge：saveSingleImage 信封带当前文档 URL');
+    assert.equal('title' in noUrl.payload, false, '无标题时不附加空字段，保持旧信封形状');
+    const withTitle = M.buildSaveSingleImageRequest({ imageId: 9, originalUrl: 'u', ext: 'jpg' }, RED_PAGE, 'Sample title');
+    assert.equal(withTitle.payload.title, 'Sample title', '单图信封带页面标题，供桌面图片归档展示');
+    assert.deepEqual(JSON.parse(JSON.stringify(M.normalizeSavedPaths({ 123: { time: 1, path: 'D:/C站/Images/civitai_image_123.jpg' }, 456: { time: 2 } }))),
+      { 123: 'D:/C站/Images/civitai_image_123.jpg' }, '新 savedImages 记录回读真实路径，旧记录缺路径不报错');
+    assert.deepEqual(JSON.parse(JSON.stringify(M.normalizeSavedPaths([{ id: 7, path: 'D:/x.jpg' }, { imageId: '8', path: '' }]))), { 7: 'D:/x.jpg' });
+    ok('image-badge：saveSingleImage 信封带当前文档 URL/标题与保存路径回读');
   }
   {
     const senders = bindSink();

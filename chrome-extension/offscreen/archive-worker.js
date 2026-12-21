@@ -1247,7 +1247,8 @@ async function runSingleImageCore(p) {
   try {
     const prev = (await CFT.idb.idbGet('savedImages')) || {};
     const map = (prev && typeof prev === 'object') ? prev : {};
-    map[String(imageId)] = { time: Date.now() };
+    const savedImagePath = String((savedWrite && savedWrite.path) || '');
+    map[String(imageId)] = { time: Date.now(), path: savedImagePath };
     await CFT.idb.idbSet('savedImages', map);
   } catch (e) {
     savedStateOk = false;
@@ -1272,7 +1273,9 @@ async function runSingleImageCore(p) {
       clog('warn', 'savedImageDone 广播失败(不影响保存结果)', e, { imageId });
     }
   }
-  return { ok: true, msg: '图片已保存', metaSaved: !!metaToSave, metaNote: metaNote };
+  return { ok: true, msg: '图片已保存', metaSaved: !!metaToSave, metaNote: metaNote,
+    path: String((savedWrite && savedWrite.path) || ''),
+    channel: String((savedWrite && savedWrite.channel) || '') };
 }
 
 // ---- 批量归档状态机（契约 8.2；模块级 batch，与单页 _running 互斥） ----

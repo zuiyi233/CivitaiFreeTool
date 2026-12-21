@@ -1,0 +1,46 @@
+/* 图片归档页：复用现有卡片/按钮变量，兼容亮暗主题、Endfield 与窄窗口。 */
+#page-images .card { min-width: 0; }
+.ia-grid[hidden], .ia-empty[hidden] { display: none !important; }
+.ia-head { display: flex; flex-direction: column; gap: 10px; }
+.ia-head .title-row { flex-wrap: wrap; gap: 10px; align-items: center; }
+.ia-head .title-row .status-pill { margin-right: auto; }
+.ia-path { word-break: break-all; }
+.ia-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 14px 0 10px; }
+.ia-search-field { position: relative; display: flex; align-items: center; flex: 1 1 260px; max-width: 520px; }
+.ia-search-field .ic { position: absolute; left: 12px; width: 16px; height: 16px; color: var(--text-dim); pointer-events: none; }
+.ia-search-field .input { width: 100%; padding-left: 34px; }
+.ia-toolbar .dl-filter-count { margin-left: 0; }
+#iaStatus { margin: 4px 0 10px; }
+#iaStatus.ia-error { color: var(--danger); }
+.ia-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; align-items: stretch; }
+.ia-card { display: flex; flex-direction: column; min-width: 0; background: var(--surface2); border: 1px solid var(--border); border-radius: var(--radius, 4px); overflow: hidden; }
+.ia-thumb { position: relative; display: block; width: 100%; aspect-ratio: 4 / 3; padding: 0; border: 0; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--bg) 72%, var(--surface)); cursor: pointer; overflow: hidden; }
+.ia-thumb img, .ia-thumb video { display: block; width: 100%; height: 100%; object-fit: cover; }
+.ia-thumb:hover img, .ia-thumb:hover video { transform: scale(1.015); }
+.ia-thumb img, .ia-thumb video { transition: transform .18s ease; }
+.ia-card.ia-thumb-missing .ia-thumb { background: var(--surface2); }
+.ia-missing { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; color: var(--text-dim); }
+.ia-missing .ic { width: 36px; height: 36px; }
+.ia-play { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; align-items: center; justify-content: center; width: 42px; height: 42px; border: 1px solid var(--border); border-radius: 999px; background: color-mix(in srgb, var(--bg) 72%, transparent); color: var(--text); }
+.ia-play .ic { width: 18px; height: 18px; }
+.ia-kind { position: absolute; left: 8px; top: 8px; padding: 2px 7px; border: 1px solid var(--border); border-radius: 999px; background: color-mix(in srgb, var(--bg) 78%, transparent); color: var(--text); font-size: 11px; line-height: 1.4; }
+.ia-thumb:focus-visible { outline: 2px solid var(--ef-yellow, var(--primary)); outline-offset: -2px; }
+.ia-body { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px 12px; min-width: 0; flex: 1; }
+.ia-name { font-size: 13px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ia-title { font-size: 12px; color: var(--text); opacity: .86; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ia-meta { font-size: 12px; color: var(--text-dim); }
+.ia-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.ia-tag { max-width: 100%; padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; font-size: 11px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ia-prompt { margin: 2px 0 0; font-size: 12px; line-height: 1.45; color: var(--text-dim); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.ia-prompt-empty { opacity: .72; }
+.ia-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 6px; }
+.ia-actions .btn { gap: 5px; }
+.ia-actions .btn .ic { width: 14px; height: 14px; }
+.ia-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 38px 16px; text-align: center; border: 1px dashed var(--border); border-radius: var(--radius, 4px); color: var(--text-dim); }
+.ia-empty > .ic { width: 34px; height: 34px; }
+.ia-empty p { max-width: 560px; }
+@media (max-width: 640px) {
+  .ia-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
+  .ia-body { padding: 8px 9px 9px; }
+  .ia-actions .btn { flex: 1 1 auto; justify-content: center; }
+}

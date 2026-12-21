@@ -185,6 +185,14 @@
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   pointer-events: none;
 }
+.cft-archive-toast {
+  pointer-events: auto;
+  cursor: pointer;
+  max-width: min(86vw, 760px);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
 
 /* ---------- 文件选择弹窗 ---------- */
 .cft-sel-overlay {

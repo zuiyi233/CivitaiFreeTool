@@ -9,6 +9,7 @@ import job_scheduler
 import job_store
 import math
 import os
+import pathlib
 import queue
 import re
 import shutil
@@ -20,7 +21,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.13"
+APP_VERSION = "2.13.14"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
@@ -7067,6 +7068,157 @@ class Api:
         """归档配置：archive_root 未设置时回落 download_dir"""
         return {"archive_root": self.cfg.get("archive_root") or self.cfg.get("download_dir") or "",
                 "download_dir": self.cfg.get("download_dir") or ""}
+
+    # ---------------- 单图归档（扩展 SAVE 徽章保存的图片资源） ----------------
+    _ARCHIVE_IMAGE_EXTS = frozenset((
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif",
+        "mp4", "webm", "mov", "m4v",
+    ))
+    _ARCHIVE_VIDEO_EXTS = frozenset(("mp4", "webm", "mov", "m4v"))
+
+    def _archive_images_dir(self):
+        """单图归档目录：<archive_root 或 download_dir>/Images；未配置返回空串。"""
+        try:
+            return os.path.join(self._archive_root(), "Images")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _archive_sidecar_meta(media_path):
+        """读取单图同名 JSON 的展示字段；兼容新包装与旧版原始图片对象。"""
+        out = {"has_meta": False, "prompt": "", "base_model": "", "username": "",
+               "width": 0, "height": 0, "model_id": "", "version_id": ""}
+        sidecar = os.path.splitext(media_path)[0] + ".json"
+        try:
+            if not os.path.isfile(sidecar) or os.path.getsize(sidecar) > 2 * 1024 * 1024:
+                return out
+            with open(sidecar, encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return out
+            inner = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+            gen = inner.get("meta") if isinstance(inner.get("meta"), dict) else inner
+            gen = gen if isinstance(gen, dict) else {}
+            out["has_meta"] = bool(gen)
+            out["prompt"] = str(gen.get("prompt") or "")[:600]
+            out["base_model"] = str(data.get("baseModel") or gen.get("baseModel") or "")[:120]
+            out["username"] = str(data.get("username") or "")[:120]
+            try:
+                out["width"] = int(data.get("width") or gen.get("width") or 0)
+                out["height"] = int(data.get("height") or gen.get("height") or 0)
+            except (TypeError, ValueError):
+                out["width"] = out["height"] = 0
+            out["model_id"] = str(data.get("modelId") or "")[:32]
+            out["version_id"] = str(data.get("versionId") or "")[:32]
+        except Exception:
+            pass
+        return out
+
+    def archive_images_list(self, q="", limit=500):
+        """列出扩展 SAVE 保存的图片/视频及其生成数据摘要，按落盘时间倒序。"""
+        folder = self._archive_images_dir()
+        if not folder:
+            return {"ok": True, "configured": False, "exists": False, "dir": "",
+                    "items": [], "total": 0, "truncated": False}
+        directory = os.path.abspath(folder)
+        if not os.path.isdir(directory):
+            return {"ok": True, "configured": True, "exists": False, "dir": directory,
+                    "items": [], "total": 0, "truncated": False}
+        try:
+            limit = max(1, min(1000, int(limit or 500)))
+        except (TypeError, ValueError):
+            limit = 500
+        needle = str(q or "").strip().lower()
+        ledger = {}
+        try:
+            ledger_file = os.path.join(config.APP_DIR, "tab_cleanup.json")
+            ledger = tab_cleanup.load(ledger_file).get("ledger") or {}
+        except Exception:
+            ledger = {}
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as exc:
+            return {"ok": False, "configured": True, "exists": True, "dir": directory,
+                    "items": [], "total": 0, "truncated": False, "msg": str(exc)[:160]}
+        items = []
+        for entry in entries:
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                ext = os.path.splitext(entry.name)[1].lower().lstrip(".")
+                if ext not in self._ARCHIVE_IMAGE_EXTS:
+                    continue
+                path = os.path.abspath(entry.path)
+                st = entry.stat(follow_symlinks=False)
+                stem = os.path.splitext(entry.name)[0]
+                match = re.search(r"_(\d+)$", stem)
+                image_id = match.group(1) if match else ""
+                meta = self._archive_sidecar_meta(path)
+                led = ledger.get(("image:" + image_id) if image_id else "") or {}
+                if not image_id and led:
+                    image_id = str(led.get("id") or "")
+                title = str(led.get("title") or "").strip()
+                page_url = str(led.get("url") or "").strip()
+                if not title:
+                    title = meta["base_model"] or meta["username"] or ""
+                haystack = " ".join((
+                    entry.name, title, meta["prompt"], image_id,
+                    meta["base_model"], meta["username"], meta["model_id"],
+                )).lower()
+                if needle and needle not in haystack:
+                    continue
+                try:
+                    url_local = pathlib.Path(path).as_uri()
+                except Exception:
+                    url_local = ""
+                if not page_url and image_id:
+                    site = str(self.cfg.get("site_domain") or "civitai.com").strip()
+                    if "://" not in site:
+                        site = "https://" + site
+                    page_url = site.rstrip("/") + "/images/" + image_id
+                items.append({
+                    "id": image_id,
+                    "name": entry.name,
+                    "path": path,
+                    "ext": ext,
+                    "kind": "video" if ext in self._ARCHIVE_VIDEO_EXTS else "image",
+                    "bytes": int(st.st_size or 0),
+                    "saved_at": int(st.st_mtime or 0),
+                    "title": title[:200],
+                    "prompt": meta["prompt"],
+                    "has_meta": meta["has_meta"],
+                    "base_model": meta["base_model"],
+                    "username": meta["username"],
+                    "width": meta["width"],
+                    "height": meta["height"],
+                    "model_id": meta["model_id"],
+                    "version_id": meta["version_id"],
+                    "page_url": page_url,
+                    "url_local": url_local,
+                    "url_http": "/api/media?p=" + urllib.parse.quote(path, safe=""),
+                })
+            except Exception:
+                continue
+        items.sort(key=lambda item: (item["saved_at"], item["name"].lower()), reverse=True)
+        total = len(items)
+        return {"ok": True, "configured": True, "exists": True, "dir": directory,
+                "items": items[:limit], "total": total, "truncated": total > limit}
+
+    def archive_images_open_dir(self):
+        """确保单图归档目录存在并在系统文件管理器中打开。"""
+        folder = self._archive_images_dir()
+        if not folder:
+            return {"ok": False, "code": "not_configured", "msg": "归档根目录未设置"}
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            return {"ok": False, "msg": str(exc)[:160]}
+        result = self.open_in_folder(folder)
+        if isinstance(result, dict):
+            out = dict(result)
+            out["path"] = os.path.abspath(folder)
+            return out
+        return {"ok": bool(result), "path": os.path.abspath(folder)}
 
     # —— 浏览器扩展状态（权威副本在桌面，扩展侧只是缓存；docs/ext-state-contract.md）——
 
@@ -17483,6 +17635,7 @@ class Api:
         浏览器兜底模式要把它换成同源 /api/media?p=（Chromium 拒收 file:/// 子资源）。只放资源库根时
         这一换反而 403——症状与没修一样，只是错从「被拒载」变成「服务端无权访问」，而验收只看前者的话
         就会绿着漏掉（实测：用户配置 models_dirs 四个根、media_roots 为空）。
+        单图归档的 Images 子目录也要放行，供「图片归档」页在浏览器模式下加载缩略图。
         两边都是用户自己配置的目录，扩展名白名单、越界与重解析点校验仍由桥层把最后一道。"""
         roots = []
         try:
@@ -17493,7 +17646,21 @@ class Api:
             roots += [r for r in self._models_roots() if r]
         except Exception:
             pass
-        return roots
+        try:
+            images_dir = self._archive_images_dir()
+            if images_dir:
+                roots.append(images_dir)
+        except Exception:
+            pass
+        seen = set()
+        unique = []
+        for root in roots:
+            key = os.path.normcase(os.path.abspath(root))
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(root)
+        return unique
 
     def _lib_exts(self):
         try:

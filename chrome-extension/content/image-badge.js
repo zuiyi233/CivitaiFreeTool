@@ -29,6 +29,7 @@
   var REF_TOAST_MS = 3000;              // 「桌面端未响应」一次性提示的停留时长
 
   var savedSet = {}; // {[imageId]: true}
+  var savedPaths = {}; // {[imageId]: 'D:\\C站\\Images\\...'} 真实落盘路径（旧记录可为空）
   var badgeState = {}; // {[imageId]: 'saving'|'saved'|'error'}
 
   // 参考图徽章（独立于上面 SAVE 徽章的状态机；按 imageId 各自记账，同页多张图互不干扰）
@@ -105,18 +106,21 @@
   }
 
   // 徽章点击 → bg 的 saveSingleImage 信封（纯函数，便于在 node 下钉住 payload 形状）
-  function buildSaveSingleImageRequest(ctx, pageUrl) {
+  function buildSaveSingleImageRequest(ctx, pageUrl, pageTitle) {
     var c = ctx || {};
+    var payload = {
+      imageId: String(c.imageId == null ? '' : c.imageId),
+      originalUrl: String(c.originalUrl == null ? '' : c.originalUrl),
+      ext: String(c.ext == null ? '' : c.ext),
+      pageUrl: String(pageUrl == null ? '' : pageUrl),
+    };
+    var title = String(pageTitle == null ? '' : pageTitle).trim();
+    if (title) payload.title = title.slice(0, 200);
     return {
       __cft: true,
       to: 'bg',
       type: 'saveSingleImage',
-      payload: {
-        imageId: String(c.imageId == null ? '' : c.imageId),
-        originalUrl: String(c.originalUrl == null ? '' : c.originalUrl),
-        ext: String(c.ext == null ? '' : c.ext),
-        pageUrl: String(pageUrl == null ? '' : pageUrl),
-      },
+      payload: payload,
     };
   }
 
@@ -158,6 +162,27 @@
       }
     } catch (_) { /* 忽略 */ }
     return ids;
+  }
+
+  // idb 原始值 → {id: 保存路径}（只保留非空路径，旧记录不影响徽章状态）
+  function normalizeSavedPaths(raw) {
+    var paths = {};
+    try {
+      if (!raw) return paths;
+      if (Array.isArray(raw)) {
+        raw.forEach(function (it) {
+          var id = it && (it.id ?? it.imageId);
+          var path = it && it.path;
+          if (id != null && String(id) !== '' && path) paths[String(id)] = String(path);
+        });
+      } else if (typeof raw === 'object') {
+        Object.keys(raw).forEach(function (k) {
+          var entry = raw[k];
+          if (entry && typeof entry === 'object' && entry.path) paths[String(k)] = String(entry.path);
+        });
+      }
+    } catch (_) { /* 忽略 */ }
+    return paths;
   }
 
   /* ============ pageFetch 纯校验（无 DOM，可在 node 下单测） ============ */
@@ -239,7 +264,9 @@
       return idb.idbGet(SAVE_KEY).then(function (raw) {
         try {
           savedSet = {};
+          savedPaths = {};
           normalizeSavedIds(raw).forEach(function (id) { savedSet[id] = true; });
+          savedPaths = normalizeSavedPaths(raw);
           return true;
         } catch (e) { warn('normalize savedImages failed', e); return false; }
       }).catch(function (e) { warn('loadSavedImages failed', e); return false; });
@@ -265,7 +292,7 @@
       if (saved) {
         badge.classList.add('cft-badge-saved');
         badge.textContent = 'SAVED';
-        badge.title = '已归档';
+        badge.title = savedPaths[String(imageId)] ? '已归档：' + savedPaths[String(imageId)] : '已归档';
       } else if (busy) {
         badge.classList.add('cft-badge-busy');
         badge.textContent = '…';
@@ -280,9 +307,10 @@
     } catch (e) { warn('paintBadge failed', e); }
   }
 
-  function markSaved(imageId) {
+  function markSaved(imageId, path) {
     try {
       savedSet[String(imageId)] = true;
+      if (path) savedPaths[String(imageId)] = String(path);
       badgeState[String(imageId)] = 'saved';
       var d = doc();
       if (!d) return;
@@ -311,7 +339,7 @@
         return onSaveResult(ctx, { ok: false, msg: '扩展运行时不可用' });
       }
       chrome.runtime.sendMessage(
-        buildSaveSingleImageRequest(ctx, currentPageUrl()),
+        buildSaveSingleImageRequest(ctx, currentPageUrl(), (typeof document !== 'undefined' && document.title) || ''),
         function (resp) {
           var err = null;
           try { err = chrome.runtime.lastError; } catch (_) { /* 忽略 */ }
@@ -333,8 +361,10 @@
       var p = (resp && resp.payload) || resp || {};
       var ok = !!(p.ok || (resp && resp.ok));
       var msg = String((p && p.msg) || (resp && resp.msg) || '');
+      var savedPath = String((p && p.path) || '');
       if (ok) {
-        markSaved(imageId);
+        markSaved(imageId, savedPath);
+        showArchiveToast(savedPath);
         return;
       }
       badgeState[imageId] = 'error';
@@ -351,6 +381,35 @@
         } catch (e) { warn('fail revert failed', e); }
       }, FAIL_REVERT_MS);
     } catch (e) { warn('onSaveResult failed', e); }
+  }
+
+  // 保存成功后的落点提示：显示真实路径；点击提示可让桌面端在资源管理器中定位文件。
+  function showArchiveToast(path) {
+    try {
+      var d = doc();
+      if (!d || !d.body) return;
+      var old = d.querySelector('.cft-archive-toast');
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      var toast = d.createElement('div');
+      toast.className = 'cft-ref-toast cft-archive-toast';
+      toast.setAttribute('role', 'status');
+      toast.textContent = path ? '已保存到：' + path + '（点击打开所在文件夹）' : '图片已保存';
+      if (path && typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        toast.title = '点击打开所在文件夹';
+        toast.addEventListener('click', function () {
+          try {
+            chrome.runtime.sendMessage({
+              __cft: true, to: 'bg', type: 'revealPath', payload: { path: path },
+            }, function () { try { void chrome.runtime.lastError; } catch (_) {} });
+          } catch (_) { /* 忽略 */ }
+          try { if (toast.parentNode) toast.parentNode.removeChild(toast); } catch (_) {}
+        });
+      }
+      d.body.appendChild(toast);
+      setTimeout(function () {
+        try { if (toast && toast.parentNode) toast.parentNode.removeChild(toast); } catch (_) {}
+      }, 5200);
+    } catch (e) { warn('showArchiveToast failed', e); }
   }
 
   function attachBadge(anchor, imageId, built, loc) {
@@ -1088,6 +1147,7 @@
       getImageIdFromHref: getImageIdFromHref,
       buildOriginalUrl: buildOriginalUrl,
       normalizeSavedIds: normalizeSavedIds,
+      normalizeSavedPaths: normalizeSavedPaths,
       currentPageUrl: currentPageUrl,
       buildSaveSingleImageRequest: buildSaveSingleImageRequest,
       buildSaveReferenceImageRequest: buildSaveReferenceImageRequest,
