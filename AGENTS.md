@@ -2,7 +2,7 @@
 
 <!-- SYMBOL-MAP:BEGIN 由 scripts/symbol-map.py 生成，勿手改 -->
 **符号地图（`docs/symbol-map.md`）：查「某常量/服务名/表/端口在哪、改了影响谁」先看它，别先 grep。**
-- 单源：`config.py#DEFAULTS`（166 个设置默认值）· `ai_contract.py#TOOLS`（45 个工具）/`#EVENTS`（21 个事件）· `model_routing.py#MODEL_TYPE_TO_FOLDER`（分流落点）· `media_library.py` 建表段 + `#SCHEMA_VERSION`（库版本）· `app_state.py#STATE_FILES`（状态文件清单）· `browser_bridge.py` 的 GET/POST 分发链（没有路由表，路径是 if 链）
+- 单源：`config.py#DEFAULTS`（168 个设置默认值）· `ai_contract.py#TOOLS`（45 个工具）/`#EVENTS`（21 个事件）· `model_routing.py#MODEL_TYPE_TO_FOLDER`（分流落点）· `media_library.py` 建表段 + `#SCHEMA_VERSION`（库版本）· `app_state.py#STATE_FILES`（状态文件清单）· `browser_bridge.py` 的 GET/POST 分发链（没有路由表，路径是 if 链）
 - 镜像 M1 界面主题名：✓ ｜ `config.py#THEMES` ↔ `web/app.js#SETTING_FIELDS[theme]` ↔ `style.css + preferences.css 的 [data-theme=…]` ↔ `web/appearance.js#SETTING_FIELDS[theme]`
 - 镜像 M2 扩展九个开关：✓ ｜ `config.py#EXT_CONFIG_DEFAULTS` ↔ `chrome-extension/lib/config.js#CONFIG_DEFAULTS`
 - 镜像 M3 资源库排序键：✓ ｜ `media_library.py#SORT_SQL 键` ↔ `smart_albums.py#SORT_KEYS` ↔ `web/index.html #libSort`
@@ -22,4 +22,4 @@
 - 视觉修改验证两主题、缩放、窄窗口及截图；行为测试不能替代视觉验收。
 - 不覆盖用户配置、下载队列或正在运行的桌面程序；发布参照 `docs/RELEASING.md` 和用户指定目录格式。
 - 规范中的目标与当前实现分别记录；发现旧页面不符合规则时视作待修复问题，不以旧 bug 为新组件模板。
-- 本 fork 保留桌面 2.13.14、Chrome 2.10.1 / Firefox 1.9.3 版本轨与固定扩展 ID/key；上游版本号和三形态发布清单不得覆盖本地契约。
+- 本 fork 保留桌面 2.13.15、Chrome 2.10.2 / Firefox 1.9.3 版本轨与固定扩展 ID/key；上游版本号和三形态发布清单不得覆盖本地契约。

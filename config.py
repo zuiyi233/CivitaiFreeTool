@@ -58,6 +58,8 @@ DEFAULTS = {
     "download_rate_limit_kb": 0,         # 全局限速 KB/s；0=不限
     "download_schedule_enabled": False,  # 下载时段开关；false=任何时间都可开始
     "download_schedule": "",             # 允许开始新任务的本地时段，如 00:00-08:00；空=不限
+    "clipboard_monitor_enabled": False,  # 监控剪贴板中的 http(s) 链接并提示下载
+    "direct_download_categories": True,  # 直链下载按文件类型分到 Video/Audio/... 子目录
     "auto_translate": True,
     "save_raw_json": True,
     "save_translated_json": True,
@@ -402,6 +404,8 @@ def normalize_ui_preferences(cfg):
     cfg["download_hud_enabled"] = cfg.get("download_hud_enabled") is True
     cfg["download_hud_motion"] = cfg.get("download_hud_motion", True) is not False
     cfg["download_auto_tune"] = cfg.get("download_auto_tune", True) is not False
+    cfg["clipboard_monitor_enabled"] = cfg.get("clipboard_monitor_enabled") is True
+    cfg["direct_download_categories"] = cfg.get("direct_download_categories", True) is not False
     for key in ("download_hud_x", "download_hud_y"):
         try: cfg[key] = max(-100000, min(100000, int(cfg.get(key, 40))))
         except (ValueError, TypeError, OverflowError): cfg[key] = 40
@@ -458,7 +462,7 @@ def normalize_ui_preferences(cfg):
     cfg["reference_dir"]=str(cfg.get("reference_dir") or "").strip()[:1000]
 
 
-# —— 浏览器扩展的九个开关（docs/ext-state-contract.md §2）——
+# —— 浏览器扩展的十个开关（docs/ext-state-contract.md §2）——
 # fallbackDirPrefix 会被拼进 chrome.downloads.download({filename})，含分隔符或 .. 就能把文件
 # 写到下载目录之外；这个值过去只由扩展自己的 storage 挡着，所有权上收后闸门必须落在服务端。
 EXT_CONFIG_DEFAULTS = {
@@ -471,11 +475,12 @@ EXT_CONFIG_DEFAULTS = {
     "globalConcurrency": 4,
     "fallbackDirPrefix": "CivitaiArchive",
     "autoConfirmDuplicate": False,
+    "interceptDownloads": False,   # 接管浏览器下载（chrome.downloads.onCreated → 桌面直链下载）
 }
 EXT_CONFIG_ENUMS = {"coverSaveMode": ("image", "video")}
 EXT_CONFIG_INTS = {"maxPics": (0, 1000), "globalConcurrency": (1, 16)}
 EXT_CONFIG_BOOLS = ("downloadImages", "downloadVideos", "sendModelToSoftware",
-                    "badgeEnabled", "autoConfirmDuplicate")
+                    "badgeEnabled", "autoConfirmDuplicate", "interceptDownloads")
 EXT_CONFIG_PREFIX_DEFAULT = "CivitaiArchive"
 EXT_CONFIG_PREFIX_MAX = 64
 _SAFE_PREFIX_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- ")

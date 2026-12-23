@@ -17,6 +17,9 @@ const CONFIG_DEFAULTS = {
     // 自动化：重复归档不再弹原生 confirm（无人值守/无头环境默认 dismiss，会直接取消归档）。
     // 默认 false 保持人工确认；AI 调试时置 true 即可全程免交互。
     autoConfirmDuplicate: false,
+    // 接管浏览器下载：开启后 chrome.downloads.onCreated 把 HTTP(S) 下载交给桌面端直链下载；
+    // 桌面端未连接/拒绝时自动恢复浏览器下载。默认关闭，避免影响普通浏览。
+    interceptDownloads: false,
 };
 const CONFIG_STORAGE_KEY = 'cft_config_v1';
 

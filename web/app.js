@@ -341,6 +341,8 @@ const state = {
   dlTasks: [],
   dlSort: { key: "status", dir: 1 },   // 任务列表排序：默认活跃任务优先，已完成沉底
   dlThumbs: {},   // 下载管理列表缩略图缓存（filename → base64）
+  dlSpeedHistory: new Map(),   // 任务 id → 最近速度采样（迷你速度曲线）
+  powerAction: { action: "none", countdown_s: 0, fired: false, message: "" },
 };
 
 // ---------- 页面切换 ----------
@@ -432,6 +434,414 @@ $("#btnPaste").addEventListener("click", async () => {
 $("#btnClearUrls").addEventListener("click", () => {
   $("#urlRows").innerHTML = "";
   addUrlRow();
+});
+
+// ================= 通用直链下载 / 剪贴板监控 / 完成后动作 =================
+function makeDownloadDialog(title, width) {
+  const mask = document.createElement("div");
+  mask.className = "rd-mask";
+  const dlg = document.createElement("div");
+  dlg.className = "rename-dialog dl-new-dialog";
+  dlg.setAttribute("role", "dialog");
+  dlg.setAttribute("aria-modal", "true");
+  dlg.style.width = width || "600px";
+  dlg.style.maxHeight = "86vh";
+  dlg.style.overflow = "auto";
+  const titleEl = document.createElement("div");
+  titleEl.className = "rd-title";
+  titleEl.textContent = title;
+  dlg.appendChild(titleEl);
+  document.body.appendChild(mask);
+  document.body.appendChild(dlg);
+  mask.dataset.aiOverlay = "1";
+  let aiOff = null;
+  const onKey = (e) => { if (e.key === "Escape") close(); };
+  const close = () => {
+    document.removeEventListener("keydown", onKey);
+    if (aiOff) aiOff();
+    removeAppDialog(mask);
+    removeAppDialog(dlg);
+  };
+  document.addEventListener("keydown", onKey);
+  mask.addEventListener("click", close);
+  if (window.CftOverlays) {
+    aiOff = window.CftOverlays.register("download_dialog", close,
+      { group: "dialogs", kind: "download_dialog", title, el: mask });
+  }
+  return { mask, dlg, close };
+}
+
+async function pickNativeDir() {
+  try {
+    const r = await api.call("pick_dir");
+    if (Array.isArray(r) && r.length) return String(r[0] || "");
+    if (typeof r === "string" && r.trim()) return r.trim();
+  } catch (_) { /* 浏览器模式没有原生目录选择 */ }
+  return "";
+}
+
+function showNewDownloadDialog(prefill) {
+  const { dlg, close } = makeDownloadDialog(dlT("downloads.newDownload"), "620px");
+  const defaultDest = String((state.cfg && (state.cfg.download_target_dir || state.cfg.download_dir)) || "");
+  dlg.insertAdjacentHTML("beforeend",
+    '<label class="dl-field-label" for="ndUrls">' + esc(dlT("downloads.newDownloadUrls")) + '</label>' +
+    '<textarea class="input dl-textarea" id="ndUrls" rows="4" placeholder="' + esc(dlT("downloads.newDownloadUrlsPlaceholder")) + '"></textarea>' +
+    '<div class="dl-field-grid">' +
+      '<div><label class="dl-field-label" for="ndDest">' + esc(dlT("downloads.newDownloadSaveTo")) + '</label>' +
+      '<div class="dl-field-row"><input class="input" id="ndDest" value="' + esc(defaultDest) + '" placeholder="' + esc(dlT("downloads.newDownloadDefaultDest")) + '"/>' +
+      '<button type="button" class="btn btn-sm" id="ndPickDir">' + esc(dlT("downloads.newDownloadPickFolder")) + '</button>' +
+      '<button type="button" class="btn btn-sm" id="ndUseDefault">' + esc(dlT("downloads.newDownloadUseDefault")) + '</button></div></div>' +
+      '<div><label class="dl-field-label" for="ndFilename">' + esc(dlT("downloads.newDownloadFilename")) + '</label>' +
+      '<input class="input" id="ndFilename" placeholder="' + esc(dlT("downloads.newDownloadFilenamePlaceholder")) + '"/></div>' +
+    '</div>' +
+    '<details class="dl-advanced"><summary>' + esc(dlT("downloads.newDownloadAdvanced")) + '</summary>' +
+      '<div class="dl-field-grid">' +
+        '<div><label class="dl-field-label" for="ndReferer">Referer</label><input class="input" id="ndReferer" placeholder="https://example.com/page"/></div>' +
+        '<div><label class="dl-field-label" for="ndSpeed">' + esc(dlT("downloads.newDownloadSpeedLimit")) + '</label><input class="input" id="ndSpeed" type="number" min="0" value="0"/></div>' +
+      '</div>' +
+      '<label class="dl-field-label" for="ndCookie">Cookie</label><input class="input" id="ndCookie" placeholder="name=value; other=value"/>' +
+    '</details>' +
+    '<div class="dl-dialog-result" id="ndResult" role="status" hidden></div>' +
+    '<div class="rd-actions"><button type="button" class="btn" id="ndCancel">' + esc(dlT("common.cancel")) + '</button>' +
+    '<button type="button" class="btn btn-primary" id="ndStart">' + esc(dlT("downloads.newDownloadStart")) + '</button></div>');
+  const urlsEl = dlg.querySelector("#ndUrls");
+  if (prefill) urlsEl.value = String(prefill);
+  urlsEl.focus();
+  dlg.querySelector("#ndPickDir").addEventListener("click", async () => {
+    const picked = await pickNativeDir();
+    if (picked) dlg.querySelector("#ndDest").value = picked;
+    else { dlg.querySelector("#ndDest").focus(); setStatus(dlT("downloads.newDownloadPickHint")); }
+  });
+  dlg.querySelector("#ndUseDefault").addEventListener("click", () => { dlg.querySelector("#ndDest").value = defaultDest; });
+  dlg.querySelector("#ndCancel").addEventListener("click", close);
+  dlg.querySelector("#ndStart").addEventListener("click", async () => {
+    const urls = urlsEl.value.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean);
+    const resultEl = dlg.querySelector("#ndResult");
+    if (!urls.length) { resultEl.hidden = false; resultEl.textContent = dlT("downloads.newDownloadEmpty"); return; }
+    const btn = dlg.querySelector("#ndStart");
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = dlT("downloads.newDownloadWorking");
+    resultEl.hidden = true;
+    try {
+      const options = {};
+      const dest = dlg.querySelector("#ndDest").value.trim();
+      if (dest) options.dest_dir = dest;
+      const filename = dlg.querySelector("#ndFilename").value.trim();
+      if (filename && urls.length === 1) options.filename = filename;
+      const referer = dlg.querySelector("#ndReferer").value.trim();
+      if (referer) options.referer = referer;
+      const cookie = dlg.querySelector("#ndCookie").value.trim();
+      if (cookie) options.cookie = cookie;
+      const speed = Number(dlg.querySelector("#ndSpeed").value) || 0;
+      if (speed > 0) options.speed_limit_kb = speed;
+      const res = await submitUrls(urls, options);
+      const items = res.items || [];
+      if (items.length) {
+        resultEl.hidden = false;
+        resultEl.innerHTML = items.map((it) => '<div class="dl-result-row ' + (it.ok ? "is-ok" : "is-fail") + '">' +
+          '<span>' + (it.ok ? "OK" : dlT("downloads.statusFailed")) + '</span><code>' + esc(it.url || "") + '</code><em>' + esc(it.msg || "") + '</em></div>').join("");
+      }
+      if (res.added > 0 || (res.ok && res.failed === 0 && !items.length)) {
+        close();
+        switchPage("dlmanager");
+        dlRefresh();
+      } else if (res.added > 0) {
+        setStatus(res.msg || dlT("downloads.newDownloadPartial", { added: res.added, failed: res.failed }));
+      } else if (!items.length) {
+        resultEl.hidden = false;
+        resultEl.textContent = res.msg || dlT("downloads.newDownloadFailed");
+      }
+    } catch (e) {
+      resultEl.hidden = false;
+      resultEl.textContent = String((e && e.message) || e);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  });
+}
+
+function showGrabLinksDialog() {
+  const { dlg, close } = makeDownloadDialog(dlT("downloads.grabLinks"), "640px");
+  const filters = [["all", "downloads.grabFilterAll"], ["video", "downloads.grabFilterVideo"],
+    ["audio", "downloads.grabFilterAudio"], ["images", "downloads.grabFilterImages"],
+    ["documents", "downloads.grabFilterDocuments"], ["archives", "downloads.grabFilterArchives"],
+    ["programs", "downloads.grabFilterPrograms"], ["models", "downloads.grabFilterModels"],
+    ["other", "downloads.grabFilterOther"]];
+  dlg.insertAdjacentHTML("beforeend",
+    '<label class="dl-field-label" for="glUrl">' + esc(dlT("downloads.grabPageUrl")) + '</label>' +
+    '<div class="dl-field-row"><input class="input" id="glUrl" placeholder="https://example.com/downloads"/>' +
+    '<select class="input dl-filter-select" id="glFilter" aria-label="' + esc(dlT("downloads.grabFilterAria")) + '">' +
+    filters.map(([v, k]) => '<option value="' + v + '">' + esc(dlT(k)) + '</option>').join("") + '</select>' +
+    '<button type="button" class="btn btn-primary btn-sm" id="glFetch">' + esc(dlT("downloads.grabFetch")) + '</button></div>' +
+    '<p class="dl-dialog-hint" id="glStatus" role="status"></p>' +
+    '<div class="dl-grab-list" id="glList" hidden></div>' +
+    '<div class="rd-actions"><button type="button" class="btn btn-sm" id="glAll">' + esc(dlT("downloads.selectAll")) + '</button>' +
+    '<button type="button" class="btn btn-sm" id="glNone">' + esc(dlT("downloads.grabSelectNone")) + '</button>' +
+    '<button type="button" class="btn" id="glCancel">' + esc(dlT("common.cancel")) + '</button>' +
+    '<button type="button" class="btn btn-primary" id="glDownload" disabled>' + esc(dlT("downloads.grabDownloadSelected")) + '</button></div>');
+  const statusEl = dlg.querySelector("#glStatus");
+  const listEl = dlg.querySelector("#glList");
+  const downloadBtn = dlg.querySelector("#glDownload");
+  dlg.querySelector("#glUrl").focus();
+  dlg.querySelector("#glCancel").addEventListener("click", close);
+  dlg.querySelector("#glAll").addEventListener("click", () => dlg.querySelectorAll(".gl-cb").forEach((cb) => { cb.checked = true; }));
+  dlg.querySelector("#glNone").addEventListener("click", () => dlg.querySelectorAll(".gl-cb").forEach((cb) => { cb.checked = false; }));
+  dlg.querySelector("#glFetch").addEventListener("click", async () => {
+    const url = dlg.querySelector("#glUrl").value.trim();
+    if (!url) { statusEl.textContent = dlT("downloads.grabNeedUrl"); return; }
+    const btn = dlg.querySelector("#glFetch");
+    btn.disabled = true;
+    statusEl.textContent = dlT("downloads.grabWorking");
+    listEl.hidden = true;
+    downloadBtn.disabled = true;
+    try {
+      const raw = await api.call("grab_page_links", url, dlg.querySelector("#glFilter").value);
+      const res = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+      if (!res.ok) { statusEl.textContent = res.msg || dlT("downloads.grabFailed"); return; }
+      const links = res.links || [];
+      if (!links.length) { statusEl.textContent = dlT("downloads.grabEmpty"); return; }
+      statusEl.textContent = dlT("downloads.grabFound", { count: links.length });
+      listEl.hidden = false;
+      listEl.innerHTML = links.map((item, i) => '<label class="dl-grab-row"><input type="checkbox" class="gl-cb" data-i="' + i + '" checked/>' +
+        '<span class="dl-grab-name" title="' + esc(item.url) + '">' + esc(item.filename || item.text || item.url) + '</span>' +
+        '<span class="dl-source-tag">' + esc(item.category || "Other") + '</span></label>').join("");
+      dlg._grabLinks = links;
+      downloadBtn.disabled = false;
+    } catch (e) {
+      statusEl.textContent = String((e && e.message) || e);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  downloadBtn.addEventListener("click", async () => {
+    const links = dlg._grabLinks || [];
+    const picked = [...dlg.querySelectorAll(".gl-cb:checked")]
+      .map((cb) => (links[Number(cb.dataset.i)] || {}).url).filter(Boolean);
+    if (!picked.length) { statusEl.textContent = dlT("downloads.grabNeedSelection"); return; }
+    downloadBtn.disabled = true;
+    try {
+      const res = await submitUrls(picked);
+      if (res.added > 0 || res.ok) { close(); switchPage("dlmanager"); dlRefresh(); }
+      else statusEl.textContent = res.msg || dlT("downloads.grabFailed");
+    } finally {
+      downloadBtn.disabled = false;
+    }
+  });
+}
+
+function extractHttpUrls(text) {
+  const urls = [];
+  for (const m of String(text || "").matchAll(/https?:\/\/[^\s<>"'`]+/gi)) {
+    const u = m[0].replace(/[.,;:!?)\]}]+$/, "");
+    if (u && !urls.includes(u)) urls.push(u);
+  }
+  return urls;
+}
+
+async function importLinksFromFile(file) {
+  if (!file) return;
+  try {
+    const text = (await file.text()).slice(0, 2 * 1024 * 1024);
+    const urls = extractHttpUrls(text);
+    if (!urls.length) { setStatus(dlT("downloads.importEmpty")); return; }
+    const rows = $$("#urlRows .url-row input");
+    let start = 0;
+    if (rows.length === 1 && !rows[0].value.trim()) { rows[0].value = urls[0]; start = 1; }
+    for (let i = start; i < urls.length; i++) addUrlRow(urls[i]);
+    switchPage("download");
+    setStatus(dlT("downloads.importDone", { count: urls.length }));
+  } catch (_) {
+    setStatus(dlT("downloads.importFailed"));
+  }
+}
+
+async function exportDownloadList() {
+  let tasks = Array.isArray(state.dlTasks) ? state.dlTasks : [];
+  if (!tasks.length) {
+    try { tasks = (await api.call("get_tasks")) || []; } catch (_) { tasks = []; }
+  }
+  const urls = [];
+  for (const t of tasks) {
+    const u = String((t && t.url) || "").trim();
+    if (/^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u);
+  }
+  if (!urls.length) { setStatus(dlT("downloads.exportEmpty")); return; }
+  const now = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  const name = "cft-download-list-" + now.getFullYear() + p(now.getMonth() + 1) + p(now.getDate()) + "-" + p(now.getHours()) + p(now.getMinutes()) + ".txt";
+  const blob = new Blob([urls.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  setStatus(dlT("downloads.exportDone", { count: urls.length }));
+}
+
+function syncClipboardWatchButton() {
+  const btn = document.getElementById("btnClipboardWatch");
+  if (!btn) return;
+  const on = !!(state.cfg && state.cfg.clipboard_monitor_enabled === true);
+  btn.setAttribute("aria-pressed", String(on));
+  btn.classList.toggle("active", on);
+  btn.dataset.tip = on ? dlT("downloads.clipboardWatchOn") : dlT("downloads.clipboardWatchHint");
+}
+
+async function toggleClipboardWatch() {
+  const next = !(state.cfg && state.cfg.clipboard_monitor_enabled === true);
+  const ok = await api.call("save_config", { clipboard_monitor_enabled: next });
+  if (!ok) { setStatus(dlT("downloads.clipboardWatchFailed")); return; }
+  state.cfg.clipboard_monitor_enabled = next;
+  syncClipboardWatchButton();
+  setStatus(next ? dlT("downloads.clipboardWatchEnabled") : dlT("downloads.clipboardWatchDisabled"));
+}
+
+let clipboardToastTimer = 0;
+function hideClipboardToast() {
+  clearTimeout(clipboardToastTimer);
+  const el = document.getElementById("dlClipToast");
+  if (el) el.remove();
+}
+
+function showClipboardToast(urls) {
+  hideClipboardToast();
+  const list = (urls || []).filter(Boolean);
+  if (!list.length) return;
+  const el = document.createElement("div");
+  el.id = "dlClipToast";
+  el.className = "dl-clip-toast";
+  el.setAttribute("role", "status");
+  el.innerHTML =
+    '<div class="dl-clip-copy"><b>' + esc(dlT("downloads.clipboardFound")) + '</b>' +
+    '<div class="dl-clip-urls">' + list.slice(0, 3).map((u) => '<div title="' + esc(u) + '">' + esc(u) + '</div>').join("") +
+    (list.length > 3 ? '<div>' + esc(dlT("downloads.clipboardMore", { count: list.length - 3 })) + '</div>' : "") +
+    '</div></div>' +
+    '<div class="dl-clip-actions"><button type="button" class="btn btn-sm btn-primary" id="dlClipDownload">' + esc(dlT("downloads.clipboardDownload")) + '</button>' +
+    '<button type="button" class="btn btn-sm" id="dlClipIgnore">' + esc(dlT("downloads.clipboardIgnore")) + '</button></div>';
+  document.body.appendChild(el);
+  el.querySelector("#dlClipDownload").addEventListener("click", async () => {
+    hideClipboardToast();
+    if (list.some(isDirectDownloadUrl)) switchPage("dlmanager");
+    await submitUrls(list);
+  });
+  el.querySelector("#dlClipIgnore").addEventListener("click", () => {
+    hideClipboardToast();
+    api.call("dismiss_clipboard_urls", list).catch(() => {});
+  });
+  clipboardToastTimer = setTimeout(hideClipboardToast, 30000);
+}
+
+let clipboardWatchBusy = false;
+async function clipboardWatchTick() {
+  if (!(state.cfg && state.cfg.clipboard_monitor_enabled === true)) return;
+  if (clipboardWatchBusy) return;
+  clipboardWatchBusy = true;
+  try {
+    const raw = await api.call("get_clipboard_candidate");
+    const res = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    if (res.enabled && Array.isArray(res.urls) && res.urls.length) showClipboardToast(res.urls);
+  } catch (_) { /* 桥未就绪 */ }
+  finally { clipboardWatchBusy = false; }
+}
+setInterval(clipboardWatchTick, 1500);
+
+function powerActionLabel(action) {
+  const key = { shutdown: "downloads.powerShutdown", sleep: "downloads.powerSleep", hibernate: "downloads.powerHibernate" }[action];
+  return key ? dlT(key) : dlT("downloads.powerNone");
+}
+
+function syncPowerActionSelect() {
+  const sel = document.getElementById("dlPowerAction");
+  if (!sel) return;
+  const info = state.powerAction || { action: "none", countdown_s: 0, fired: false, message: "" };
+  const action = info.action || "none";
+  if (sel.value !== action) sel.value = action;
+  const status = document.getElementById("dlPowerStatus");
+  const cancel = document.getElementById("dlPowerCancel");
+  const countdown = Number(info.countdown_s) || 0;
+  if (status) {
+    if (countdown > 0) {
+      status.hidden = false;
+      status.textContent = dlT("downloads.powerCountdown", { seconds: countdown, action: powerActionLabel(action) });
+    } else if (info.fired) {
+      status.hidden = false;
+      status.textContent = info.message || dlT("downloads.powerFired");
+    } else {
+      status.hidden = true;
+      status.textContent = "";
+    }
+  }
+  if (cancel) cancel.hidden = !(countdown > 0);
+}
+
+let powerPollBusy = false;
+async function pollPowerState() {
+  if (powerPollBusy) return;
+  const action = (state.powerAction && state.powerAction.action) || "none";
+  if (action === "none") return;
+  powerPollBusy = true;
+  try {
+    const raw = await api.call("get_power_state");
+    const res = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    if (res && res.ok) { state.powerAction = res; syncPowerActionSelect(); }
+  } catch (_) { /* 桥未就绪 */ }
+  finally { powerPollBusy = false; }
+}
+
+document.getElementById("btnNewDownload")?.addEventListener("click", () => showNewDownloadDialog());
+document.getElementById("btnGrabLinks")?.addEventListener("click", () => showGrabLinksDialog());
+document.getElementById("btnImportLinks")?.addEventListener("click", () => document.getElementById("dlImportFile")?.click());
+document.getElementById("dlImportFile")?.addEventListener("change", async (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = "";
+  await importLinksFromFile(file);
+});
+document.getElementById("btnClipboardWatch")?.addEventListener("click", () => toggleClipboardWatch());
+document.getElementById("dlExportList")?.addEventListener("click", () => exportDownloadList());
+document.getElementById("dlPowerAction")?.addEventListener("change", async (e) => {
+  const action = e.target.value || "none";
+  if (action !== "none" && !(await confirmBox(dlT("downloads.powerConfirm", { action: powerActionLabel(action) })))) {
+    e.target.value = (state.powerAction && state.powerAction.action) || "none";
+    return;
+  }
+  const raw = await api.call("set_power_action", action);
+  const res = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+  if (!res.ok) {
+    setStatus(res.msg || dlT("downloads.powerFailed"));
+    e.target.value = (state.powerAction && state.powerAction.action) || "none";
+    return;
+  }
+  state.powerAction = { ok: true, action, countdown_s: 0, fired: false, message: "" };
+  syncPowerActionSelect();
+  setStatus(res.msg || "");
+});
+document.getElementById("dlPowerCancel")?.addEventListener("click", async () => {
+  await api.call("cancel_power_action");
+  state.powerAction = { ok: true, action: "none", countdown_s: 0, fired: false, message: "" };
+  syncPowerActionSelect();
+  setStatus(dlT("downloads.powerCancelled"));
+});
+window.addEventListener("cft:config-saved", () => { syncClipboardWatchButton(); });
+document.addEventListener("dragover", (e) => {
+  const types = e.dataTransfer ? [...e.dataTransfer.types] : [];
+  if (types.includes("text/uri-list") || types.includes("text/plain")) e.preventDefault();
+});
+document.addEventListener("drop", (e) => {
+  const dt = e.dataTransfer;
+  if (!dt) return;
+  const urls = extractHttpUrls(dt.getData("text/uri-list") || dt.getData("text/plain") || "");
+  if (!urls.length) return;
+  e.preventDefault();
+  const rows = $$("#urlRows .url-row input");
+  let start = 0;
+  if (rows.length === 1 && !rows[0].value.trim()) { rows[0].value = urls[0]; start = 1; }
+  for (let i = start; i < urls.length; i++) addUrlRow(urls[i]);
+  switchPage("download");
+  setStatus(dlT("downloads.dropDone", { count: urls.length }));
 });
 function evidenceStatusLabel(status) {
   const key = {
@@ -677,43 +1087,73 @@ window.__extDownloadStarted = function () {
   } catch (e) { /* 忽略 */ }
 };
 
-$("#btnParse").addEventListener("click", async () => {  const urls = $$("#urlRows .url-row input").map((i) => i.value.trim()).filter(Boolean);
-  if (!urls.length) { setStatus("请先输入链接"); return; }
+function isDirectDownloadUrl(u) {
+  return /^https?:\/\//i.test(u)
+    && !/civitai\.(red|com)\/(models|images|posts)\//i.test(u)
+    && !/huggingface\.co/i.test(u);
+}
+async function submitUrls(urls, directOptions) {
+  urls = (urls || []).map((u) => String(u || "").trim()).filter(Boolean);
+  if (!urls.length) return { ok: false, added: 0, failed: 0, items: [], msg: dlT("downloads.newDownloadEmpty") };
+  const imgUrls = urls.filter((u) => /civitai\.(red|com)\/images\//i.test(u));
+  const hfUrls = urls.filter((u) => /huggingface\.co/i.test(u));
+  const directUrls = urls.filter((u) => isDirectDownloadUrl(u));
+  const cvUrls = urls.filter((u) => !imgUrls.includes(u) && !hfUrls.includes(u) && !directUrls.includes(u));
+  let added = 0, failed = 0, items = [], msg = "";
+  if (cvUrls.length) {
+    const r = await api.call("parse_urls", cvUrls);
+    if (r && r.started) {
+      setStatus("解析中 0/" + cvUrls.length);
+      pollParse();
+    } else {
+      failed += cvUrls.length;
+      msg = (r && r.msg) || dlT("downloads.parseNotStarted");
+      items.push(...cvUrls.map((u) => ({ url: u, ok: false, msg })));
+    }
+  }
+  for (const u of hfUrls) {
+    try {
+      const res = JSON.parse((await api.call("hf_list_files", u)) || "{}");
+      if (!res.ok) { setStatus(dlT("downloads.hfParseFailed", { msg: res.msg || "" })); failed++; continue; }
+      showHfDialog(res);
+    } catch (e) { setStatus(dlT("downloads.hfParseFailed", { msg: e })); failed++; }
+  }
+  for (const u of imgUrls) {
+    try {
+      setStatus(dlT("downloads.parseWorking"));
+      const res = JSON.parse((await api.call("download_image_models", u)) || "{}");
+      if (!res.ok) { setStatus(dlT("downloads.imageParseFailed", { msg: res.msg || "" })); failed++; continue; }
+      showImgDlResult(res);
+      dlRefresh();
+    } catch (e) { setStatus(dlT("downloads.imageParseFailed", { msg: e })); failed++; }
+  }
+  if (directUrls.length) {
+    const raw = await api.call("add_direct_downloads", directUrls, directOptions || {});
+    const res = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    added += Number(res.added) || 0;
+    failed += Number(res.failed) || 0;
+    items.push(...(res.items || []));
+    if (res.msg) msg = res.msg;
+    if (added > 0) {
+      setStatus(res.msg || dlT("downloads.directAdded", { count: added }));
+      dlRefresh();
+    } else if (msg) setStatus(msg);
+  }
+  return { ok: added > 0 || cvUrls.length > 0 || hfUrls.length > 0 || imgUrls.length > 0,
+    added, failed, items, msg };
+}
+$("#btnParse").addEventListener("click", async () => {
+  const urls = $$("#urlRows .url-row input").map((i) => i.value.trim()).filter(Boolean);
+  if (!urls.length) { setStatus(dlT("downloads.newDownloadEmpty")); return; }
   // 立即跳转到下载管理页，并禁用按钮防止重复点击（用户反馈：等待期重复点击导致重复下载同一模型）
   switchPage("dlmanager");
   showDlNotice();
   const btn = $("#btnParse");
   btn.disabled = true;
   const oldText = btn.textContent;
-  btn.textContent = "解析中...";
+  btn.textContent = dlT("downloads.parseWorking");
   try {
-  // 分流：HuggingFace 走文件选择；C 站图片页走批量模型下载；其余走 civitai 解析
-  const imgUrls = urls.filter((u) => /civitai\.(red|com)\/images\//i.test(u));
-  const hfUrls = urls.filter((u) => /huggingface\.co/i.test(u));
-  const cvUrls = urls.filter((u) => !/huggingface\.co/i.test(u) && !/civitai\.(red|com)\/images\//i.test(u));
-  if (cvUrls.length) {
-    const r = await api.call("parse_urls", cvUrls);
-    if (r && r.started) {
-      setStatus("解析中 0/" + cvUrls.length);
-      pollParse();
-    }
-  }
-  for (const u of hfUrls) {
-    try {
-      const res = JSON.parse((await api.call("hf_list_files", u)) || "{}");
-      if (!res.ok) { setStatus("HF 解析失败: " + (res.msg || "")); continue; }
-      showHfDialog(res);
-    } catch (e) { setStatus("HF 解析失败: " + e); }
-  }
-  for (const u of imgUrls) {
-    try {
-      setStatus("图片页解析中...");
-      const res = JSON.parse((await api.call("download_image_models", u)) || "{}");
-      if (!res.ok) { setStatus("图片解析失败: " + (res.msg || "")); continue; }
-      showImgDlResult(res);
-      dlRefresh();
-    } catch (e) { setStatus("图片解析失败: " + e); }
-  }
+    await submitUrls(urls);
   } finally {
     btn.disabled = false;
     btn.textContent = oldText;
@@ -1421,6 +1861,7 @@ async function pollCfgRev() {
     if (_cfgRev !== null && flags.cfg_rev !== _cfgRev) {
       _cfgRev = flags.cfg_rev;
       state.cfg = await api.call("get_config");
+      syncClipboardWatchButton();
       const settingsPage = $("#page-settings");
       const dirty = typeof settingsHaveChanges === "function" && settingsHaveChanges();
       if (settingsPage && settingsPage.classList.contains("active") && !dirty
@@ -1678,6 +2119,19 @@ async function dlFetchTasks(forceFull=false) {
   }
   dlRevision = Number(delta.revision) || dlRevision;
 }
+function dlSparkline(taskId) {
+  const arr = state.dlSpeedHistory.get(String(taskId)) || [];
+  if (arr.length < 2) return "";
+  const vals = arr.map((p) => p.v);
+  const max = Math.max(...vals, 1);
+  const w = 74, h = 22, pad = 2;
+  const step = (w - pad * 2) / Math.max(1, vals.length - 1);
+  const pts = vals.map((v, i) => [pad + i * step, h - pad - (v / max) * (h - pad * 2)]);
+  const line = pts.map((p) => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+  const area = "0," + h + " " + line + " " + w + "," + h;
+  return '<svg class="dl-spark" viewBox="0 0 ' + w + " " + h + '" aria-hidden="true"><polygon class="dl-spark-area" points="' + area + '"/><polyline points="' + line + '"/></svg>';
+}
+
 async function dlRefresh(forceFull=false) {
   if(dlDragging)return;
   if(document.hidden)return;
@@ -1689,6 +2143,18 @@ async function dlRefresh(forceFull=false) {
     await dlFetchTasks(forceFull);
     if(request!==dlRefreshRequest||dlDragging)return;
     const tasks = state.dlTasks || [];
+    const nowSec = Date.now() / 1000;
+    for (const t of tasks) {
+      if (["downloading", "retrying"].includes(t.status)) {
+        const arr = state.dlSpeedHistory.get(String(t.id)) || [];
+        arr.push({ t: nowSec, v: Math.max(0, Number(t.speed) || 0) });
+        while (arr.length > 60) arr.shift();
+        state.dlSpeedHistory.set(String(t.id), arr);
+      }
+    }
+    for (const id of [...state.dlSpeedHistory.keys()]) {
+      if (!tasks.some((t) => String(t.id) === id)) state.dlSpeedHistory.delete(id);
+    }
     const hasErrors=state.dlTasks.some(t=>t.error||(t.postprocess_errors||[]).length)?"true":"false";
     if($("#dlTable").dataset.hasErrors!==hasErrors)$("#dlTable").dataset.hasErrors=hasErrors;
     const removeCompleted=$("#dlRemoveCompleted");
@@ -1699,7 +2165,7 @@ async function dlRefresh(forceFull=false) {
     // 每秒轮询不必重建 344 行：请求数据没变就跳过整表 HTML 解析与 DOM 比对。
     // 任务页不在前台时也不碰表格，只维护状态/计数/弹窗；回到页面时签名已不同就会补渲染。
     const endfield=document.documentElement.dataset.endfield==="true";
-    const renderSig=(state.dlSort?.key||"status")+":"+(state.dlSort?.dir||1)+":"+(endfield?1:0)+":"+presentedTasks.map(t=>[t.id,t.status,t.hash_mismatch?1:0,t.manual_binding?1:0,(Number(t.progress)||0).toFixed(1),Math.round(Number(t.speed)||0),Number(t.downloaded)||0,Number(t.total)||0,t.filename||"",t.dest_dir||"",t.routed_dir||"",t.error||"",t.error_label||"",t.error_category||"",t.retryable===true?1:0,t.batch_id||"",(t.postprocess_errors||[]).map(e=>(e.stage||"")+":"+(e.error||"")).join("|"),t.visibility_warning||""].join("\u0001")).join("\u0002");
+    const renderSig=(state.dlSort?.key||"status")+":"+(state.dlSort?.dir||1)+":"+(endfield?1:0)+":"+presentedTasks.map(t=>[t.id,t.status,t.hash_mismatch?1:0,t.manual_binding?1:0,(Number(t.progress)||0).toFixed(1),Math.round(Number(t.speed)||0),Number(t.downloaded)||0,Number(t.total)||0,t.filename||"",t.dest_dir||"",t.routed_dir||"",t.error||"",t.error_label||"",t.error_category||"",t.retryable===true?1:0,t.batch_id||"",(t.postprocess_errors||[]).map(e=>(e.stage||"")+":"+(e.error||"")).join("|"),t.visibility_warning||"",t.source||"",t.speed_limit_kb||0,(state.dlSpeedHistory.get(String(t.id))||[]).length].join("\u0001")).join("\u0002");
     const pageActive=!!document.getElementById("page-dlmanager")?.classList.contains("active");
     if(!pageActive||document.hidden){
       if(typeof updateDownloadQueueCount==='function')updateDownloadQueueCount();
@@ -1714,9 +2180,14 @@ async function dlRefresh(forceFull=false) {
       const _tr = window.CFTI18n ? window.CFTI18n.t : (k) => k;
       const speed = t.speed ? (t.speed / 1048576).toFixed(1) + " MB/s" +
         (t.eta_s ? " · " + _tr("dl.eta", { time: fmtEta(t.eta_s) }) : "") : "";
+      const speedCell = '<div class="dl-speed-cell"><span class="dl-speed-text">' + esc(speed) + '</span>' + dlSparkline(t.id) + '</div>' +
+        (t.speed_limit_kb ? '<div class="dl-limit-note">' + esc(dlT("downloads.speedLimitBadge", { rate: t.speed_limit_kb })) + '</div>' : "");
+      const sourceTag = t.source === "direct" ? '<span class="dl-source-tag is-direct">' + esc(dlT("downloads.sourceDirect")) + '</span>'
+        : t.source === "hf" ? '<span class="dl-source-tag is-hf">' + esc(dlT("downloads.sourceHf")) + '</span>'
+        : t.source === "civitai" ? '<span class="dl-source-tag is-civitai">' + esc(dlT("downloads.sourceCivitai")) + '</span>' : "";
       const size = t.total ? fmtSize(t.downloaded) + " / " + fmtSize(t.total) : fmtSize(t.downloaded);
       const thumb = (state.dlThumbs[t.id] || state.dlThumbs[t.filename]) ? '<img class="thumb" src="data:image/jpeg;base64,' + (state.dlThumbs[t.id] || state.dlThumbs[t.filename]) + '" alt=""/>' : '<span class="thumb thumb-empty"></span>';
-      const errText = /^HTTP 403\b/i.test(t.error || "")
+      const errText = /^HTTP 403\b/i.test(t.error || "") && t.source !== "direct" && t.source !== "hf"
         ? "需付费/未解锁（HTTP 403）：C 站拒绝下载，确认已购买/解锁后点「重试/开始」"
         : t.error;
       const errCell = t.error
@@ -1750,11 +2221,11 @@ async function dlRefresh(forceFull=false) {
       const destCell = "<td class='c-dest cell-dest' data-task='" + esc(t.id) + "' title='" + esc(destTip) + "'><button type='button' class='dest-picker' aria-label='保存到 " + esc(destLeaf) + "'>" + _icon("folder") + "<span>" + esc(destLeaf) + "</span>" + _icon("chevron-down") + "</button></td>";
       const efProgress=Math.max(0,Math.min(100,t.status==='done'?100:Number(t.progress)||0));
       return '<tr data-ef-progress="'+efProgress+'" data-ef-complete="'+String(t.status==='done'&&!t.hash_mismatch)+'" data-ef-status="'+esc(t.status)+'" style="--ef-progress:'+efProgress+'%" data-task-id="'+esc(t.id)+'" tabindex="0" aria-selected="'+String(selPaths.has(t.id))+'" data-fn="' + esc(t.filename) + '" class="' + (selPaths.has(t.id) ? "sel-row" : "") + '">' +
-        '<td class="dl-check-col"><span class="dl-check-controls"><button type="button" class="dl-drag-handle" draggable="true" aria-label="拖动调整下载顺序" data-tip="拖动排序：前面的等待任务优先，不中断当前下载">'+ '<svg class="ic dl-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.7"/><circle cx="16" cy="6" r="1.7"/><circle cx="8" cy="12" r="1.7"/><circle cx="16" cy="12" r="1.7"/><circle cx="8" cy="18" r="1.7"/><circle cx="16" cy="18" r="1.7"/></svg>' +'</button>'+'<input type="checkbox" class="dl-task-check" aria-label="选择下载任务 ' + esc(t.filename) + '"'+(selPaths.has(t.id)?' checked':'')+'/></span></td>' + "<td class='c-thumb'>" + thumb + "</td><td class='c-file'><div>" + esc(t.filename) + "</div>" +
+        '<td class="dl-check-col"><span class="dl-check-controls"><button type="button" class="dl-drag-handle" draggable="true" aria-label="拖动调整下载顺序" data-tip="拖动排序：前面的等待任务优先，不中断当前下载">'+ '<svg class="ic dl-grip" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="8" cy="6" r="1.7"/><circle cx="16" cy="6" r="1.7"/><circle cx="8" cy="12" r="1.7"/><circle cx="16" cy="12" r="1.7"/><circle cx="8" cy="18" r="1.7"/><circle cx="16" cy="18" r="1.7"/></svg>' +'</button>'+'<input type="checkbox" class="dl-task-check" aria-label="选择下载任务 ' + esc(t.filename) + '"'+(selPaths.has(t.id)?' checked':'')+'/></span></td>' + "<td class='c-thumb'>" + thumb + "</td><td class='c-file'><div>" + esc(t.filename) + sourceTag + "</div>" +
         (effFull ? '<div class="file-subpath" title="' + esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + '">' +
           esc(effFull + (/[/\\]$/.test(effFull) ? "" : (effFull.includes("\\") || /^[a-z]:/i.test(effFull) ? "\\" : "/")) + t.filename) + "</div>" : "") +
         "</td>" + destCell + "<td class='dl-task-status' data-ef-state='" + esc(t.hash_mismatch ? "error" : t.status) + "'>" + esc(st) + ppBadge + visBadge + (t.hash_mismatch && !t.manual_binding ? '<button type="button" class="btn btn-tiny" data-bind-download="' + esc(t.id) + '" data-tip="仅关联已保存的 C站信息，不修改文件、不代表通过校验">' + _icon('file') + '关联模型信息</button>' : '') + (["done", "error", "canceled"].includes(t.status) ? '<button class="btn btn-tiny task-archive" data-archive-task="' + esc(t.id) + '">' + _icon("clock") + '移入历史</button>' : "") + '<button type="button" class="btn btn-tiny task-evidence" data-dl-evidence="' + esc(t.id) + '" title="' + esc(_tr("downloads.evidenceHint")) + '">' + _icon("info") + esc(_tr("downloads.evidence")) + '</button>' + "</td><td>" + esc(prog) + "</td>" +
-        "<td>" + esc(speed) + "</td><td>" + esc(size) + "</td>" + errCell + "</tr>";
+        "<td>" + speedCell + "</td><td>" + esc(size) + "</td>" + errCell + "</tr>";
     }).join("");
     syncDownloadRows(tbody,rowsHtml);
     rebuildDlBatchFilter(state.dlTasks||[]);
@@ -1772,6 +2243,7 @@ async function dlRefresh(forceFull=false) {
 }
 let dlPollTimer=0;
 async function dlPollLoop() {
+  try { await pollPowerState(); } catch (_) { /* 未就绪 */ }
   try { await dlRefresh(); } catch (_) { /* 未就绪 */ }
   const busy=(state.dlTasks||[]).some(t=>["pending","downloading","retrying"].includes(t.status));
   dlPollTimer=setTimeout(dlPollLoop, busy?1000:5000);
@@ -1862,7 +2334,7 @@ function maybeAskMove(tasks) {
   // 已在下载页/设置里选了「下载目标文件夹」→ 下载完成会自动归位，不再弹窗询问
   if (state.cfg && (state.cfg.download_target_dir || "").trim()) return;
   // 已按类型分流的任务也不再问：它已经在 ComfyUI 的正确目录里，弹窗反而会把本体搬出去
-  const done = tasks.find((t) => t.status === "done" && t.dest_dir && !t.routed_dir && !_moveAsked.has(t.id));
+  const done = tasks.find((t) => t.status === "done" && t.dest_dir && !t.routed_dir && t.source !== "direct" && !_moveAsked.has(t.id));
   if (!done) return;
   _moveAsked.add(done.id);
   _moveAsking = true;
@@ -2125,7 +2597,10 @@ $("#dlTable tbody").addEventListener("contextmenu", (e) => {
     '<button class="ctx-item" data-act="dl_retry">'+_icon('refresh')+'重试此任务</button><hr class="ctx-sep"/>'+
     '<button class="ctx-item" data-act="dl_folder" data-tip="打开资源管理器并选中该文件">打开所在文件夹</button>' +
     '<button class="ctx-item" data-act="dl_copy" data-tip="复制当前文件名">复制文件名</button>' +
-    '<button class="ctx-item" data-act="dl_site" data-tip="在浏览器打开该模型在 C 站的主页">打开C站</button>' +
+    '<button class="ctx-item" data-act="dl_limit" data-tip="' + esc(dlT("downloads.ctxSpeedLimitTip")) + '">' + esc(dlT("downloads.ctxSpeedLimit")) + '</button>' +
+    (t.source === "direct"
+      ? '<button class="ctx-item" data-act="dl_site" data-tip="' + esc(dlT("downloads.ctxOpenDirectTip")) + '">' + esc(dlT("downloads.ctxOpenDirect")) + '</button>'
+      : '<button class="ctx-item" data-act="dl_site" data-tip="' + esc(dlT("downloads.ctxOpenCivitaiTip")) + '">' + esc(dlT("downloads.ctxOpenCivitai")) + '</button>') +
     '<hr class="ctx-sep"/><button class="ctx-item danger" data-act="dl_remove" data-tip="取消此任务，停止写入后清理未完成 .part；已完成模型与历史保留">' + _icon("trash") + '移除此任务</button>';
   menu.style.display = "block";
   const zf = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
@@ -2158,8 +2633,30 @@ $("#ctxMenu").addEventListener("click", async (e) => {
     const r = JSON.parse(await api.call("open_in_folder", full) || "{}");
     setStatus((r && r.ok) ? "已打开所在文件夹" : ((r && r.msg) || "文件不存在或已被移动"));
   } else if (act === "dl_site") {
-    const url = t.url || ("https://" + (state.cfg.site_domain || "civitai.red") + "/models/" + t.filename);
-    api.call("open_url", url);
+    const url = t.source === "direct"
+      ? (t.url || "")
+      : (t.url || ("https://" + (state.cfg.site_domain || "civitai.red") + "/models/" + t.filename));
+    if (url) api.call("open_url", url);
+  } else if (act === "dl_limit") {
+    const { dlg, close } = makeDownloadDialog(dlT("downloads.speedLimitTitle"), "380px");
+    dlg.insertAdjacentHTML("beforeend",
+      '<label class="dl-field-label" for="slValue">' + esc(dlT("downloads.speedLimitLabel")) + '</label>' +
+      '<input class="input" id="slValue" type="number" min="0" value="' + (Number(t.speed_limit_kb) || 0) + '"/>' +
+      '<p class="dl-dialog-hint">' + esc(dlT("downloads.speedLimitHint")) + '</p>' +
+      '<div class="rd-actions"><button type="button" class="btn" id="slCancel">' + esc(dlT("common.cancel")) + '</button>' +
+      '<button type="button" class="btn btn-primary" id="slOk">' + esc(dlT("downloads.speedLimitSave")) + '</button></div>');
+    const input = dlg.querySelector("#slValue");
+    input.focus();
+    input.select();
+    dlg.querySelector("#slCancel").addEventListener("click", close);
+    dlg.querySelector("#slOk").addEventListener("click", async () => {
+      const kb = Math.max(0, Math.floor(Number(input.value) || 0));
+      const raw = await api.call("set_task_speed_limit", t.id, kb);
+      const res = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+      setStatus(res.msg || (res.ok ? dlT("downloads.speedLimitSaved") : dlT("downloads.speedLimitFailed")));
+      close();
+      await dlRefresh();
+    });
   }
 });
 
@@ -6892,6 +7389,8 @@ const SETTING_FIELDS = [
   ["下载", "download_rate_limit_kb", "下载限速（KB/s，0=不限）", "number"],
   ["下载", "download_schedule_enabled", "只在指定时段开始下载", "bool"],
   ["下载", "download_schedule", "下载时段（如 00:00-08:00，留空不限）", "text"],
+  [dlT("downloads.categoryDownload"), "clipboard_monitor_enabled", dlT("downloads.settingClipboardLabel"), "bool"],
+  [dlT("downloads.categoryDownload"), "direct_download_categories", dlT("downloads.settingCategoriesLabel"), "bool"],
   ["网络", "download_timeout", "下载超时(秒)", "number"],
   ["网络", "download_retry", "断流自动重试次数", "number"],
   ["网络", "hash_threads", "哈希线程数", "number"],
@@ -7105,6 +7604,8 @@ const SETTING_TIPS = {
   "download_rate_limit_kb": "全局下载限速（KB/s），对所有任务与分段连接生效；0 = 不限速。改小立即生效，改大无需重启。",
   "download_schedule_enabled": "开启后只在下面的时段内开始新任务；已在下载的任务不会被打断，窗口外队列保持等待，时段打开后自动继续。",
   "download_schedule": "本地时间窗口，如 00:00-08:00 或 22:00-06:00（跨午夜）；格式错误按不限处理，避免笔误把下载全锁死。",
+  "clipboard_monitor_enabled": dlT("downloads.settingClipboardTip"),
+  "direct_download_categories": dlT("downloads.settingCategoriesTip"),
   "rename_clean_rules": "下载命名与「改成 C 站名」一键改名时清理符号：ComfyUI 会把文件名里的逗号当成提示词分隔符，导致找不到 lora（如 py,ill,xl 这种名字）。推荐「去逗号」",
   "hash_threads": "计算文件哈希（校验/反向解析用）的线程数",
   "gen_metadata": "下载完成后自动生成 <模型名>.civitai.info / .json 元数据；没有它，模型管理里看不到名称/触发词",
@@ -7455,6 +7956,8 @@ async function init() {
   window.__ready = true;
   refreshDlTarget();
   updateDlScheduleHint();
+  syncClipboardWatchButton();
+  syncPowerActionSelect();
   // 旧主题归一到终末地亮/暗后再首屏绘制。
   normalizeThemeConfig(state.cfg);
   const theme = state.cfg.theme;

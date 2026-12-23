@@ -1,4 +1,4 @@
-# 扩展权限矩阵（Chrome 2.10.0 / Firefox 1.9.3）
+# 扩展权限矩阵（Chrome 2.10.2 / Firefox 1.9.3）
 
 > 固定契约：Chrome 扩展 ID `cljlgpakghbofcdjbimchcmefdfnfdii`（manifest `key` 不删），
 > Firefox `browser_specific_settings.gecko.id = civitai-free-tool@advicesama.github.io`。

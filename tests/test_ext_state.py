@@ -90,6 +90,14 @@ class SanitizeConfigTests(unittest.TestCase):
         self.assertEqual(clean["maxPics"], 100)
         self.assertTrue(any("maxPics" in w for w in warnings))
 
+    def test_intercept_downloads_switch(self):
+        clean, warnings = config.sanitize_ext_config({"interceptDownloads": True})
+        self.assertIs(clean["interceptDownloads"], True)
+        self.assertEqual(warnings, [])
+        clean, warnings = config.sanitize_ext_config({"interceptDownloads": "yes"})
+        self.assertIs(clean["interceptDownloads"], False)
+        self.assertTrue(any("interceptDownloads" in w for w in warnings))
+
 
 class NormalizeInConfigTests(unittest.TestCase):
     def test_empty_ext_config_is_filled(self):

@@ -1,5 +1,5 @@
 /* Account setup gates new online work; offline model management stays usable. */
-const CIVITAI_LOCKED_PAGES = ['download','dlmanager','updates','reverse'];
+const CIVITAI_LOCKED_PAGES = ['updates','reverse'];
 const CIVITAI_KEY_ACTIONS = new Set(['parse_urls','dl_enqueue_url','dl_enqueue_url_sync','dl_submit_url','download_model_dependencies','download_image_models','mm_check_updates','mm_check_update','mm_update_models','rp_start','rp_identify_model','rp_add_paths']);
 let savedApiKeyPresent = null;
 function hasCivitaiKey() {return savedApiKeyPresent ?? !!String(state.cfg?.api_key || '').trim();}
@@ -26,7 +26,14 @@ function apiKeyPrompt() {
   root.addEventListener('keydown',e=>{if(e.key==='Escape'){e.stopPropagation();closeApiKeyPrompt();}if(e.key==='Tab'){const buttons=[...root.querySelectorAll('button')],i=buttons.indexOf(document.activeElement);e.preventDefault();buttons[(i+(e.shiftKey?-1:1)+buttons.length)%buttons.length].focus();}});
 }
 function guardCivitaiAction(method,args) {
-  const protectedAction=CIVITAI_KEY_ACTIONS.has(method)||(method==='dl_action'&&['start','start_all','retry','retry_all'].includes(args[0]));
+  let protectedAction=CIVITAI_KEY_ACTIONS.has(method);
+  if(method==='dl_action'&&['start','start_all','retry','retry_all'].includes(args[0])){
+    const st=typeof state!=='undefined'?state:null;
+    const tasks=Array.isArray(st?.dlTasks)?st.dlTasks:[];
+    const ids=Array.isArray(args[2])?args[2]:null;
+    const picked=ids&&ids.length?tasks.filter(t=>ids.includes(String(t.id))):tasks;
+    protectedAction=picked.length===0||picked.some(t=>t.source!=='direct');
+  }
   if(!protectedAction||hasCivitaiKey())return true;
   setStatus('请先填写并保存 Civitai API Key');apiKeyPrompt();return false;
 }
@@ -37,7 +44,7 @@ function refreshApiKeyGates() {
     let gate=page.querySelector('.api-key-gate');
     if(!gate){
       gate=document.createElement('div');gate.className='api-key-gate';
-      gate.innerHTML='<div class="key-setup-card"><div class="key-setup-icon" aria-hidden="true">'+_icon('lock')+'</div><h2>填写 API Key 后解锁</h2><p>批量下载、下载管理、检查更新和反向解析<br/>需要先配置你的 Civitai API Key。</p><ol><li>登录 civitai.red 的账号设置。</li><li>创建 API Key，并复制到软件设置。</li><li>点击“保存设置”，立即解锁。</li></ol><div class="key-setup-actions"><button type="button" class="btn" data-key-account>申请 API Key</button><button type="button" class="btn btn-primary" data-key-settings>前往填写</button></div><small>本地模型浏览、移动与工作流分析仍可使用。<br/>不会删除模型或清空下载历史。</small></div>';
+      gate.innerHTML='<div class="key-setup-card"><div class="key-setup-icon" aria-hidden="true">'+_icon('lock')+'</div><h2>填写 API Key 后解锁</h2><p>检查更新和反向解析<br/>需要先配置你的 Civitai API Key。</p><ol><li>登录 civitai.red 的账号设置。</li><li>创建 API Key，并复制到软件设置。</li><li>点击“保存设置”，立即解锁。</li></ol><div class="key-setup-actions"><button type="button" class="btn" data-key-account>申请 API Key</button><button type="button" class="btn btn-primary" data-key-settings>前往填写</button></div><small>本地模型浏览、移动、工作流分析与直链下载仍可使用。<br/>不会删除模型或清空下载历史。</small></div>';
       page.append(gate);gate.querySelector('[data-key-settings]').onclick=goToApiKeySettings;gate.querySelector('[data-key-account]').onclick=()=>api.call('open_url','https://civitai.red/user/account');
     }
     page.classList.toggle('api-key-locked',locked);gate.hidden=!locked;

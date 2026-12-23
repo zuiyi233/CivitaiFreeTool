@@ -1,7 +1,7 @@
 # 扩展状态所有权上收桌面端 — 契约（v1，已实施）
 
 > 状态：**已实施**（2026-11-01，桌面端 2.10.2 / Chrome 扩展 2.8.2）。起因是 2026-11-01 用户的
-> 「默认浏览器被重置」复发事件：扩展被从浏览器注册表里摘掉，而它的九个用户开关与归档历史只活在浏览器侧，
+> 「默认浏览器被重置」复发事件：扩展被从浏览器注册表里摘掉，而它的十个用户开关与归档历史只活在浏览器侧，
 > 重置一次就可能静默归零。
 > 本文是这批改动的唯一事实源；`docs/ext-archive-contract.md` §历史镜像（:246 :311 :318）与本文冲突处，以本文为准。
 > 尚未验的部分见 §7 末（冻结版 EXE 未重打；「删掉扩展→重新加载→状态自动回来」要等用户重新加载扩展后在真机走一遍）。
@@ -16,21 +16,21 @@
 | 扩展 ID 由 manifest `key` 固定 | `cljlgpakghbofcdjbimchcmefdfnfdii`，换加载路径不变 | `chrome-extension/manifest.json`（`key` 保留） |
 | 重置后注册确实没了 | Chrome 与 Edge 的 `Secure Preferences` 里该 ID 命中数均为 **0**；Edge `Preferences` 只剩 `extensions/pinned_extensions[9]` 残留 | 本次实测（`%LOCALAPPDATA%\{Google\Chrome,Microsoft\Edge}\User Data\Default`） |
 | 数据目录没跟着没 | Edge 的 `Local Extension Settings/<id>` 仍在，1.5 MB，最后写入当天 08:17；Chrome 侧该目录不存在 | 同上 |
-| 九个开关无服务端副本 | 桌面 `/api/archive/config` 只回 `archive_root` 与 `download_dir` | `webui.py:4975` `archive_config()` |
-| 九个开关**没有任何 UI 能改** | popup/sidepanel 的控件逐个核对无对应项；两份 manifest 都没有 `options_page`/`options_ui`；`CFT.config.save()` 全仓零调用点 | `popup.html:4-47`、`sidepanel.html:4-45`、`manifest.json:75-80` |
+| 十个开关无服务端副本 | 桌面 `/api/archive/config` 只回 `archive_root` 与 `download_dir` | `webui.py:4975` `archive_config()` |
+| 十个开关**没有任何 UI 能改** | popup/sidepanel 的控件逐个核对无对应项；两份 manifest 都没有 `options_page`/`options_ui`；`CFT.config.save()` 全仓零调用点 | `popup.html:4-47`、`sidepanel.html:4-45`、`manifest.json:75-80` |
 | 历史镜像是只写不读的死端 | `importJson` 定义并导出但零调用方；`idbClear` 只被这条死路径引用；桌面 Python 与 `web/*.js` 对 `_civitai_archive_history` / `civitai_archive_assistant` **0 命中** | `lib/history.js:99-129`、`:133`、`lib/idb.js:151` |
 | 磁盘上那份镜像几乎是空的 | `D:\C站\_civitai_archive_history.json` 实测 **1 条**记录，而同期磁盘上已有多个归档窝 | 同上 |
 | Firefox 侧根本没有这套东西 | `firefox-extension/lib/` 只有 5 个文件，无 `config.js`/`history.js`/`idb.js`；`grep CFT.config` = 0；parity 门禁反向断言这个目录「恰好等于那五个」并把归档/`getArchiveConfig`/`offscreen`/`downloads.` 全部列为禁词 | `tests/test_firefox_parity.cjs:275-284`、`:329-330` |
 | `badgeEnabled` 是死键 | 全仓唯一命中就是它的默认值定义，无任何消费者 | `lib/config.js:14` |
 | `autoConfirmDuplicate` 绕过配置模块 | content script 直接 `chrome.storage.local.get('cft_config_v1')`，且 `lib/config.js` 未注入 content_scripts | `content/model-page.js:80-84`、`manifest.json:41-44` |
 
-判据：改动做完后，**把扩展从浏览器里彻底删掉再重新加载，九个开关与归档历史必须自动回来，且不需要用户做任何导入动作**。
+判据：改动做完后，**把扩展从浏览器里彻底删掉再重新加载，十个开关与归档历史必须自动回来，且不需要用户做任何导入动作**。
 
 ## 1. 所有权划分
 
 | 状态 | 权威（改动后） | 缓存（改动后） | 备注 |
 |---|---|---|---|
-| 九个开关 | 桌面 `user_config.json` 的嵌套键 `ext_config` | `chrome.storage.local` 的 `cft_config_v1` | 进 `user_config.json` 而不是新文件：备份、恢复点、审计、数据目录迁移四条既有链路**已经**覆盖它（`app_state.py:30-42`、`data_storage.py:12-13`），另起文件要重新接一遍 |
+| 十个开关 | 桌面 `user_config.json` 的嵌套键 `ext_config` | `chrome.storage.local` 的 `cft_config_v1` | 进 `user_config.json` 而不是新文件：备份、恢复点、审计、数据目录迁移四条既有链路**已经**覆盖它（`app_state.py:30-42`、`data_storage.py:12-13`），另起文件要重新接一遍 |
 | 归档历史 | 桌面 `APP_DIR/ext_archive_history.json`（列表） | IndexedDB `civitai_archive_assistant/history` | 与 `model_archive.json`（桌面「模型归档移动」清单，`webui.py:12146`）是两件事，命名上明确区分，不合并 |
 | 归档落点路径 | 桌面（不变） | 无 | `/api/archive/config` 保持原样，不动语义 |
 | `savedImages` 去重图、`cftModelStatusV1`、`cftEnrichV1`、`cft_dl_logs`、任务守望记账键 | **不上收** | 浏览器侧 | 是缓存/日志，丢了会自愈；上收只增加写放大，不解决任何丢失风险 |
@@ -67,7 +67,7 @@ webui 侧用 `getattr` 防御式注册（`webui.py:972-975` 是既有模板）�
 
 | 端点 | 方向 | 请求 | 返回 | 失败码 |
 |---|---|---|---|---|
-| `GET /api/ext/config` | 读 | — | `{ok, source:"desktop", config:{九个键（已钳制）}, app_version}` | 未就绪 500 |
+| `GET /api/ext/config` | 读 | — | `{ok, source:"desktop", config:{十个键（已钳制）}, app_version}` | 未就绪 500 |
 | `POST /api/ext/config` | 写 | `{patch:{k:v,…}}`，≤8 KiB | `{ok, config:{合并后的全量}, warnings:[…]}` | 400 格式错 / 403 非扩展来源 / 413 超限 |
 | `POST /api/ext/history/append` | 写 | 单条记录，≤16 KiB | `{ok, total, changed:bool}` | 同上 |
 | `GET /api/ext/history?limit=` | 读 | `limit` 默认 500、上限 2000 | `{ok, records:[…], total}` | 400 非法 limit |
@@ -116,7 +116,7 @@ storage，改后一边改了另一边下次拉取就跟着变）。这是所有�
 
 ## 6. 明确不做
 
-- 不给九个开关加扩展内 UI（今天没有 UI，加 UI 是另一件事；本期只解决「存哪儿」）。
+- 不给十个开关加扩展内 UI（今天没有 UI，加 UI 是另一件事；本期只解决「存哪儿」）。
 - 不删 `badgeEnabled` 死键：它进白名单登记为「无消费者」，删键属于另一个决定。
 - 不动 Firefox 扩展，也不给它 bump 版本：FF 侧无 `config.js`/`history.js`/`idb.js`，且 parity 门禁
   （`tests/test_firefox_parity.cjs:283-284`、`:329-330`）会直接把「FF 有归档能力」这件事判成失败。
@@ -136,7 +136,7 @@ storage，改后一边改了另一边下次拉取就跟着变）。这是所有�
   FF parity 门禁与既有 .cjs 全绿。
 - **真机（这是本契约的主判据）**：跑一次归档攒出 ≥1 条历史 → 把扩展从 Edge 删除 → 按
   `L:\CivitaiFreeTool-main\.tools\release2632\CivitaiFreeTool-ChromeExtension` 重新加载 →
-  打开弹层确认九个开关与「已归档」状态自动回来，桌面 `ext_archive_history.json` 记录数不减。
+  打开弹层确认十个开关与「已归档」状态自动回来，桌面 `ext_archive_history.json` 记录数不减。
 
 ## 8. 实测结果（2026-11-01）
 
@@ -147,7 +147,7 @@ storage，改后一边改了另一边下次拉取就跟着变）。这是所有�
 - 源码模式起桥真机核对：钳制、告警、幂等、403/413/400、字段白名单逐项符合 §2 §3；
   真实旧镜像（`D:\C站\_civitai_archive_history.json`，1 条）经一次性导入被救回。
 - **冻结包真机**（`.tools\smoke_all` 隔离副本，`preflight` 断言写入点、正式数据目录未被触碰）：
-  `GET /api/ext/config` 回九个键与 `source=desktop`（证明 `ext_state` 进了包）、钳制与告警与源码模式一致、
+  `GET /api/ext/config` 回十个键与 `source=desktop`（证明 `ext_state` 进了包）、钳制与告警与源码模式一致、
   网页来源 403、超 8 KiB 413 带 `limit_bytes`、重放旧 `archiveTime` 得 `changed=0`、`cookie` 不落盘；
   同批 5 个前端资源字节一致、MCP `--selftest` 与 `limits`/`config-roundtrip` 门禁通过。
 - **未验**：§7 那条主判据「删掉扩展 → 重新加载 → 状态自动回来」要等用户重新加载扩展后走真机

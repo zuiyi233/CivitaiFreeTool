@@ -8,17 +8,17 @@
 
 > 免费的 Civitai / HuggingFace 模型下载与本地模型管理工作台；本仓库是保留本地功能并同步上游兼容改进的 fork。
 
-![Version](https://img.shields.io/badge/version-2.13.14-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.10.1-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
+![Version](https://img.shields.io/badge/version-2.13.15-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.10.2-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
 
-[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.14](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.14) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
+[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.15](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.15) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
 
 ## 当前工作台
 
-**本地稳定轨：桌面 2.13.14 · Chrome 扩展 2.10.1 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
+**本地稳定轨：桌面 2.13.15 · Chrome 扩展 2.10.2 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
 
 | 能力 | 当前功能 |
 | --- | --- |
-| 收集与归档 | 批量链接、批次限速与逐条对账、断点续传、并发下载、SHA256 校验、多文件版本选择、自动分类与下载历史；下载管理支持按状态/失败原因/批次筛选、按类多选移除/归档与批量重试（大量 429 自动错峰放行），历史支持跨页多选与批量清理；资产真相账本区分“已校验/有文件/失败” |
+| 收集与归档 | 批量链接、任意 HTTP(S) 直链下载、新建下载对话框、抓取页面链接、拖放/导入导出链接、剪贴板监控、完成后关机/睡眠/休眠、单任务限速与速度曲线、断点续传、并发下载、SHA256 校验、多文件版本选择、自动分类与下载历史；下载管理支持按状态/失败原因/批次筛选、按类多选移除/归档与批量重试（大量 429 自动错峰放行），历史支持跨页多选与批量清理；资产真相账本区分“已校验/有文件/失败” |
 | 图片归档 | 扩展 SAVE 单图/视频保存到 `<归档根目录或下载目录>/Images`，桌面端独立页展示保存位置、缩略图、提示词与模型信息，支持搜索、打开图片、在文件夹中显示与打开目录；保存成功提示真实落盘路径 |
 | 模型管理 | 多目录扫描、瀑布流/方格/列表、收藏筛选、改名翻译、移动整理、更新检查/白名单/订阅；新版本只通知，不自动下载 |
 | 空间与检索 | 存储中心按内容哈希预览跨目录重复副本，回收走系统回收站并可整批撤销；统一离线 FTS 覆盖模型提示词、媒体标签、工作流文本与下载失败原因，结果解释命中字段 |
@@ -28,7 +28,7 @@
 | ComfyUI 选图 / LoRA | [图像选择器](comfyui_plugins/cft-image-picker/README.md)从参考图库/资源库选图；[LoRA 选择器](comfyui_plugins/cft-lora-picker/README.md)可视化搜索、多选和展开标准链 |
 | 模型处置 | 持久标记永久买断（¥）与 Early Access 未解锁（E），扩展列表/徽章/弹层同步显示，EA 到期自动回落 |
 | 工作流分析 | 解析 ComfyUI JSON/PNG、Forge/A1111 参数、提示词和模型引用；2D 连线与 3D 沙盘只读展示 |
-| 扩展工作台 | 当前页/批量标签页提交、本机下载状态、侧栏、更新检查、完成通知、归档与参考图收藏；单图 SAVE 提示真实保存路径并支持点击定位；模型列表每张可见卡片显示下载状态徽章，底部聚合条可一键发送本页未下载；多模型标签页隐藏时停表、心跳只查过期模型；资源库按 80 条服务端分页 |
+| 扩展工作台 | 当前页/批量标签页提交、本机下载状态、侧栏、更新检查、完成通知、归档与参考图收藏；可接管浏览器 HTTP(S) 下载并交给桌面端直链下载（默认关闭），链接右键可「用 CivitaiFreeTool 下载此链接」；单图 SAVE 提示真实保存路径并支持点击定位；模型列表每张可见卡片显示下载状态徽章，底部聚合条可一键发送本页未下载；多模型标签页隐藏时停表、心跳只查过期模型；资源库按 80 条服务端分页 |
 | AI 接入 | MCP、OpenAPI、SSE、CLI、webhook、Skill 与 HTTP；本机桥接、最小权限和显式确认边界 |
 | 外观与性能 | 亮暗主题、字体回退、卡片外观、快捷键、四档性能、前后台降占用与缓存 |
 
@@ -49,7 +49,7 @@
 1. 从 [fork Releases](https://github.com/zuiyi233/CivitaiFreeTool/releases) 下载版本号 EXE 或 Windows 便携 ZIP。
 2. 解压到个人可写目录，运行 `CivitaiFreeToolWeb.exe`。默认启动软件窗口，失败才按兜底开关打开浏览器；也可在设置中改为浏览器启动。便携 ZIP 同目录带 `CivitaiFreeToolCLI.exe` 与 `CivitaiFreeToolMCP.exe`。
 3. 设置下载目录、模型管理目录；如需要，在 C 站账户中申请 API Key 后填写。它不是使用本地模型管理的前提。
-4. 粘贴 Civitai / HuggingFace 链接进行下载，或扫描已有模型。
+4. 粘贴 Civitai / HuggingFace / 任意 HTTP(S) 直链进行下载，或扫描已有模型。
 
 **更新已有安装只替换 EXE，保留配置、任务、历史和缓存。** 软件信息默认存放在 EXE 旁，可在「设置 → 目录」迁移到个人目录；不要把配置目录当作临时文件删除。
 
@@ -73,7 +73,9 @@ Release 同时附带两款扩展 ZIP，`manifest.json` 在压缩包根目录。*
 
 ## 下载、整理与安全边界
 
-- 多链接批量解析、断点续传、并发下载、暂停/重试；SHA256 校验，拒绝把 HTML 错误页面当成模型。
+- 多链接批量解析、任意 HTTP(S) 直链下载、断点续传、并发下载、暂停/重试；直链默认按扩展名分类到子目录，同名自动改名不覆盖；SHA256 校验，拒绝把 HTML 错误页面当成模型。
+- 新建下载支持保存目录、Referer/Cookie/UA 与单任务限速；抓取页面链接按类型筛选；剪贴板监控默认关闭；完成后关机/睡眠/休眠为会话级 30 秒倒计时，可取消。
+- 直链下载只对 Civitai 主机附带 API Key，不向任意站点泄露；跨主机重定向剥离 Authorization/Cookie/Referer。
 - 显式 `fileId` 不退回第一项；多文件弹窗可见后才开始默认选择，取消不下载。
 - 多目录扫描、关键词/底模/作者/状态/文件夹筛选、列宽调整及多种排序。
 - 自定义改名、文件名 → C 站名称、文件名翻译；按手动分类、tags 或自定义规则整理。

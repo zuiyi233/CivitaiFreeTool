@@ -3037,6 +3037,53 @@ async function onFinalizeToggle() {
   const g = await sendFinalizeBg('finalizeGet', {});
   renderFinalizeStatus(Object.assign({}, r, g && g.ok ? { last: g.last, pending: g.pending } : {}));
 }
+async function loadInterceptPref() {
+  const box = $('interceptDownloads');
+  if (!box) return;
+  const cfgApi = globalThis.CFT && globalThis.CFT.config;
+  if (!cfgApi) { box.disabled = true; return; }
+  try {
+    const cfg = await cfgApi.load();
+    box.checked = cfg.interceptDownloads === true;
+    box.disabled = false;
+  } catch (_) {
+    box.disabled = true;
+  }
+}
+async function onInterceptToggle() {
+  const box = $('interceptDownloads');
+  if (!box) return;
+  const cfgApi = globalThis.CFT && globalThis.CFT.config;
+  if (!cfgApi) return;
+  const wanted = box.checked === true;
+  box.disabled = true;
+  const status = $('interceptStatus');
+  try {
+    const cfg = await cfgApi.save({ interceptDownloads: wanted });
+    box.checked = cfg.interceptDownloads === true;
+    if (status) {
+      status.textContent = wanted
+        ? '已开启：浏览器下载会交给 CFT；CFT 未连接时自动恢复浏览器下载。'
+        : '已关闭：浏览器下载保持原样。';
+      status.hidden = false;
+    }
+    try {
+      const r = await fetch(BRIDGE + '/api/ext/config', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ patch: { interceptDownloads: wanted } }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d && d.ok && d.config && typeof cfgApi.desktopApply === 'function') {
+        await cfgApi.desktopApply(d.config);
+      }
+    } catch (_) { /* 离线时保留本地值，下次同步会推给桌面 */ }
+  } catch (e) {
+    box.checked = !wanted;
+    if (status) { status.textContent = '保存失败：' + String((e && e.message) || e); status.hidden = false; }
+  } finally {
+    box.disabled = false;
+  }
+}
 async function loadMediaCleanupPolicy() {
   const box = $('mediaCleanupAuto');
   if (!box) return;
@@ -3631,6 +3678,9 @@ document.addEventListener('DOMContentLoaded',async()=>{
     const finalizeAuto = $('finalizeAuto');
     if (finalizeAuto) finalizeAuto.onchange = onFinalizeToggle;
     await loadFinalizePrefs();
+    const interceptBox = $('interceptDownloads');
+    if (interceptBox) interceptBox.onchange = onInterceptToggle;
+    await loadInterceptPref();
   }
   catch(e){console.error('CFT 扩展初始化失败', e);$('feedback').textContent='扩展初始化失败，请重新加载';}
   startPolling();
@@ -3641,7 +3691,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) stopPolling();
   else {
-    startPolling(); status(); void checkPageHealth(); void refreshStatusStrip(); void loadFinalizePrefs();
+    startPolling(); status(); void checkPageHealth(); void refreshStatusStrip(); void loadFinalizePrefs(); void loadInterceptPref();
     if (!online) health();
     pollArchBatch();
     if ((taskState.items || []).length) { pollTasks(); startTaskPolling(); }

@@ -9,6 +9,8 @@
   **handler 至少收得住 (url, dest_subdir) 两参**——归档桥的 sendModelToSoftware 靠第二个参数
   把模型文件落进 <归档根>/<目录名>/。handler 自己额外声明了 `caps` 关键字时，桥把请求体里的
   caps 数组原样带进去（按签名探测，绝不给两参老 handler 硬塞第三参——v2.6.30 就是这么整条链 500 的）。
+- POST /api/download/direct：任意 HTTP(S) 直链（扩展「接管浏览器下载」/右键下载），
+  校验 http/https 后调用 webui.Api.dl_submit_direct_from_bridge，不要求 Civitai API Key。
 - 能力协商：请求体可选 `caps: ["bundle"]`。**只有扩展声明了 bundle 能力，桌面端才允许按类型分流**
   （分流后模型本体进 ComfyUI 目录，附属文件必须靠 bundle 令牌才能跟着走；老扩展只会把附属文件
   按 destSubdir 写回 <归档根>/<目录名>，届时本体与归档分家——正是用户投诉的「没归档」现场）。
@@ -66,6 +68,7 @@ _lock = threading.Lock()
 _server = None
 _version = ""
 _handler = None        # def download_url(url, dest_subdir="") -> dict（同步返回，如 {"started": True}）
+_direct_download_fn = None  # def direct_download(url, referrer="", filename="") -> dict（任意 HTTP(S) 直链）
 _api = None            # webui.Api 实例：浏览器模式 RPC 用
 _web_root = ""         # 界面文件根目录（浏览器模式）
 _last_seen = 0.0       # 页面最后一次请求时间（心跳）
@@ -534,6 +537,15 @@ def set_reveal_handler(fn):
     """
     global _reveal_fn
     _reveal_fn = fn
+
+
+def set_direct_download_handler(fn):
+    """注册任意 HTTP(S) 直链下载入口（webui.Api.dl_submit_direct_from_bridge）。
+
+    与归档/模型下载同一注册风格：桥层不 import webui，只做 URL 形状校验。
+    """
+    global _direct_download_fn
+    _direct_download_fn = fn
 
 
 def set_archive_handlers(config_fn=None, write_fn=None, done_fn=None, check_fn=None):
@@ -2459,6 +2471,53 @@ class _Handler(BaseHTTPRequestHandler):
                     "hint": "会话已持久化；扩展下一次上报时逐条执行"})
         return self._json(200, out, origin)
 
+    def _handle_direct_download(self, origin):
+        """POST /api/download/direct：扩展接管浏览器下载 / 右键直链下载。"""
+        fn = _direct_download_fn
+        if not callable(fn):
+            return self._json(503, {"ok": False, "msg": "桌面端版本过旧，不支持直链下载；请升级 CivitaiFreeTool"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > 64 * 1024:
+            self._drain_rejected_body(length, 64 * 1024)
+            return self._json(413, {"ok": False, "msg": "请求过大"}, origin)
+        try:
+            raw = self.rfile.read(length) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict):
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        url = str(data.get("url") or "").strip()
+        if not url:
+            return self._json(400, {"ok": False, "msg": "链接不能为空"}, origin)
+        if len(url) > 4096:
+            return self._json(400, {"ok": False, "msg": "链接过长"}, origin)
+        try:
+            parsed = urlsplit(url)
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "链接格式错误"}, origin)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+            return self._json(400, {"ok": False, "msg": "仅支持 http/https 直链"}, origin)
+        referrer = str(data.get("referrer") or data.get("referer") or "").strip()[:2000]
+        filename = str(data.get("filename") or "").strip()[:300]
+        try:
+            result = fn(url, referrer=referrer, filename=filename)
+        except TypeError:
+            try:
+                result = fn(url)
+            except Exception as e:
+                return self._json(500, {"ok": False, "msg": "下载启动失败: %s" % str(e)[:120]}, origin)
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": "下载启动失败: %s" % str(e)[:120]}, origin)
+        if not isinstance(result, dict):
+            result = {"ok": bool(result)}
+        if result.get("ok") is False:
+            return self._json(400, result, origin)
+        return self._json(200, {"ok": True, "msg": "已开始下载", **result}, origin)
+
     def _handle_download_batch(self, origin, method):
         api = _api
         if method == "GET":
@@ -3022,6 +3081,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._handle_assets_reconcile(origin)
         if path == "/api/download/batch":
             return self._handle_download_batch(origin, "POST")
+        if path == "/api/download/direct":
+            return self._handle_direct_download(origin)
         if path == "/api/ext/tabs/close":
             return self._handle_ext_tabs_close(origin)
         if path == "/api/ext/tabs/cleanup":

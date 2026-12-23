@@ -322,7 +322,7 @@ dry-run 响应：`{ok, dry_run:true, count, will_close:[{tabId,windowId,kind,mod
 
 | 端点 | 谁能用 | 语义 |
 |---|---|---|
-| `GET /api/ext/config` | 来源白名单内均可读 | 回九个开关的钳制值 + `app_version`；扩展 SW 醒来拉一次，限流 10 分钟 |
+| `GET /api/ext/config` | 来源白名单内均可读 | 回十个开关的钳制值 + `app_version`；扩展 SW 醒来拉一次，限流 10 分钟 |
 | `POST /api/ext/config` | 仅浏览器扩展来源，≤8 KiB | `{patch:{…}}` 按键合并；非法值只废自己那一项并回 `warnings` |
 | `POST /api/ext/history/append` | 仅浏览器扩展来源，≤16 KiB | 一条或一小批归档记录，`modelId@modelVersionId` 幂等、新 `archiveTime` 胜 |
 | `GET /api/ext/history?limit=` | 来源白名单内均可读 | `limit` 默认 500、上限 2000；本地 IndexedDB 为空时扩展用它回填 |

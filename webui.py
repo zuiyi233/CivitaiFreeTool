@@ -21,7 +21,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.14"
+APP_VERSION = "2.13.15"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
@@ -37,6 +37,7 @@ DOWNLOAD_HISTORY_MTIME_SKEW_SECONDS = 120.0
 # 批量重试 429 时按两两一组错峰放行，避免上百条任务同时冲击 C 站。
 DL_RETRY_STAGGER_THRESHOLD = 3
 DL_RETRY_STAGGER_SECONDS = 2.0
+POWER_COUNTDOWN_S = 30.0
 
 from functools import wraps
 
@@ -1348,6 +1349,9 @@ class Api:
         # 浏览器桥：Chrome 扩展一键下载当前页面（127.0.0.1 本地 HTTP，静默失败）
         # from_bridge 版要多收一个 caps（能力协商：对面能不能吃 bundle 令牌决定要不要分流）
         browser_bridge.set_download_handler(self.dl_submit_url_from_bridge)
+        _set_direct = getattr(browser_bridge, "set_direct_download_handler", None)
+        if callable(_set_direct):
+            _set_direct(self.dl_submit_direct_from_bridge)
         browser_bridge.set_api(self)     # 浏览器模式：/api/rpc 的方法调用目标
         _set_cover = getattr(browser_bridge, "set_cover_handler", None)
         if callable(_set_cover):
@@ -3208,6 +3212,424 @@ class Api:
     def get_parse_state(self):
         return getattr(self, "_parse_state", {"running": False, "items": [], "finished": False})
 
+    # ---------------- 通用直链下载 / 剪贴板 / 完成后动作 / 页面抓取 ----------------
+    @staticmethod
+    def _valid_direct_url(url):
+        try:
+            parts = urllib.parse.urlsplit(str(url or "").strip())
+        except Exception:
+            return False
+        return (parts.scheme in ("http", "https") and bool(parts.hostname)
+                and not parts.username and not parts.password)
+
+    def add_direct_downloads(self, urls, options=None):
+        """把任意 HTTP(S) 直链加入下载队列（不要求 Civitai API Key）。"""
+        import concurrent.futures
+        if isinstance(urls, str):
+            urls = [line.strip() for line in urls.splitlines() if line.strip()]
+        if not isinstance(urls, (list, tuple)):
+            urls = []
+        cleaned = []
+        for item in urls:
+            value = str(item or "").strip()
+            if value and value not in cleaned:
+                cleaned.append(value)
+        if not cleaned:
+            return {"ok": False, "started": False, "msg": "没有链接", "items": [], "added": 0, "failed": 0}
+        if len(cleaned) > 100:
+            return {"ok": False, "started": False, "msg": "单次最多添加 100 条直链",
+                    "items": [], "added": 0, "failed": 0}
+        if isinstance(options, str):
+            try:
+                options = json.loads(options or "{}")
+            except (TypeError, ValueError):
+                options = {}
+        opts = options if isinstance(options, dict) else {}
+        explicit_dest = str(opts.get("dest_dir") or "").strip()
+        if explicit_dest:
+            explicit_dest = os.path.abspath(explicit_dest)
+            try:
+                os.makedirs(explicit_dest, exist_ok=True)
+            except OSError as exc:
+                return {"ok": False, "started": False, "items": [], "added": 0, "failed": 0,
+                        "msg": "无法创建保存目录：%s" % str(exc)[:120]}
+            if not os.path.isdir(explicit_dest) or not os.access(explicit_dest, os.W_OK):
+                return {"ok": False, "started": False, "items": [], "added": 0, "failed": 0,
+                        "msg": "保存目录不可写：%s" % explicit_dest}
+        target, target_err = self._download_target_state()
+        if target_err and not explicit_dest:
+            return {"ok": False, "started": False, "items": [], "added": 0, "failed": 0,
+                    "msg": target_err + "；请重新选择或清空下载目标文件夹后再试"}
+        base_dir = explicit_dest or target or str(self.cfg.get("download_dir") or "").strip()
+        if not base_dir:
+            return {"ok": False, "started": False, "items": [], "added": 0, "failed": 0,
+                    "msg": "没有可用的下载目录，请先在设置里选择下载目录"}
+        referer = str(opts.get("referer") or "").strip()[:2000]
+        cookie = str(opts.get("cookie") or "").strip()[:8000]
+        user_agent = str(opts.get("user_agent") or "").strip()[:500]
+        try:
+            speed_limit_kb = max(0, min(1048576, int(float(opts.get("speed_limit_kb") or 0))))
+        except (TypeError, ValueError, OverflowError):
+            speed_limit_kb = 0
+        single_filename = ""
+        if len(cleaned) == 1 and str(opts.get("filename") or "").strip():
+            single_filename = downloader.sanitize_direct_filename(str(opts.get("filename")).strip())
+        probe_headers = {}
+        if referer:
+            probe_headers["Referer"] = referer
+        if cookie:
+            probe_headers["Cookie"] = cookie
+        if user_agent:
+            probe_headers["User-Agent"] = user_agent
+
+        def probe_one(value):
+            return downloader.probe_direct_url(value, self.cfg, probe_headers, timeout=15)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(cleaned))) as pool:
+            probes = list(pool.map(probe_one, cleaned))
+        batch = {"batch_id": uuid.uuid4().hex, "batch_started_at": time.time()}
+        categories_enabled = self.cfg.get("direct_download_categories", True) is not False
+        active_urls = set()
+        try:
+            for task in list(self.dl.tasks):
+                if getattr(task, "status", "") in (downloader.ST_PENDING, downloader.ST_DOWNLOADING,
+                                                   downloader.ST_RETRYING, downloader.ST_PAUSED):
+                    active_urls.add(str((task.info or {}).get("url") or task.url or ""))
+        except Exception:
+            pass
+        items, added, failed = [], 0, 0
+        for value, probe in zip(cleaned, probes):
+            if not self._valid_direct_url(value):
+                failed += 1
+                items.append({"url": value, "ok": False, "msg": "仅支持 http/https 链接（不支持账号密码内嵌）"})
+                continue
+            if value in active_urls:
+                failed += 1
+                items.append({"url": value, "ok": False, "skipped": True, "msg": "已在下载队列中"})
+                continue
+            filename = single_filename or probe.get("filename") or downloader.sanitize_direct_filename(
+                downloader.filename_from_url(value) or "download.bin")
+            category = downloader.direct_category_for(filename)
+            dest = explicit_dest or (os.path.join(base_dir, category) if categories_enabled else base_dir)
+            blockers, warnings = self._download_placement_check(
+                dest, filename, probe.get("size") or 0, bool(probe.get("size")), for_direct=True)
+            if blockers:
+                failed += 1
+                items.append({"url": value, "ok": False, "msg": "；".join(blockers),
+                              "dest_dir": dest, "category": category})
+                continue
+            info = {**batch, "source": "direct", "direct": True, "url": value,
+                    "final_url": probe.get("final_url") or value,
+                    "site": urllib.parse.urlsplit(value).hostname or "",
+                    "category": category, "dest_explicit": True, "warnings": warnings}
+            if referer:
+                info["referer"] = referer
+            if cookie:
+                info["cookie"] = cookie
+            if user_agent:
+                info["user_agent"] = user_agent
+            if speed_limit_kb:
+                info["speed_limit_kb"] = speed_limit_kb
+            if probe.get("error"):
+                info["probe_error"] = probe["error"]
+            task = downloader.DownloadTask(url=value, dest_dir=dest, filename=filename,
+                                           expected_sha256="", info=info)
+            if probe.get("size"):
+                task.total = int(probe["size"])
+            try:
+                self.dl.add_task(task)
+            except Exception as exc:
+                failed += 1
+                items.append({"url": value, "ok": False, "msg": "入队失败：%s" % str(exc)[:120]})
+                continue
+            added += 1
+            msg = "已加入: %s" % filename
+            if warnings:
+                msg += "（注意：%s）" % "；".join(warnings[:2])
+            if probe.get("error"):
+                msg += "（探测提示：%s）" % probe["error"]
+            items.append({"url": value, "ok": True, "task_id": task.id, "filename": filename,
+                          "dest_dir": dest, "category": category, "size": task.total,
+                          "warnings": warnings, "msg": msg})
+        return {"ok": added > 0, "started": added > 0, "added": added, "failed": failed,
+                "items": items, "msg": ("已加入 %d 条直链" % added) if added else "没有加入任何直链"}
+
+    def dl_submit_direct_from_bridge(self, url, referrer="", filename=""):
+        """浏览器扩展接管下载 / 右键直链下载的桥入口。"""
+        opts = {}
+        if str(referrer or "").strip():
+            opts["referer"] = str(referrer).strip()[:2000]
+        if str(filename or "").strip():
+            opts["filename"] = str(filename).strip()[:300]
+        result = self.add_direct_downloads([url], opts)
+        item = (result.get("items") or [{}])[0]
+        if result.get("added"):
+            self._notify_ext_download_started()
+        return {"ok": bool(result.get("added")), "started": bool(result.get("added")),
+                "msg": item.get("msg") or result.get("msg") or "",
+                "task_id": item.get("task_id", ""), "filename": item.get("filename", ""),
+                "dest_dir": item.get("dest_dir", "")}
+
+    def set_task_speed_limit(self, task_id, kb=0):
+        try:
+            kb = max(0, min(1048576, int(float(kb or 0))))
+        except (TypeError, ValueError, OverflowError):
+            kb = 0
+        task = next((t for t in list(self.dl.tasks) if t.id == str(task_id or "")), None)
+        if task is None:
+            return {"ok": False, "msg": "任务不存在"}
+        if kb > 0:
+            task.info["speed_limit_kb"] = kb
+        else:
+            task.info.pop("speed_limit_kb", None)
+        task._rate_limiter = None
+        task._rate_kbps = 0
+        try:
+            self.dl.save_tasks()
+        except Exception:
+            pass
+        return {"ok": True, "task_id": task.id, "speed_limit_kb": kb,
+                "msg": ("已设置单任务限速 %d KB/s" % kb) if kb else "已取消单任务限速"}
+
+    def _power_state(self):
+        if not hasattr(self, "_power"):
+            self._power = {"action": "none", "armed_at": 0.0, "saw_active": False,
+                           "countdown_until": 0.0, "fired": False, "message": ""}
+        return self._power
+
+    def _power_has_blocking(self):
+        try:
+            tasks = list(getattr(self.dl, "tasks", []) or [])
+        except Exception:
+            tasks = []
+        return any(getattr(t, "status", "") in (downloader.ST_PENDING, downloader.ST_DOWNLOADING,
+                                                 downloader.ST_RETRYING, downloader.ST_PAUSED)
+                   for t in tasks)
+
+    def _ensure_power_monitor(self):
+        thread = getattr(self, "_power_thread", None)
+        if thread is not None and thread.is_alive():
+            return
+        self._power_thread = threading.Thread(target=self._power_monitor_loop, daemon=True)
+        self._power_thread.start()
+
+    def _run_power_command(self, action):
+        import subprocess
+        if sys.platform == "win32":
+            if action == "shutdown":
+                cmd = ["shutdown", "/s", "/t", "0"]
+            elif action == "hibernate":
+                cmd = ["shutdown", "/h"]
+            else:
+                cmd = ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"]
+        elif sys.platform == "darwin":
+            if action == "shutdown":
+                cmd = ["osascript", "-e", 'tell app "System Events" to shut down']
+            else:
+                cmd = ["pmset", "sleepnow"]
+        else:
+            cmd = ["systemctl", "poweroff" if action == "shutdown"
+                   else ("hibernate" if action == "hibernate" else "suspend")]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _power_monitor_loop(self):
+        while True:
+            state = self._power_state()
+            action = state.get("action") or "none"
+            if action == "none" or state.get("fired"):
+                return
+            if self._power_has_blocking():
+                state["saw_active"] = True
+            elif state.get("saw_active"):
+                until = float(state.get("countdown_until") or 0)
+                if until <= 0:
+                    state["countdown_until"] = time.time() + POWER_COUNTDOWN_S
+                elif time.time() >= until:
+                    state["fired"] = True
+                    state["countdown_until"] = 0.0
+                    try:
+                        self._run_power_command(action)
+                        state["message"] = "已执行：%s" % action
+                    except Exception as exc:
+                        state["message"] = "执行失败：%s" % str(exc)[:120]
+                    return
+            time.sleep(0.5)
+
+    def set_power_action(self, action="none"):
+        action = str(action or "none").strip().lower()
+        if action not in ("none", "shutdown", "sleep", "hibernate"):
+            return {"ok": False, "msg": "不支持的完成后动作"}
+        state = self._power_state()
+        state.update({"action": action, "armed_at": time.time(), "saw_active": False,
+                      "countdown_until": 0.0, "fired": False, "message": ""})
+        if action != "none":
+            state["saw_active"] = self._power_has_blocking()
+            self._ensure_power_monitor()
+        return {"ok": True, "action": action,
+                "msg": "队列结束后将执行：%s" % action if action != "none" else "已关闭完成后动作"}
+
+    def cancel_power_action(self):
+        state = self._power_state()
+        state.update({"action": "none", "countdown_until": 0.0, "saw_active": False,
+                      "fired": False, "message": ""})
+        return {"ok": True, "action": "none", "msg": "已取消完成后动作"}
+
+    def get_power_state(self):
+        state = self._power_state()
+        remaining = 0
+        if state.get("countdown_until"):
+            remaining = max(0, int(math.ceil(float(state["countdown_until"]) - time.time())))
+        return {"ok": True, "action": state.get("action") or "none",
+                "countdown_s": remaining, "fired": bool(state.get("fired")),
+                "message": state.get("message") or ""}
+
+    @staticmethod
+    def _extract_http_urls(text):
+        found = []
+        for match in re.finditer(r"https?://[^\s<>\"'`]+", str(text or ""), re.I):
+            url = match.group(0).rstrip(".,;:!?)]}>\"'")
+            if url and url not in found:
+                found.append(url)
+        return found
+
+    def _clipboard_state(self):
+        if not hasattr(self, "_clipboard_watch"):
+            self._clipboard_watch = {"last_text": None, "seen": set()}
+        return self._clipboard_watch
+
+    def get_clipboard_candidate(self):
+        state = self._clipboard_state()
+        if self.cfg.get("clipboard_monitor_enabled") is not True:
+            state["last_text"] = None
+            return {"ok": True, "enabled": False, "urls": []}
+        try:
+            text = self.get_clipboard() or ""
+        except Exception:
+            text = ""
+        if state["last_text"] is None:
+            state["last_text"] = text
+            return {"ok": True, "enabled": True, "urls": []}
+        if text == state["last_text"]:
+            return {"ok": True, "enabled": True, "urls": []}
+        state["last_text"] = text
+        fresh = []
+        for url in self._extract_http_urls(text):
+            if url in state["seen"]:
+                continue
+            state["seen"].add(url)
+            fresh.append(url)
+        if len(state["seen"]) > 500:
+            state["seen"] = set(list(state["seen"])[-300:])
+        return {"ok": True, "enabled": True, "urls": fresh[:10], "count": len(fresh)}
+
+    def dismiss_clipboard_urls(self, urls=None):
+        state = self._clipboard_state()
+        for url in (urls or []):
+            if isinstance(url, str) and url.strip():
+                state["seen"].add(url.strip())
+        return {"ok": True}
+
+    def grab_page_links(self, url, filter=""):
+        """抓取页面里的可下载链接（<a>/<video>/<audio>/<source>），按类型筛选。"""
+        import urllib.request
+        from html.parser import HTMLParser
+        url = str(url or "").strip()
+        if not self._valid_direct_url(url):
+            return {"ok": False, "msg": "请输入有效的 http/https 页面地址", "links": []}
+        proxy = self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None
+        opener = civitai_api.build_opener(proxy, self.cfg.get("ssl_verify", True))
+        req = urllib.request.Request(url, headers={
+            "User-Agent": downloader.DIRECT_UA,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        })
+        try:
+            with opener.open(req, timeout=20) as resp:
+                final_url = resp.geturl() or url
+                content_type = str(resp.headers.get("Content-Type") or "")
+                raw = resp.read(2 * 1024 * 1024 + 1)
+        except Exception as exc:
+            return {"ok": False, "msg": "抓取失败：%s" % str(exc)[:160], "links": []}
+        if len(raw) > 2 * 1024 * 1024:
+            raw = raw[:2 * 1024 * 1024]
+        charset = "utf-8"
+        match = re.search(r"charset=([\w-]+)", content_type, re.I)
+        if match:
+            charset = match.group(1)
+        try:
+            text = raw.decode(charset, "replace")
+        except Exception:
+            text = raw.decode("utf-8", "replace")
+
+        class _LinkParser(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.links = []
+                self.title = ""
+                self._in_title = False
+                self._href = None
+                self._text = []
+
+            def handle_starttag(self, tag, attrs):
+                tag = tag.lower()
+                if tag == "title":
+                    self._in_title = True
+                if tag == "a":
+                    href = dict(attrs).get("href")
+                    if href:
+                        self._href = href
+                        self._text = []
+                elif tag in ("video", "audio", "source"):
+                    src = dict(attrs).get("src")
+                    if src:
+                        self.links.append((src, ""))
+
+            def handle_data(self, data):
+                if self._in_title:
+                    self.title += data
+                if self._href is not None:
+                    self._text.append(data)
+
+            def handle_endtag(self, tag):
+                tag = tag.lower()
+                if tag == "title":
+                    self._in_title = False
+                if tag == "a" and self._href is not None:
+                    self.links.append((self._href, " ".join("".join(self._text).split())))
+                    self._href = None
+                    self._text = []
+
+        parser = _LinkParser()
+        try:
+            parser.feed(text)
+        except Exception:
+            pass
+        wanted = str(filter or "").strip().lower()
+        links, seen = [], set()
+        for href, label in parser.links:
+            href = str(href or "").strip()
+            if not href or href.startswith(("#", "javascript:", "mailto:", "data:", "blob:")):
+                continue
+            absolute = urllib.parse.urljoin(final_url, href)
+            try:
+                parts = urllib.parse.urlsplit(absolute)
+            except Exception:
+                continue
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                continue
+            absolute = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+            if absolute in seen:
+                continue
+            seen.add(absolute)
+            name = downloader.filename_from_url(absolute) or ""
+            category = downloader.direct_category_for(name) if name else "Other"
+            if wanted and wanted != "all" and category.lower() != wanted:
+                continue
+            links.append({"url": absolute, "text": label[:200], "filename": name, "category": category})
+            if len(links) >= 500:
+                break
+        return {"ok": True, "page_url": url, "final_url": final_url,
+                "title": " ".join(parser.title.split())[:200], "links": links, "total": len(links)}
+
     # ---------------- 下载管理 ----------------
     def _asset_state_path(self):
         return os.path.join(config.APP_DIR, "asset_state.json")
@@ -3335,6 +3757,10 @@ class Api:
             "verification_status": t.verification_status,
             "manual_binding": download_binding.binding_matches(t),
             "url": (t.info or {}).get("url", ""),
+            "source": str((t.info or {}).get("source") or ("civitai" if ((t.info or {}).get("model_id") or (t.info or {}).get("version_id")) else "")),
+            "speed_limit_kb": int((t.info or {}).get("speed_limit_kb") or 0),
+            "category": str((t.info or {}).get("category") or ""),
+            "site": str((t.info or {}).get("site") or ""),
             "model_id": str((t.info or {}).get("model_id") or ""),
             "version_id": str((t.info or {}).get("version_id") or ""),
             "modelName": (t.info or {}).get("modelName", ""),
@@ -4273,8 +4699,6 @@ class Api:
     def dl_action(self, action, filenames=None, task_ids=None):
         """下载任务动作的唯一后端入口；批量调用返回逐项统计，旧调用方按真值判断仍兼容。"""
         action = str(action or "").strip()
-        if action in ("start", "start_all", "retry", "retry_all") and not str((getattr(self, "cfg", None) or {}).get("api_key") or "").strip():
-            return False
         if action == "remove_completed":
             return self.dl.clear_completed()
         if action == "clear_done":
@@ -4285,14 +4709,22 @@ class Api:
         base = action[:-4] if action.endswith("_all") else action
         if base not in ("start", "pause", "retry", "remove", "archive"):
             return False
+        try:
+            all_tasks = list(self.dl.tasks)
+        except TypeError:
+            all_tasks = []
         if action.endswith("_all"):
-            tasks = list(self.dl.tasks)
+            tasks = all_tasks
         elif task_ids is not None:
             wanted = {str(item) for item in task_ids} if isinstance(task_ids, (list, tuple, set)) else set()
-            tasks = [t for t in self.dl.tasks if t.id in wanted]
+            tasks = [t for t in all_tasks if t.id in wanted]
         else:
             names = {str(item) for item in (filenames or [])}
-            tasks = [t for t in self.dl.tasks if t.filename in names]
+            tasks = [t for t in all_tasks if t.filename in names]
+        if (base in ("start", "retry")
+                and not str((getattr(self, "cfg", None) or {}).get("api_key") or "").strip()
+                and (not tasks or any(not (t.info or {}).get("direct") for t in tasks))):
+            return False
 
         result = {"ok": True, "action": action, "requested": len(tasks),
                   "changed": 0, "skipped": 0, "failed": 0, "items": [],
@@ -10699,10 +11131,11 @@ class Api:
             paths.append(os.path.join(dest, stem + "_video_01.mp4"))
         return max(paths, key=self._path_utf16_len)
 
-    def _download_placement_check(self, dest, filename, size_bytes=0, size_known=False):
+    def _download_placement_check(self, dest, filename, size_bytes=0, size_known=False, for_direct=False):
         """入队前的落点检查：可写、空间、最长路径、模型/ComfyUI 可见性。
 
         返回 (blockers, warnings)。blockers 非空时不入队；未知空间/未知体积只警告。
+        for_direct=True 时跳过模型侧车路径与模型目录可见性提示（直链文件不一定是模型）。
         """
         blockers, warnings = [], []
         dest = str(dest or "").strip()
@@ -10725,21 +11158,23 @@ class Api:
                                    self._fmt_bytes(want + reserve)))
         if filename:
             try:
-                longest = self._download_longest_path(dest, filename)
+                longest = (os.path.join(dest, filename) if for_direct
+                           else self._download_longest_path(dest, filename))
                 units = self._path_utf16_len(longest)
                 if units > 259:
                     blockers.append("落点路径过长：含侧车最长 %d 字符，超过 259；"
                                     "请换更短的目录或缩短文件名" % units)
             except Exception:
                 pass
-        try:
-            roots = [os.path.abspath(r) for r in (self._models_roots() or []) if r]
-            visible = any(path_util.is_within(r, dest) for r in roots)
-            if not visible:
-                warnings.append("落点不在模型管理/ComfyUI 目录内，下载后模型列表和 ComfyUI 可能看不到；"
-                                "可把目录加入模型目录，或启用按类型自动分流")
-        except Exception:
-            pass
+        if not for_direct:
+            try:
+                roots = [os.path.abspath(r) for r in (self._models_roots() or []) if r]
+                visible = any(path_util.is_within(r, dest) for r in roots)
+                if not visible:
+                    warnings.append("落点不在模型管理/ComfyUI 目录内，下载后模型列表和 ComfyUI 可能看不到；"
+                                    "可把目录加入模型目录，或启用按类型自动分流")
+            except Exception:
+                pass
         return blockers, warnings
 
     def _download_batch_space_check(self, files, dest):

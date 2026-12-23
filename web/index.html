@@ -144,7 +144,7 @@
   <section class="page active" id="page-download">
     <div class="card">
       <h2 class="page-title">批量下载</h2>
-      <p class="hint">Civitai / HuggingFace 链接（回车新建一条；支持 <a class="ob-link" href="#" data-url="https://civitai.red/">civitai.red</a> / <a class="ob-link" href="#" data-url="https://civitai.com/">civitai.com</a> / <a class="ob-link" href="#" data-url="https://huggingface.co/login">huggingface.co</a> 仓库或文件直链）</p>
+      <p class="hint">Civitai / HuggingFace / 任意 HTTP(S) 直链（回车新建一条；支持 <a class="ob-link" href="#" data-url="https://civitai.red/">civitai.red</a> / <a class="ob-link" href="#" data-url="https://civitai.com/">civitai.com</a> / <a class="ob-link" href="#" data-url="https://huggingface.co/login">huggingface.co</a> 仓库或文件直链；其它链接自动按直链下载）</p>
       <div class="dl-target-row" id="dlTargetRow" data-tip="下载落地文件夹：对还没开始的任务生效（已开始的在完成后自动归位）；选了以后不再弹窗询问">
         <span class="dl-target-label">保存到：</span>
         <span class="dl-target-path" id="dlTargetPath">默认下载目录</span>
@@ -155,8 +155,13 @@
       <div id="urlRows" class="url-rows"></div>
       <div class="btn-row">
         <button class="btn btn-primary" id="btnParse"><span class="emj">🔍</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-search"/></svg>解析并加入下载队列</button>
+        <button class="btn" id="btnNewDownload" data-i18n-title="downloads.newDownloadHint" title="打开新建下载：任意 HTTP(S) 直链、保存目录、Referer/Cookie 与单任务限速"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="downloads.newDownload">新建下载</span></button>
+        <button class="btn" id="btnGrabLinks" data-i18n-title="downloads.grabLinksHint" title="抓取网页里的可下载链接，按类型筛选后批量加入队列"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-globe"/></svg><span data-i18n="downloads.grabLinks">抓取页面链接</span></button>
+        <button class="btn" id="btnImportLinks" data-i18n-title="downloads.importLinksHint" title="从文本文件导入链接（每行一条）"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-upload"/></svg><span data-i18n="downloads.importLinks">导入链接</span></button>
+        <button class="btn" id="btnClipboardWatch" aria-pressed="false" data-i18n-title="downloads.clipboardWatchHint" title="开启后监控剪贴板：复制 http(s) 链接时在右下角提示下载"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-copy"/></svg><span data-i18n="downloads.clipboardWatch">剪贴板监控</span></button>
         <button class="btn" id="btnPaste" data-tip="读取剪贴板中的链接并加入下载列表"><span class="emj">📋</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-copy"/></svg>粘贴剪贴板链接</button>
         <button class="btn" id="btnClearUrls" data-tip="清空所有待解析的链接"><span class="emj">🗑️</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-trash"/></svg>清空全部</button>
+        <input type="file" id="dlImportFile" accept=".txt,.csv,.lst,.json,text/plain" hidden/>
       </div>
       <div class="log" id="parseLog"></div>
     </div>
@@ -180,6 +185,18 @@
         <button class="btn" id="dlArchiveSel" data-tip="只把已结束任务移入下载历史，保留模型文件"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="downloads.archive">移入历史</span></button>
         <button class="btn" id="dlRemoveSel"><span class="emj">🗑️</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-trash"/></svg><span data-i18n="downloads.removeSelected">移除</span></button>
         <button class="btn" id="dlRemoveCompleted" data-tip="只从任务列表移除已完成项；保留下载历史和模型文件，不影响其它状态"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-check"/></svg>移除已完成</button>
+        <button class="btn" id="dlExportList" data-i18n-title="downloads.exportLinksHint" title="把当前任务列表里的链接导出为文本文件（每行一条，可再次导入）"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="downloads.exportLinks">导出列表</span></button>
+      </div>
+      <div class="dl-power-row" id="dlPowerRow">
+        <label for="dlPowerAction" data-i18n="downloads.powerLabel">完成后</label>
+        <select class="input dl-filter-select" id="dlPowerAction" aria-label="队列完成后动作" data-i18n-aria-label="downloads.powerAria">
+          <option value="none" data-i18n="downloads.powerNone">不操作</option>
+          <option value="shutdown" data-i18n="downloads.powerShutdown">关机</option>
+          <option value="sleep" data-i18n="downloads.powerSleep">睡眠</option>
+          <option value="hibernate" data-i18n="downloads.powerHibernate">休眠</option>
+        </select>
+        <span class="dl-power-status" id="dlPowerStatus" role="status" hidden></span>
+        <button type="button" class="btn btn-sm" id="dlPowerCancel" data-i18n="common.cancel" hidden>取消</button>
       </div>
       <div class="dl-filter-bar" id="dlQueueFilters" role="search" aria-label="筛选下载任务" data-i18n-aria-label="downloads.queue.filterAria">
         <input class="input dl-filter-search" id="dlQueueSearch" type="search" aria-label="搜索下载任务" placeholder="搜索文件名、模型名、保存路径或错误" data-i18n-aria-label="downloads.queue.searchAria" data-i18n-placeholder="downloads.queue.searchPlaceholder">

@@ -92,14 +92,41 @@ class CivitaiError(Exception):
 
 class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
     """跟随重定向时剥离 Authorization 头：307 会原样转发请求头到预签名 URL（如 R2/S3），
-    携带 Bearer 会触发 AWS 签名校验错误（Missing x-amz-content-sha256）"""
+    携带 Bearer 会触发 AWS 签名校验错误（Missing x-amz-content-sha256）。
+    跨主机重定向时同时剥离 Cookie/Referer，避免直链下载的自定义头泄露到第三方站点。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None:
+            old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+            new_host = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+            strip = {"authorization"}
+            if old_host != new_host:
+                strip.update({"cookie", "referer", "proxy-authorization"})
             new.headers = {k: v for k, v in new.header_items()
-                           if k.lower() != "authorization"}
+                           if k.lower() not in strip}
         return new
+
+
+def is_civitai_url(url, site_domain=""):
+    """只有 Civitai 官方/用户配置的站点才允许携带 API Key。"""
+    try:
+        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    if host in ("civitai.com", "www.civitai.com", "civitai.red", "www.civitai.red"):
+        return True
+    site = str(site_domain or "").strip().lower()
+    if site:
+        if "://" not in site:
+            site = "https://" + site
+        try:
+            site_host = (urllib.parse.urlsplit(site).hostname or "").lower()
+        except Exception:
+            site_host = ""
+        if site_host and host in (site_host, "www." + site_host):
+            return True
+    return False
 
 
 def build_opener(proxy=None, verify=True):

@@ -1890,3 +1890,61 @@ class AssetBridgeTest(unittest.TestCase):
         st, d = req("/api/assets/reconcile", "POST", {"preview": True},
                     origin="chrome-extension://cljlgpakghbofcdjbimchcmefdfnfdii")
         self.assertEqual(st, 403)
+
+
+class DirectDownloadBridgeTest(unittest.TestCase):
+    """POST /api/download/direct：任意 HTTP(S) 直链（扩展接管浏览器下载 / 右键下载）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.received = []
+        browser_bridge.set_direct_download_handler(cls._fake_direct)
+        boot_bridge()
+
+    @classmethod
+    def tearDownClass(cls):
+        browser_bridge.set_direct_download_handler(None)
+
+    @classmethod
+    def _fake_direct(cls, url, referrer="", filename=""):
+        cls.received.append((url, referrer, filename))
+        if "bad" in url:
+            return {"ok": False, "msg": "fixture reject"}
+        return {"ok": True, "msg": "已加入", "task_id": "t1", "filename": filename or "a.bin"}
+
+    def setUp(self):
+        type(self).received.clear()
+
+    def test_direct_download_accepts_http_and_passes_metadata(self):
+        st, d = req("/api/download/direct", "POST", {
+            "url": "https://example.com/a.zip",
+            "referrer": "https://ref.example/",
+            "filename": "a.zip",
+        }, origin="chrome-extension://abcdef123456")
+        self.assertEqual(st, 200)
+        self.assertTrue(d["ok"])
+        self.assertEqual(self.received, [("https://example.com/a.zip", "https://ref.example/", "a.zip")])
+
+    def test_direct_download_rejects_non_http(self):
+        for bad in ("file:///etc/passwd", "javascript:alert(1)",
+                    "https://user:pass@example.com/a.zip", ""):
+            st, d = req("/api/download/direct", "POST", {"url": bad},
+                        origin="chrome-extension://abcdef123456")
+            self.assertEqual(st, 400, bad)
+            self.assertFalse(d["ok"])
+
+    def test_direct_download_handler_failure_returns_400(self):
+        st, d = req("/api/download/direct", "POST", {"url": "https://example.com/bad.zip"},
+                    origin="chrome-extension://abcdef123456")
+        self.assertEqual(st, 400)
+        self.assertFalse(d["ok"])
+
+    def test_direct_download_requires_handler(self):
+        browser_bridge.set_direct_download_handler(None)
+        try:
+            st, d = req("/api/download/direct", "POST", {"url": "https://example.com/a.zip"},
+                        origin="chrome-extension://abcdef123456")
+            self.assertEqual(st, 503)
+            self.assertFalse(d["ok"])
+        finally:
+            browser_bridge.set_direct_download_handler(self.__class__._fake_direct)

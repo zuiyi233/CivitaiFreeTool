@@ -2,7 +2,9 @@
 """并发下载器：队列、断点续传、进度、SHA256 校验、任务持久化"""
 import hashlib
 import json
+import mimetypes
 import os
+import posixpath
 import queue
 import re
 import tempfile
@@ -10,6 +12,7 @@ import threading
 import time
 import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
 import weakref
 from collections import OrderedDict
@@ -45,6 +48,197 @@ ST_DONE = "done"
 ST_PAUSED = "paused"
 ST_ERROR = "error"
 ST_CANCELED = "canceled"
+
+# 通用直链下载：浏览器 UA、按扩展名分类、Content-Disposition 文件名解析。
+DIRECT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+DIRECT_CATEGORY_EXTS = (
+    ("Video", {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v",
+               ".ts", ".m2ts", ".3gp", ".rmvb", ".mpg", ".mpeg", ".vob"}),
+    ("Audio", {".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".wma", ".opus",
+               ".ape", ".alac", ".aiff", ".mid"}),
+    ("Images", {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+                ".svg", ".ico", ".avif", ".heic", ".psd"}),
+    ("Documents", {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt",
+                   ".md", ".epub", ".mobi", ".csv", ".rtf", ".odt", ".ods", ".odp",
+                   ".json", ".xml", ".yaml", ".yml"}),
+    ("Programs", {".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".apk", ".appimage",
+                  ".bat", ".cmd", ".ps1", ".jar", ".iso", ".img", ".msix", ".appx"}),
+    ("Archives", {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz",
+                  ".zst", ".lz4", ".cab", ".lz", ".lzma"}),
+    ("Models", {".safetensors", ".ckpt", ".pt", ".pth", ".gguf", ".ggml", ".onnx",
+                ".sft", ".tflite", ".pb"}),
+)
+DIRECT_CATEGORY_NAMES = tuple(name for name, _ in DIRECT_CATEGORY_EXTS) + ("Other",)
+_WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL",
+                            *("COM%d" % i for i in range(1, 10)),
+                            *("LPT%d" % i for i in range(1, 10))}
+_CONTENT_TYPE_EXT = {
+    "application/zip": ".zip", "application/x-zip-compressed": ".zip",
+    "application/pdf": ".pdf", "application/json": ".json",
+    "text/html": ".html", "text/plain": ".txt", "text/csv": ".csv",
+    "video/mp4": ".mp4", "video/webm": ".webm", "video/x-matroska": ".mkv",
+    "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/flac": ".flac",
+    "audio/wav": ".wav", "image/jpeg": ".jpg", "image/png": ".png",
+    "image/webp": ".webp", "image/gif": ".gif",
+    "application/x-msdownload": ".exe", "application/x-msdos-program": ".exe",
+    "application/vnd.android.package-archive": ".apk",
+    "application/x-7z-compressed": ".7z", "application/x-rar-compressed": ".rar",
+    "application/gzip": ".gz", "application/x-tar": ".tar",
+    "application/octet-stream": "",
+}
+
+
+def direct_category_for(filename):
+    ext = os.path.splitext(str(filename or ""))[1].lower()
+    for name, exts in DIRECT_CATEGORY_EXTS:
+        if ext in exts:
+            return name
+    return "Other"
+
+
+def extension_for_content_type(content_type):
+    ct = str(content_type or "").split(";", 1)[0].strip().lower()
+    if not ct:
+        return ""
+    if ct in _CONTENT_TYPE_EXT:
+        return _CONTENT_TYPE_EXT[ct]
+    try:
+        ext = mimetypes.guess_extension(ct) or ""
+    except Exception:
+        ext = ""
+    return ".jpg" if ext == ".jpe" else ext
+
+
+def filename_from_content_disposition(value):
+    """解析 Content-Disposition：优先 RFC 5987 filename*，其次引号/裸 filename。"""
+    text = str(value or "")
+    if not text:
+        return ""
+    match = re.search(r"filename\*\s*=\s*([^;]+)", text, re.I)
+    if match:
+        raw = match.group(1).strip().strip('"')
+        parts = raw.split("'", 2)
+        if len(parts) == 3:
+            charset, _lang, encoded = parts
+            try:
+                return urllib.parse.unquote(encoded, encoding=charset or "utf-8", errors="replace")
+            except Exception:
+                pass
+        try:
+            return urllib.parse.unquote(raw)
+        except Exception:
+            pass
+    match = re.search(r'filename\s*=\s*"((?:[^"\\]|\\.)*)"', text, re.I)
+    if match:
+        return match.group(1).replace('\\"', '"').replace("\\\\", "\\")
+    match = re.search(r"filename\s*=\s*([^;]+)", text, re.I)
+    if match:
+        return match.group(1).strip().strip('"')
+    return ""
+
+
+def filename_from_url(url):
+    try:
+        path = urllib.parse.urlsplit(str(url or "")).path
+    except Exception:
+        return ""
+    if not path or path.endswith("/"):
+        return ""
+    return urllib.parse.unquote(posixpath.basename(path)).strip()
+
+
+def sanitize_direct_filename(name, default="download.bin"):
+    raw = str(name or "").replace("\\", "/")
+    raw = posixpath.basename(raw)
+    raw = re.sub(r"[\x00-\x1f\x7f]", "", raw)
+    raw = re.sub(r'[\\/:*?"<>|]', "_", raw)
+    raw = raw.strip().strip(".").strip()
+    if not raw:
+        return default
+    stem, ext = os.path.splitext(raw)
+    if stem.upper() in _WINDOWS_RESERVED_NAMES:
+        stem = "_" + stem
+        raw = stem + ext
+    if len(raw) > 180:
+        keep = max(1, 180 - len(ext))
+        raw = stem[:keep].rstrip(" .") + ext
+    return raw or default
+
+
+def probe_direct_url(url, cfg=None, headers=None, timeout=15):
+    """探测直链：HEAD（失败回退 Range GET）拿文件名/大小/最终地址；不下载正文。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    info = {"ok": False, "final_url": str(url or ""), "filename": "",
+            "size": 0, "content_type": "", "accept_ranges": False, "error": ""}
+    fallback_name = filename_from_url(url)
+    info["filename"] = sanitize_direct_filename(fallback_name) if fallback_name else "download.bin"
+    proxy = cfg.get("proxy_address") if cfg.get("proxy_enabled") else None
+    opener = civitai_api.build_opener(proxy, cfg.get("ssl_verify", True))
+    base_headers = {"User-Agent": DIRECT_UA}
+    for key, value in (headers or {}).items():
+        if value:
+            base_headers[str(key)] = str(value)
+    if cfg.get("api_key") and civitai_api.is_civitai_url(url, cfg.get("site_domain")):
+        base_headers.setdefault("Authorization", "Bearer " + str(cfg["api_key"]))
+
+    def read_headers(resp):
+        data = {
+            "final_url": resp.geturl() or url,
+            "content_type": str(resp.headers.get("Content-Type") or ""),
+            "accept_ranges": ("bytes" in str(resp.headers.get("Accept-Ranges") or "").lower()
+                              or resp.status == 206),
+            "disposition": str(resp.headers.get("Content-Disposition") or ""),
+            "size": 0,
+        }
+        if resp.status == 206:
+            match = re.match(r"bytes\s+\d+-\d+/(\d+)",
+                             str(resp.headers.get("Content-Range") or ""))
+            if match:
+                data["size"] = int(match.group(1))
+        if not data["size"]:
+            try:
+                data["size"] = int(resp.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                data["size"] = 0
+        return data
+
+    try:
+        try:
+            req = urllib.request.Request(url, headers=base_headers, method="HEAD")
+            resp = opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code not in (403, 405, 501):
+                raise
+            req = urllib.request.Request(url, headers={**base_headers, "Range": "bytes=0-0"})
+            resp = opener.open(req, timeout=timeout)
+        with resp:
+            data = read_headers(resp)
+        # HEAD 跟随重定向后可能丢掉最终 GET 才带的 Content-Disposition：补一次 Range GET 读头。
+        if not data["disposition"] and data["final_url"] != url:
+            req = urllib.request.Request(url, headers={**base_headers, "Range": "bytes=0-0"})
+            with opener.open(req, timeout=timeout) as resp2:
+                data = read_headers(resp2)
+        info["final_url"] = data["final_url"]
+        info["content_type"] = data["content_type"]
+        info["accept_ranges"] = data["accept_ranges"]
+        name = (filename_from_content_disposition(data["disposition"])
+                or filename_from_url(info["final_url"]) or fallback_name)
+        ct = info["content_type"]
+        if name and "." not in name:
+            ext = extension_for_content_type(ct)
+            if ext:
+                name += ext
+        if not name:
+            name = "download" + (extension_for_content_type(ct) or ".bin")
+        info["filename"] = sanitize_direct_filename(name)
+        info["size"] = max(0, int(data["size"] or 0))
+        info["ok"] = True
+    except urllib.error.HTTPError as e:
+        info["error"] = "HTTP %d: %s" % (e.code, e.reason)
+    except Exception as e:
+        info["error"] = str(e)[:160]
+    return info
 
 
 class DownloadTask:
@@ -1028,19 +1222,32 @@ class Downloader:
             except Exception:
                 continue
 
-    def _throttle(self, nbytes):
+    def _throttle(self, nbytes, task=None):
         try:
             kbps = max(0, int(self.cfg.get("download_rate_limit_kb") or 0))
         except (TypeError, ValueError, OverflowError):
             kbps = 0
-        if kbps <= 0:
+        if kbps > 0:
+            with self._rate_lock:
+                if self._rate_limiter is None or self._rate_kbps != kbps:
+                    self._rate_limiter = download_schedule.RateLimiter(kbps)
+                    self._rate_kbps = kbps
+                limiter = self._rate_limiter
+            limiter.consume(nbytes, should_stop=lambda: self._stop)
+        if task is None:
             return
-        with self._rate_lock:
-            if self._rate_limiter is None or self._rate_kbps != kbps:
-                self._rate_limiter = download_schedule.RateLimiter(kbps)
-                self._rate_kbps = kbps
-            limiter = self._rate_limiter
-        limiter.consume(nbytes, should_stop=lambda: self._stop)
+        try:
+            task_kbps = max(0, int((task.info or {}).get("speed_limit_kb") or 0))
+        except (TypeError, ValueError, OverflowError):
+            task_kbps = 0
+        if task_kbps <= 0:
+            return
+        limiter = getattr(task, "_rate_limiter", None)
+        if limiter is None or getattr(task, "_rate_kbps", 0) != task_kbps:
+            limiter = download_schedule.RateLimiter(task_kbps)
+            task._rate_limiter = limiter
+            task._rate_kbps = task_kbps
+        limiter.consume(nbytes, should_stop=lambda: self._stop or getattr(task, "_removed", False))
 
     def _configured_max_active_downloads(self):
         try:
@@ -1687,8 +1894,9 @@ class Downloader:
             if err.startswith("HTTP 403"):
                 # 403 是权限问题（付费/未解锁/账号无权限），不是网络抖动；重试只会再 403。
                 task.status = ST_ERROR
-                task.error = ("需付费/未解锁（HTTP 403）：C 站拒绝下载。"
-                              "确认已购买/解锁后点「重试/开始」；重复提交不会成功。")
+                if not self._is_direct(task) and str((task.info or {}).get("source") or "") != "hf":
+                    task.error = ("需付费/未解锁（HTTP 403）：C 站拒绝下载。"
+                                  "确认已购买/解锁后点「重试/开始」；重复提交不会成功。")
                 self._notify(task)
                 return
             if err.startswith("RESUME_RESTART:"):
@@ -1740,9 +1948,14 @@ class Downloader:
                 waited += 0.25
         # 重试耗尽
         task.status = ST_ERROR
-        task.error = ("网络中断（连接被掐断/超时，常见于代理节点不稳定）：已自动重试 %d 次仍失败。"
-                      "已下载部分保留，点「重试/开始」可从断点续传。原始错误：%s"
-                      % (attempts, (task.error or "")[:120]))
+        if self._is_direct(task):
+            task.error = ("网络中断（连接被掐断/超时）：已自动重试 %d 次仍失败。"
+                          "已下载部分保留，点「重试/开始」可从断点续传。原始错误：%s"
+                          % (attempts, (task.error or "")[:120]))
+        else:
+            task.error = ("网络中断（连接被掐断/超时，常见于代理节点不稳定）：已自动重试 %d 次仍失败。"
+                          "已下载部分保留，点「重试/开始」可从断点续传。原始错误：%s"
+                          % (attempts, (task.error or "")[:120]))
         self._notify(task)
 
     # ---------- 分段下载（一个文件多连接） ----------
@@ -1790,13 +2003,77 @@ class Downloader:
             cursor = end + 1
         return (total, out) if cursor == total else None
 
-    def _download_headers(self, extra=None):
-        headers = {"User-Agent": "Mozilla/5.0 (CivitaiFreeTool)"}
+    @staticmethod
+    def _is_direct(task):
+        info = getattr(task, "info", None) or {}
+        return bool(info.get("direct")) or str(info.get("source") or "") == "direct"
+
+    def _headers_for(self, task, extra=None):
+        info = (getattr(task, "info", None) or {}) if task is not None else {}
+        direct = self._is_direct(task) if task is not None else False
+        headers = {"User-Agent": str(info.get("user_agent") or (DIRECT_UA if direct else "Mozilla/5.0 (CivitaiFreeTool)"))}
         if self.cfg.get("api_key"):
-            headers["Authorization"] = "Bearer " + self.cfg["api_key"]
+            url = getattr(task, "url", "") if task is not None else ""
+            if task is None or civitai_api.is_civitai_url(url, self.cfg.get("site_domain")):
+                headers["Authorization"] = "Bearer " + self.cfg["api_key"]
+        if direct:
+            if info.get("referer"):
+                headers["Referer"] = str(info["referer"])
+            if info.get("cookie"):
+                headers["Cookie"] = str(info["cookie"])
         if extra:
             headers.update(extra)
         return headers
+
+    def _download_headers(self, extra=None):
+        return self._headers_for(None, extra)
+
+    def _http_error_message(self, task, code, reason):
+        if self._is_direct(task):
+            hints = {401: "需要登录，可在新建下载的高级选项填写 Cookie",
+                     403: "服务器拒绝访问，可能需要 Referer 或 Cookie",
+                     404: "资源不存在", 410: "资源已失效"}
+            hint = hints.get(code)
+            return "HTTP %d: %s%s" % (code, reason, ("（%s）" % hint) if hint else "")
+        if str((task.info or {}).get("source") or "") == "hf" and code == 403:
+            return "HTTP 403: %s（HuggingFace 拒绝下载：可能需要登录、同意协议或使用 Token）" % reason
+        return "HTTP %d: %s" % (code, reason)
+
+    @staticmethod
+    def _unique_direct_dest(dest):
+        folder, name = os.path.split(dest)
+        stem, ext = os.path.splitext(name)
+        for index in range(1, 10000):
+            candidate = os.path.join(folder, "%s (%d)%s" % (stem, index, ext))
+            if not os.path.exists(candidate) and not os.path.exists(candidate + ".part"):
+                return candidate
+        return dest
+
+    def _move_partial_family(self, old_base, new_base):
+        for suffix in ("", ".meta"):
+            src, dst = old_base + ".part" + suffix, new_base + ".part" + suffix
+            if os.path.exists(src):
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
+        for path in self._segment_paths(old_base + ".part"):
+            suffix = path[len(old_base + ".part"):]
+            try:
+                os.replace(path, new_base + ".part" + suffix)
+            except OSError:
+                pass
+
+    def _direct_dest(self, task):
+        """直链任务遇到同名文件时自动改名（IDM 风格），不覆盖已有文件。"""
+        dest = os.path.join(task.dest_dir, task.filename)
+        if not os.path.exists(dest):
+            return dest
+        unique = self._unique_direct_dest(dest)
+        if os.path.exists(dest + ".part"):
+            self._move_partial_family(dest, unique)
+        task.filename = os.path.basename(unique)
+        return unique
 
     def _open_download(self, task, headers):
         req = urllib.request.Request(task.url, headers=headers)
@@ -1842,7 +2119,6 @@ class Downloader:
         failures, flags = [], {"restart": False, "unsupported": False}
 
         def account(delta):
-            self._throttle(delta)
             now = time.time()
             self._note_tune_bytes(delta)
             with stats_lock:
@@ -1867,8 +2143,8 @@ class Downloader:
                 return
             try:
                 try:
-                    resp = self._open_download(task, self._download_headers(
-                        {"Range": "bytes=%d-%d" % (start + have, end)}))
+                    resp = self._open_download(task, self._headers_for(
+                        task, {"Range": "bytes=%d-%d" % (start + have, end)}))
                 except urllib.error.HTTPError as e:
                     wait_after = http_retry.retry_after(getattr(e, "headers", None))
                     if wait_after is not None:
@@ -1877,7 +2153,7 @@ class Downloader:
                         flags["restart"] = True
                         failures.append("HTTP 416：分段范围已失效")
                     else:
-                        failures.append("HTTP %d: %s" % (e.code, e.reason))
+                        failures.append(self._http_error_message(task, e.code, e.reason))
                     return
                 with resp:
                     if resp.status == 200:
@@ -1902,7 +2178,7 @@ class Downloader:
                             chunk = resp.read(min(CHUNK, expected - have))
                             if not chunk:
                                 break
-                            self._throttle(len(chunk))
+                            self._throttle(len(chunk), task)
                             f.write(chunk)
                             have += len(chunk)
                             account(len(chunk))
@@ -2034,6 +2310,8 @@ class Downloader:
         task._retry_after = None
         self._notify(task)
         dest = os.path.join(task.dest_dir, task.filename)
+        if self._is_direct(task):
+            dest = self._direct_dest(task)
         tmp = dest + ".part"
         os.makedirs(task.dest_dir, exist_ok=True)
         pause_ev = self._pause_events.get(task.id, threading.Event())
@@ -2137,9 +2415,7 @@ class Downloader:
                      and self._connections_per_file() >= 2
                      and (not total_hint or total_hint >= SEGMENT_MIN_BYTES))
 
-        headers = {"User-Agent": "Mozilla/5.0 (CivitaiFreeTool)"}
-        if self.cfg.get("api_key"):
-            headers["Authorization"] = "Bearer " + self.cfg["api_key"]
+        headers = self._headers_for(task)
         if start_byte:
             headers["Range"] = "bytes=%d-" % start_byte
         elif seg_probe:
@@ -2155,11 +2431,15 @@ class Downloader:
                 self.cfg.get("ssl_verify", True),
             )
             with opener.open(req, timeout=self._configured_download_timeout()) as resp:
-                # C 站限制（Early Access/付费/需登录）会把下载重定向到模型网页 → 提前失败
+                # C 站限制（Early Access/付费/需登录）会把下载重定向到模型网页 → 提前失败；
+                # 直链下载允许 HTML/JSON 文件本身，不做这项拦截。
                 _ct = (resp.headers.get("Content-Type") or "").lower()
-                if "text/html" in _ct or "application/json" in _ct:
+                if not self._is_direct(task) and ("text/html" in _ct or "application/json" in _ct):
                     task.status = ST_ERROR
-                    task.error = "暂不可下载（C 站限制 / Early Access，可能需购买或等待免费，可加入待办）"
+                    if str((task.info or {}).get("source") or "") == "hf":
+                        task.error = "暂不可下载（HuggingFace 返回了网页/JSON 而不是文件，可能需要登录或同意协议）"
+                    else:
+                        task.error = "暂不可下载（C 站限制 / Early Access，可能需购买或等待免费，可加入待办）"
                     self._notify(task)
                     return
                 etag = str(resp.headers.get("ETag") or "")
@@ -2248,7 +2528,7 @@ class Downloader:
                         chunk = resp.read(CHUNK)
                         if not chunk:
                             break
-                        self._throttle(len(chunk))
+                        self._throttle(len(chunk), task)
                         f.write(chunk)
                         task.downloaded += len(chunk)
                         self._note_tune_bytes(len(chunk))
@@ -2301,7 +2581,7 @@ class Downloader:
                 self._resume_restart(task, tmp, "服务端拒绝断点范围（HTTP 416）")
             else:
                 task.status = ST_ERROR
-                task.error = "HTTP %d: %s" % (e.code, e.reason)
+                task.error = self._http_error_message(task, e.code, e.reason)
         except Exception as e:
             task.status = ST_ERROR
             task.error = str(e)[:200]

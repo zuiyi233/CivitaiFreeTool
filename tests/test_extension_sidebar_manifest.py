@@ -16,7 +16,7 @@ class SidebarManifestTests(unittest.TestCase):
         manifest = self.load("chrome-extension")
         self.assertEqual(manifest["manifest_version"], 3)
         self.assertEqual(manifest["side_panel"]["default_path"], "sidepanel.html")
-        self.assertEqual(manifest["version"], "2.10.1")
+        self.assertEqual(manifest["version"], "2.10.2")
         self.assertIn("key", manifest)
         self.assertIn("sidePanel", manifest["permissions"])
         self.assertTrue((ROOT / "chrome-extension" / "sidepanel.html").is_file())

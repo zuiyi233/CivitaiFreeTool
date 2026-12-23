@@ -10,6 +10,7 @@ const DEFAULTS = {
   coverSaveMode: 'video', downloadImages: true, downloadVideos: true,
   sendModelToSoftware: true, maxPics: 100, badgeEnabled: true,
   globalConcurrency: 4, fallbackDirPrefix: 'CivitaiArchive', autoConfirmDuplicate: false,
+  interceptDownloads: false,
 };
 
 const IMPORT_RE = /^import\s+['"]([^'"]+)['"]\s*;?\s*$/gm;

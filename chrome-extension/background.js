@@ -1523,8 +1523,114 @@ if (ext.alarms && ext.alarms.onAlarm) {
 }
 
 
+// ---- 接管浏览器下载 / 右键直链下载 ----
+const CIVITAI_PAGE_RE = /^https?:\/\/(www\.)?civitai\.(red|com)\/models\//i;
+const INTERCEPT_NOTIFY_ID = 'cft-intercept';
+const _intercepting = new Set();
+
+function interceptFilename(item) {
+  const raw = String((item && item.filename) || '');
+  const base = raw.split(/[\\/]/).pop() || '';
+  return base.replace(/\.crdownload$/i, '');
+}
+
+async function notifyIntercept(title, message) {
+  try {
+    if (!ext.notifications || typeof ext.notifications.create !== 'function') return;
+    await ext.notifications.create(INTERCEPT_NOTIFY_ID, {
+      type: 'basic', iconUrl: ext.runtime.getURL('icons/icon128.png'),
+      title, message, contextMessage: 'CivitaiFreeTool', priority: 0,
+    });
+  } catch (_) {}
+}
+
+async function submitDirectLink(url, referrer, filename) {
+  const body = { url };
+  if (referrer) body.referrer = String(referrer).slice(0, 2000);
+  if (filename) body.filename = String(filename).slice(0, 300);
+  const r = await bridgeFetch('/api/download/direct', { method: 'POST', body, timeoutMs: 20000 });
+  const ok = !!(r.httpOk && r.data && r.data.ok);
+  return { ok, msg: ok ? '' : String((r.data && (r.data.msg || r.data.error)) || ('HTTP ' + r.status)), data: r.data || {} };
+}
+
+async function interceptBrowserDownload(item) {
+  const id = item && item.id;
+  if (id === undefined || id === null) return;
+  if (_intercepting.has(id)) return;
+  const url = String(item.url || item.finalUrl || '');
+  if (!/^https?:\/\//i.test(url)) return;
+  if (item.byExtensionId && item.byExtensionId === ext.runtime.id) return;
+  try {
+    const host = new URL(url).host;
+    if (host === '127.0.0.1:47531' || host === 'localhost:47531') return;
+  } catch (_) { return; }
+  const cfg = CFT.config.get() || {};
+  if (cfg.interceptDownloads !== true) return;
+  _intercepting.add(id);
+  try {
+    try { await ext.downloads.pause(id); } catch (_) {}
+    const name = interceptFilename(item);
+    const r = await submitDirectLink(url, item.referrer || '', name);
+    if (r.ok) {
+      try { await ext.downloads.cancel(id); } catch (_) {}
+      try { await ext.downloads.erase({ id }); } catch (_) {}
+      const saved = String(r.data.filename || name || '下载任务');
+      bgLog('info', '已接管浏览器下载: ' + saved);
+      void notifyIntercept('已交给 CivitaiFreeTool 下载',
+        saved + (r.data.dest_dir ? '\n落点：' + r.data.dest_dir : ''));
+      return;
+    }
+    bgLog('warn', '接管浏览器下载失败，恢复浏览器下载: ' + r.msg);
+    try { await ext.downloads.resume(id); } catch (_) {}
+  } catch (e) {
+    bgLog('warn', '接管浏览器下载异常，恢复浏览器下载', e);
+    try { await ext.downloads.resume(id); } catch (_) {}
+  } finally {
+    _intercepting.delete(id);
+  }
+}
+
+if (ext.downloads && ext.downloads.onCreated) {
+  ext.downloads.onCreated.addListener((item) => { void interceptBrowserDownload(item); });
+}
+
+async function downloadLinkFromMenu(info) {
+  const url = String((info && (info.linkUrl || info.pageUrl)) || '').trim();
+  if (!/^https?:\/\//i.test(url)) {
+    badge('!', '#c23d50');
+    ext.action.setTitle({ title: '仅支持 http/https 链接' }).catch(() => {});
+    return;
+  }
+  if (CIVITAI_PAGE_RE.test(url)) {
+    const r = await start([url]);
+    if (!r || !r.ok) {
+      badge('!', '#c23d50');
+      ext.action.setTitle({ title: (r && r.msg) || '发送失败' }).catch(() => {});
+    }
+    return;
+  }
+  try {
+    const r = await submitDirectLink(url, (info && info.pageUrl) || '', '');
+    if (!r.ok) {
+      badge('!', '#c23d50');
+      ext.action.setTitle({ title: r.msg || '发送失败' }).catch(() => {});
+      return;
+    }
+    badge('↓', '#2f7d4f', 2500);
+    const saved = String(r.data.filename || '下载任务');
+    void notifyIntercept('已交给 CivitaiFreeTool 下载',
+      saved + (r.data.dest_dir ? '\n落点：' + r.data.dest_dir : ''));
+  } catch (_) {
+    badge('!', '#c23d50');
+    ext.action.setTitle({ title: '发送失败，请检查扩展状态后重试' }).catch(() => {});
+  }
+}
+
 ext.runtime.onInstalled.addListener(() => {
-  ext.contextMenus.removeAll(() => ext.contextMenus.create({ id: 'cft-dl', title: '发送到 CivitaiFreeTool', contexts: ['page', 'link'] }));
+  ext.contextMenus.removeAll(() => {
+    ext.contextMenus.create({ id: 'cft-dl', title: '发送到 CivitaiFreeTool', contexts: ['page', 'link'] });
+    ext.contextMenus.create({ id: 'cft-dl-direct', title: '用 CivitaiFreeTool 下载此链接', contexts: ['link'] });
+  });
   ensureTabIndexAlarm();
   ensureStatusAlarm();
   scheduleTabIndexPush(800);
@@ -1575,6 +1681,10 @@ ext.runtime.onStartup.addListener(() => {
 });
 
 ext.contextMenus.onClicked.addListener(info => {
+  if (info.menuItemId === 'cft-dl-direct') {
+    void downloadLinkFromMenu(info);
+    return;
+  }
   if (info.menuItemId !== 'cft-dl') return;
   // 失败必须给出可读原因：徽标只说明「没成功」，标题才说明为什么
   start([info.linkUrl || info.pageUrl]).then(r => {

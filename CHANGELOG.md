@@ -1,8 +1,25 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.14）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.13.15）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.13.14），Chrome 2.10.1 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.13.15），Chrome 2.10.2 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## v2.13.15：通用直链下载 · 新建下载/抓取链接/剪贴板监控 · 完成后动作与扩展接管浏览器下载（Chrome 2.10.2）（2026-12-23）
+
+> 桌面端 2.13.14 → 2.13.15；Chrome 扩展 2.10.1 → 2.10.2、Firefox 扩展保持 1.9.3，固定扩展 ID/key 不变。升级前请退出旧版桌面程序并替换 EXE，Chrome 扩展覆盖解压后点一次「重新加载」；不改变模型文件、配置、任务与历史。
+
+- **通用 HTTP(S) 直链下载**：批量下载页不再只认 Civitai/HuggingFace，任意 HTTP(S) 直链自动按直链下载，不要求 Civitai API Key。入队前探测文件名/大小/是否支持 Range；默认按扩展名分类到 `Video/Audio/Images/Documents/Programs/Archives/Models/Other` 子目录（可在设置关闭），显式指定保存目录时不分类；同名文件自动改名 `name (1).ext`，不覆盖已有文件。
+- **新建下载对话框**：下载页新增「新建下载」，支持多行链接、保存目录（可调用原生目录选择）、单文件重命名、Referer、Cookie、User-Agent 与单任务限速；提交后逐条显示成功/失败原因。
+- **批量页直链识别与导入导出**：批量下载页自动把任意 HTTP(S) 链接分流到直链下载；新增拖放链接到窗口、从文本文件导入链接、把当前任务链接导出为文本文件。
+- **抓取页面链接**：新增「抓取页面链接」对话框，抓取页面 `<a>/<video>/<audio>/<source>` 链接并按视频/音频/图片/文档/压缩包/程序/模型/其它筛选，勾选后批量加入下载队列。
+- **剪贴板监控（默认关闭）**：开启后监控剪贴板中的 HTTP(S) 链接，在右下角弹出下载提示，可一键加入队列或忽略；忽略的链接不会重复提示。
+- **完成后动作**：下载管理页新增「完成后」下拉，可设置队列排空后关机/睡眠/休眠；队列结束后 30 秒倒计时，可随时取消；会话级设置，不写入配置。
+- **下载管理增强**：任务行显示来源标签（直链/HuggingFace/Civitai）、迷你速度曲线与单任务限速标记；右键菜单新增「单任务限速…」，直链任务显示「打开下载链接」；直链 403 不再误显示为 C 站付费提示。
+- **API Key 门禁调整**：下载页与下载管理页不再被 API Key 遮罩锁死；直链任务无 Key 也可开始/重试，C 站模型任务仍要求 API Key；检查更新与反向解析保持原门禁。
+- **Chrome 扩展 2.10.2**：弹层/侧栏新增「接管浏览器下载」开关（默认关闭），开启后浏览器 HTTP(S) 下载暂停并交给桌面端直链下载，桌面端未连接/拒绝时自动恢复浏览器下载；链接右键菜单新增「用 CivitaiFreeTool 下载此链接」；`interceptDownloads` 纳入扩展配置并与桌面端 `ext_config` 同步。
+- **安全边界**：直链下载只对 Civitai 主机附带 API Key，不向任意站点泄露；跨主机重定向剥离 Authorization/Cookie/Referer/Proxy-Authorization；扩展直链入口不携带 API Key。
+- **多语言与验证**：10 语言新增 81 个 `downloads.*` 文案并通过 i18n 目录/占位符/台湾用语校验；新增 `tests/test_direct_downloads.py`（14 项）、`tests/test_download_direct_ui.cjs`（10 项）、`tests/test_extension_download_intercept.cjs`（6 项），更新 `test_api_access_ui.cjs` 与 `test_ext_state.py`；全量 pytest 与前端回归通过。
+- **发布**：桌面端版本同步 2.13.15、Chrome 扩展同步 2.10.2；重新构建并替换本机桌面 EXE，六个附件由 `scripts/build_release_assets.py` 从干净提交生成，扩展 ZIP 文件名不带版本号。
 
 ## v2.13.14：图片归档页 / 扩展 SAVE 落点提示与参考图导航文案修复（2026-12-21）
 
