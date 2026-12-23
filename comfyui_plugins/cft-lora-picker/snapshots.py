@@ -8,6 +8,7 @@
 import json
 import os
 import re
+import threading
 import time
 import uuid
 
@@ -15,6 +16,8 @@ from . import state
 
 _ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 _SNAP_DIR = "snapshots"
+_AT_LOCK = threading.Lock()
+_LAST_AT_NS = 0
 
 
 def _dir():
@@ -31,13 +34,19 @@ def create(workflow, label="", kind="manual"):
     """存一份快照；workflow 必须是可 JSON 序列化的对象，否则抛 ValueError。"""
     if not isinstance(workflow, (dict, list)):
         raise ValueError("workflow 必须是对象")
+    global _LAST_AT_NS
     sid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    with _AT_LOCK:
+        at_ns = time.time_ns()
+        if at_ns <= _LAST_AT_NS:
+            at_ns = _LAST_AT_NS + 1
+        _LAST_AT_NS = at_ns
     meta = {
         "id": sid,
         "at": time.time(),
         # Windows 的 time.time() 分辨率可能只有一个系统时钟刻度；同一刻连续创建
-        # 两份快照时 at 相同，列表顺序会退化成目录枚举顺序。用 ns 时钟做稳定排序键。
-        "at_ns": time.time_ns(),
+        # 两份快照时 at 相同，列表顺序会退化成目录枚举顺序。用单调递增的 ns 排序键。
+        "at_ns": at_ns,
         "label": str(label or "")[:120],
         "kind": str(kind or "manual")[:20],
         "workflow": workflow,
