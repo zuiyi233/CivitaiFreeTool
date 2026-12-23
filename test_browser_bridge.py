@@ -299,9 +299,16 @@ class TabIndexBridgeTest(unittest.TestCase):
         st, d = req("/api/ext/media/ledger", "POST", {"items": [
             {"kind": "image", "id": "123", "url": "https://civitai.red/images/123",
              "path": "C:/archive/civitai_image_123.jpg", "bytes": 42, "status": "downloaded"},
+            # 模型页点 SAVE 时扩展上报的是 /models/... 来源页 URL：kind+id 已校验，按规范媒体页记账
+            {"kind": "image", "id": "124", "url": "https://civitai.red/models/2989579?modelVersionId=3389879",
+             "path": "C:/archive/civitai_image_124.jpg", "bytes": 43, "status": "downloaded"},
         ]}, origin="chrome-extension://abc")
         self.assertEqual(st, 200, d)
-        self.assertEqual(d["accepted"], 1)
+        self.assertEqual(d["accepted"], 2)
+        self.assertEqual(d["rejected"], 0)
+        st, d = req("/api/ext/media/status", "POST", {"items": [{"kind": "image", "id": "124"}]})
+        self.assertEqual(st, 200)
+        self.assertTrue(d["items"][0]["cleanable"])
         st, d = req("/api/ext/media/status", "POST", {"items": [
             {"kind": "image", "id": "123"}, {"kind": "image", "id": "999"}]})
         self.assertEqual(st, 200)

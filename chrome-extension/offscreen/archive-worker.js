@@ -1159,6 +1159,19 @@ async function runSingleImage(payload) {
   return withPageTransport(entries, 'single-image:' + String(p.imageId || ''), () => runSingleImageCore(p));
 }
 
+// 媒体账本只认媒体页 URL：模型页点 SAVE 时 pageUrl 是 /models/...，按同站 origin 规范成 /images/<id>。
+function mediaPageUrlFor(imageId, pageUrl) {
+  const id = String(imageId || '').replace(/[^0-9]/g, '');
+  if (!id) return '';
+  try {
+    const u = new URL(String(pageUrl || ''));
+    if (u.protocol === 'https:' && !u.port && /^(www\.)?civitai\.(red|com)$/i.test(u.hostname)) {
+      return u.origin + '/images/' + id;
+    }
+  } catch (_) { /* 非法 pageUrl 走默认站点 */ }
+  return 'https://civitai.com/images/' + id;
+}
+
 async function runSingleImageCore(p) {
   const U = CFT.util;
   const imageId = String(p.imageId || '');
@@ -1259,11 +1272,15 @@ async function runSingleImageCore(p) {
   // 这里改为发消息给 bg 代查代发（契约 19）；bg 不可达时保存结果不受影响。
   if (savedStateOk) {
     try {
-      await sendBg('recordMediaLedger', {
-        kind: 'image', imageId, url: String(p.pageUrl || ''), title: String(p.title || ''),
+      const ledgerRes = await sendBg('recordMediaLedger', {
+        kind: 'image', imageId, url: mediaPageUrlFor(imageId, p.pageUrl), title: String(p.title || ''),
         path: String((savedWrite && savedWrite.path) || ''), bytes: buf.byteLength,
         sha256: savedSha256, status: 'downloaded',
       });
+      if (!ledgerRes || ledgerRes.ok !== true) {
+        clog('warn', '媒体下载账本未被桌面端接受(不影响保存结果)', null,
+          { imageId, accepted: (ledgerRes && ledgerRes.accepted) || 0, msg: (ledgerRes && ledgerRes.msg) || '' });
+      }
     } catch (e) {
       clog('warn', '媒体下载账本上报失败(不影响保存结果)', e, { imageId });
     }

@@ -511,6 +511,7 @@
    * 点击 = 强制刷新。失败只改胶囊文案，绝不弹错误对话框、不阻断归档/下载。
    */
   var statusReqAt = 0, statusReqBusy = false, statusHandledPath = null, lastStatusVersion = '';
+  var statusReqSeq = 0;   // 路由/版本切换后旧请求的回包必须作废，不能把上一个模型的状态画到新胶囊上
 
   function getStatusChip() {
     try {
@@ -584,13 +585,17 @@
       if (effective === false && !MS.getEntry) return;
       statusReqBusy = true;
       statusReqAt = now;
+      var reqSeq = ++statusReqSeq;
+      var reqPath = safePathname();
       var vid = ids.modelVersionId || '';
       var key = vid ? 'version:' + vid : 'model:' + ids.modelId;
       sendBgStatus({
         items: [{ key: key, modelId: ids.modelId, versionId: vid, url: safeLocationHref() }],
         refresh: effective,
       }, function (r) {
+        if (reqSeq !== statusReqSeq) return;
         statusReqBusy = false;
+        if (safePathname() !== reqPath) return;
         if (!r || r.ok !== true) {
           renderStatus({ state: 'unknown', reason: (r && (r.error || r.msg)) || '扩展后台无响应' },
             { offline: !!(r && r.offline) });
@@ -617,11 +622,23 @@
       if (!isModelPath(path)) {
         var stale = getStatusChip();
         if (stale) { try { stale.remove(); } catch (_) {} }
+        statusReqSeq++;
+        statusReqBusy = false;
+        statusReqAt = 0;
+        lastStatusVersion = '';
         statusHandledPath = path;
         return;
       }
       var existing = getStatusChip();
-      if (existing) { statusHandledPath = path; return; }
+      if (existing) {
+        if (path === statusHandledPath) return;
+        // SPA 切到另一个模型页：旧胶囊必须按新模型重建并重查，不能沿用上一个模型的状态
+        try { existing.remove(); } catch (_) {}
+      }
+      statusReqSeq++;
+      statusReqBusy = false;
+      statusReqAt = 0;
+      lastStatusVersion = '';
       var chip = d.createElement('button');
       chip.id = STATUS_ID;
       chip.type = 'button';
@@ -1438,8 +1455,9 @@
   function onStatusStorage(changes, area) {
     try {
       if (area !== 'local' || !MS || !MS.getEntry || !changes || !changes[MS.CACHE_KEY]) return;
-      if (isPageHidden() || !isModelPath(safePathname())) return;
+      // 隐藏标签页不写 DOM，但必须记住最新缓存：切回前台时按它补齐胶囊/版本矩阵
       pendingStatusCache = changes[MS.CACHE_KEY].newValue;
+      if (isPageHidden() || !isModelPath(safePathname())) return;
       if (statusSyncTimer) return;
       statusSyncTimer = setTimeout(function () {
         statusSyncTimer = 0;
@@ -1483,6 +1501,8 @@
           if (isPageHidden()) return;      // 后台标签页零工作
           armBodyObserver();               // body 曾缺失的异常时序在这里补挂观察者（幂等）
           ensureArchiveButton(true);       // 强制校验：一次 getElementById
+          ensureStatusChip();              // 路由漏网时胶囊/版本矩阵也要跟上（path 未变时零 DOM 查询）
+          ensureVersionMatrix();
         } catch (e) { warn('ensure backstop failed', e); }
       }, ENSURE_BACKSTOP_MS);
     } catch (e) { warn('armBackstop failed', e); }
@@ -1495,7 +1515,7 @@
       routeWatchTimer = setInterval(function () {
         try {
           if (isPageHidden() || safePathname() === handledPath) return;
-          ensureArchiveButton();
+          runEnsure();
         } catch (e) { warn('route watch failed', e); }
       }, ROUTE_WATCH_MS);
     } catch (e) { warn('armRouteWatch failed', e); }
@@ -1539,6 +1559,12 @@
       if (d) d.addEventListener('visibilitychange', function () {
         if (isPageHidden()) { disarm(); return; }   // 隐藏标签页停掉 5s/15s 定时器与 body 观察者
         revalidate();
+        // 隐藏期间缓存可能已被心跳/其它标签页更新：先按最新缓存补齐 DOM，再决定是否联网重查
+        if (pendingStatusCache !== undefined) {
+          var raw = pendingStatusCache;
+          pendingStatusCache = undefined;
+          try { applyStatusStorage(raw); } catch (e) { warn('status storage sync failed', e); }
+        }
         if (Date.now() - statusReqAt > 60000) requestStatus('auto');
       });
     } catch (_) { /* 忽略 */ }

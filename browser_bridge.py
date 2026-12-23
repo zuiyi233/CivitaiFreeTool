@@ -1196,9 +1196,14 @@ def _normalize_media_ledger_item(item):
     if kind not in ("image", "post"):
         return None
     page_id = _tab_int(item.get("id") or item.get("imageId" if kind == "image" else "postId"), minimum=1)
+    if page_id is None:
+        return None
     cleaned = _tab_clean_media_url(item.get("url"), kind, page_id)
     if cleaned is None:
-        return None
+        # 扩展在模型页点 SAVE 时上报的是 /models/... 来源页 URL；账本只认媒体页，
+        # 但 kind+id 已校验，直接按规范媒体页 URL 记账，不因来源页不同丢掉已保存事实。
+        cleaned = ("https://civitai.com/%s/%s" % ("images" if kind == "image" else "posts", page_id),
+                   kind, page_id)
     url, kind, page_id = cleaned
     status = str(item.get("status") or "downloaded").strip().lower()
     if status not in tab_cleanup.MEDIA_STATUSES:

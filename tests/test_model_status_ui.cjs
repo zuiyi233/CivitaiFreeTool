@@ -190,6 +190,8 @@ const statusContentInit = () => {
   window.__statusCalls = [];
   window.__runtimeListeners = [];
   window.__storageListener = null;
+  window.__forceHidden = false;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => window.__forceHidden === true });
   window.__statusEntry = { state: 'downloaded', matched: 'version', version_matched: true,
     local: { version_id: 456, version_name: 'v1', model_name: 'Demo', exists: true } };
   window.chrome = {
@@ -198,8 +200,13 @@ const statusContentInit = () => {
       sendMessage: (m, cb) => {
         if (m && m.type === 'modelStatusQuery') {
           window.__statusCalls.push(m.payload);
-          const entry = Object.assign({ key: 'version:456', modelId: '123', versionId: '456' }, window.__statusEntry);
-          if (typeof cb === 'function') setTimeout(() => cb({ ok: true, items: [entry], cacheAt: Date.now(),
+          const items = (m.payload.items || []).map((it) => {
+            const key = it.versionId ? 'version:' + it.versionId : 'model:' + it.modelId;
+            const spec = (window.__statusByKey && window.__statusByKey[key]) || window.__statusEntry;
+            return Object.assign({ key, modelId: String(it.modelId || ''), versionId: String(it.versionId || '') }, spec);
+          });
+          const byKey = {}; for (const e of items) byKey[e.key] = e;
+          if (typeof cb === 'function') setTimeout(() => cb({ ok: true, items, byKey, cacheAt: Date.now(),
             library: { ready: true, scanning: false } }), 0);
         }
       },
@@ -372,6 +379,48 @@ const statusContentInit = () => {
       assert(dlText.includes('下载中') && dlText.includes('42%'), '推送后胶囊要显示进度：' + dlText);
       assert.equal(await page.evaluate(() => window.__statusCalls.length), before, '推送不该再请求后台');
       ok('模型页胶囊：storage 变更与 background 推送都能即时更新，且不额外请求本机桥');
+
+      // 隐藏标签页期间缓存被心跳/其它标签页更新：切回前台必须按最新缓存补齐胶囊，不能停在旧状态
+      await page.evaluate(() => {
+        window.__forceHidden = true;
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.__storageListener({ cftModelStatusV1: { newValue: { entries: {
+          'version:456': { key: 'version:456', modelId: '123', versionId: '456', state: 'downloaded',
+            local: { version_id: 456, version_name: 'v1', model_name: 'Demo', exists: true } },
+        } } } }, 'local');
+      });
+      await page.waitForTimeout(150);
+      assert.equal(await page.getAttribute('#cft-status-chip', 'data-state'), 'downloading',
+        '隐藏期间缓存变更只记下，不写 DOM');
+      await page.evaluate(() => {
+        window.__forceHidden = false;
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await page.waitForFunction(() => document.querySelector('#cft-status-chip')?.dataset.state === 'downloaded');
+      assert((await page.textContent('#cft-status-chip')).includes('已下载'),
+        '切回前台要按隐藏期间的最新缓存刷新胶囊：' + await page.textContent('#cft-status-chip'));
+      ok('模型页胶囊：隐藏期间缓存更新，切回前台按最新缓存补齐（不再停在旧状态）');
+
+      // SPA 切到另一个模型页：旧胶囊必须按新模型重建并重查，不能沿用上一个模型的状态
+      await page.evaluate(() => {
+        window.__statusEntry = { state: 'not_downloaded', matched: 'none', version_matched: false };
+        window.__statusByKey = {
+          'version:202': { state: 'downloaded', matched: 'version', version_matched: true,
+            local: { version_id: 202, version_name: 'v2', model_name: 'Beta', exists: true } },
+        };
+        window.__storageListener({ cftModelStatusV1: { newValue: { entries: {
+          'version:456': { key: 'version:456', modelId: '123', versionId: '456', state: 'not_downloaded' },
+        } } } }, 'local');
+      });
+      await page.waitForFunction(() => document.querySelector('#cft-status-chip')?.dataset.state === 'not_downloaded');
+      await page.evaluate(() => history.pushState({}, '', '/models/202/beta?modelVersionId=202'));
+      await page.waitForFunction(() => window.__statusCalls.some((c) => c.badge !== false
+        && c.items && c.items[0] && c.items[0].versionId === '202'), null, { timeout: 5000 });
+      await page.waitForFunction(() => document.querySelector('#cft-status-chip')?.dataset.state === 'downloaded',
+        null, { timeout: 5000 });
+      const navText = await page.textContent('#cft-status-chip');
+      assert(navText.includes('已下载'), 'SPA 切到已下载模型后胶囊要重查并显示已下载：' + navText);
+      ok('模型页胶囊：SPA 切到另一个模型页后按新模型重建并重查，不沿用上一个模型状态');
 
       await page.evaluate(() => history.pushState({}, '', '/images/789'));
       await page.waitForFunction(() => !document.querySelector('#cft-status-chip') && !document.querySelector('.cft-archive-btn')

@@ -1889,7 +1889,12 @@ async function handleRecordMediaLedger(payload) {
   try {
     const r = await bridgeFetch('/api/ext/media/ledger', { method: 'POST', body, timeoutMs: 8000 });
     const d = (r && r.data) || {};
-    return { ok: !!(r.httpOk && d.ok && d.accepted), accepted: d.accepted || 0,
+    const accepted = d.accepted || 0;
+    if (!(r.httpOk && d.ok && accepted)) {
+      bgLog('warn', '媒体账本上报未被桌面端接受: ' + String(d.msg || ('HTTP ' + r.status)),
+        { kind, id: imageId, accepted, rejected: d.rejected || 0 });
+    }
+    return { ok: !!(r.httpOk && d.ok && accepted), accepted,
       autoClose: d.auto_close || null, msg: String(d.msg || '') };
   } catch (_) {
     return { ok: false, unreachable: true, msg: '桌面端未响应' };
