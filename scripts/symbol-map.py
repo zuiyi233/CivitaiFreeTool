@@ -549,7 +549,7 @@ MIRRORS = [
         note="14 个主题名一处增删就要三处跟改；CSS 缺规则块=切过去白底无样式，JS 下拉缺项=用户点不到。",
     ),
     dict(
-        id="M2", title="扩展九个开关", expect="sync",
+        id="M2", title="扩展十个开关", expect="sync",
         sides=[
             dict(kind="py-const", file="config.py", symbol="EXT_CONFIG_DEFAULTS", label="config.py#EXT_CONFIG_DEFAULTS"),
             dict(kind="js-props", file="chrome-extension/lib/config.js", symbol="CONFIG_DEFAULTS", label="chrome-extension/lib/config.js#CONFIG_DEFAULTS"),
@@ -899,7 +899,7 @@ ENTRIES = [
     dict(sec="one", name="EXT_CONFIG_DEFAULTS / EXT_CONFIG_ENUMS / EXT_CONFIG_INTS / EXT_CONFIG_BOOLS",
          loc=("py", "config.py", "EXT_CONFIG_DEFAULTS"),
          refs=("py-attr", "config", "EXT_CONFIG_DEFAULTS"),
-         purpose="浏览器扩展九个开关的权威默认值与校验域；sanitize_ext_config 与 normalize_ext_config 只认这里，"
+         purpose="浏览器扩展十个开关的权威默认值与校验域；sanitize_ext_config 与 normalize_ext_config 只认这里，"
                  "桌面端是唯一真值源，扩展的 chrome.storage 只是缓存"),
     dict(sec="one", name="TOOLS", loc=("py", "ai_contract.py", "TOOLS"),
          refs=("py-attr", "ai_contract", "TOOLS"),

@@ -75,7 +75,7 @@ class _StateMixin(unittest.TestCase):
 
 
 class ConfigEndpointTests(_StateMixin):
-    def test_get_returns_the_nine_switches(self):
+    def test_get_returns_the_ten_switches(self):
         st, d = self.req("/api/ext/config")
         self.assertEqual(st, 200, d)
         self.assertTrue(d["ok"])

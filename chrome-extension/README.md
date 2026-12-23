@@ -92,8 +92,9 @@ URL 必须是 `civitai.com` / `civitai.red`（CDN 子域不认），索引过期
 浏览器被重置会把扩展的 `chrome.storage` 与 IndexedDB 一起摘掉，而下载本来就由 CFT 本机桥执行，
 所以扩展侧的两份状态改成「CFT 是权威、扩展是缓存」（契约见 `docs/ext-state-contract.md`）：
 
-- **九个开关**（`coverSaveMode` / `downloadImages` / `downloadVideos` / `sendModelToSoftware` /
-  `maxPics` / `badgeEnabled` / `globalConcurrency` / `fallbackDirPrefix` / `autoConfirmDuplicate`）
+- **十个开关**（`coverSaveMode` / `downloadImages` / `downloadVideos` / `sendModelToSoftware` /
+  `maxPics` / `badgeEnabled` / `globalConcurrency` / `fallbackDirPrefix` / `autoConfirmDuplicate` /
+  `interceptDownloads`）
   存在 CFT 的 `user_config.json` 里，跟着备份、恢复点和数据目录迁移一起走。扩展醒来时拉一次
   （限流 10 分钟，桌面端比扩展晚启动会在下次探活时补做），把值写回 `cft_config_v1` 缓存；
   页面与后台读的还是那份缓存，读取路径没变。
