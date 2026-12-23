@@ -155,7 +155,13 @@ async function main() {
     assert.equal(await popup.locator('#mediaCleanupReopen').count(), 1, '弹层没有重开最近关闭入口');
     const shotDir = path.join(root, '.test_tmp');
     fs.mkdirSync(shotDir, { recursive: true });
-    await popup.screenshot({ path: path.join(shotDir, 'tab-cleanup-popup.png') });
+    try {
+      await popup.bringToFront();
+      await popup.screenshot({ path: path.join(shotDir, 'tab-cleanup-popup.png') });
+    } catch (e) {
+      // 截图只是验收留档；xvfb/Chromium 偶发无法抓帧时不让行为回归误报失败。
+      console.warn('WARN 真扩展 E2E：弹层截图失败（行为断言已通过）：' + ((e && e.message) || e));
+    }
     await popup.close();
     console.log('PASSED 真扩展 E2E：协议/媒体索引/关闭回执/弹层状态');
   } finally {
