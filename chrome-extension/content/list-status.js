@@ -31,6 +31,7 @@
     { key: 'not_downloaded', label: '未下载' },
     { key: 'downloaded', label: '已下载' },
     { key: 'update_available', label: '有更新' },
+    { key: 'other_version', label: '其他版本' },
     { key: 'today', label: '今日下载' },
     { key: 'trial_pending', label: '待测' }
   ];
@@ -142,14 +143,18 @@
   }
 
   function selectionCounts(anchors, entries) {
-    var counts = { all: 0, not_downloaded: 0, downloaded: 0, update_available: 0, today: 0, trial_pending: 0, unknown: 0 };
+    // 每个已知状态单独计数：只有真没查到（无条目 / state=unknown）才算 unknown。
+    // 搜索页链接带 modelVersionId → 按版本键查询，本机装的是别的版本时返回 other_version，
+    // 这是确定结论，不能再混进 unknown 里被提示成“状态未知”。
+    var counts = { all: 0, not_downloaded: 0, downloaded: 0, update_available: 0, other_version: 0,
+      downloading: 0, paid_permanent: 0, early_access: 0, today: 0, trial_pending: 0, unknown: 0 };
     var cards = uniqueCards(anchors);
     var now = Date.now();
     cards.forEach(function (info) {
       counts.all++;
       var entry = info ? entries[info.key] : null;
       var state = entry && entry.state;
-      if (state && Object.prototype.hasOwnProperty.call(counts, state)) counts[state]++;
+      if (state && state !== 'unknown' && Object.prototype.hasOwnProperty.call(counts, state)) counts[state]++;
       else counts.unknown++;
       if (entry && MS && MS.trialFlagsOf) {
         var flags = MS.trialFlagsOf(entry, { now: now });
@@ -184,11 +189,17 @@
       button.classList.toggle('active', key === selectionFilter);
       button.setAttribute('aria-pressed', key === selectionFilter ? 'true' : 'false');
     }
+    // 底栏没有单独按钮的确定状态（下载中 / 付费未解锁 / EA 未解锁）：不进 unknown，只在提示里报数
+    var extraBits = [];
+    if (counts.downloading) extraBits.push('下载中 ' + counts.downloading);
+    if (counts.paid_permanent) extraBits.push('付费未解锁 ' + counts.paid_permanent);
+    if (counts.early_access) extraBits.push('EA 未解锁 ' + counts.early_access);
+    var extraTip = extraBits.length ? '；未计入筛选：' + extraBits.join('、') : '';
     selectionBar.title = lastQueryOffline
       ? 'CFT 未连接：仅显示离线缓存里的已知状态，未缓存卡片暂不贴徽章；正在自动重连'
       : counts.unknown
-        ? '有 ' + counts.unknown + ' 个模型状态未知，不计入筛选；滚动到附近会继续查询'
-        : '按本机 CFT 的下载状态筛选当前模型列表；右侧可重查本页、发送未下载或提交所选';
+        ? '有 ' + counts.unknown + ' 个模型状态未知，不计入筛选；滚动到附近会继续查询' + extraTip
+        : '按本机 CFT 的下载状态筛选当前模型列表；右侧可重查本页、发送未下载或提交所选' + extraTip;
     var offlineBtn = selectionBar.querySelector('[data-cft-offline]');
     if (offlineBtn) {
       offlineBtn.hidden = !lastQueryOffline;
@@ -1528,6 +1539,18 @@
     return best;
   }
 
+  // 卡片里是否还挂着某个模型的链接：用来分辨“同一张卡真的列了两个模型”和“卡片节点被站点复用给了新模型”
+  function hostHasModel(host, modelId) {
+    try {
+      var links = host.querySelectorAll('a[href*="/models/"]');
+      for (var i = 0; i < links.length; i++) {
+        var info = parseModelLink(links[i].getAttribute('href'));
+        if (info && String(info.modelId) === String(modelId)) return true;
+      }
+    } catch (_) { /* 忽略 */ }
+    return false;
+  }
+
   function dropExtraBadges(host, keep, modelId) {
     try {
       var nodes = host.querySelectorAll('.' + BADGE_CLASS);
@@ -1535,8 +1558,9 @@
         var node = nodes[i];
         if (node === keep) continue;
         var nodeModel = node.dataset && node.dataset.cftModelId;
-        // 同一张卡片上的另一个模型（不同 modelId）不动；同一模型的 version/model 两种 key 只留一枚
-        if (nodeModel && modelId && nodeModel !== modelId) continue;
+        // 同一张卡片上的另一个模型（不同 modelId）不动；同一模型的 version/model 两种 key 只留一枚。
+        // 但卡片节点被 React 复用给新模型时（筛选/排序/搜索词变化只改 href），旧徽章的主人已不在卡里，必须清掉。
+        if (nodeModel && modelId && nodeModel !== modelId && hostHasModel(host, nodeModel)) continue;
         var owner = node.__cftOwnerCard || null;
         try { node.remove(); } catch (_) {}
         if (owner) {
@@ -1547,7 +1571,26 @@
     } catch (_) { /* 忽略 */ }
   }
 
+  // 站点把卡片节点复用给另一模型（筛选/排序/搜索词变化只改 href）时，旧徽章的主人已经不在卡里：
+  // 新模型暂时没有状态（离线/未缓存→不走 render）也要先把陈旧徽章摘掉，避免张冠李戴。
+  function sweepStaleBadges() {
+    try {
+      var nodes = document.querySelectorAll('.' + BADGE_CLASS);
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        var owner = node.__cftOwnerCard || node.parentElement;
+        var modelId = node.dataset && node.dataset.cftModelId;
+        if (!owner || !modelId) continue;
+        if (hostHasModel(owner, modelId)) continue;
+        try { node.remove(); } catch (_) {}
+        if (owner.__cftListBadge === node) owner.__cftListBadge = null;
+        if (node.__cftOwnerCard) clearCardPosition(node.__cftOwnerCard);
+      }
+    } catch (_) { /* 忽略 */ }
+  }
+
   function applyEntries(anchors, entries) {
+    sweepStaleBadges();
     var groups = {};
     for (var i = 0; i < anchors.length; i++) {
       var a = anchors[i];

@@ -3390,7 +3390,8 @@ async function refreshStatusStrip() {
       text.textContent = '本页 ' + (summary.total || 0) + ' 个模型'
         + (today ? ' · 今日下载 ' + today : '') + (pending ? ' · 待测 ' + pending : '')
         + ' · 未下载 ' + (counts.not_downloaded || 0)
-        + ' · 已下载 ' + (counts.downloaded || 0) + (counts.update_available ? ' · 有更新 ' + counts.update_available : '');
+        + ' · 已下载 ' + (counts.downloaded || 0) + (counts.update_available ? ' · 有更新 ' + counts.update_available : '')
+        + (counts.other_version ? ' · 其他版本 ' + counts.other_version : '');
       strip.hidden = false;
       strip.title = '来自页面里的状态徽章；点页面底部工具条可重查、筛选今日下载/待测或提交所选';
       return;
@@ -3443,6 +3444,7 @@ async function refreshListPageBox() {
     + ' · 未下载 ' + (counts.not_downloaded || 0)
     + ' · 已下载 ' + (counts.downloaded || 0)
     + (counts.update_available ? ' · 有更新 ' + counts.update_available : '')
+    + (counts.other_version ? ' · 其他版本 ' + counts.other_version : '')
     + (counts.unknown ? ' · 未知 ' + counts.unknown : '');
   btn.textContent = '发送未下载 (' + (counts.not_downloaded || 0) + ')';
   btn.disabled = !(counts.not_downloaded > 0);

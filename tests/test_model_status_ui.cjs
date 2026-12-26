@@ -341,7 +341,7 @@ const statusContentInit = () => {
           if (msg && msg.type === 'listSummary') {
             window.__listSummaryAsked = true;
             done({ ok: true, total: 3, today: 0, trialPending: 0, selected: 0,
-              counts: { downloaded: 2, not_downloaded: 1, update_available: 0, unknown: 0 },
+              counts: { downloaded: 2, not_downloaded: 1, update_available: 0, other_version: 1, unknown: 0 },
               notDownloaded: ['https://civitai.red/models/3'] });
             return;
           }
@@ -355,7 +355,7 @@ const statusContentInit = () => {
       await page.waitForFunction(() => !document.getElementById('listPageBox').hidden
         && /3 个模型/.test(document.getElementById('listPageTotal').textContent), null, { timeout: 5000 });
       const countsText = await page.textContent('#listPageCounts');
-      assert.ok(countsText.includes('已下载 2') && countsText.includes('未下载 1'), countsText);
+      assert.ok(countsText.includes('已下载 2') && countsText.includes('未下载 1') && countsText.includes('其他版本 1'), countsText);
       assert.equal(await page.evaluate(() => window.__listSummaryAsked === true), true, '搜索页也要向页面脚本要 listSummary');
       assert.equal(await page.evaluate(() => document.getElementById('listSendNotDownloaded').disabled), false, '有未下载项时可发送未下载');
       await page.waitForFunction(() => document.getElementById('pageHealth').hidden, null, { timeout: 5000 });

@@ -119,8 +119,9 @@ async function load(page, html, url) {
 }
 
 // 搜索模型页（/search/models）真实卡片结构（2026-12-27 civitai.red 实测）：
-// wrapper → 圆角卡片外框（relative）→ [data-card-hover] → 唯一模型链接（带 modelVersionId，无文本只有 aria-label）；
-// 与 /models 列表不同，卡片里没有作者链接（a[href^="/user/"]），徽章只能走卡片内绝对定位。
+// wrapper → 圆角卡片外框（relative）→ [data-card-hover] → 唯一模型链接（带 modelVersionId）；
+// 实测 /models 与 /search/models 两类列表卡片当前都没有作者链接（a[href^="/user/"]）、链接也无文本只有 aria-label，
+// 徽章走卡片内绝对定位兜底（内联分支保留给真正带可读作者链接的卡片）。
 function searchCardsHtml() {
   const card = (id, vid, label) => '<div class="cDkATW_wrapper" id="c' + id + '">'
     + '<div class="frame relative flex overflow-hidden rounded-md" style="position:relative;width:240px;height:150px;border:1px solid #ccc">'
@@ -128,7 +129,8 @@ function searchCardsHtml() {
     + '<a aria-label="' + label + '" href="/models/' + id + '/model-' + id + '?modelVersionId=' + vid + '"><span></span></a>'
     + '</div></div></div>';
   return '<div class="grid" style="display:grid;grid-template-columns:repeat(2,240px);gap:12px">'
-    + card(11, 1101, 'Search Alpha') + card(12, 1202, 'Search Beta') + card(13, 1303, 'Search Gamma') + '</div>';
+    + card(11, 1101, 'Search Alpha') + card(12, 1202, 'Search Beta') + card(13, 1303, 'Search Gamma')
+    + card(14, 1404, 'Search Delta') + '</div>';
 }
 
 const SEARCH_URL = 'https://civitai.com/search/models?category=style&modelType=LORA&sortBy=models_v9%3Ametrics.downloadCount%3Adesc';
@@ -149,6 +151,11 @@ async function loadSearch(page, html) {
       'version:1202': { key: 'version:1202', modelId: '12', versionId: '1202', state: 'not_downloaded', matched: 'none', checkedAt: now },
       'version:1303': { key: 'version:1303', modelId: '13', versionId: '1303', state: 'update_available', matched: 'version', checkedAt: now,
         update: { has_update: true, latest_url: 'https://civitai.com/api/download/models/1304', latest_name: 'v2' } },
+      // 搜索页按版本键查询：本机装的是同模型另一版本时返回 other_version（确定结论，不是未知）
+      'version:1404': { key: 'version:1404', modelId: '14', versionId: '1404', state: 'other_version', matched: 'other_version', checkedAt: now,
+        local: { model_id: 14, version_id: 1400, version_name: 'v1', model_name: 'Search Delta', model_type: 'LORA',
+          base_model: 'MOSS Image', size: 1048576, exists: true, path: 'L:\\Models\\search-delta.safetensors',
+          downloaded_at: now - 86400000, trained_words: [] } },
     });
     window.__cache.entries = window.__entries;
   });
@@ -284,13 +291,16 @@ async function loadSearch(page, html) {
     const errors3 = [];
     page3.on('pageerror', (error) => errors3.push(error.message));
     await loadSearch(page3, searchCardsHtml());
-    await page3.waitForFunction(() => document.querySelectorAll('.cft-list-status').length === 3, null, { timeout: 15000 });
+    await page3.waitForFunction(() => document.querySelectorAll('.cft-list-status').length === 4, null, { timeout: 15000 });
     const searchFilterCount = (key) => page3.locator('#cft-selection-bar [data-cft-filter="' + key + '"] .cft-filter-count').textContent();
     assert.equal(await searchFilterCount('downloaded'), '1', '搜索页已下载计数');
     assert.equal(await searchFilterCount('not_downloaded'), '1', '搜索页未下载计数');
+    assert.equal(await searchFilterCount('other_version'), '1', '搜索页「其他版本」要单独计数：' + await searchFilterCount('other_version'));
+    assert.ok(!/状态未知/.test((await page3.locator('#cft-selection-bar').getAttribute('title')) || ''),
+      'other_version 是确定结论，不能让底栏误报“状态未知”');
     const searchBadges = await page3.evaluate(() => {
       const out = {};
-      for (const id of ['c11', 'c12', 'c13']) {
+      for (const id of ['c11', 'c12', 'c13', 'c14']) {
         const card = document.getElementById(id);
         const frame = card.querySelector('.frame');
         const b = card.querySelector('.cft-list-status');
@@ -301,11 +311,21 @@ async function loadSearch(page, html) {
     assert.ok(searchBadges.c11 && searchBadges.c11.text.includes('已下载'), JSON.stringify(searchBadges));
     assert.ok(searchBadges.c12 && searchBadges.c12.text.includes('未下载'), JSON.stringify(searchBadges));
     assert.ok(searchBadges.c13 && /有更新|↑/.test(searchBadges.c13.text), JSON.stringify(searchBadges));
-    for (const id of ['c11', 'c12', 'c13']) {
+    assert.ok(searchBadges.c14 && searchBadges.c14.text.includes('其他版本'), '搜索页其他版本徽章：' + JSON.stringify(searchBadges.c14));
+    for (const id of ['c11', 'c12', 'c13', 'c14']) {
       assert.equal(searchBadges[id].inFrame, true, id + ' 徽章应挂在卡片外框内：' + JSON.stringify(searchBadges[id]));
       assert.equal(searchBadges[id].pos, 'absolute', id + ' 卡片无作者链接时应退回卡片内绝对定位：' + JSON.stringify(searchBadges[id]));
     }
-    assert.equal(await page3.locator('.cft-pick').count(), 3, '搜索页每张卡也有勾选框');
+    // 「其他版本」筛选只留 c14，再回全部
+    await page3.click('#cft-selection-bar [data-cft-filter="other_version"]');
+    await page3.waitForFunction(() => {
+      const frames = [...document.querySelectorAll('.frame')];
+      const visible = frames.filter((f) => !f.classList.contains('cft-filtered-out'));
+      return visible.length === 1 && visible[0].closest('.cDkATW_wrapper').id === 'c14';
+    }, null, { timeout: 5000 });
+    await page3.click('#cft-selection-bar [data-cft-filter="all"]');
+    await page3.waitForFunction(() => document.querySelectorAll('.frame.cft-filtered-out').length === 0);
+    assert.equal(await page3.locator('.cft-pick').count(), 4, '搜索页每张卡也有勾选框');
     await page3.click('#c12 .cft-pick');
     await page3.waitForFunction(() => document.querySelector('#cft-selection-bar [data-cft-basket-send]').textContent === '提交所选 (1)');
     await page3.click('#cft-selection-bar [data-cft-basket-send]');
@@ -328,6 +348,34 @@ async function loadSearch(page, html) {
       return b && b.textContent.includes('未下载');
     }, null, { timeout: 6000 });
     assert.equal(await page3.locator('#c11 .cft-list-status').count(), 1, '换版本后同一张卡只留一枚徽章');
+    // 卡片节点被站点复用给另一模型（href 变了、节点没换）：旧模型徽章必须清掉，不能一卡两枚或张冠李戴
+    await page3.evaluate(() => {
+      const now = Date.now();
+      window.__entries['version:9901'] = { key: 'version:9901', modelId: '99', versionId: '9901', state: 'not_downloaded', matched: 'none', checkedAt: now };
+      window.__cache.entries = window.__entries;
+      document.querySelector('#c11 a').setAttribute('href', '/models/99/other-model?modelVersionId=9901');
+      history.pushState({}, '', '/search/models?query=gamma');
+    });
+    await page3.waitForFunction(() => {
+      const b = document.querySelector('#c11 .cft-list-status');
+      return b && b.dataset.cftModelId === '99' && b.textContent.includes('未下载');
+    }, null, { timeout: 8000 });
+    const reused = await page3.evaluate(() => ({
+      count: document.querySelectorAll('#c11 .cft-list-status').length,
+      stale: document.querySelectorAll('#c11 .cft-list-status[data-cft-model-id="11"]').length,
+      other: document.querySelector('#cft-selection-bar [data-cft-filter="other_version"] .cft-filter-count').textContent,
+      not: document.querySelector('#cft-selection-bar [data-cft-filter="not_downloaded"] .cft-filter-count').textContent,
+    }));
+    assert.equal(reused.count, 1, '跨模型复用后同一张卡只留一枚徽章：' + JSON.stringify(reused));
+    assert.equal(reused.stale, 0, '旧模型 11 的徽章必须被清掉：' + JSON.stringify(reused));
+    assert.equal(reused.not, '2', '新模型未下载计数：' + JSON.stringify(reused));
+    assert.equal(reused.other, '1', '其他版本计数不受复用影响：' + JSON.stringify(reused));
+    // 新模型暂时没有状态（离线/未缓存 → 不走 render）时也要摘掉陈旧徽章
+    await page3.evaluate(() => {
+      document.querySelector('#c12 a').setAttribute('href', '/models/98/no-status-model?modelVersionId=9801');
+      history.pushState({}, '', '/search/models?query=delta');
+    });
+    await page3.waitForFunction(() => document.querySelectorAll('#c12 .cft-list-status').length === 0, null, { timeout: 8000 });
     assert.equal(errors3.length, 0, '搜索页脚本错误：' + errors3.join('\n'));
     console.log('OK 搜索模型页（/search/models）：徽章 / 筛选条 / 勾选篮子 / 查询串变化重扫');
   } finally {
