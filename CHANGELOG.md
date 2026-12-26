@@ -1,8 +1,16 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.14.1）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.14.2）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.14.1），Chrome 2.10.2 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.14.2），Chrome 2.10.2 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## v2.14.2：模型级下载证明与批量评估缓存（2026-12-27）
+
+> 桌面端 2.14.1 → 2.14.2；Chrome 扩展保持 2.10.2、Firefox 扩展保持 1.9.3，固定扩展 ID/key 不变。升级前请退出旧版桌面程序并替换 EXE；不改变模型文件、配置、任务与历史。
+
+- **模型级下载证明**：资产账本 `status_map` 新增 `model:<modelId>:*` 通配键（桥侧 `_asset_proof_for_row` 本就按它查询）；只要该模型的任一版本已下载，打开的其他版本页或未带版本参数的模型页在 `require_downloaded` 关页闸下也能被判定为已下载。
+- **批量评估缓存**：`related_evaluate` 与 `related_enqueue` 共用 120 秒模型详情缓存，批量评估后入队同一模型不再重复请求接口。
+- **测试与发布**：`tests/test_asset_state.py` 新增通配证明与跨版本关页用例，`tests/test_related_api.py` 新增评估后入队只请求一次模型的用例；全量 pytest、i18n 与本地化门禁通过；桌面端版本同步 2.14.2，重新构建并替换本机桌面 EXE，六个附件由 `scripts/build_release_assets.py` 从干净提交生成。
 
 ## v2.14.1：关联发现界面细节修复（2026-12-27）
 

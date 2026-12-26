@@ -279,5 +279,18 @@ class RelatedApiV2Tests(unittest.TestCase):
         self.assertFalse(self.ui._related_author_failed)
 
 
+    def test_evaluate_then_enqueue_reuses_model_cache(self):
+        calls = []
+        original = self.api.get_model
+
+        def counting(model_id):
+            calls.append(str(model_id))
+            return original(model_id)
+
+        self.api.get_model = counting
+        self.ui.related_evaluate("100", "")
+        self.ui.related_enqueue([{"model_id": "100", "version_id": "1001"}])
+        self.assertEqual(calls, ["100"])
+
 if __name__ == "__main__":
     unittest.main()

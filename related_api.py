@@ -101,6 +101,26 @@ class RelatedApiMixin:
         self._related_hash_cache = (mtime, index)
         return index
 
+    def _related_fetch_model(self, model_id, max_age=120):
+        """短时缓存模型详情：批量评估/入队同一模型时只请求一次接口。"""
+        key = str(model_id or "").strip()
+        if not key:
+            return None
+        cache = getattr(self, "_related_model_cache", None)
+        if cache is None:
+            cache = self._related_model_cache = {}
+        now = time.time()
+        hit = cache.get(key)
+        if hit and now - hit[0] < max_age:
+            return hit[1]
+        model = related_models.normalize_model(self.api.get_model(key))
+        if model:
+            cache[key] = (now, model)
+            if len(cache) > 2000:
+                for old_key in sorted(cache, key=lambda k: cache[k][0])[:500]:
+                    cache.pop(old_key, None)
+        return model
+
     def _related_policy(self):
         return related_models.normalize_policy(self.cfg.get("base_model_policy"))
 
@@ -633,7 +653,7 @@ class RelatedApiMixin:
         model = catalog.get_model(mid)
         if not model:
             try:
-                model = related_models.normalize_model(self.api.get_model(mid))
+                model = self._related_fetch_model(mid)
             except Exception:
                 model = None
         if not model:
@@ -654,7 +674,7 @@ class RelatedApiMixin:
         file_id = str(item.get("file_id") or "").strip()
         if not model_id or not version_id:
             raise civitai_api.CivitaiError("缺少模型或版本 ID")
-        model = related_models.normalize_model(self.api.get_model(model_id))
+        model = self._related_fetch_model(model_id)
         if not model:
             raise civitai_api.CivitaiError("模型不存在")
         version = next((v for v in model.get("modelVersions") or []

@@ -94,6 +94,7 @@ class AssetStateTest(unittest.TestCase):
                              media_ledger={"image:9": {"status": "downloaded", "downloaded": True}})
         mapping = asset_state.status_map(self.path)
         self.assertIn("model:11:22", mapping)
+        self.assertIn("model:11:*", mapping)
         self.assertIn("image:9", mapping)
 
 
@@ -142,6 +143,14 @@ class CloseProofTest(unittest.TestCase):
         self.assertEqual(denied["refused"][0]["reason"], "not_downloaded")
         allowed = browser_bridge.plan_tab_close([5], [row], require_downloaded=True,
                                                 assets={"model:11:22": {"status": "present_unverified"}})
+        self.assertEqual(allowed["count"], 1)
+        self.assertTrue(allowed["will_close"][0]["downloaded"])
+
+    def test_model_close_accepts_other_version_via_wildcard(self):
+        row = {"tabId": 7, "windowId": 1, "kind": "model", "modelId": "11", "versionId": "99",
+               "url": "https://civitai.com/models/11?modelVersionId=99", "tabIds": [7]}
+        allowed = browser_bridge.plan_tab_close([7], [row], require_downloaded=True,
+                                                assets={"model:11:*": {"status": "verified"}})
         self.assertEqual(allowed["count"], 1)
         self.assertTrue(allowed["will_close"][0]["downloaded"])
 

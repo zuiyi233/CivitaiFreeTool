@@ -466,6 +466,9 @@ def status_map(path):
             if mid or vid:
                 aggregate = "model:%s:%s" % (mid, vid)
                 out[aggregate] = _prefer(out.get(aggregate), item)
+                if mid:
+                    wildcard = "model:%s:*" % mid
+                    out[wildcard] = _prefer(out.get(wildcard), item)
             if item.get("path"):
                 path_key = "path:%s" % _norm(item["path"])
                 out[path_key] = _prefer(out.get(path_key), item)
