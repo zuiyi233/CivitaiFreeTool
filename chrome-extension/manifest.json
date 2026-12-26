@@ -40,7 +40,11 @@
         "https://civitai.com/search/models*",
         "https://www.civitai.com/search/models*",
         "https://civitai.red/search/models*",
-        "https://www.civitai.red/search/models*"
+        "https://www.civitai.red/search/models*",
+        "https://civitai.com/user/*",
+        "https://www.civitai.com/user/*",
+        "https://civitai.red/user/*",
+        "https://www.civitai.red/user/*"
       ],
       "js": [
         "content/guard.js",

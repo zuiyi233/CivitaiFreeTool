@@ -4,7 +4,7 @@
  "files": {
   "sidepanel.js": "dcae05ae3c63ab67680cc3e8159fdeef4dda01be6edf234e88ae8cd23e33a708",
   "tabs-common.js": "5e8d5b4932cd79fa99f96a6efaa3b782d624a77d76b1c3c0b3212b965f9e2de9",
-  "lib/enrich.js": "1cd2fc6e490c7fc8d1827f5790816606ff3e75c0265f0933695498eab2ce94b1",
+  "lib/enrich.js": "59763f1d80f49ce252050c51a1a02b324e3b2bc30bc864c0db03ad275a996c31",
   "lib/model-status.js": "58d67ca7d4d10c95781cee5b65936f1fa45d7968919aa26ad016a88050bb20df",
   "lib/page-deps.js": "c29765574fcb7d5fa9c279e4ce18c8c149252f37d811cfab9b0c069ce5603474",
   "lib/tab-index.js": "7e8c0cec8b26cd1b81812f16d36a4fec6b11bed1e526a7a996b7a43b63538d38",

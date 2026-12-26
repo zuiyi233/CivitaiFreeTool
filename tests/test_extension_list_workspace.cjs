@@ -135,6 +135,38 @@ function searchCardsHtml() {
 
 const SEARCH_URL = 'https://civitai.com/search/models?category=style&modelType=LORA&sortBy=models_v9%3Ametrics.downloadCount%3Adesc';
 
+// 个人主页模型列表（/user/<名字> 与 /user/<名字>/models）：同一类圆角卡片，链接不带 modelVersionId（按 model: 键查状态）
+const PROFILE_URL = 'https://civitai.com/user/VelvetS/models';
+function profileCardsHtml() {
+  const card = (id, label) => '<div class="cDkATW_wrapper" id="c' + id + '">'
+    + '<div class="frame relative flex overflow-hidden rounded-md" style="position:relative;width:240px;height:150px;border:1px solid #ccc">'
+    + '<div data-card-hover="true" class="content" style="height:100%">'
+    + '<a aria-label="' + label + '" href="/models/' + id + '/model-' + id + '"><span></span></a>'
+    + '</div></div></div>';
+  return '<div class="grid" style="display:grid;grid-template-columns:repeat(2,240px);gap:12px">'
+    + card(21, 'Profile Alpha') + card(22, 'Profile Beta') + '</div>';
+}
+
+async function loadProfile(page, html) {
+  await page.route('https://civitai.com/**', (route) => route.fulfill({
+    status: 200, contentType: 'text/html', body: '<!doctype html><body style="margin:0">' + html + '</body>',
+  }));
+  await page.addInitScript(installChromeMock);
+  await page.goto(PROFILE_URL);
+  await page.evaluate(() => {
+    const now = Date.now();
+    Object.assign(window.__entries, {
+      'model:21': { key: 'model:21', modelId: '21', versionId: '', state: 'downloaded', matched: 'model', checkedAt: now },
+      'model:22': { key: 'model:22', modelId: '22', versionId: '', state: 'not_downloaded', matched: 'none', checkedAt: now },
+    });
+    window.__cache.entries = window.__entries;
+  });
+  await page.addStyleTag({ content: read('chrome-extension/content/content.css') });
+  await page.addScriptTag({ content: read('chrome-extension/lib/model-status.js') });
+  await page.addScriptTag({ content: read('chrome-extension/content/list-status.js') });
+  await page.waitForSelector('#cft-selection-bar', { timeout: 15000 });
+}
+
 async function loadSearch(page, html) {
   await page.route('https://civitai.com/**', (route) => route.fulfill({
     status: 200, contentType: 'text/html', body: '<!doctype html><body style="margin:0">' + html + '</body>',
@@ -377,7 +409,40 @@ async function loadSearch(page, html) {
     });
     await page3.waitForFunction(() => document.querySelectorAll('#c12 .cft-list-status').length === 0, null, { timeout: 8000 });
     assert.equal(errors3.length, 0, '搜索页脚本错误：' + errors3.join('\n'));
-    console.log('OK 搜索模型页（/search/models）：徽章 / 筛选条 / 勾选篮子 / 查询串变化重扫');
+    console.log('OK 搜索模型页（/search/models）：徽章 / 筛选条 / 勾选篮子 / 查询串变化重扫 / 节点复用清旧徽章');
+
+    // 个人主页模型列表（/user/<名字> 与 /user/<名字>/models）：同一套列表工作台；SPA 切到图片标签页要撤掉，切回来要恢复
+    const page4 = await browser.newPage({ viewport: { width: 1000, height: 900 } });
+    const errors4 = [];
+    page4.on('pageerror', (error) => errors4.push(error.message));
+    await loadProfile(page4, profileCardsHtml());
+    await page4.waitForFunction(() => document.querySelectorAll('.cft-list-status').length === 2, null, { timeout: 15000 });
+    const profileFilterCount = (key) => page4.locator('#cft-selection-bar [data-cft-filter="' + key + '"] .cft-filter-count').textContent();
+    assert.equal(await profileFilterCount('downloaded'), '1', '个人主页已下载计数');
+    assert.equal(await profileFilterCount('not_downloaded'), '1', '个人主页未下载计数');
+    const profileBadges = await page4.evaluate(() => ['c21', 'c22'].map((id) => {
+      const card = document.getElementById(id);
+      const b = card.querySelector('.cft-list-status');
+      return b ? { text: b.textContent, inFrame: card.querySelector('.frame').contains(b), pos: getComputedStyle(b).position } : null;
+    }));
+    assert.ok(profileBadges[0] && profileBadges[0].text.includes('已下载'), JSON.stringify(profileBadges));
+    assert.ok(profileBadges[1] && profileBadges[1].text.includes('未下载'), JSON.stringify(profileBadges));
+    assert.equal(profileBadges[0].inFrame && profileBadges[1].inFrame, true, '徽章挂在卡片外框内');
+    assert.equal(profileBadges[0].pos, 'absolute', '个人主页卡片无作者链接时同样绝对定位兜底');
+    assert.equal(await page4.locator('.cft-pick').count(), 2, '个人主页卡片也有勾选框');
+    // 作者链接落点是裸主页 /user/<名字>（不带 /models），仍按列表页工作
+    await page4.evaluate(() => history.pushState({}, '', '/user/VelvetS'));
+    await page4.waitForTimeout(1200);
+    assert.equal(await page4.locator('#cft-selection-bar').count(), 1, '裸个人主页仍保留筛选条');
+    assert.equal(await page4.locator('.cft-list-status').count(), 2, '裸个人主页仍贴徽章');
+    // 切到个人主页图片标签页：不是列表页，撤掉筛选条与徽章
+    await page4.evaluate(() => history.pushState({}, '', '/user/VelvetS/images'));
+    await page4.waitForFunction(() => !document.getElementById('cft-selection-bar') && document.querySelectorAll('.cft-list-status').length === 0, null, { timeout: 8000 });
+    // 切回模型标签页：重新接管
+    await page4.evaluate(() => history.pushState({}, '', '/user/VelvetS/models'));
+    await page4.waitForFunction(() => document.querySelectorAll('.cft-list-status').length === 2 && document.getElementById('cft-selection-bar'), null, { timeout: 8000 });
+    assert.equal(errors4.length, 0, '个人主页脚本错误：' + errors4.join('\n'));
+    console.log('OK 个人主页模型列表（/user/<名字>[/models]）：徽章 / 筛选条 / 勾选框生效，SPA 离开撤销、回来恢复');
   } finally {
     await browser.close();
   }

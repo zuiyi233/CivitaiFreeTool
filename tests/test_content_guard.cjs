@@ -137,6 +137,23 @@ const health = (page) => page.evaluate(() => new Promise((resolve) => {
     await searchPage.close();
     ok('模型搜索页 /search/models 类型识别为列表页');
 
+    // 个人主页模型列表：/user/<名字>（作者链接落点）与 /user/<名字>/models；/user/account 等保留路径不算
+    for (const [profilePath, expectKind] of [['/user/VelvetS', 'list'], ['/user/VelvetS/models', 'list'], ['/user/VelvetS/images', 'other'], ['/user/account', 'other']]) {
+      const profPage = await browser.newPage();
+      const profErrors = [];
+      profPage.on('pageerror', (e) => profErrors.push(e.message));
+      await profPage.route('**://civitai.com/user/**', (r) => r.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: MOCK }));
+      await profPage.goto('https://civitai.com' + profilePath);
+      await profPage.evaluate(installMocks);
+      await profPage.addScriptTag({ content: read('chrome-extension/content/guard.js') });
+      const profHealth = await health(profPage);
+      assert.equal(profHealth.kind, expectKind, profilePath + ' 的页面类型：' + JSON.stringify(profHealth));
+      assert.equal(profHealth.path, profilePath, '路径保留 ' + profilePath);
+      assert.deepEqual(profErrors, [], profilePath + ' guard 无报错');
+      await profPage.close();
+    }
+    ok('个人主页模型列表 /user/<名字>[/models] 识别为列表页，图片标签页与 /user/account 不误判');
+
     assert.deepEqual(errors, [], '页面全程无脚本错误');
     console.log('PASSED ' + passed);
   } finally {

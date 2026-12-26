@@ -908,7 +908,7 @@
   function sectionHint(url) {
     try {
       const p = new URL(url).pathname || '/';
-      if (/^\/models(\/|$)/i.test(p) || /^\/search\/models\/?$/i.test(p)) return '模型列表页';
+      if (/^\/models(\/|$)/i.test(p) || /^\/search\/models\/?$/i.test(p) || /^\/user\/[^/]+\/models\/?$/i.test(p)) return '模型列表页';
       if (/^\/images(\/|$)/i.test(p)) return '图片列表页';
       if (/^\/(search|user|articles|comics|crucibles|resources|shop)(\/|$)/i.test(p)) return '浏览页';
       return '页面';

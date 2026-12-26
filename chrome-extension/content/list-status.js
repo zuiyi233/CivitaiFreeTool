@@ -381,7 +381,7 @@
     try {
       var node = card && card.querySelector && card.querySelector('h1,h2,h3,h4,[data-testid*="title"],a[href*="/models/"]');
       var text = String((node && node.textContent) || '').replace(/\s+/g, ' ').trim();
-      // 搜索模型页（/search/models）的封面链接只有 aria-label 没有文本，直接读它，别退到整卡文本（含统计数字）
+      // 搜索模型页（/search/models）与个人主页模型列表的封面链接只有 aria-label 没有文本，直接读它，别退到整卡文本（含统计数字）
       if (!text && node && node.getAttribute) text = String(node.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
       if (!text) text = String((card && card.textContent) || '').replace(/\s+/g, ' ').trim();
       return text.slice(0, 120);
@@ -1046,15 +1046,27 @@
     try { return String(location.pathname || ''); } catch (_) { return ''; }
   }
 
-  // 列表页已包含搜索模型页（/search/models）；搜索关键词、筛选与排序都写在查询串里，
+  // 列表页已包含搜索模型页（/search/models）与个人主页模型列表（/user/<名字>、/user/<名字>/models）；
+  // 搜索关键词、筛选与排序都写在查询串里，
   // 路由签名要把 search 一起带上，切换筛选/搜索词后即使卡片节点被复用也会重扫。
   function routeKey() {
     try { return String(location.pathname || '') + String(location.search || ''); } catch (_) { return ''; }
   }
 
+  // 个人主页模型列表：/user/<名字>（作者链接落点，默认展示模型卡片）与 /user/<名字>/models 同构；
+  // 排除站点自己的账号/设置等保留路径（/user/account 等不是用户主页）。
+  var USER_RESERVED_SEGMENT = /^(?:account|settings|history|transactions|memberships|notifications|security|apps|rewards|referrals)$/i;
+  function isUserProfilePath(p) {
+    var m = /^\/user\/([^/]+)(?:\/models)?\/?$/.exec(String(p || ''));
+    if (!m) return false;
+    var name = m[1];
+    try { name = decodeURIComponent(name); } catch (_) { /* 保留原样 */ }
+    return !USER_RESERVED_SEGMENT.test(name);
+  }
+
   function pageKind(path) {
     var p = String(path || '');
-    if (p === '/models' || p === '/models/' || /^\/search\/models\/?$/.test(p)) return 'list';
+    if (p === '/models' || p === '/models/' || /^\/search\/models\/?$/.test(p) || isUserProfilePath(p)) return 'list';
     if (/^\/images\/\d+/.test(p) || /^\/posts\/\d+/.test(p)) return 'media';
     return '';
   }
