@@ -10,9 +10,15 @@ const LS = require(path.join(__dirname, 'list-status.js'));
 let passed = 0;
 const ok = (s) => { passed++; console.log('OK ' + s); };
 
-// ---- 页面判定：只接管列表页与图片/帖子页；模型详情页归 model-page.js ----
+// ---- 页面判定：只接管列表页（含搜索模型页）与图片/帖子页；模型详情页归 model-page.js ----
 assert.equal(LS.pageKind('/models'), 'list');
 assert.equal(LS.pageKind('/models/'), 'list');
+assert.equal(LS.pageKind('/search/models'), 'list', 'C 站模型搜索页与 /models 列表页共用列表工作台');
+assert.equal(LS.pageKind('/search/models/'), 'list');
+assert.equal(LS.pageKind('/search/models/101'), '', '搜索模型页的子路径不接管');
+assert.equal(LS.pageKind('/search/images'), '', '图片搜索页不挂模型列表徽章');
+assert.equal(LS.pageKind('/search/users'), '');
+assert.equal(LS.pageKind('/search'), '');
 assert.equal(LS.pageKind('/models/101'), '', '模型详情页由胶囊负责，不能重复贴');
 assert.equal(LS.pageKind('/models/101/alpha'), '');
 assert.equal(LS.pageKind('/images/123'), 'media');
@@ -22,7 +28,7 @@ assert.equal(LS.pageKind('/posts/456/comment/1'), 'media');
 assert.equal(LS.pageKind('/images'), '');
 assert.equal(LS.pageKind('/user/abc'), '');
 assert.equal(LS.pageKind(''), '');
-ok('pageKind：只认 /models 列表与 /images|/posts 详情，不接管模型详情页');
+ok('pageKind：只认 /models 与 /search/models 列表、/images|/posts 详情，不接管模型详情页');
 
 // ---- 链接解析：同站模型链接、版本 ID 校验、key 与缓存身份一致 ----
 let l = LS.parseModelLink('/models/101?modelVersionId=1001');

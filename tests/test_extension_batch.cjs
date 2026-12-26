@@ -178,9 +178,9 @@ const payloadMessage=(w,type,payload,sender={id:'test-id'})=>new Promise((resolv
  const bgSrc=fs.readFileSync(path.join(root,'chrome-extension/background.js'),'utf8');
  assert(!/executeScript\s*\(\s*\{[^}]*\b(func|code)\s*:/.test(bgSrc),'scripting 只能注入自家文件，不得执行任意代码');
  const cs=(cm.content_scripts||[]);
- // /models* 含列表页（阶段二卡片徽章），/models/* 是详情页；images/posts 仍只注入详情页
- assert(cs.length>0&&cs.every(c=>c.matches.every(u=>/^https:\/\/(www\.)?civitai\.(com|red)\/(models(\*|\/\*)|images\/\*|posts\/\*)$/.test(u))),
-   'Chrome 注入范围只能是 C 站 models 列表/详情、images、posts');
+ // /models* 含列表页（阶段二卡片徽章），/models/* 是详情页；/search/models* 是模型搜索页（同一套列表工作台）；images/posts 仍只注入详情页
+ assert(cs.length>0&&cs.every(c=>c.matches.every(u=>/^https:\/\/(www\.)?civitai\.(com|red)\/(models(\*|\/\*)|search\/models\*|images\/\*|posts\/\*)$/.test(u))),
+   'Chrome 注入范围只能是 C 站 models 列表/搜索列表、详情、images、posts');
  assert(!fs.readFileSync(path.join(root,'chrome-extension/README.md'),'utf8').includes('不注入网页'),
    'Chrome README 不得再声明"不注入网页"');
  assert(!fm.content_scripts||fm.content_scripts.length===0,'Firefox 侧仍未注入网页');

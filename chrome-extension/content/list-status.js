@@ -369,7 +369,10 @@
   function cardTitleOf(card) {
     try {
       var node = card && card.querySelector && card.querySelector('h1,h2,h3,h4,[data-testid*="title"],a[href*="/models/"]');
-      var text = String((node && node.textContent) || (card && card.textContent) || '').replace(/\s+/g, ' ').trim();
+      var text = String((node && node.textContent) || '').replace(/\s+/g, ' ').trim();
+      // 搜索模型页（/search/models）的封面链接只有 aria-label 没有文本，直接读它，别退到整卡文本（含统计数字）
+      if (!text && node && node.getAttribute) text = String(node.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      if (!text) text = String((card && card.textContent) || '').replace(/\s+/g, ' ').trim();
       return text.slice(0, 120);
     } catch (_) { return ''; }
   }
@@ -1032,9 +1035,15 @@
     try { return String(location.pathname || ''); } catch (_) { return ''; }
   }
 
+  // 列表页已包含搜索模型页（/search/models）；搜索关键词、筛选与排序都写在查询串里，
+  // 路由签名要把 search 一起带上，切换筛选/搜索词后即使卡片节点被复用也会重扫。
+  function routeKey() {
+    try { return String(location.pathname || '') + String(location.search || ''); } catch (_) { return ''; }
+  }
+
   function pageKind(path) {
     var p = String(path || '');
-    if (p === '/models' || p === '/models/') return 'list';
+    if (p === '/models' || p === '/models/' || /^\/search\/models\/?$/.test(p)) return 'list';
     if (/^\/images\/\d+/.test(p) || /^\/posts\/\d+/.test(p)) return 'media';
     return '';
   }
@@ -1815,10 +1824,12 @@
   }
 
   function routeCheck() {
-    var p = pathname();
-    if (p === handledPath) return;
-    handledPath = p;
-    if (isTarget()) arm(); else disarm();
+    var key = routeKey();
+    if (key === handledPath) return;
+    handledPath = key;
+    if (!isTarget()) disarm();
+    else if (armed) scheduleScan();   // 列表页之间/搜索筛选切换：复用同一套观察者，只补一轮扫描
+    else arm();
     scheduleRouteTimer();
   }
 
@@ -1868,7 +1879,7 @@
 
   function init() {
     try {
-      handledPath = pathname();
+      handledPath = routeKey();
       if (isTarget()) arm();
       try {
         if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {

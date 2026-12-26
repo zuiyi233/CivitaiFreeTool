@@ -36,7 +36,11 @@
         "https://civitai.com/models*",
         "https://www.civitai.com/models*",
         "https://civitai.red/models*",
-        "https://www.civitai.red/models*"
+        "https://www.civitai.red/models*",
+        "https://civitai.com/search/models*",
+        "https://www.civitai.com/search/models*",
+        "https://civitai.red/search/models*",
+        "https://www.civitai.red/search/models*"
       ],
       "js": [
         "content/guard.js",

@@ -20,7 +20,7 @@
 
   function pageKind() {
     var p = String((window.location && window.location.pathname) || '');
-    if (/^\/models\/?$/.test(p)) return 'list';
+    if (/^\/(search\/)?models\/?$/.test(p)) return 'list';
     if (/^\/models\/[1-9]\d*/.test(p)) return 'model';
     if (/^\/images\//.test(p)) return 'images';
     if (/^\/posts\//.test(p)) return 'posts';

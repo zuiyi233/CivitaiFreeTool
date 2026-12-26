@@ -123,6 +123,20 @@ const health = (page) => page.evaluate(() => new Promise((resolve) => {
     await img.close();
     ok('图片页类型识别正确');
 
+    const searchPage = await browser.newPage();
+    const searchErrors = [];
+    searchPage.on('pageerror', (e) => searchErrors.push(e.message));
+    await searchPage.route('**://civitai.com/search/models*', (r) => r.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: MOCK }));
+    await searchPage.goto('https://civitai.com/search/models?category=style&modelType=LORA');
+    await searchPage.evaluate(installMocks);
+    await searchPage.addScriptTag({ content: read('chrome-extension/content/guard.js') });
+    const searchHealth = await health(searchPage);
+    assert.equal(searchHealth.kind, 'list', '模型搜索页 /search/models 也识别为列表页');
+    assert.equal(searchHealth.path, '/search/models', '路径保留 /search/models');
+    assert.deepEqual(searchErrors, [], '搜索页 guard 无报错');
+    await searchPage.close();
+    ok('模型搜索页 /search/models 类型识别为列表页');
+
     assert.deepEqual(errors, [], '页面全程无脚本错误');
     console.log('PASSED ' + passed);
   } finally {

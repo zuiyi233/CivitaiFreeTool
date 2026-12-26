@@ -15,7 +15,7 @@ cookies/API keys/webpage text and only talks to `127.0.0.1:47531`.
 
 ### 目标
 
-1. **浏览时就能看到状态**：C 站 `/models` 列表页和 `/images/*` 页里的模型链接直接标
+1. **浏览时就能看到状态**：C 站 `/models` 与 `/search/models` 列表页和 `/images/*` 页里的模型链接直接标
    ✓ 已下载 / ↑ 有更新 / … 下载中 / ◐ 其他版本 / ↓ 未下载，复用 `cftModelStatusV1`。
 2. **不反复开关小窗**：Chrome 侧边栏常驻同一个工作台；弹层保留，二者共享逻辑与缓存。
 3. **更新闭环**：对当前列表里本机已有（模型库命中）的模型批量触发桌面端 `mm_check_updates`，
@@ -43,11 +43,14 @@ cookies/API keys/webpage text and only talks to `127.0.0.1:47531`.
 | 页面 | 匹配 | 行为 |
 |---|---|---|
 | `/models` 列表页 | `https://civitai.com/models*` 等两站 + www | 扫描模型链接，在卡片右上角贴状态徽章 |
+| `/search/models` 模型搜索页 | `https://civitai.com/search/models*` 等两站 + www | 与 `/models` 列表页同一套列表工作台：卡片徽章、底部筛选条、勾选篮子、弹层聚合卡 |
 | `/images/*` | 已有 image-badge 注入范围 | 在图片页的模型资源链接旁贴徽章 |
 | `/posts/*` | 已有注入范围 | 同上（帖子里的模型链接） |
 
-脚本在运行时再判 `location.pathname`：只有列表页/图片页/帖子页挂徽章；`/models/<id>` 详情页
-仍用现有页面胶囊，不重复注入徽章。
+脚本在运行时再判 `location.pathname`：只有列表页（`/models`、`/search/models`）/图片页/帖子页挂徽章；`/models/<id>` 详情页
+仍用现有页面胶囊，不重复注入徽章。`/search/models` 的卡片结构与 `/models` 相同（`[data-card-hover]` 的父级是圆角
+卡片外框），但没有作者链接（`a[href^="/user/"]`），徽章自动走卡片内绝对定位兜底；搜索词/筛选改查询串时
+路由签名（pathname + search）变化会触发重扫。
 
 ### 链接识别与挂载
 
@@ -78,7 +81,8 @@ cookies/API keys/webpage text and only talks to `127.0.0.1:47531`.
 
 - 合成 DOM（Playwright）：列表卡片出现 `✓ 已下载` / `↑ 有更新` / `↓ 未下载`；unknown 不出现。
 - 真 Chromium：徽章写完后连续两个 1.2s 窗口里，扫描次数最多 +1 且第二个窗口 0 增长（挡住自激循环）。
-- 动态插入新卡片后 1s 内出现徽章；离开 `/models` 后徽章清空。
+- 动态插入新卡片后 1s 内出现徽章；离开列表页（`/models`、`/search/models`）后徽章清空。
+- `/search/models` 搜索页（真机 DOM fixture + 真浏览器）：同站卡片徽章/筛选条/勾选篮子生效，卡片无作者链接时绝对定位兜底，搜索词改查询串后重新扫描。
 - 不请求 C 站正文，只发本机桥状态查询（`badge:false`）。
 
 ## 3. Chrome 侧边栏工作台
