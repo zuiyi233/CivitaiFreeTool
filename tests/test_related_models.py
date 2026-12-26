@@ -546,6 +546,13 @@ class RpcTests(unittest.TestCase):
         out = self.ui.related_discover("https://civitai.com/models/999")
         self.assertFalse(out["ok"])
 
+    def test_related_discover_download_url_resolves_to_model(self):
+        out = self.ui.related_discover("https://civitai.com/api/download/models/1001")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["seed"]["kind"], "model")
+        self.assertEqual(out["seed"]["id"], "100")
+        self.assertEqual(out["model"]["model_id"], "100")
+
     def test_related_group_prefix_and_collection(self):
         self.api.author_models = [
             make_model(100, "Ars Goetia - Bael"),

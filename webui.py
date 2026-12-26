@@ -3355,6 +3355,13 @@ class Api:
     def related_discover(self, url):
         """解析种子链接并发现关联：作者系列 / 合集 / 推荐资源。"""
         seed = related_models.parse_seed(url)
+        if seed["kind"] == "download":
+            try:
+                model_id, _version_id = self.api.resolve_url(url)
+            except Exception as e:
+                return {"ok": False, "msg": "下载链接解析失败：%s" % str(e)[:120]}
+            if model_id:
+                seed = {"kind": "model", "id": str(model_id), "url": url}
         if seed["kind"] == "unknown":
             return {"ok": False, "msg": "无法解析链接：支持模型 / 合集 / 作者页链接"}
         site_base = self._site_base()
