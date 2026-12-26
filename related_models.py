@@ -470,7 +470,7 @@ def _local_hint(file, local_index):
     if size_kb > 0:
         for entry in entries:
             entry_size = _float(entry.get("size_kb"))
-            if entry_size > 0 and abs(entry_size - size_kb) <= max(1.0, size_kb * 0.01):
+            if entry_size > 0 and abs(entry_size - size_kb) <= max(0.5, size_kb * 0.002):
                 return entry, "size"
     return None, ""
 

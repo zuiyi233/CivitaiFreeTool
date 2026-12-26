@@ -16,6 +16,7 @@
 .rm-close { margin-left: auto; }
 .rm-seed-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .rm-seed-row .input { flex: 1 1 280px; min-width: 0; }
+.rm-seed-row [hidden] { display: none !important; }
 .rm-status { min-height: 16px; color: var(--text-dim); font-size: calc(12px * var(--type-scale, 1)); }
 .rm-status.error { color: #b42318; }
 [data-theme^="dark"] .rm-status.error { color: #ff8d8d; }
