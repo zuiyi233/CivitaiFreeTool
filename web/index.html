@@ -55,6 +55,7 @@
 <link rel="stylesheet" href="jobs-center.css"/>
 <link rel="stylesheet" href="model-full-detail.css"/>
 <link rel="stylesheet" href="image-archive.css"/>
+<link rel="stylesheet" href="related-models.css"/>
 </head>
 <body>
 <div id="startupStage" role="status" aria-live="polite"><section class="startup-poster"><div class="startup-stripe" aria-hidden="true"></div><header><img class="startup-wordmark" src="about-wordmark.svg" alt="CivitaiFreeTool 下载器"/><small>CFT / LOCAL WORKBENCH</small></header><div class="startup-copy"><span class="startup-kicker" aria-hidden="true">YOUR MODELS / YOUR WORKBENCH</span><h1><b data-i18n="startup.title">模型收藏，从这里开始</b><span aria-hidden="true">↗</span></h1><p data-i18n="startup.loading">正在连接本地服务与加载设置…</p><div class="startup-track" aria-hidden="true"><i></i></div><button type="button" hidden data-i18n="startup.retry">重新加载界面</button></div><img class="startup-character" src="about-character-v1.png" alt="" aria-hidden="true"/><footer aria-hidden="true">CIVITAI FREE TOOL <span>MODEL WORKBENCH</span></footer></section></div>
@@ -123,6 +124,7 @@
       <button class="nav-tab" data-page="dlmanager" data-nav-icon="list">下载管理</button>
       <button class="nav-tab" data-page="images" data-nav-icon="image">图片归档</button>
       <button class="nav-tab" data-page="models" data-nav-icon="layers">模型管理</button>
+      <button class="nav-tab" data-page="catalog" data-nav-icon="grid">模型目录</button>
       <button class="nav-tab" data-page="library" data-nav-icon="image">资源库</button>
       <button class="nav-tab" data-page="reference" data-nav-icon="pin">参考图</button>
       <button class="nav-tab" data-page="updates" data-nav-icon="refresh">检查更新</button>
@@ -155,6 +157,7 @@
       <div id="urlRows" class="url-rows"></div>
       <div class="btn-row">
         <button class="btn btn-primary" id="btnParse"><span class="emj">🔍</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-search"/></svg>解析并加入下载队列</button>
+        <button class="btn" id="btnRelatedDiscover" type="button" aria-expanded="false" aria-controls="relatedPanel" data-i18n-title="related.openHint" title="从模型链接发现作者系列、合集与推荐资源，按底模白名单生成下载计划"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-sparkles"/></svg><span data-i18n="related.open">关联发现</span></button>
         <button class="btn" id="btnNewDownload" data-i18n-title="downloads.newDownloadHint" title="打开新建下载：任意 HTTP(S) 直链、保存目录、Referer/Cookie 与单任务限速"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="downloads.newDownload">新建下载</span></button>
         <button class="btn" id="btnGrabLinks" data-i18n-title="downloads.grabLinksHint" title="抓取网页里的可下载链接，按类型筛选后批量加入队列"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-globe"/></svg><span data-i18n="downloads.grabLinks">抓取页面链接</span></button>
         <button class="btn" id="btnImportLinks" data-i18n-title="downloads.importLinksHint" title="从文本文件导入链接（每行一条）"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-upload"/></svg><span data-i18n="downloads.importLinks">导入链接</span></button>
@@ -162,6 +165,20 @@
         <button class="btn" id="btnPaste" data-tip="读取剪贴板中的链接并加入下载列表"><span class="emj">📋</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-copy"/></svg>粘贴剪贴板链接</button>
         <button class="btn" id="btnClearUrls" data-tip="清空所有待解析的链接"><span class="emj">🗑️</span> <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-trash"/></svg>清空全部</button>
         <input type="file" id="dlImportFile" accept=".txt,.csv,.lst,.json,text/plain" hidden/>
+      </div>
+      <div class="rm-panel" id="relatedPanel" hidden>
+        <div class="rm-head">
+          <span class="rm-head-title"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-sparkles"/></svg><span data-i18n="related.title">关联发现</span></span>
+          <span class="rm-head-sub" data-i18n="related.subtitle">从模型链接发现作者系列、合集与推荐资源，按底模白名单生成下载计划</span>
+          <button class="icon-btn rm-close" id="rmClose" type="button" data-i18n-aria-label="related.close" aria-label="关闭" data-i18n-title="related.close" title="关闭"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="rm-seed-row">
+          <input class="input" id="rmSeedUrl" data-i18n-placeholder="related.seedPlaceholder" placeholder="粘贴模型 / 合集 / 作者 / 图片页链接" data-i18n-aria-label="related.seedPlaceholder" aria-label="粘贴模型 / 合集 / 作者 / 图片页链接"/>
+          <button class="btn btn-primary" id="rmDiscover" type="button" data-i18n="related.discover">发现关联</button>
+          <button class="btn" id="rmSettingsBtn" type="button" data-i18n="related.settings">策略设置</button>
+        </div>
+        <div class="rm-status" id="rmStatus" role="status" aria-live="polite"></div>
+        <div class="rm-body" id="rmBody"></div>
       </div>
       <div class="log" id="parseLog"></div>
     </div>
@@ -769,6 +786,29 @@
     </div>
   </section>
 
+  <!-- 模型目录：发现过的模型与决策，稍后找回 -->
+  <section class="page" id="page-catalog">
+    <div class="card rm-catalog-card">
+      <div class="title-row">
+        <h2 class="page-title" data-ef-label="MODEL CATALOG" data-i18n="catalog.title">模型目录</h2>
+        <span class="hint" data-i18n="catalog.subtitle">记录发现过的模型与决策，稍后找回</span>
+        <span class="rm-spacer"></span>
+        <button class="btn" id="catSync" type="button" data-i18n-title="catalog.syncHint" title="同步已关注的系列与合集，把新条目加入目录"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="catalog.sync">同步关注</span></button>
+        <button class="btn" id="catReeval" type="button" data-i18n-title="catalog.reevaluateHint" title="按当前底模白名单与本地模型重新评估目录（不联网）"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-shield"/></svg><span data-i18n="catalog.reevaluate">重新评估</span></button>
+        <button class="btn" id="catSettings" type="button" data-i18n-title="related.settingsTitle" title="关联发现策略设置"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-settings"/></svg><span data-i18n="related.settings">策略设置</span></button>
+      </div>
+      <div class="rm-cat-stats" id="catStats"></div>
+      <div class="rm-cat-toolbar">
+        <input class="input" id="catSearch" data-i18n-placeholder="catalog.searchPlaceholder" placeholder="搜索模型名、作者、标签…" data-i18n-aria-label="catalog.searchPlaceholder" aria-label="搜索模型名、作者、标签…"/>
+        <select class="input" id="catStatus" data-i18n-aria-label="catalog.filter.status" aria-label="状态"></select>
+        <select class="input" id="catBase" data-i18n-aria-label="catalog.filter.base" aria-label="全部底模"></select>
+        <select class="input" id="catSource" data-i18n-aria-label="catalog.filter.source" aria-label="全部来源"></select>
+      </div>
+      <div class="rm-cat-follows" id="catFollows"></div>
+      <div class="rm-cat-list" id="catList"></div>
+    </div>
+  </section>
+
   <!-- 反向解析 -->
   <section class="page" id="page-reverse">
     <div class="card">
@@ -986,5 +1026,6 @@
 <script src="model-full-detail.js"></script>
 <script src="translation-settings.js"></script>
 <script src="image-archive.js"></script>
+<script src="related-models.js"></script>
 </body>
 </html>

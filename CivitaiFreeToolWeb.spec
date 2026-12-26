@@ -16,7 +16,7 @@ a = Analysis(
                    # modelspec_meta 只在收尾/体检里 import，静态分析历史上就漏过同类本地模块
                    # （vision_api、ai_content 都是这么进去的）。漏了的后果不是启动报错，
                    # 而是用户机器上「补帧/体检」那一档在打包产物里 ImportError。
-                   'example_media', 'modelspec_meta'],
+                   'example_media', 'modelspec_meta', 'related_models', 'model_catalog'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

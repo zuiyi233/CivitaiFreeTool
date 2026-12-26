@@ -21,7 +21,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.15"
+APP_VERSION = "2.13.16"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
@@ -297,6 +297,8 @@ import download_batches
 import sidecar_repair
 import media_library
 import model_manager
+import model_catalog
+import related_models
 import model_toolbox
 import storage_center
 import workflow_trial
@@ -3098,6 +3100,8 @@ class Api:
                     # 付费/未解锁 → 不入队，标记 paid 供前端选择「仍要下载」
                     model_obj = None
                     try:
+                        if not model_id and version.get("modelId"):
+                            model_id = str(version.get("modelId"))
                         if model_id:
                             model_obj = api.get_model(model_id)
                     except civitai_api.CivitaiError:
@@ -3107,7 +3111,9 @@ class Api:
                         state["items"].append({"url": u, "ok": False, **paid})
                         state["done"] += 1
                         continue
-                    files = self._choose_model_files(version)
+                    is_workflow = (related_models.is_workflow_model(model_obj)
+                                   and self.cfg.get("workflow_download_enabled", True))
+                    files = api.workflow_files(version) if is_workflow else self._choose_model_files(version)
                     if not files:
                         state["items"].append({"url": u, "ok": False, "cancelled": True, "msg": "已取消文件下载"})
                         state["done"] += 1
@@ -3151,9 +3157,11 @@ class Api:
                             }
                         except Exception:
                             pass
+                        wf_dir = self._workflow_dest_dir() if is_workflow else ""
                         task = downloader.DownloadTask(
                             url=api.file_download_url(version, f),
-                            dest_dir="",   # 下载开始时才解析落地目录（入队后再换文件夹也生效）
+                            # 工作流模型（Archive zip）统一落 <下载目录>/Workflows；其余下载开始时才解析落地目录
+                            dest_dir=wf_dir,
                             filename=fname,
                             expected_sha256=hashes.get("SHA256") or "",
                             info={**batch, "fileId": f.get("id"), "modelName": model_name,
@@ -3171,7 +3179,7 @@ class Api:
                         task.info["route_source"] = route_source
                         if routed:
                             task.info["routed_dir"] = routed
-                        tdir = (routed or self._download_target_state()[0]
+                        tdir = (routed or wf_dir or self._download_target_state()[0]
                                 or self.cfg.get("download_dir") or "").strip()
                         dup = self._download_duplicate(
                             version_id, f.get("id"), hashes.get("SHA256"), fname, tdir)
@@ -3198,7 +3206,7 @@ class Api:
                         if warnings:
                             ok_msg += "（注意：%s）" % "；".join(warnings[:2])
                         state["items"].append({"url": u, "ok": True, "msg": ok_msg,
-                                               "dest_dir": routed or "", "route_reason": route_reason,
+                                               "dest_dir": routed or wf_dir or "", "route_reason": route_reason,
                                                "warnings": warnings})
                 except Exception as e:
                     state["items"].append({"url": u, "ok": False, "msg": str(e)[:120]})
@@ -3211,6 +3219,498 @@ class Api:
 
     def get_parse_state(self):
         return getattr(self, "_parse_state", {"running": False, "items": [], "finished": False})
+
+    # ---------------- 关联发现 / 模型目录 ----------------
+    def _catalog(self):
+        path = os.path.join(config.APP_DIR, "catalog.sqlite3")
+        cat = getattr(self, "_model_catalog", None)
+        if cat is None or getattr(cat, "path", "") != path:
+            cat = model_catalog.Catalog(path)
+            self._model_catalog = cat
+        return cat
+
+    def _local_model_index(self):
+        """本地模型索引：{model_id: [{version_id, path, base, name}]}，来自扫描行。"""
+        rows = getattr(self, "model_rows", None) or []
+        if not rows:
+            rows = (getattr(self, "mm_scan_state", None) or {}).get("rows") or []
+        index = {}
+        for row in rows:
+            mid = str(row.get("modelId") or "").strip()
+            if not mid:
+                continue
+            index.setdefault(mid, []).append({
+                "version_id": str(row.get("verId") or "").strip(),
+                "path": row.get("path") or "",
+                "base": row.get("base") or "",
+                "name": row.get("civitai_name") or row.get("name") or "",
+            })
+        return index
+
+    def _related_policy(self):
+        return related_models.normalize_policy(self.cfg.get("base_model_policy"))
+
+    def _related_plan_defaults(self):
+        return related_models.normalize_plan_defaults(self.cfg.get("related_plan_defaults"))
+
+    def _workflow_dest_dir(self):
+        base = (self._download_target_state()[0] or self.cfg.get("download_dir") or "").strip()
+        return os.path.join(base, "Workflows") if base else ""
+
+    def _related_author_models(self, username, max_pages=5):
+        """作者模型列表（游标分页，内存缓存 24h）。"""
+        username = str(username or "").strip()
+        if not username:
+            return []
+        cache = getattr(self, "_related_author_cache", None)
+        if cache is None:
+            cache = self._related_author_cache = {}
+        now = time.time()
+        hit = cache.get(username)
+        if hit and now - hit[0] < 86400:
+            return hit[1]
+        models, cursor, pages = [], None, 0
+        while pages < max_pages:
+            params = {"username": username, "limit": 100}
+            if cursor:
+                params["cursor"] = cursor
+            data = self.api.list_models(params)
+            items = data.get("items") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                break
+            for item in items:
+                model = related_models.normalize_model(item)
+                if model:
+                    models.append(model)
+            meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+            cursor = meta.get("nextCursor")
+            pages += 1
+            if not cursor:
+                break
+            time.sleep(0.25)
+        cache[username] = (now, models)
+        return models
+
+    def _related_collection_items(self, collection_id, collection=None, seed_model=None):
+        """合集条目：公开 API → tRPC（带 Key）→ 同作者 + 标签/前缀启发式回退。"""
+        cid = str(collection_id or "").strip()
+        if not cid.isdigit():
+            return [], "none", "合集 ID 无效"
+        try:
+            data = self.api.list_models({"collectionId": cid, "limit": 100})
+            items = data.get("items") if isinstance(data, dict) else None
+            if isinstance(items, list) and items:
+                models = [related_models.normalize_model(m) for m in items if isinstance(m, dict)]
+                return [m for m in models if m], "api", ""
+        except Exception:
+            pass
+        try:
+            res = self.api.trpc_query("model.getAll", {
+                "periodMode": "published", "collectionId": int(cid), "sort": "Newest",
+                "pending": False, "browsingLevel": 1, "direction": "forward",
+            })
+            data = res.get("data") if isinstance(res, dict) else None
+            if res.get("status") == "ok" and isinstance(data, dict):
+                items = data.get("items") or data.get("models") or []
+                if isinstance(items, list) and items:
+                    models = []
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("modelVersions"):
+                            model = related_models.normalize_model(item)
+                        elif item.get("id"):
+                            try:
+                                model = related_models.normalize_model(self.api.get_model(item["id"]))
+                            except Exception:
+                                model = None
+                        else:
+                            model = None
+                        if model:
+                            models.append(model)
+                    if models:
+                        return models, "trpc", ""
+        except Exception:
+            pass
+        owner = ""
+        if isinstance(collection, dict):
+            user = collection.get("user")
+            owner = str((user or {}).get("username") or "") if isinstance(user, dict) else str(user or "")
+        if not owner and seed_model:
+            creator = seed_model.get("creator")
+            owner = str((creator or {}).get("username") or "") if isinstance(creator, dict) else str(creator or "")
+        if owner:
+            author_models = self._related_author_models(owner)
+            name = str((collection or {}).get("name") or "")
+            count = int((collection or {}).get("itemCount") or (collection or {}).get("item_count") or 0)
+            picked, confidence = related_models.collection_fallback_models(
+                author_models, name, seed_model, count)
+            if picked:
+                note = "合集条目接口不可用，按同作者 + 标签/前缀匹配（%d 项，置信度 %s）" % (
+                    len(picked), confidence)
+                return picked, "author_fallback", note
+        return [], "none", "合集条目暂不可用（Civitai 接口限制）"
+
+    @requires_civitai_key("dict")
+    def related_discover(self, url):
+        """解析种子链接并发现关联：作者系列 / 合集 / 推荐资源。"""
+        seed = related_models.parse_seed(url)
+        if seed["kind"] == "unknown":
+            return {"ok": False, "msg": "无法解析链接：支持模型 / 合集 / 作者页链接"}
+        site_base = self._site_base()
+        policy = self._related_policy()
+        plan_defaults = self._related_plan_defaults()
+        local_index = self._local_model_index()
+        catalog = self._catalog()
+        out = {"ok": True, "seed": seed, "model": None, "collections": [],
+               "author": None, "recommended": [], "policy": policy,
+               "plan_defaults": plan_defaults, "notes": []}
+        if seed["kind"] == "model":
+            try:
+                model = related_models.normalize_model(self.api.get_model(seed["id"]))
+            except Exception as e:
+                return {"ok": False, "msg": "模型不存在或无法读取：%s" % str(e)[:120]}
+            if not model:
+                return {"ok": False, "msg": "模型不存在或无法读取"}
+            seed["model_id"] = str(model["id"])
+            html = self.api.get_model_page_html(seed["id"])
+            page = related_models.parse_model_page(html) if html else {"collections": [], "recommended": []}
+            out["collections"] = page["collections"]
+            out["recommended"] = related_models.recommended_plan_items(
+                page["recommended"], plan_defaults, site_base)
+            out["model"] = related_models.evaluate_model(model, policy, local_index, site_base=site_base)
+            catalog.upsert_model(model, source={"kind": "seed", "ref": str(model["id"]),
+                                                "name": model["name"], "reason": "seed"},
+                                 recommended=page["recommended"], site_base=site_base)
+            catalog.record_evaluation([out["model"]])
+            creator = (model.get("creator") or {}).get("username") or ""
+            if creator:
+                author_models = self._related_author_models(creator)
+                out["author"] = {"username": creator, "total": len(author_models),
+                                 "groups": related_models.group_author_series(author_models, model)}
+            for rec in page["recommended"]:
+                try:
+                    rec_model = related_models.normalize_model(self.api.get_model(rec["model_id"]))
+                except Exception:
+                    rec_model = None
+                if rec_model:
+                    catalog.upsert_model(rec_model, source={
+                        "kind": "recommended", "ref": str(model["id"]), "name": model["name"],
+                        "reason": "required" if rec.get("is_required") else "recommended"},
+                        site_base=site_base)
+        elif seed["kind"] == "collection":
+            try:
+                collection = self.api.get_collection(seed["id"])
+            except Exception as e:
+                return {"ok": False, "msg": "合集不存在或无法读取：%s" % str(e)[:120]}
+            out["collection"] = collection
+            items, source, note = self._related_collection_items(seed["id"], collection)
+            if note:
+                out["notes"].append(note)
+            out["collection_items"] = {"source": source, "count": len(items)}
+            plan = related_models.build_plan(items, policy, local_index, kind="collection",
+                                             site_base=site_base)
+            out["plan"] = plan
+            catalog.record_evaluation(plan["items"])
+            catalog.upsert_models(items, source={
+                "kind": "collection", "ref": str(seed["id"]),
+                "name": collection.get("name") or "", "reason": "collection",
+                "confidence": "exact" if source in ("api", "trpc") else "heuristic"},
+                site_base=site_base)
+        elif seed["kind"] == "author":
+            username = seed["id"]
+            author_models = self._related_author_models(username)
+            out["author"] = {"username": username, "total": len(author_models),
+                             "groups": related_models.group_author_series(author_models)}
+        elif seed["kind"] == "image":
+            try:
+                parsed = json.loads(self.parse_image_models(url))
+            except Exception:
+                parsed = {"ok": False, "msg": "图片页解析失败"}
+            if not parsed.get("ok"):
+                return {"ok": False, "msg": parsed.get("msg") or "图片页解析失败"}
+            models = []
+            for res in parsed.get("resources") or []:
+                mid = res.get("modelId")
+                if not mid:
+                    continue
+                try:
+                    model = related_models.normalize_model(self.api.get_model(mid))
+                except Exception:
+                    model = None
+                if model:
+                    models.append(model)
+            plan = related_models.build_plan(models, policy, local_index, kind="image",
+                                             site_base=site_base)
+            out["plan"] = plan
+            catalog.record_evaluation(plan["items"])
+            catalog.upsert_models(models, source={"kind": "image", "ref": seed["id"],
+                                                  "name": "image", "reason": "image"},
+                                  site_base=site_base)
+        return out
+
+    @requires_civitai_key("dict")
+    def related_group(self, kind, ref="", seed_model_id=""):
+        """按分组取下载计划：合集 / 作者前缀 / 作者标签 / 作者全部。"""
+        kind = str(kind or "").strip()
+        ref = str(ref or "").strip()
+        site_base = self._site_base()
+        policy = self._related_policy()
+        local_index = self._local_model_index()
+        catalog = self._catalog()
+        note, confidence, source_name, models = "", "exact", "", []
+        if kind == "collection":
+            collection = None
+            try:
+                collection = self.api.get_collection(ref)
+            except Exception:
+                pass
+            models, source, note = self._related_collection_items(ref, collection)
+            source_name = (collection or {}).get("name") or ""
+            confidence = "exact" if source in ("api", "trpc") else "heuristic"
+        elif kind in ("prefix", "tag", "author"):
+            username, _, value = ref.partition("|")
+            author_models = self._related_author_models(username)
+            models = related_models.filter_group(author_models, {"kind": kind, "name": value})
+            source_name = username
+            ref = username
+        else:
+            return {"ok": False, "msg": "不支持的关联类型"}
+        plan = related_models.build_plan(models, policy, local_index, kind=kind, site_base=site_base)
+        catalog.record_evaluation(plan["items"])
+        catalog.upsert_models(models, source={"kind": kind, "ref": ref, "name": source_name,
+                                              "reason": kind, "confidence": confidence},
+                              site_base=site_base)
+        return {"ok": True, "kind": kind, "ref": ref, "source_name": source_name,
+                "confidence": confidence, "plan": plan, "note": note}
+
+    @requires_civitai_key("dict")
+    def related_enqueue(self, items):
+        """把计划里勾选的条目加入下载队列（显式版本/文件，按 (modelId, versionId) 去重）。"""
+        items = [i for i in (items or []) if isinstance(i, dict)]
+        if not items:
+            return {"ok": False, "msg": "没有选中任何条目"}
+        catalog = self._catalog()
+        results, added, skipped, failed = [], 0, 0, 0
+        for item in items[:500]:
+            model_id = str(item.get("model_id") or "").strip()
+            version_id = str(item.get("version_id") or "").strip()
+            file_id = str(item.get("file_id") or "").strip()
+            source = {"kind": str(item.get("source_kind") or item.get("kind") or ""),
+                      "ref": str(item.get("source_ref") or ""),
+                      "name": str(item.get("source_name") or ""),
+                      "reason": str(item.get("reason") or "")}
+            try:
+                if not model_id or not version_id:
+                    raise civitai_api.CivitaiError("缺少模型或版本 ID")
+                model = related_models.normalize_model(self.api.get_model(model_id))
+                if not model:
+                    raise civitai_api.CivitaiError("模型不存在")
+                version = next((v for v in model.get("modelVersions") or []
+                                if str(v.get("id")) == version_id), None)
+                if version is None:
+                    version = self.api.get_model_version(version_id)
+                file = None
+                if file_id:
+                    file = next((f for f in version.get("files") or []
+                                 if str(f.get("id")) == file_id), None)
+                    if file is None:
+                        raise civitai_api.CivitaiError("指定文件不属于这个版本")
+                else:
+                    file = related_models.primary_file(version, model.get("type"))
+                if file is None:
+                    raise civitai_api.CivitaiError("该版本没有可下载文件")
+                url = related_models.model_url(model_id, self._site_base())
+                res = self._enqueue_one(url, _version=version, _file=file,
+                                        _model_id=model_id, _model_obj=model)
+                ok = bool(res.get("ok"))
+                if ok:
+                    added += 1
+                    catalog.set_decision(model_id, version_id, "queued", reason=source["reason"])
+                elif res.get("skipped"):
+                    skipped += 1
+                else:
+                    failed += 1
+                catalog.upsert_model(model, source={
+                    "kind": source["kind"], "ref": source["ref"], "name": source["name"],
+                    "reason": source["reason"], "version_id": version_id},
+                    site_base=self._site_base())
+                results.append({"model_id": model_id, "version_id": version_id, "ok": ok,
+                                "skipped": bool(res.get("skipped")), "msg": res.get("msg") or "",
+                                "task_id": res.get("task_id") or ""})
+            except Exception as e:
+                failed += 1
+                results.append({"model_id": model_id, "version_id": version_id,
+                                "ok": False, "msg": str(e)[:200]})
+        msg = "已加入队列 %d 项" % added
+        if skipped:
+            msg += "，跳过 %d 项（已存在或在队列中）" % skipped
+        if failed:
+            msg += "，失败 %d 项" % failed
+        return {"ok": added > 0, "added": added, "skipped": skipped, "failed": failed,
+                "items": results, "msg": msg}
+
+    def catalog_search(self, query="", filters=None):
+        filters = filters if isinstance(filters, dict) else {}
+        catalog = self._catalog()
+        rows = catalog.search(query=query, status=filters.get("status", ""),
+                              base_model=filters.get("base_model", ""),
+                              model_type=filters.get("type", ""),
+                              source=filters.get("source", ""),
+                              limit=int(filters.get("limit") or 200))
+        local_index = self._local_model_index()
+        for row in rows:
+            version = row.get("version") or {}
+            vid = str(version.get("version_id") or "")
+            entries = local_index.get(str(row.get("model_id") or "")) or []
+            local = next((e for e in entries if str(e.get("version_id") or "") == vid), None)
+            row["local"] = bool(local)
+            row["local_path"] = (local or {}).get("path") or (row.get("decision") or {}).get("local_path") or ""
+        return {"ok": True, "items": rows, "stats": catalog.stats(), "follows": catalog.follows()}
+
+    def catalog_decide(self, model_id, version_id="", status="", note=""):
+        status = str(status or "").strip()
+        if status not in ("wanted_later", "ignored", "new"):
+            return {"ok": False, "msg": "无效的目录状态"}
+        if not str(model_id or "").strip():
+            return {"ok": False, "msg": "缺少模型 ID"}
+        self._catalog().set_decision(str(model_id), str(version_id or ""), status,
+                                     note=str(note or "")[:500])
+        return {"ok": True, "msg": "已更新目录状态", "status": status}
+
+    def catalog_reevaluate(self):
+        summary = self._catalog().reevaluate(self._related_policy(), self._local_model_index(),
+                                             site_base=self._site_base())
+        return {"ok": True, **summary}
+
+    def catalog_follow(self, kind, ref_id, name=""):
+        kind = str(kind or "").strip()
+        if kind not in ("collection", "prefix", "tag", "author"):
+            return {"ok": False, "msg": "不支持的关注类型"}
+        if not str(ref_id or "").strip():
+            return {"ok": False, "msg": "缺少关注对象"}
+        catalog = self._catalog()
+        catalog.follow(kind, str(ref_id), str(name or ""))
+        return {"ok": True, "follows": catalog.follows()}
+
+    def catalog_unfollow(self, kind, ref_id):
+        catalog = self._catalog()
+        catalog.unfollow(str(kind or ""), str(ref_id or ""))
+        return {"ok": True, "follows": catalog.follows()}
+
+    @requires_civitai_key("dict")
+    def catalog_sync_follows(self):
+        catalog = self._catalog()
+        known = catalog.known_model_ids()
+        new_items, synced = [], 0
+        for follow in catalog.follows():
+            kind, ref_id = follow.get("kind"), follow.get("ref_id")
+            models = []
+            if kind == "collection":
+                collection = None
+                try:
+                    collection = self.api.get_collection(ref_id)
+                except Exception:
+                    pass
+                models, _source, _note = self._related_collection_items(ref_id, collection)
+            elif kind in ("prefix", "tag", "author"):
+                username, _, value = str(ref_id).partition("|")
+                author_models = self._related_author_models(username)
+                models = related_models.filter_group(author_models, {"kind": kind, "name": value})
+            if not models:
+                continue
+            synced += 1
+            catalog.upsert_models(models, source={"kind": kind, "ref": ref_id,
+                                                  "name": follow.get("name") or "",
+                                                  "reason": "follow"}, site_base=self._site_base())
+            for model in models:
+                mid = str(model.get("id") or "")
+                if mid and mid not in known:
+                    known.add(mid)
+                    new_items.append({"model_id": mid, "name": model.get("name") or "",
+                                      "type": model.get("type") or "",
+                                      "follow": follow.get("name") or ""})
+            catalog.mark_synced(kind, ref_id, str(models[0].get("id") or "") if models else "")
+        return {"ok": True, "synced": synced, "new_items": new_items[:100],
+                "total_new": len(new_items)}
+
+    @requires_civitai_key("dict")
+    def catalog_alternatives(self, model_id):
+        mid = str(model_id or "").strip()
+        if not mid:
+            return {"ok": False, "msg": "缺少模型 ID"}
+        try:
+            model = related_models.normalize_model(self.api.get_model(mid))
+        except Exception:
+            model = None
+        if not model:
+            return {"ok": False, "msg": "模型不存在或无法读取"}
+        policy = self._related_policy()
+        local_index = self._local_model_index()
+        site_base = self._site_base()
+        candidates, seen = [], {mid}
+
+        def add(models, source):
+            for item in models:
+                item_id = str(item.get("id") or "")
+                if not item_id or item_id in seen:
+                    continue
+                seen.add(item_id)
+                candidates.append((item, source))
+
+        creator = (model.get("creator") or {}).get("username") or ""
+        if creator:
+            add(self._related_author_models(creator), "author")
+        latest = (model.get("modelVersions") or [{}])[0]
+        base = str(latest.get("baseModel") or "")
+        model_type = str(model.get("type") or "")
+        if base and model_type:
+            try:
+                data = self.api.list_models({"types": model_type, "baseModels": base,
+                                             "sort": "Most Downloaded", "period": "Month",
+                                             "limit": 12})
+                items = [related_models.normalize_model(m) for m in data.get("items") or []
+                         if isinstance(m, dict)]
+                add([m for m in items if m], "same_base")
+            except Exception:
+                pass
+        items = []
+        for candidate, source in candidates[:60]:
+            item = related_models.evaluate_model(candidate, policy, local_index, site_base=site_base)
+            item["source"] = source
+            items.append(item)
+        return {"ok": True, "items": items,
+                "model": related_models.evaluate_model(model, policy, local_index, site_base=site_base)}
+
+    def related_settings(self):
+        return {"ok": True, "policy": self._related_policy(),
+                "plan_defaults": self._related_plan_defaults(),
+                "base_models": list(getattr(self, "_related_base_models_cache", []) or [])}
+
+    def related_base_models(self):
+        cache = getattr(self, "_related_base_models_cache", None)
+        if cache:
+            return {"ok": True, "base_models": list(cache)}
+        try:
+            data = self.api.get_enums()
+            values = data.get("BaseModel") if isinstance(data, dict) else None
+            values = [str(v) for v in values or [] if str(v).strip()]
+        except Exception as e:
+            return {"ok": False, "msg": str(e)[:200], "base_models": []}
+        self._related_base_models_cache = values
+        return {"ok": True, "base_models": values}
+
+    def related_save_settings(self, policy=None, plan_defaults=None):
+        if policy is not None:
+            self.cfg["base_model_policy"] = related_models.normalize_policy(policy)
+        if plan_defaults is not None:
+            self.cfg["related_plan_defaults"] = related_models.normalize_plan_defaults(plan_defaults)
+        try:
+            config.save(self.cfg)
+        except Exception as e:
+            return {"ok": False, "msg": "保存失败：%s" % str(e)[:120]}
+        return {"ok": True, "policy": self._related_policy(),
+                "plan_defaults": self._related_plan_defaults(), "msg": "已保存"}
 
     # ---------------- 通用直链下载 / 剪贴板 / 完成后动作 / 页面抓取 ----------------
     @staticmethod
@@ -6700,6 +7200,11 @@ class Api:
                 if paid:
                     return {**item, "ok": False, "model_id": model_id,
                             "version_id": version_id, **paid}
+            if _model_obj is None and model_id and _file is None:
+                try:
+                    _model_obj = api.get_model(model_id)
+                except civitai_api.CivitaiError:
+                    pass
             if _file is None:
                 from urllib.parse import urlsplit, parse_qs
                 query = parse_qs(urlsplit(u).query, keep_blank_values=True)
@@ -6710,7 +7215,9 @@ class Api:
                     # 已点名的文件按扩展名判（Civitai 会把真权重标成 type=Other），未点名的仍走附件过滤
                     files = api.model_files(version, explicit_file_id=explicit[0])
                 else:
-                    files = self._choose_model_files(version)
+                    is_workflow = (related_models.is_workflow_model(_model_obj)
+                                   and self.cfg.get("workflow_download_enabled", True))
+                    files = api.workflow_files(version) if is_workflow else self._choose_model_files(version)
                 if not files:
                     return {**item, "cancelled": True, "msg": "已取消文件下载"}
                 if len(files) > 1:
@@ -6778,6 +7285,9 @@ class Api:
             info["meta"] = meta
             dest_dir = (dest_dir or "").strip()   # 空 = 下载开始时才解析落地目录（入队后再换文件夹也生效）
             subdir = (dest_subdir or "").strip()
+            if (not dest_dir and not subdir and related_models.is_workflow_model(model_obj)
+                    and self.cfg.get("workflow_download_enabled", True)):
+                dest_dir = self._workflow_dest_dir()
             if dest_dir:
                 info["dest_explicit"] = True      # 指定落点的（更新下载）不被全局目标/自动归位搬走
                 try:

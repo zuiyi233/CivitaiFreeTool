@@ -574,6 +574,60 @@ class CivitaiAPI:
         url = self.site_base + "/api/download/models/%s" % version_id
         return url + "?" + urllib.parse.urlencode({"fileId": file_id}) if file_id is not None else url
 
+    # ---------------- 关联发现：列表 / 合集 / 枚举 / 模型页 ----------------
+    def list_models(self, params=None):
+        """GET /models：支持 username / baseModels / types / query / sort / period / limit / cursor。"""
+        clean = {}
+        for key, value in (params or {}).items():
+            if value is None or value == "":
+                continue
+            if isinstance(value, (list, tuple)):
+                value = ",".join(str(item) for item in value if str(item).strip())
+                if not value:
+                    continue
+            clean[key] = value
+        return self._get("/models", params=clean)
+
+    def get_collection(self, collection_id):
+        cid = _positive_id(collection_id)
+        if cid is None:
+            raise CivitaiError("合集 ID 无效")
+        return self._get("/collections/%s" % cid)
+
+    def get_enums(self):
+        return self._get("/enums")
+
+    def get_model_page_html(self, model_id):
+        """模型页 HTML（合集归属 / 推荐资源只在页面里）；civitai.com 优先，失败再试 .red。"""
+        mid = _positive_id(model_id)
+        if mid is None:
+            return ""
+        for host in ("https://civitai.com", "https://civitai.red"):
+            try:
+                body = self._request("%s/models/%s" % (host, mid), raw=True, retries=1)
+            except Exception:
+                continue
+            html = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body)
+            if html and ("mantine-" in html or "__NEXT_DATA__" in html):
+                return html
+        return ""
+
+    def workflow_files(self, version):
+        """Workflows 类型模型的可下载文件（Archive/Workflow/Other 或 zip/json 附件）。"""
+        files = [f for f in (version or {}).get("files", []) if isinstance(f, dict) and f.get("name")]
+        picked = [f for f in files
+                  if normalize_file_type(f) in ("archive", "workflow", "other")
+                  or str(f.get("name") or "").lower().endswith((".zip", ".json", ".7z", ".rar"))]
+        primary = [f for f in picked if f.get("primary")]
+        result = primary or picked
+        if not result:
+            raise CivitaiError("该工作流版本没有可下载的工作流文件")
+        return result
+
+    def pick_workflow_file(self, version):
+        files = self.workflow_files(version)
+        return files[0], (version.get("files") or []).index(files[0])
+
 
 
 def normalize_sha256(s):

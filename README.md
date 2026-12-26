@@ -8,19 +8,20 @@
 
 > 免费的 Civitai / HuggingFace 模型下载与本地模型管理工作台；本仓库是保留本地功能并同步上游兼容改进的 fork。
 
-![Version](https://img.shields.io/badge/version-2.13.15-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.10.2-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
+![Version](https://img.shields.io/badge/version-2.13.16-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.10.2-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
 
-[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.15](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.15) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
+[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.13.16](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.13.16) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
 
 ## 当前工作台
 
-**本地稳定轨：桌面 2.13.15 · Chrome 扩展 2.10.2 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
+**本地稳定轨：桌面 2.13.16 · Chrome 扩展 2.10.2 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
 
 | 能力 | 当前功能 |
 | --- | --- |
 | 收集与归档 | 批量链接、任意 HTTP(S) 直链下载、新建下载对话框、抓取页面链接、拖放/导入导出链接、剪贴板监控、完成后关机/睡眠/休眠、单任务限速与速度曲线、断点续传、并发下载、SHA256 校验、多文件版本选择、自动分类与下载历史；下载管理支持按状态/失败原因/批次筛选、按类多选移除/归档与批量重试（大量 429 自动错峰放行），历史支持跨页多选与批量清理；资产真相账本区分“已校验/有文件/失败” |
 | 图片归档 | 扩展 SAVE 单图/视频保存到 `<归档根目录或下载目录>/Images`，桌面端独立页展示保存位置、缩略图、提示词与模型信息，支持搜索、打开图片、在文件夹中显示与打开目录；保存成功提示真实落盘路径 |
 | 模型管理 | 多目录扫描、瀑布流/方格/列表、收藏筛选、改名翻译、移动整理、更新检查/白名单/订阅；新版本只通知，不自动下载 |
+| 关联发现与模型目录 | 从模型/合集/作者/图片页链接发现作者系列、合集与推荐资源（VAE 默认勾选），按底模白名单（Krea 2 / Anima / MOSS Image / Qwen 2.1 / MiniMax H3 及 Turbo 变体）生成下载计划；工作流模型落到 `Workflows` 子目录；本地模型目录记录发现与决策，支持稍后找回、关注同步、重新评估与找替代 |
 | 空间与检索 | 存储中心按内容哈希预览跨目录重复副本，回收走系统回收站并可整批撤销；统一离线 FTS 覆盖模型提示词、媒体标签、工作流文本与下载失败原因，结果解释命中字段 |
 | 工作流复现 | 工作流环境锁记录节点包/节点 class/模型版本与 SHA256；导入只做差异预览，哈希不符不静默替换；迁移包可选保存工作流文件 |
 | 参考图库 | 收藏 C 站单图及生成元数据，两级集合、搜索/比例/底模/星标筛选、提示词与模型跳转 |

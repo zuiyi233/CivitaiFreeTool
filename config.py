@@ -11,6 +11,7 @@ import shutil
 
 import data_storage
 import secret_store
+import related_models
 INSTALL_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys,"frozen",False) else __file__))
 APP_DIR, STORAGE_WARNING = data_storage.resolve_directory(INSTALL_DIR, use_global=bool(getattr(sys,"frozen",False)))
 
@@ -215,6 +216,14 @@ DEFAULTS = {
     "default_page": "models",           # 启动默认页；合法取值就是 web/index.html 的 data-page 集合（符号地图 §1.1 M10）
     # 浏览器扩展九个开关的权威副本（chrome.storage.local 只是缓存），校验见 EXT_CONFIG_DEFAULTS
     "ext_config": {},
+    # —— 关联发现 / 模型目录 ——
+    # 底模白名单：只下载白名单内底模的版本；默认 Krea 2 / Anima / MOSS Image / Qwen 2.1 / MiniMax H3
+    "base_model_policy": dict(related_models.DEFAULT_BASE_MODEL_POLICY),
+    # 推荐资源默认勾选：必需资源 + VAE 默认勾选，其它可选资源默认不勾
+    "related_plan_defaults": dict(related_models.DEFAULT_PLAN_DEFAULTS),
+    "catalog_enabled": True,          # 记录发现过的模型（含未下载）到本地目录，便于稍后找回
+    "max_plan_gb": 0,                 # 单次下载计划体积上限（GB）；0=不限制
+    "workflow_download_enabled": True,  # 允许下载 Workflows 类型模型（Archive/zip 工作流包）
 }
 
 CONFIG_PATH = os.path.join(APP_DIR, "user_config.json")
