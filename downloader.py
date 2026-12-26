@@ -394,14 +394,19 @@ class Downloader:
         self.persistence_error = ""
 
     # ---------- 任务管理 ----------
-    def add_task(self, task):
+    def add_task(self, task, start=True):
         with self._lock:
             self.tasks.append(task)
             self._pause_events[task.id] = threading.Event()
             self._cancel_events[task.id] = threading.Event()
-            self._queue.put(task)
+            if start:
+                self._queue.put(task)
+            else:
+                task.status = ST_PAUSED
+                self._pause_events[task.id].set()
         self._notify(task)
-        self._ensure_workers()
+        if start:
+            self._ensure_workers()
 
     def reorder_tasks(self, identities):
         if not isinstance(identities,list) or any(not isinstance(i,str) for i in identities) or len(set(identities))!=len(identities):return False

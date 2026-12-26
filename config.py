@@ -224,6 +224,7 @@ DEFAULTS = {
     "catalog_enabled": True,          # 记录发现过的模型（含未下载）到本地目录，便于稍后找回
     "max_plan_gb": 0,                 # 单次下载计划体积上限（GB）；0=不限制
     "workflow_download_enabled": True,  # 允许下载 Workflows 类型模型（Archive/zip 工作流包）
+    "catalog_auto_sync": False,       # 打开模型目录时自动同步已关注系列（6 小时内只同步一次）
 }
 
 CONFIG_PATH = os.path.join(APP_DIR, "user_config.json")

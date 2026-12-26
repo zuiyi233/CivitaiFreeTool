@@ -39,6 +39,17 @@
   };
   const itemKey = (item) => [item.model_id || "", item.version_id || "", item.file_id || ""].join(":");
   const groupRef = (kind, ref) => String(kind || "") + "|" + String(ref || "");
+  const noteText = (note) => {
+    if (!note) return "";
+    if (typeof note === "string") return note;
+    if (note.code) return t(note.code, note.params || {});
+    return note.text || "";
+  };
+  const msgText = (raw, fallbackKey, params) => {
+    if (raw && raw.msg_code) return t(raw.msg_code, raw.msg_params || {});
+    if (raw && raw.msg) return raw.msg;
+    return fallbackKey ? t(fallbackKey, params || {}) : "";
+  };
 
   const REASON_KEYS = {
     base_not_allowed: "related.reason.base_not_allowed",
@@ -47,6 +58,7 @@
     low_downloads: "related.reason.low_downloads",
     no_versions: "related.reason.no_versions",
     local: "related.reason.local",
+    local_hash: "related.reason.local_hash",
     update: "related.reason.local_other_version",
     ok: "related.reason.ok",
     required: "related.required",
@@ -58,8 +70,10 @@
     local: "related.reason.local",
     update_available: "related.reason.local_other_version",
     queued: "related.reason.queued",
+    downloaded: "related.reason.downloaded",
     wanted_later: "related.reason.wanted_later",
     ignored: "related.reason.ignored",
+    skipped_user: "related.reason.skipped_user",
     new: "related.reason.ok",
   };
   const statusText = (item) => {
@@ -74,9 +88,9 @@
   const statusClass = (item) => {
     const status = item.status || "eligible";
     if (status === "eligible" || status === "new") return "ok";
-    if (status === "local" || status === "update_available") return "local";
+    if (status === "local" || status === "update_available" || status === "downloaded") return "local";
     if (status === "queued") return "queued";
-    if (status === "ignored" || status === "wanted_later") return "muted";
+    if (status === "ignored" || status === "wanted_later" || status === "skipped_user") return "muted";
     return "warn";
   };
   const isSelectable = (item) => {
@@ -120,6 +134,8 @@
   const st = {
     open: false,
     discovering: false,
+    jobId: "",
+    progress: null,
     discover: null,
     error: "",
     groups: [],
@@ -128,6 +144,8 @@
     touched: new Set(),
     expanded: new Set(),
     enqueueing: false,
+    startNow: true,
+    confirm: null,
     message: "",
     follows: [],
     settings: null,
@@ -135,10 +153,14 @@
     settingsBusy: false,
     settingsError: "",
     baseModels: [],
+    options: { max_plan_gb: 0, catalog_auto_sync: false, workflow_download_enabled: true },
+    policy: null,
     catalog: {
       loaded: false, loading: false, items: [], stats: {}, follows: [],
       query: "", status: "", base: "", source: "", error: "", message: "",
-      busy: false, alternatives: null, altLoading: false, altError: "", altModel: "",
+      busy: false, busyKind: "", page: 1, pageSize: 50, total: 0, pages: 1,
+      autoSynced: false, searchTimer: null,
+      alternatives: null, altLoading: false, altError: "", altModel: "",
     },
   };
 
@@ -218,8 +240,35 @@
 
   // ---------------- 面板渲染 ----------------
 
-  function badge(text, cls) {
-    return '<span class="rm-badge ' + (cls || "") + '">' + esc(text) + "</span>";
+  function badge(text, cls, title) {
+    return '<span class="rm-badge ' + (cls || "") + '"' +
+      (title ? ' title="' + esc(title) + '"' : "") + ">" + esc(text) + "</span>";
+  }
+
+  function versionSelect(item) {
+    const versions = list(item.versions);
+    if (versions.length <= 1) return "";
+    const current = String(item.version_id || "");
+    const opts = versions.map((v) => {
+      const vid = String(v.version_id || "");
+      const blocked = v.allowed === false || v.paid === true;
+      const label = [
+        v.version_name || vid,
+        v.base_model || "",
+        v.paid ? t("related.versionPaid") : "",
+        v.allowed === false ? t("related.versionBlocked") : "",
+      ].filter(Boolean).join(" · ");
+      return '<option value="' + esc(vid) + '"' + (vid === current ? " selected" : "") +
+        (blocked && vid !== current ? " disabled" : "") + ">" + esc(label) + "</option>";
+    }).join("");
+    const total = num(item.versions_count);
+    return '<div class="rm-item-version">' +
+      '<select class="input rm-version-select" data-rm-version="' + esc(itemKey(item)) +
+        '" aria-label="' + esc(t("related.versionPickLabel")) + '" title="' +
+        esc(t("related.versionPickLabel")) + '">' + opts + "</select>" +
+      (total > versions.length ? '<span class="rm-item-vcount">' +
+        esc(t("related.versionsTotal", { count: total })) + "</span>" : "") +
+      "</div>";
   }
 
   function itemRow(item) {
@@ -233,7 +282,13 @@
     if (item.is_vae) tags.push(badge(t("related.vae"), "vae"));
     if (item.is_required) tags.push(badge(t("related.required"), "req"));
     if (item.component_type && !item.is_vae && !item.is_required) tags.push(badge(item.component_type, "type"));
-    if (item.type && String(item.type).toLowerCase() === "workflows") tags.push(badge(t("related.workflow"), "type"));
+    if (item.is_workflow || (item.type && String(item.type).toLowerCase() === "workflows")) {
+      tags.push(badge(t("related.workflow"), "type"));
+    }
+    if (item.local_hint === "name" || item.local_hint === "size") {
+      tags.push(badge(t("related.localHint." + item.local_hint), "warn", item.local_hint_path || ""));
+    }
+    if (item.manual) tags.push(badge(t("related.manualVersion"), "kind"));
     const sub = [];
     if (item.version_name) sub.push(item.version_name);
     if (item.size_kb) sub.push(fmtSizeKb(item.size_kb));
@@ -247,6 +302,7 @@
       '<div class="rm-item-main">' +
         '<div class="rm-item-name" title="' + esc(item.name || "") + '">' + esc(item.name || "—") + "</div>" +
         '<div class="rm-item-sub">' + esc(sub.join(" · ")) + "</div>" +
+        versionSelect(item) +
       "</div>" +
       '<div class="rm-item-tags">' + tags.join("") + "</div>" +
       '<div class="rm-item-status ' + statusClass(item) + '">' + esc(statusText(item)) + "</div>" +
@@ -297,8 +353,9 @@
     if (group.error) return '<div class="rm-group-note error">' + esc(group.error) + "</div>";
     if (!group.items) return "";
     if (!group.items.length) return '<div class="rm-group-note">' + esc(t("related.groupEmpty")) + "</div>";
+    const notes = list(group.notes).map((n) => '<div class="rm-group-note">' + esc(noteText(n)) + "</div>").join("");
     return '<div class="rm-items">' + group.items.map(itemRow).join("") + "</div>" +
-      (group.note ? '<div class="rm-group-note">' + esc(group.note) + "</div>" : "");
+      (group.note ? '<div class="rm-group-note">' + esc(group.note) + "</div>" : "") + notes;
   }
 
   function seedCard(model) {
@@ -308,6 +365,7 @@
     if (model.type) tags.push(badge(model.type, "type"));
     if (base) tags.push(badge(base, model.status === "skipped_base" ? "warn" : "base"));
     if (model.creator) tags.push(badge(model.creator, "creator"));
+    if (model.is_workflow) tags.push(badge(t("related.workflow"), "type"));
     return '<div class="rm-seed-card">' +
       '<div class="rm-seed-main">' +
         '<div class="rm-seed-name">' + esc(model.name || "—") + "</div>" +
@@ -330,6 +388,14 @@
     return { count: count, sizeKb: sizeKb };
   }
 
+  function progressText() {
+    const p = st.progress || {};
+    const stage = String(p.stage || "seed");
+    let text = t("related.stage." + stage);
+    if (num(p.total)) text += " (" + num(p.current) + "/" + num(p.total) + ")";
+    return text;
+  }
+
   function renderPanel() {
     const panel = document.getElementById("relatedPanel");
     if (!panel) return;
@@ -344,13 +410,16 @@
       discoverBtn.disabled = st.discovering;
       discoverBtn.textContent = st.discovering ? t("related.discovering") : t("related.discover");
     }
+    const cancelBtn = document.getElementById("rmCancel");
+    if (cancelBtn) cancelBtn.hidden = !st.discovering;
     if (!st.open) return;
     rebuildIndex();
     status.textContent = st.message || "";
     status.className = "rm-status" + (st.error ? " error" : "");
     if (st.error) status.textContent = st.error;
     if (st.discovering) {
-      body.innerHTML = '<div class="rm-empty">' + esc(t("related.discovering")) + "</div>";
+      body.innerHTML = '<div class="rm-empty rm-progress"><span class="rm-spinner" aria-hidden="true"></span>' +
+        esc(progressText()) + "</div>";
       return;
     }
     const data = st.discover;
@@ -382,7 +451,7 @@
         "</div>");
     }
     for (const note of list(data.notes)) {
-      parts.push('<div class="rm-note">' + esc(note) + "</div>");
+      parts.push('<div class="rm-note">' + esc(noteText(note)) + "</div>");
     }
     if (data.model && !list(data.collections).length) {
       parts.push('<div class="rm-note">' + esc(t("related.noCollections")) + "</div>");
@@ -398,11 +467,14 @@
         groupHeader(group) + groupBody(group) + "</section>");
     }
     const summary = selectedSummary();
+    const maxGb = num(st.options.max_plan_gb);
     parts.push('<div class="rm-footer">' +
       '<span class="rm-footer-info">' + esc(t("related.selectedCount", { count: summary.count })) +
         (summary.sizeKb ? " · " + esc(t("related.totalSize", { size: fmtSizeKb(summary.sizeKb) })) : "") +
       "</span>" +
-      '<span class="rm-footer-hint">' + esc(t("related.planHint")) + "</span>" +
+      '<span class="rm-footer-hint">' + esc(maxGb > 0 ? t("related.maxPlanHint", { max: maxGb }) : t("related.planHint")) + "</span>" +
+      '<label class="rm-check-row rm-start-row"><input type="checkbox" id="rmStartNow"' +
+        (st.startNow ? " checked" : "") + '/><span>' + esc(t("related.startNow")) + "</span></label>" +
       '<button class="btn btn-primary" type="button" id="rmEnqueue"' +
         (st.enqueueing || !summary.count ? " disabled" : "") + ">" +
         icon("download") + "<span>" +
@@ -412,6 +484,44 @@
   }
 
   // ---------------- 发现流程 ----------------
+
+  function applyDiscover(raw) {
+    st.discover = raw;
+    st.groups = buildGroups(raw);
+    for (const group of st.groups) {
+      if (group.items) applyDefaults(group.items);
+      if (group.open) st.expanded.add(group.key);
+    }
+    st.follows = list(raw.follows);
+    if (raw.options) st.options = Object.assign({}, st.options, raw.options);
+    if (raw.policy) st.policy = raw.policy;
+  }
+
+  function pollDiscover(jobId) {
+    return new Promise((resolve, reject) => {
+      const tick = async () => {
+        if (!st.discovering || st.jobId !== jobId) { resolve({ cancelled: true }); return; }
+        try {
+          const state = asJson(await api.call("related_discover_state", jobId));
+          if (!state.ok) { reject(new Error(msgText(state, "related.discoverFailed", { msg: "" }))); return; }
+          if (state.progress) { st.progress = state.progress; renderPanel(); }
+          if (state.status === "done") { resolve(state.result || {}); return; }
+          if (state.status === "cancelled") { resolve({ cancelled: true }); return; }
+          if (state.status === "error") {
+            reject(new Error(msgText({ msg_code: state.error_code, msg_params: state.error_params, msg: state.error },
+              "related.discoverFailed", { msg: "" })));
+            return;
+          }
+          if (state.status === "missing") {
+            reject(new Error(msgText(state, "related.discoverFailed", { msg: "" })));
+            return;
+          }
+          setTimeout(tick, 350);
+        } catch (e) { reject(e); }
+      };
+      setTimeout(tick, 200);
+    });
+  }
 
   async function runDiscover() {
     const input = document.getElementById("rmSeedUrl");
@@ -429,22 +539,40 @@
     st.checked.clear();
     st.touched.clear();
     st.expanded.clear();
+    st.progress = { stage: "seed" };
+    st.jobId = "";
     renderPanel();
     try {
-      const raw = asJson(await api.call("related_discover", url));
-      if (!raw.ok) throw new Error(raw.msg || t("related.discoverFailed", { msg: "" }));
-      st.discover = raw;
-      st.groups = buildGroups(raw);
-      for (const group of st.groups) {
-        if (group.items) applyDefaults(group.items);
-        if (group.open) st.expanded.add(group.key);
+      const started = asJson(await api.call("related_discover_start", url));
+      if (!started.ok) throw new Error(msgText(started, "related.discoverFailed", { msg: "" }));
+      st.jobId = started.job_id || "";
+      const raw = await pollDiscover(st.jobId);
+      if (raw.cancelled) {
+        st.message = t("related.cancelled");
+      } else if (!raw.ok) {
+        throw new Error(msgText(raw, "related.discoverFailed", { msg: "" }));
+      } else {
+        applyDiscover(raw);
       }
-      st.follows = list(raw.follows);
     } catch (e) {
       st.error = t("related.discoverFailed", { msg: String((e && e.message) || e) });
     }
     st.discovering = false;
+    st.jobId = "";
+    st.progress = null;
     renderPanel();
+  }
+
+  async function cancelDiscover() {
+    const jobId = st.jobId;
+    st.discovering = false;
+    st.jobId = "";
+    st.progress = null;
+    st.message = t("related.cancelled");
+    renderPanel();
+    if (jobId) {
+      try { await api.call("related_discover_cancel", jobId); } catch (_) { /* ignore */ }
+    }
   }
 
   async function ensureGroup(group) {
@@ -454,10 +582,12 @@
     renderPanel();
     try {
       const raw = asJson(await api.call("related_group", group.kind, group.ref));
-      if (!raw.ok) throw new Error(raw.msg || t("related.groupFailed"));
+      if (!raw.ok) throw new Error(msgText(raw, "related.groupFailed"));
       group.items = list((raw.plan || {}).items);
       group.note = raw.note || "";
+      group.notes = list(raw.notes);
       if (raw.confidence) group.confidence = raw.confidence;
+      if (raw.follows) st.follows = list(raw.follows);
       applyDefaults(group.items);
     } catch (e) {
       group.error = String((e && e.message) || e);
@@ -466,13 +596,70 @@
     renderPanel();
   }
 
-  async function enqueueChecked() {
+  async function switchVersion(select) {
+    const key = select.dataset.rmVersion;
+    const item = st.itemsByKey.get(key);
+    if (!item) return;
+    const versionId = select.value;
+    if (!versionId || versionId === String(item.version_id || "")) return;
+    const group = st.groups.find((g) => list(g.items).includes(item));
+    const wasChecked = st.checked.has(key);
+    select.disabled = true;
+    try {
+      const raw = asJson(await api.call("related_evaluate", item.model_id, versionId,
+        item._groupKind || item.kind || "model"));
+      if (!raw.ok) throw new Error(msgText(raw, "related.evaluateFailed", { msg: "" }));
+      const fresh = raw.item || {};
+      const merged = Object.assign({}, item, fresh, {
+        _groupKind: item._groupKind, _groupRef: item._groupRef, _groupName: item._groupName,
+      });
+      const newKey = itemKey(merged);
+      st.checked.delete(key);
+      st.touched.delete(key);
+      if (group) {
+        const idx = group.items.indexOf(item);
+        if (idx >= 0) group.items[idx] = merged;
+      }
+      if (isSelectable(merged) && (wasChecked || merged.default_checked)) st.checked.add(newKey);
+      st.touched.add(newKey);
+      st.message = t("related.versionSwitched", { name: merged.version_name || versionId });
+    } catch (e) {
+      st.message = t("related.evaluateFailed", { msg: String((e && e.message) || e) });
+    }
+    renderPanel();
+  }
+
+  function renderConfirm() {
+    let mask = document.getElementById("rmConfirmMask");
+    if (!mask) {
+      mask = document.createElement("div");
+      mask.id = "rmConfirmMask";
+      mask.className = "rm-mask";
+      mask.hidden = true;
+      document.body.appendChild(mask);
+    }
+    const c = st.confirm;
+    mask.hidden = !c;
+    if (!c) { mask.innerHTML = ""; return; }
+    mask.innerHTML = '<div class="rm-dialog rm-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="rmConfirmTitle">' +
+      '<div class="rm-dialog-head"><h3 id="rmConfirmTitle">' + esc(t("related.confirmTitle")) + "</h3></div>" +
+      '<div class="rm-dialog-body"><p class="rm-confirm-text">' +
+        esc(t("related.confirmOverLimit", { total: fmtSizeKb(c.total_kb), max: num(c.max_gb) })) +
+      "</p></div>" +
+      '<div class="rm-dialog-actions">' +
+        '<button class="btn" type="button" id="rmConfirmCancel">' + esc(t("related.cancel")) + "</button>" +
+        '<button class="btn btn-primary" type="button" id="rmConfirmOk">' + esc(t("related.confirmOk")) + "</button>" +
+      "</div></div>";
+  }
+
+  async function enqueueChecked(confirm) {
     const items = [];
     for (const key of st.checked) {
       const item = st.itemsByKey.get(key);
       if (!item || !isSelectable(item)) continue;
       items.push({
         model_id: item.model_id, version_id: item.version_id, file_id: item.file_id || "",
+        size_kb: num(item.size_kb),
         source_kind: item._groupKind || item.kind || "", source_ref: item._groupRef || "",
         source_name: item._groupName || "", reason: item.reason || "",
       });
@@ -486,11 +673,21 @@
     st.message = "";
     renderPanel();
     try {
-      const raw = asJson(await api.call("related_enqueue", items));
-      if (!raw.ok && !raw.added) throw new Error(raw.msg || t("related.enqueueFailedMsg", { msg: "" }));
+      const options = { max_gb: num(st.options.max_plan_gb), confirm: !!confirm, start: st.startNow };
+      const raw = asJson(await api.call("related_enqueue", items, options));
+      if (raw.needs_confirm) {
+        st.confirm = { total_kb: num(raw.total_kb), max_gb: num(raw.max_gb),
+          retry: () => enqueueChecked(true) };
+        st.enqueueing = false;
+        renderConfirm();
+        renderPanel();
+        return;
+      }
+      if (!raw.ok && !raw.added) throw new Error(msgText(raw, "related.enqueueFailedMsg", { msg: "" }));
       const parts = [t("related.enqueueDone", { added: num(raw.added) })];
       if (num(raw.skipped)) parts.push(t("related.enqueueSkipped", { count: num(raw.skipped) }));
       if (num(raw.failed)) parts.push(t("related.enqueueFailed", { count: num(raw.failed) }));
+      if (raw.started === false && num(raw.added)) parts.push(t("related.enqueuePaused"));
       st.message = parts.join(" · ");
       toast(st.message);
       for (const res of list(raw.items)) {
@@ -514,7 +711,7 @@
     const following = isFollowing(kind, ref);
     try {
       const raw = asJson(await api.call(following ? "catalog_unfollow" : "catalog_follow", kind, ref, name));
-      if (!raw.ok) throw new Error(raw.msg || "");
+      if (!raw.ok) throw new Error(msgText(raw, ""));
       st.follows = list(raw.follows);
       toast(t(following ? "related.unfollow" : "related.following"));
       renderPanel();
@@ -555,9 +752,11 @@
     const s = st.settings || {};
     const policy = s.policy || {};
     const defaults = s.plan_defaults || {};
+    const options = Object.assign({}, st.options, s.options || {});
     const mode = policy.mode || "allow";
     const pick = policy.version_pick || "newest_allowed_base";
     const listText = list(policy.list).join("\n");
+    const overridesText = list(policy.overrides).length ? JSON.stringify(policy.overrides, null, 2) : "";
     const chips = list(st.baseModels).map((name) => {
       const active = list(policy.list).some((x) => String(x).toLowerCase() === String(name).toLowerCase());
       return '<button class="rm-chip' + (active ? " active" : "") + '" type="button" data-rm-chip="' +
@@ -580,11 +779,16 @@
           '<div class="rm-chips-row"><button class="btn btn-tiny" type="button" id="rmLoadBaseModels">' +
             esc(t("related.loadBaseModels")) + "</button></div>" +
           '<div class="rm-chips" id="rmBaseChips">' + chips + "</div></div>" +
+        '<div class="rm-field"><label for="rmPolicyOverrides">' + esc(t("related.overrides")) + "</label>" +
+          '<p class="rm-field-hint">' + esc(t("related.overridesHint")) + "</p>" +
+          '<textarea class="input rm-io-area" id="rmPolicyOverrides" rows="3" spellcheck="false">' +
+            esc(overridesText) + "</textarea></div>" +
         '<div class="rm-field"><label for="rmVersionPick">' + esc(t("related.versionPick")) + "</label>" +
           '<select class="input" id="rmVersionPick">' +
             ["newest_allowed_base", "latest_only_if_allowed"].map((v) => '<option value="' + v + '"' +
               (pick === v ? " selected" : "") + ">" + esc(t("related.versionPick." + v)) + "</option>").join("") +
-          "</select></div>" +
+          "</select>" +
+          '<p class="rm-field-hint">' + esc(t("related.versionPickHint")) + "</p></div>" +
         '<div class="rm-field-row">' +
           '<div class="rm-field"><label for="rmMaxAge">' + esc(t("related.maxAge")) + "</label>" +
             '<input class="input" id="rmMaxAge" type="number" min="0" step="1" value="' +
@@ -592,10 +796,19 @@
           '<div class="rm-field"><label for="rmMinDownloads">' + esc(t("related.minDownloads")) + "</label>" +
             '<input class="input" id="rmMinDownloads" type="number" min="0" step="100" value="' +
             esc(num(policy.min_downloads)) + '"/></div>' +
+          '<div class="rm-field"><label for="rmMaxPlanGb">' + esc(t("related.maxPlanGb")) + "</label>" +
+            '<input class="input" id="rmMaxPlanGb" type="number" min="0" step="0.5" value="' +
+            esc(num(options.max_plan_gb)) + '"/></div>' +
         "</div>" +
         '<label class="rm-check-row"><input type="checkbox" id="rmExcludeEarly"' +
           (policy.exclude_early_access !== false ? " checked" : "") + "/><span>" +
           esc(t("related.excludeEarlyAccess")) + "</span></label>" +
+        '<label class="rm-check-row"><input type="checkbox" id="rmWorkflowEnabled"' +
+          (options.workflow_download_enabled !== false ? " checked" : "") + "/><span>" +
+          esc(t("related.workflowDownloadEnabled")) + "</span></label>" +
+        '<label class="rm-check-row"><input type="checkbox" id="rmCatalogAutoSync"' +
+          (options.catalog_auto_sync ? " checked" : "") + "/><span>" +
+          esc(t("related.catalogAutoSync")) + "</span></label>" +
         '<fieldset class="rm-fieldset"><legend>' + esc(t("related.planDefaults")) + "</legend>" +
           '<label class="rm-check-row"><input type="checkbox" id="rmIncludeRequired"' +
             (defaults.include_required !== false ? " checked" : "") + "/><span>" +
@@ -607,8 +820,18 @@
             (defaults.include_optional ? " checked" : "") + "/><span>" +
             esc(t("related.includeOptional")) + "</span></label>" +
         "</fieldset>" +
+        '<div class="rm-field"><label for="rmPolicyIO">' + esc(t("related.importExport")) + "</label>" +
+          '<p class="rm-field-hint">' + esc(t("related.importExportHint")) + "</p>" +
+          '<textarea class="input rm-io-area" id="rmPolicyIO" rows="3" spellcheck="false"></textarea>' +
+          '<div class="rm-chips-row">' +
+            '<button class="btn btn-tiny" type="button" id="rmExportSettings">' + esc(t("related.exportSettings")) + "</button>" +
+            '<button class="btn btn-tiny" type="button" id="rmImportSettings">' + esc(t("related.importSettings")) + "</button>" +
+          "</div></div>" +
       "</div>" +
       '<div class="rm-dialog-actions">' +
+        '<button class="btn rm-reset-btn" type="button" id="rmSettingsReset"' +
+          (st.settingsBusy ? " disabled" : "") + ">" + esc(t("related.resetDefaults")) + "</button>" +
+        '<span class="rm-spacer"></span>' +
         '<button class="btn" type="button" data-rm-settings-close>' + esc(t("related.cancel")) + "</button>" +
         '<button class="btn btn-primary" type="button" id="rmSettingsSave"' +
           (st.settingsBusy ? " disabled" : "") + ">" +
@@ -622,9 +845,10 @@
     renderSettings();
     try {
       const raw = asJson(await api.call("related_settings"));
-      if (!raw.ok) throw new Error(raw.msg || "");
+      if (!raw.ok) throw new Error(msgText(raw, ""));
       st.settings = raw;
       st.baseModels = list(raw.base_models);
+      if (raw.options) st.options = Object.assign({}, st.options, raw.options);
     } catch (e) {
       st.settingsError = String((e && e.message) || e);
     }
@@ -648,10 +872,21 @@
       return !!(el && el.checked);
     };
     const names = val("rmPolicyList").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    let overrides = [];
+    const rawOverrides = val("rmPolicyOverrides").trim();
+    if (rawOverrides) {
+      try {
+        overrides = JSON.parse(rawOverrides);
+      } catch (_) {
+        throw new Error(t("related.overridesInvalid"));
+      }
+      if (!Array.isArray(overrides)) throw new Error(t("related.overridesInvalid"));
+    }
     return {
       policy: {
         mode: val("rmPolicyMode") || "allow",
         list: names,
+        overrides: overrides,
         version_pick: val("rmVersionPick") || "newest_allowed_base",
         max_age_months: num(val("rmMaxAge")),
         min_downloads: num(val("rmMinDownloads")),
@@ -662,23 +897,100 @@
         include_vae: checked("rmIncludeVae"),
         include_optional: checked("rmIncludeOptional"),
       },
+      options: {
+        max_plan_gb: num(val("rmMaxPlanGb")),
+        workflow_download_enabled: checked("rmWorkflowEnabled"),
+        catalog_auto_sync: checked("rmCatalogAutoSync"),
+      },
     };
   }
 
+  function applySavedSettings(raw) {
+    st.settings = raw;
+    if (raw.options) st.options = Object.assign({}, st.options, raw.options);
+    if (raw.policy) st.policy = raw.policy;
+  }
+
   async function saveSettings() {
-    const payload = readSettingsForm();
+    let payload;
+    try {
+      payload = readSettingsForm();
+    } catch (e) {
+      st.settingsError = String((e && e.message) || e);
+      renderSettings();
+      return;
+    }
     if (!payload) return;
     st.settingsBusy = true;
     st.settingsError = "";
     renderSettings();
     try {
-      const raw = asJson(await api.call("related_save_settings", payload.policy, payload.plan_defaults));
-      if (!raw.ok) throw new Error(raw.msg || t("related.saveFailed", { msg: "" }));
-      st.settings = raw;
+      const raw = asJson(await api.call("related_save_settings", payload.policy,
+        payload.plan_defaults, payload.options));
+      if (!raw.ok) throw new Error(msgText(raw, "related.saveFailed", { msg: "" }));
+      applySavedSettings(raw);
       st.settingsBusy = false;
       st.settingsOpen = false;
       renderSettings();
       toast(t("related.saved"));
+      if (st.discover) runDiscover();
+    } catch (e) {
+      st.settingsBusy = false;
+      st.settingsError = t("related.saveFailed", { msg: String((e && e.message) || e) });
+      renderSettings();
+    }
+  }
+
+  async function exportSettings() {
+    try {
+      const raw = asJson(await api.call("related_export_settings"));
+      if (!raw.ok) throw new Error(msgText(raw, ""));
+      const area = document.querySelector("#rmPolicyIO");
+      if (area) area.value = JSON.stringify(raw, null, 2);
+      toast(t("related.exported"));
+    } catch (e) {
+      st.settingsError = t("related.importExportFailed", { msg: String((e && e.message) || e) });
+      renderSettings();
+    }
+  }
+
+  async function importSettings() {
+    const area = document.querySelector("#rmPolicyIO");
+    const text = area ? String(area.value || "").trim() : "";
+    if (!text) {
+      st.settingsError = t("related.importEmpty");
+      renderSettings();
+      return;
+    }
+    st.settingsBusy = true;
+    st.settingsError = "";
+    renderSettings();
+    try {
+      const raw = asJson(await api.call("related_import_settings", text));
+      if (!raw.ok) throw new Error(msgText(raw, "related.importExportFailed", { msg: "" }));
+      applySavedSettings(raw);
+      st.settingsBusy = false;
+      renderSettings();
+      toast(t("related.imported"));
+      if (st.discover) runDiscover();
+    } catch (e) {
+      st.settingsBusy = false;
+      st.settingsError = t("related.importExportFailed", { msg: String((e && e.message) || e) });
+      renderSettings();
+    }
+  }
+
+  async function resetSettings() {
+    st.settingsBusy = true;
+    st.settingsError = "";
+    renderSettings();
+    try {
+      const raw = asJson(await api.call("related_reset_settings"));
+      if (!raw.ok) throw new Error(msgText(raw, "related.saveFailed", { msg: "" }));
+      applySavedSettings(raw);
+      st.settingsBusy = false;
+      renderSettings();
+      toast(t("related.resetDone"));
       if (st.discover) runDiscover();
     } catch (e) {
       st.settingsBusy = false;
@@ -692,7 +1004,7 @@
     if (btn) { btn.disabled = true; btn.textContent = t("related.loadingBaseModels"); }
     try {
       const raw = asJson(await api.call("related_base_models"));
-      if (!raw.ok) throw new Error(raw.msg || "");
+      if (!raw.ok) throw new Error(msgText(raw, ""));
       st.baseModels = list(raw.base_models);
       toast(t("related.baseModelsLoaded", { count: st.baseModels.length }));
     } catch (e) {
@@ -718,31 +1030,13 @@
 
   // ---------------- 模型目录 ----------------
 
-  function catalogFiltered() {
-    const c = st.catalog;
-    const q = String(c.query || "").trim().toLowerCase();
-    return list(c.items).filter((item) => {
-      if (c.status && item.status !== c.status) return false;
-      const base = String((item.version || {}).base_model || "");
-      if (c.base && base !== c.base) return false;
-      if (c.source) {
-        const hay = list(item.sources).map((s) => (s.source_name || "") + " " + (s.source_kind || "")).join(" ").toLowerCase();
-        if (!hay.includes(c.source.toLowerCase())) return false;
-      }
-      if (q) {
-        const hay = [item.name, item.creator, list(item.tags).join(" ")].join(" ").toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }
-
   function catalogRow(item) {
     const version = item.version || {};
     const decision = item.decision || {};
     const status = item.status || "new";
     const base = version.base_model || "";
     const tags = [];
+    if (item.is_new) tags.push(badge(t("catalog.new"), "new"));
     if (item.type) tags.push(badge(item.type, "type"));
     if (item.type && String(item.type).toLowerCase() === "workflows") tags.push(badge(t("catalog.workflow"), "type"));
     if (base) tags.push(badge(base, status === "skipped_policy" ? "warn" : "base"));
@@ -767,7 +1061,7 @@
       actions.push('<button class="btn btn-tiny" type="button" data-cat-decide="wanted_later" data-cat-model="' +
         esc(item.model_id) + '" data-cat-version="' + esc(version.version_id || "") + '">' +
         esc(t("catalog.action.wanted")) + "</button>");
-      if (status !== "queued" && status !== "local") {
+      if (status !== "queued" && status !== "local" && status !== "downloaded") {
         actions.push('<button class="btn btn-tiny" type="button" data-cat-decide="ignored" data-cat-model="' +
           esc(item.model_id) + '" data-cat-version="' + esc(version.version_id || "") + '">' +
           esc(t("catalog.action.ignore")) + "</button>");
@@ -775,6 +1069,9 @@
     }
     actions.push('<button class="btn btn-tiny" type="button" data-cat-alt="' + esc(item.model_id) + '">' +
       esc(t("catalog.action.alternatives")) + "</button>");
+    actions.push('<button class="icon-btn" type="button" data-cat-delete="' + esc(item.model_id) +
+      '" aria-label="' + esc(t("catalog.action.delete")) + '" title="' + esc(t("catalog.action.delete")) + '">' +
+      icon("trash") + "</button>");
     return '<article class="rm-cat-row" data-cat-row="' + esc(item.model_id) + '">' +
       '<div class="rm-cat-main">' +
         '<div class="rm-cat-name" title="' + esc(item.name || "") + '">' + esc(item.name || "—") + "</div>" +
@@ -794,6 +1091,20 @@
       "</div></article>";
   }
 
+  function followChip(f) {
+    const failed = !!f.last_error;
+    const fresh = num(f.last_new_count);
+    const title = failed ? t("catalog.followFailed", { msg: f.last_error })
+      : (f.last_synced_at ? t("catalog.followSynced", { time: fmtClock(f.last_synced_at) }) : t("catalog.followNever"));
+    return '<span class="rm-follow-chip' + (failed ? " error" : "") + '" title="' + esc(title) + '">' +
+      badge(kindLabel(f.kind), "kind") + esc(f.name || f.ref_id || "") +
+      (failed ? badge(t("catalog.followError"), "warn") : "") +
+      (fresh ? badge(t("catalog.followNew", { count: fresh }), "new") : "") +
+      '<button class="icon-btn" type="button" data-cat-unfollow="' + esc(f.kind) + '" data-cat-unfollow-ref="' +
+      esc(f.ref_id) + '" aria-label="' + esc(t("related.unfollow")) + '" title="' + esc(t("related.unfollow")) + '">' +
+      icon("x") + "</button></span>";
+  }
+
   function renderCatalog() {
     const page = document.getElementById("page-catalog");
     if (!page) return;
@@ -801,6 +1112,7 @@
     const statsEl = document.getElementById("catStats");
     const followsEl = document.getElementById("catFollows");
     const listEl = document.getElementById("catList");
+    const pagerEl = document.getElementById("catPager");
     if (!statsEl || !followsEl || !listEl) return;
     const by = (c.stats || {}).by_status || {};
     const allowed = num(by.eligible) + num(by.update_available);
@@ -808,7 +1120,11 @@
       '<span class="rm-stat">' + esc(t("catalog.stats", {
         total: num((c.stats || {}).total), allowed: allowed,
         wanted: num(by.wanted_later), ignored: num(by.ignored),
-      })) + "</span>";
+      })) + "</span>" +
+      (num((c.stats || {}).new_count) ? '<span class="rm-stat">' +
+        esc(t("catalog.newCount", { count: num((c.stats || {}).new_count) })) + "</span>" : "") +
+      (num((c.stats || {}).follows_failed) ? '<span class="rm-stat warn">' +
+        esc(t("catalog.followsFailedCount", { count: num((c.stats || {}).follows_failed) })) + "</span>" : "");
     const syncBtn = document.getElementById("catSync");
     if (syncBtn) {
       syncBtn.disabled = c.busy;
@@ -823,37 +1139,64 @@
     }
     const follows = list(c.follows);
     followsEl.innerHTML = '<div class="rm-follows-head">' + esc(t("catalog.follows")) + "</div>" +
-      (follows.length ? '<div class="rm-follows-list">' + follows.map((f) =>
-        '<span class="rm-follow-chip">' + badge(kindLabel(f.kind), "kind") + esc(f.name || f.ref_id || "") +
-        '<button class="icon-btn" type="button" data-cat-unfollow="' + esc(f.kind) + '" data-cat-unfollow-ref="' +
-        esc(f.ref_id) + '" aria-label="' + esc(t("related.unfollow")) + '" title="' + esc(t("related.unfollow")) + '">' +
-        icon("x") + "</button></span>").join("") + "</div>"
+      (follows.length ? '<div class="rm-follows-list">' + follows.map(followChip).join("") + "</div>"
         : '<div class="rm-note">' + esc(t("catalog.followsEmpty")) + "</div>");
     if (c.error) {
       listEl.innerHTML = '<div class="rm-empty error">' + esc(c.error) + "</div>";
+      if (pagerEl) pagerEl.innerHTML = "";
       return;
     }
     if (c.loading && !c.loaded) {
       listEl.innerHTML = '<div class="rm-empty">' + esc(t("catalog.loading")) + "</div>";
+      if (pagerEl) pagerEl.innerHTML = "";
       return;
     }
-    const rows = catalogFiltered();
+    const rows = list(c.items);
     if (!rows.length) {
       listEl.innerHTML = '<div class="rm-empty">' + esc(c.loaded ? t("catalog.empty") : t("catalog.loading")) + "</div>";
+      if (pagerEl) pagerEl.innerHTML = "";
       return;
     }
     listEl.innerHTML = rows.map(catalogRow).join("");
+    if (pagerEl) {
+      const pages = Math.max(1, num(c.pages));
+      pagerEl.innerHTML = '<button class="btn btn-tiny" type="button" data-cat-page="' + (num(c.page) - 1) +
+        '"' + (num(c.page) <= 1 ? " disabled" : "") + ">" + esc(t("catalog.prevPage")) + "</button>" +
+        '<span class="rm-pager-info">' + esc(t("catalog.pageInfo", { page: num(c.page), pages: pages, total: num(c.total) })) + "</span>" +
+        '<button class="btn btn-tiny" type="button" data-cat-page="' + (num(c.page) + 1) +
+        '"' + (num(c.page) >= pages ? " disabled" : "") + ">" + esc(t("catalog.nextPage")) + "</button>";
+    }
   }
 
-  async function loadCatalog() {
+  function maybeAutoSync() {
     const c = st.catalog;
+    if (!st.options.catalog_auto_sync || c.autoSynced) return;
+    const follows = list(c.follows);
+    if (!follows.length) return;
+    if (typeof hasCivitaiKey === "function" && !hasCivitaiKey()) return;
+    const now = Date.now() / 1000;
+    const stale = follows.some((f) => !num(f.last_synced_at) || now - num(f.last_synced_at) > 6 * 3600);
+    if (!stale) return;
+    c.autoSynced = true;
+    syncFollows();
+  }
+
+  async function loadCatalog(page) {
+    const c = st.catalog;
+    if (page) c.page = Math.max(1, num(page));
     c.loading = true;
     c.error = "";
     renderCatalog();
     try {
-      const raw = asJson(await api.call("catalog_search", "", { limit: 500 }));
-      if (!raw.ok) throw new Error(raw.msg || "");
+      const raw = asJson(await api.call("catalog_search", c.query, {
+        status: c.status, base_model: c.base, source: c.source,
+        page: c.page, page_size: c.pageSize,
+      }));
+      if (!raw.ok) throw new Error(msgText(raw, "catalog.loadFailed", { msg: "" }));
       c.items = list(raw.items);
+      c.total = num(raw.total);
+      c.page = num(raw.page) || 1;
+      c.pages = num(raw.pages) || 1;
       c.stats = raw.stats || {};
       c.follows = list(raw.follows);
       c.loaded = true;
@@ -863,6 +1206,13 @@
     }
     c.loading = false;
     renderCatalog();
+    refreshCatalogFilters();
+    maybeAutoSync();
+  }
+
+  function reloadCatalogFromFirstPage() {
+    st.catalog.page = 1;
+    loadCatalog(1);
   }
 
   async function catalogDecide(button) {
@@ -871,11 +1221,33 @@
     const status = button.dataset.catDecide;
     try {
       const raw = asJson(await api.call("catalog_decide", modelId, versionId, status, ""));
-      if (!raw.ok) throw new Error(raw.msg || "");
+      if (!raw.ok) throw new Error(msgText(raw, ""));
       toast(t("catalog.decided"));
       await loadCatalog();
     } catch (e) {
       toast(t("catalog.decideFailed", { msg: String((e && e.message) || e) }));
+    }
+  }
+
+  async function submitEnqueue(items, confirm, retry) {
+    try {
+      const options = { max_gb: num(st.options.max_plan_gb), confirm: !!confirm, start: st.startNow };
+      const raw = asJson(await api.call("related_enqueue", items, options));
+      if (raw.needs_confirm) {
+        st.confirm = { total_kb: num(raw.total_kb), max_gb: num(raw.max_gb), retry: retry };
+        renderConfirm();
+        return null;
+      }
+      if (!raw.ok && !raw.added) throw new Error(msgText(raw, "related.enqueueFailedMsg", { msg: "" }));
+      const parts = [t("related.enqueueDone", { added: num(raw.added) })];
+      if (num(raw.skipped)) parts.push(t("related.enqueueSkipped", { count: num(raw.skipped) }));
+      if (num(raw.failed)) parts.push(t("related.enqueueFailed", { count: num(raw.failed) }));
+      if (raw.started === false && num(raw.added)) parts.push(t("related.enqueuePaused"));
+      toast(parts.join(" · "));
+      return raw;
+    } catch (e) {
+      toast(t("related.enqueueFailedMsg", { msg: String((e && e.message) || e) }));
+      return null;
     }
   }
 
@@ -885,20 +1257,11 @@
     const version = item.version || {};
     const payload = [{
       model_id: item.model_id, version_id: version.version_id || "",
-      file_id: version.file_id || "", source_kind: "catalog", source_ref: "",
-      source_name: item.name || "", reason: "catalog",
+      file_id: version.file_id || "", size_kb: num(version.size_kb),
+      source_kind: "catalog", source_ref: "", source_name: item.name || "", reason: "catalog",
     }];
-    try {
-      const raw = asJson(await api.call("related_enqueue", payload));
-      if (!raw.ok && !raw.added) throw new Error(raw.msg || "");
-      const parts = [t("related.enqueueDone", { added: num(raw.added) })];
-      if (num(raw.skipped)) parts.push(t("related.enqueueSkipped", { count: num(raw.skipped) }));
-      if (num(raw.failed)) parts.push(t("related.enqueueFailed", { count: num(raw.failed) }));
-      toast(parts.join(" · "));
-      await loadCatalog();
-    } catch (e) {
-      toast(t("related.enqueueFailedMsg", { msg: String((e && e.message) || e) }));
-    }
+    const raw = await submitEnqueue(payload, false, () => submitEnqueue(payload, true, null).then((r) => { if (r) loadCatalog(); }));
+    if (raw) await loadCatalog();
   }
 
   async function syncFollows() {
@@ -912,8 +1275,10 @@
     renderCatalog();
     try {
       const raw = asJson(await api.call("catalog_sync_follows"));
-      if (!raw.ok) throw new Error(raw.msg || "");
-      toast(t("catalog.syncDone", { synced: num(raw.synced), count: num(raw.total_new) }));
+      if (!raw.ok) throw new Error(msgText(raw, ""));
+      const parts = [t("catalog.syncDone", { synced: num(raw.synced), count: num(raw.total_new) })];
+      if (num(raw.failed)) parts.push(t("catalog.syncFailedCount", { count: num(raw.failed) }));
+      toast(parts.join(" · "));
       await loadCatalog();
     } catch (e) {
       toast(t("catalog.syncFailed", { msg: String((e && e.message) || e) }));
@@ -929,7 +1294,7 @@
     renderCatalog();
     try {
       const raw = asJson(await api.call("catalog_reevaluate"));
-      if (!raw.ok) throw new Error(raw.msg || "");
+      if (!raw.ok) throw new Error(msgText(raw, ""));
       toast(t("catalog.reevaluateDone", { count: num(raw.total) }));
       await loadCatalog();
     } catch (e) {
@@ -937,6 +1302,39 @@
     }
     c.busy = false;
     renderCatalog();
+  }
+
+  async function catalogDelete(modelId) {
+    try {
+      const raw = asJson(await api.call("catalog_cleanup", 0, true, false, [modelId]));
+      if (!raw.ok) throw new Error(msgText(raw, ""));
+      toast(msgText(raw, "catalog.cleaned"));
+      await loadCatalog();
+    } catch (e) {
+      toast(t("catalog.cleanupFailed", { msg: String((e && e.message) || e) }));
+    }
+  }
+
+  async function catalogCleanup() {
+    try {
+      const raw = asJson(await api.call("catalog_cleanup", 180, true, false, null));
+      if (!raw.ok) throw new Error(msgText(raw, ""));
+      toast(msgText(raw, "catalog.cleaned"));
+      await loadCatalog();
+    } catch (e) {
+      toast(t("catalog.cleanupFailed", { msg: String((e && e.message) || e) }));
+    }
+  }
+
+  async function catalogMarkSeen() {
+    try {
+      const raw = asJson(await api.call("catalog_mark_seen"));
+      if (!raw.ok) throw new Error(msgText(raw, ""));
+      toast(t("catalog.markedSeen", { count: num(raw.cleared) }));
+      await loadCatalog();
+    } catch (e) {
+      toast(t("catalog.markSeenFailed", { msg: String((e && e.message) || e) }));
+    }
   }
 
   async function openAlternatives(modelId) {
@@ -948,7 +1346,7 @@
     renderAlternatives();
     try {
       const raw = asJson(await api.call("catalog_alternatives", modelId));
-      if (!raw.ok) throw new Error(raw.msg || "");
+      if (!raw.ok) throw new Error(msgText(raw, ""));
       c.alternatives = list(raw.items);
     } catch (e) {
       c.altError = t("catalog.alternativesFailed", { msg: String((e && e.message) || e) });
@@ -997,20 +1395,12 @@
     if (!item) return;
     const payload = [{
       model_id: item.model_id, version_id: item.version_id, file_id: item.file_id || "",
+      size_kb: num(item.size_kb),
       source_kind: "alternatives", source_ref: st.catalog.altModel || "",
       source_name: item.name || "", reason: "alternative",
     }];
-    try {
-      const raw = asJson(await api.call("related_enqueue", payload));
-      if (!raw.ok && !raw.added) throw new Error(raw.msg || "");
-      const parts = [t("related.enqueueDone", { added: num(raw.added) })];
-      if (num(raw.skipped)) parts.push(t("related.enqueueSkipped", { count: num(raw.skipped) }));
-      if (num(raw.failed)) parts.push(t("related.enqueueFailed", { count: num(raw.failed) }));
-      toast(parts.join(" · "));
-      if (st.catalog.loaded) loadCatalog();
-    } catch (e) {
-      toast(t("related.enqueueFailedMsg", { msg: String((e && e.message) || e) }));
-    }
+    const raw = await submitEnqueue(payload, false, () => submitEnqueue(payload, true, null).then((r) => { if (r && st.catalog.loaded) loadCatalog(); }));
+    if (raw && st.catalog.loaded) loadCatalog();
   }
 
   // ---------------- 事件绑定 ----------------
@@ -1042,6 +1432,8 @@
     if (closeBtn) closeBtn.addEventListener("click", closePanel);
     const discoverBtn = document.getElementById("rmDiscover");
     if (discoverBtn) discoverBtn.addEventListener("click", runDiscover);
+    const cancelBtn = document.getElementById("rmCancel");
+    if (cancelBtn) cancelBtn.addEventListener("click", cancelDiscover);
     const settingsBtn = document.getElementById("rmSettingsBtn");
     if (settingsBtn) settingsBtn.addEventListener("click", openSettings);
     const seedInput = document.getElementById("rmSeedUrl");
@@ -1051,7 +1443,7 @@
     panel.addEventListener("click", (e) => {
       const target = e.target.closest("[data-rm-toggle],[data-rm-selall],[data-rm-selnone],[data-rm-follow],[data-rm-open],#rmEnqueue");
       if (!target) return;
-      if (target.id === "rmEnqueue") { enqueueChecked(); return; }
+      if (target.id === "rmEnqueue") { enqueueChecked(false); return; }
       if (target.dataset.rmOpen) { api.call("open_url", target.dataset.rmOpen); return; }
       if (target.dataset.rmToggle) {
         const key = target.dataset.rmToggle;
@@ -1067,6 +1459,9 @@
       if (target.dataset.rmFollow) { toggleFollow(target); return; }
     });
     panel.addEventListener("change", (e) => {
+      const versionSel = e.target.closest("[data-rm-version]");
+      if (versionSel) { switchVersion(versionSel); return; }
+      if (e.target.id === "rmStartNow") { st.startNow = !!e.target.checked; return; }
       const box = e.target.closest("[data-rm-check]");
       if (!box) return;
       const key = box.dataset.rmCheck;
@@ -1090,6 +1485,9 @@
       if (e.target === mask) { closeSettings(); return; }
       if (e.target.closest("[data-rm-settings-close]")) { closeSettings(); return; }
       if (e.target.closest("#rmSettingsSave")) { saveSettings(); return; }
+      if (e.target.closest("#rmSettingsReset")) { resetSettings(); return; }
+      if (e.target.closest("#rmExportSettings")) { exportSettings(); return; }
+      if (e.target.closest("#rmImportSettings")) { importSettings(); return; }
       if (e.target.closest("#rmLoadBaseModels")) { loadBaseModels(); return; }
       const chip = e.target.closest("[data-rm-chip]");
       if (chip) toggleChip(chip.dataset.rmChip);
@@ -1099,30 +1497,76 @@
     });
   }
 
+  function bindConfirm() {
+    let mask = document.getElementById("rmConfirmMask");
+    if (!mask) {
+      mask = document.createElement("div");
+      mask.id = "rmConfirmMask";
+      mask.className = "rm-mask";
+      mask.hidden = true;
+      document.body.appendChild(mask);
+    }
+    mask.addEventListener("click", (e) => {
+      if (e.target === mask || e.target.closest("#rmConfirmCancel")) {
+        st.confirm = null;
+        renderConfirm();
+        return;
+      }
+      if (e.target.closest("#rmConfirmOk")) {
+        const retry = st.confirm && st.confirm.retry;
+        st.confirm = null;
+        renderConfirm();
+        if (typeof retry === "function") retry();
+      }
+    });
+    mask.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.stopPropagation(); st.confirm = null; renderConfirm(); }
+    });
+  }
+
   function bindCatalog() {
     const page = document.getElementById("page-catalog");
     if (!page) return;
     const search = document.getElementById("catSearch");
-    if (search) search.addEventListener("input", () => { st.catalog.query = search.value; renderCatalog(); });
+    if (search) search.addEventListener("input", () => {
+      st.catalog.query = search.value;
+      clearTimeout(st.catalog.searchTimer);
+      st.catalog.searchTimer = setTimeout(reloadCatalogFromFirstPage, 250);
+    });
     const status = document.getElementById("catStatus");
-    if (status) status.addEventListener("change", () => { st.catalog.status = status.value; renderCatalog(); });
+    if (status) status.addEventListener("change", () => {
+      st.catalog.status = status.value;
+      reloadCatalogFromFirstPage();
+    });
     const base = document.getElementById("catBase");
-    if (base) base.addEventListener("change", () => { st.catalog.base = base.value; renderCatalog(); });
+    if (base) base.addEventListener("change", () => {
+      st.catalog.base = base.value;
+      reloadCatalogFromFirstPage();
+    });
     const source = document.getElementById("catSource");
-    if (source) source.addEventListener("change", () => { st.catalog.source = source.value; renderCatalog(); });
+    if (source) source.addEventListener("change", () => {
+      st.catalog.source = source.value;
+      reloadCatalogFromFirstPage();
+    });
     const syncBtn = document.getElementById("catSync");
     if (syncBtn) syncBtn.addEventListener("click", syncFollows);
     const reevalBtn = document.getElementById("catReeval");
     if (reevalBtn) reevalBtn.addEventListener("click", reevaluate);
     const settingsBtn = document.getElementById("catSettings");
     if (settingsBtn) settingsBtn.addEventListener("click", openSettings);
+    const markSeenBtn = document.getElementById("catMarkSeen");
+    if (markSeenBtn) markSeenBtn.addEventListener("click", catalogMarkSeen);
+    const cleanupBtn = document.getElementById("catCleanup");
+    if (cleanupBtn) cleanupBtn.addEventListener("click", catalogCleanup);
     page.addEventListener("click", (e) => {
-      const target = e.target.closest("[data-cat-enqueue],[data-cat-decide],[data-cat-alt],[data-cat-unfollow],[data-rm-open]");
+      const target = e.target.closest("[data-cat-enqueue],[data-cat-decide],[data-cat-alt],[data-cat-unfollow],[data-cat-delete],[data-cat-page],[data-rm-open]");
       if (!target) return;
       if (target.dataset.rmOpen) { api.call("open_url", target.dataset.rmOpen); return; }
       if (target.dataset.catEnqueue) { catalogEnqueue(target.dataset.catEnqueue); return; }
       if (target.dataset.catDecide) { catalogDecide(target); return; }
       if (target.dataset.catAlt) { openAlternatives(target.dataset.catAlt); return; }
+      if (target.dataset.catDelete) { catalogDelete(target.dataset.catDelete); return; }
+      if (target.dataset.catPage) { loadCatalog(num(target.dataset.catPage)); return; }
       if (target.dataset.catUnfollow) {
         api.call("catalog_unfollow", target.dataset.catUnfollow, target.dataset.catUnfollowRef)
           .then((raw) => { const r = asJson(raw); if (r.ok) { st.catalog.follows = list(r.follows); st.follows = st.catalog.follows; renderCatalog(); } })
@@ -1179,10 +1623,11 @@
     if (status) {
       const current = status.value;
       const opts = [
-        ["", "catalog.filter.all"], ["eligible", "catalog.filter.allowed"],
+        ["", "catalog.filter.all"], ["new", "catalog.filter.new"], ["eligible", "catalog.filter.allowed"],
         ["update_available", "catalog.filter.update"], ["local", "catalog.filter.local"],
         ["skipped_policy", "catalog.filter.blocked"], ["wanted_later", "catalog.filter.wanted"],
         ["ignored", "catalog.filter.ignored"], ["queued", "catalog.filter.queued"],
+        ["downloaded", "catalog.filter.downloaded"],
       ];
       status.innerHTML = opts.map(([v, k]) => '<option value="' + v + '"' + (v === current ? " selected" : "") + ">" + esc(t(k)) + "</option>").join("");
       st.catalog.status = current;
@@ -1194,16 +1639,28 @@
     if (name === "catalog") {
       refreshCatalogI18n();
       if (!st.catalog.loaded) loadCatalog();
-      else { refreshCatalogFilters(); renderCatalog(); }
+      else { refreshCatalogFilters(); renderCatalog(); maybeAutoSync(); }
     }
+  }
+
+  function loadOptions() {
+    api.call("related_settings").then((raw) => {
+      const r = asJson(raw);
+      if (r.ok) {
+        if (r.options) st.options = Object.assign({}, st.options, r.options);
+        if (r.policy) st.policy = r.policy;
+      }
+    }).catch(() => {});
   }
 
   function init() {
     bindPanel();
     bindSettings();
+    bindConfirm();
     bindCatalog();
     bindAlternatives();
     refreshCatalogI18n();
+    loadOptions();
     window.addEventListener("cft:page-changed", (e) => onPageChanged(e.detail && e.detail.page));
     window.addEventListener("cft:language-changed", () => {
       refreshCatalogI18n();
@@ -1211,6 +1668,7 @@
       renderCatalog();
       renderSettings();
       renderAlternatives();
+      renderConfirm();
     });
     if (window.CFTI18n) window.CFTI18n.refresh();
   }
@@ -1219,6 +1677,7 @@
     open: openPanel,
     close: closePanel,
     discover: runDiscover,
+    cancel: cancelDiscover,
     refresh: renderPanel,
     state: st,
   };

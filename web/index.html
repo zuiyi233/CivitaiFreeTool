@@ -176,6 +176,7 @@
           <input class="input" id="rmSeedUrl" data-i18n-placeholder="related.seedPlaceholder" placeholder="粘贴模型 / 合集 / 作者 / 图片页链接" data-i18n-aria-label="related.seedPlaceholder" aria-label="粘贴模型 / 合集 / 作者 / 图片页链接"/>
           <button class="btn btn-primary" id="rmDiscover" type="button" data-i18n="related.discover">发现关联</button>
           <button class="btn" id="rmSettingsBtn" type="button" data-i18n="related.settings">策略设置</button>
+          <button class="btn" id="rmCancel" type="button" hidden data-i18n="related.cancelDiscover">取消发现</button>
         </div>
         <div class="rm-status" id="rmStatus" role="status" aria-live="polite"></div>
         <div class="rm-body" id="rmBody"></div>
@@ -796,6 +797,8 @@
         <button class="btn" id="catSync" type="button" data-i18n-title="catalog.syncHint" title="同步已关注的系列与合集，把新条目加入目录"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="catalog.sync">同步关注</span></button>
         <button class="btn" id="catReeval" type="button" data-i18n-title="catalog.reevaluateHint" title="按当前底模白名单与本地模型重新评估目录（不联网）"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-shield"/></svg><span data-i18n="catalog.reevaluate">重新评估</span></button>
         <button class="btn" id="catSettings" type="button" data-i18n-title="related.settingsTitle" title="关联发现策略设置"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-settings"/></svg><span data-i18n="related.settings">策略设置</span></button>
+        <button class="btn" id="catMarkSeen" type="button" data-i18n-title="catalog.markSeenHint" title="清除新条目标记"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-check"/></svg><span data-i18n="catalog.markSeen">标为已读</span></button>
+        <button class="btn" id="catCleanup" type="button" data-i18n-title="catalog.cleanupHint" title="清理孤立决策与 180 天未再出现的非关注条目"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-trash"/></svg><span data-i18n="catalog.cleanup">清理</span></button>
       </div>
       <div class="rm-cat-stats" id="catStats"></div>
       <div class="rm-cat-toolbar">
@@ -806,6 +809,7 @@
       </div>
       <div class="rm-cat-follows" id="catFollows"></div>
       <div class="rm-cat-list" id="catList"></div>
+      <div class="rm-cat-pager" id="catPager"></div>
     </div>
   </section>
 

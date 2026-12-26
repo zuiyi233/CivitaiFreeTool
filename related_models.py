@@ -4,6 +4,7 @@
 发现层：解析种子链接、模型页 HTML（合集归属 / 推荐资源）、作者系列分组。
 决策层：底模白名单、版本选择、本地状态与计划构建。
 """
+import fnmatch
 import re
 import time
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ DEFAULT_BASE_MODEL_POLICY = {
     "list": ["Krea 2", "Krea 2 Turbo", "Anima", "Anima Turbo",
              "MOSS Image", "MOSS Image Turbo", "Qwen 2.1", "Qwen 2.1 Turbo",
              "MiniMax H3", "MiniMax H3 Image"],
+    "overrides": [],
     "version_pick": "newest_allowed_base",
     "max_age_months": 0,
     "min_downloads": 0,
@@ -200,14 +202,7 @@ def parse_model_page(html):
 
 # ---------------- 底模策略与版本选择 ----------------
 
-def normalize_policy(raw):
-    base = dict(DEFAULT_BASE_MODEL_POLICY)
-    if isinstance(raw, dict):
-        base.update({key: value for key, value in raw.items()
-                     if key in DEFAULT_BASE_MODEL_POLICY})
-    mode = str(base.get("mode") or "allow").strip().lower()
-    base["mode"] = mode if mode in ("allow", "deny", "off") else "allow"
-    values = base.get("list")
+def _clean_names(values):
     if isinstance(values, str):
         values = _TAG_SPLIT_RE.split(values)
     cleaned, seen = [], set()
@@ -216,7 +211,36 @@ def normalize_policy(raw):
         if name and name.casefold() not in seen:
             seen.add(name.casefold())
             cleaned.append(name)
-    base["list"] = cleaned
+    return cleaned
+
+
+def _normalize_overrides(raw):
+    out = []
+    for entry in raw if isinstance(raw, (list, tuple)) else []:
+        if not isinstance(entry, dict):
+            continue
+        model_id = str(entry.get("model_id") or "").strip()
+        creator = str(entry.get("creator") or "").strip()
+        if not model_id and not creator:
+            continue
+        mode = str(entry.get("mode") or "").strip().lower()
+        out.append({
+            "model_id": model_id, "creator": creator,
+            "mode": mode if mode in ("allow", "deny", "off") else "",
+            "list": _clean_names(entry.get("list")),
+        })
+    return out
+
+
+def normalize_policy(raw):
+    base = dict(DEFAULT_BASE_MODEL_POLICY)
+    if isinstance(raw, dict):
+        base.update({key: value for key, value in raw.items()
+                     if key in DEFAULT_BASE_MODEL_POLICY})
+    mode = str(base.get("mode") or "allow").strip().lower()
+    base["mode"] = mode if mode in ("allow", "deny", "off") else "allow"
+    base["list"] = _clean_names(base.get("list"))
+    base["overrides"] = _normalize_overrides(base.get("overrides"))
     pick = str(base.get("version_pick") or "newest_allowed_base").strip()
     base["version_pick"] = pick if pick in ("newest_allowed_base", "latest_only_if_allowed") \
         else "newest_allowed_base"
@@ -247,56 +271,114 @@ def _version_downloads(version, model):
     return _int(model_stats.get("downloadCount"))
 
 
-def _is_paid(version, model):
+def _latest_version(versions):
+    items = [v for v in versions or [] if isinstance(v, dict)]
+    if not items:
+        return None
+    return max(items, key=_version_time)
+
+
+def _paid_access_active(paid, now):
+    if not paid:
+        return False
+    if not isinstance(paid, dict):
+        return True
+    if paid.get("permanent"):
+        return True
+    ends = _parse_time(paid.get("endsAt"))
+    if ends:
+        return ends > now
+    return True
+
+
+def _is_paid(version, model, now=None):
     version = version or {}
     model = model or {}
+    now = time.time() if now is None else now
     if str(version.get("availability") or "") in ("EarlyAccess", "Unavailable"):
         return True
-    if version.get("paidAccess"):
+    if _paid_access_active(version.get("paidAccess"), now):
+        return True
+    deadline = _parse_time(version.get("earlyAccessDeadline"))
+    if deadline and deadline > now:
         return True
     if model.get("hasActivePaidAccess") is True:
-        versions = model.get("modelVersions") or []
-        latest = versions[0].get("id") if versions and isinstance(versions[0], dict) else None
-        if latest is None or str(latest) == str(version.get("id")):
+        latest = _latest_version(model.get("modelVersions"))
+        if latest is None or str(latest.get("id")) == str(version.get("id")):
             return True
     return False
 
 
-def _base_allowed(base_model, policy):
-    mode = policy.get("mode") or "allow"
+def _match_names(base_model, names):
+    name = str(base_model or "").strip().casefold()
+    if not name:
+        return False
+    for pattern in names or []:
+        pat = str(pattern or "").strip().casefold()
+        if not pat:
+            continue
+        if ("*" in pat or "?" in pat) and fnmatch.fnmatchcase(name, pat):
+            return True
+        if name == pat:
+            return True
+    return False
+
+
+def _override_for(policy, model):
+    if not isinstance(model, dict):
+        return None
+    model_id = str(model.get("id") or "").strip()
+    creator = model.get("creator")
+    creator_name = str((creator or {}).get("username") or "") if isinstance(creator, dict) \
+        else str(creator or "")
+    for entry in policy.get("overrides") or []:
+        if entry.get("model_id") and str(entry["model_id"]) == model_id:
+            return entry
+        if entry.get("creator") and entry["creator"].casefold() == creator_name.strip().casefold():
+            return entry
+    return None
+
+
+def _base_allowed(base_model, policy, model=None):
+    override = _override_for(policy, model)
+    if override:
+        mode = override.get("mode") or policy.get("mode") or "allow"
+        names = override.get("list") or policy.get("list") or []
+    else:
+        mode = policy.get("mode") or "allow"
+        names = policy.get("list") or []
     if mode == "off":
         return True
-    allowed = {str(name).casefold() for name in policy.get("list") or []}
-    hit = str(base_model or "").casefold() in allowed
+    hit = _match_names(base_model, names)
     return hit if mode == "allow" else not hit
 
 
 def choose_version(model, policy, now=None):
-    """按策略选版本：默认选「最新且底模在白名单内」的版本。返回 (version|None, reason)。"""
+    """按策略选版本：只看最新版；最新版付费/未解锁时回退到倒数第二个最新版。
+
+    不因底模白名单/时间/下载量继续向更老版本回退：最新可下载版本不满足条件就跳过该模型。
+    返回 (version|None, reason)。
+    """
     policy = normalize_policy(policy)
     versions = [v for v in (model or {}).get("modelVersions") or [] if isinstance(v, dict)]
     if not versions:
         return None, "no_versions"
     versions.sort(key=_version_time, reverse=True)
-    if policy["version_pick"] == "latest_only_if_allowed":
-        versions = versions[:1]
     now = time.time() if now is None else now
-    last_reason = "base_not_allowed"
-    for version in versions:
-        if policy["exclude_early_access"] and _is_paid(version, model):
+    candidates = versions[:1] if policy["version_pick"] == "latest_only_if_allowed" else versions[:2]
+    last_reason = "paid"
+    for version in candidates:
+        if policy["exclude_early_access"] and _is_paid(version, model, now):
             last_reason = "paid"
             continue
-        if not _base_allowed(version.get("baseModel"), policy):
-            last_reason = "base_not_allowed"
-            continue
+        if not _base_allowed(version.get("baseModel"), policy, model):
+            return None, "base_not_allowed"
         if policy["max_age_months"]:
             cutoff = now - policy["max_age_months"] * 30 * 86400
             if _version_time(version) and _version_time(version) < cutoff:
-                last_reason = "too_old"
-                continue
+                return None, "too_old"
         if policy["min_downloads"] and _version_downloads(version, model) < policy["min_downloads"]:
-            last_reason = "low_downloads"
-            continue
+            return None, "low_downloads"
         return version, "ok"
     return None, last_reason
 
@@ -342,9 +424,9 @@ def primary_file(version, model_type=""):
     return primary[0]
 
 
-def _version_brief(version, model_type=""):
+def _version_brief(version, model_type="", model=None, policy=None, now=None):
     file = primary_file(version, model_type)
-    return {
+    brief = {
         "version_id": str(version.get("id") or ""),
         "version_name": str(version.get("name") or ""),
         "base_model": str(version.get("baseModel") or ""),
@@ -353,8 +435,11 @@ def _version_brief(version, model_type=""):
         "file_id": str(file.get("id")) if file and file.get("id") is not None else "",
         "file_name": str(file.get("name") or "") if file else "",
         "file_type": str(file.get("type") or "") if file else "",
-        "paid": _is_paid(version, None),
+        "paid": _is_paid(version, model, now),
     }
+    if policy is not None:
+        brief["allowed"] = _base_allowed(version.get("baseModel"), policy, model)
+    return brief
 
 
 def _local_match(model_id, version_id, local_index):
@@ -367,16 +452,70 @@ def _local_match(model_id, version_id, local_index):
     return None, (entries[0] if entries else None)
 
 
-def evaluate_model(model, policy, local_index=None, kind="model", site_base=DEFAULT_SITE_BASE):
-    """把一个模型按策略评估成计划条目（含状态、原因、大小、本地状态）。"""
+def _local_hint(file, local_index):
+    """按文件名/大小在本地索引里找相似文件（仅提示，不直接判定为本地已有）。"""
+    if not isinstance(file, dict) or not local_index:
+        return None, ""
+    name = str(file.get("name") or "").strip().casefold()
+    size_kb = _file_size_kb(file)
+    entries = []
+    for items in local_index.values():
+        if isinstance(items, list):
+            entries.extend(e for e in items if isinstance(e, dict))
+    if name:
+        for entry in entries:
+            entry_name = str(entry.get("file_name") or "").strip().casefold()
+            if entry_name and entry_name == name:
+                return entry, "name"
+    if size_kb > 0:
+        for entry in entries:
+            entry_size = _float(entry.get("size_kb"))
+            if entry_size > 0 and abs(entry_size - size_kb) <= max(1.0, size_kb * 0.01):
+                return entry, "size"
+    return None, ""
+
+
+def _skip_status(reason):
+    return "skipped_" + ("base" if reason == "base_not_allowed" else
+                         "old" if reason == "too_old" else
+                         "paid" if reason == "paid" else "other")
+
+
+def evaluate_model(model, policy, local_index=None, kind="model", site_base=DEFAULT_SITE_BASE,
+                   version_id="", hash_index=None, workflow_enabled=True, now=None):
+    """把一个模型按策略评估成计划条目（含状态、原因、大小、本地状态）。
+
+    version_id 非空表示用户显式指定版本（逐项版本切换），按同一套规则评估该版本。
+    hash_index 为 {sha256: path}，本地模型索引没命中时按主文件 SHA256 兜底匹配。
+    """
     model = model if isinstance(model, dict) else {}
     policy = normalize_policy(policy)
     model_id = str(model.get("id") or "")
     model_type = str(model.get("type") or "")
-    version, reason = choose_version(model, policy)
+    now = time.time() if now is None else now
     versions = [v for v in model.get("modelVersions") or [] if isinstance(v, dict)]
     versions.sort(key=_version_time, reverse=True)
-    briefs = [_version_brief(v, model_type) for v in versions[:20]]
+    briefs = [_version_brief(v, model_type, model, policy, now) for v in versions[:30]]
+    manual = bool(str(version_id or "").strip())
+    version, reason = None, "no_versions"
+    if manual:
+        version = next((v for v in versions if str(v.get("id")) == str(version_id)), None)
+        if version is None:
+            reason = "no_versions"
+        elif policy["exclude_early_access"] and _is_paid(version, model, now):
+            reason, version = "paid", None
+        elif not _base_allowed(version.get("baseModel"), policy, model):
+            reason, version = "base_not_allowed", None
+        elif policy["max_age_months"] and _version_time(version) and \
+                _version_time(version) < now - policy["max_age_months"] * 30 * 86400:
+            reason, version = "too_old", None
+        elif policy["min_downloads"] and _version_downloads(version, model) < policy["min_downloads"]:
+            reason, version = "low_downloads", None
+        else:
+            reason = "ok"
+    else:
+        version, reason = choose_version(model, policy, now)
+    is_workflow = is_workflow_model(model)
     item = {
         "kind": kind,
         "model_id": model_id,
@@ -391,15 +530,16 @@ def evaluate_model(model, policy, local_index=None, kind="model", site_base=DEFA
         "version_id": "", "version_name": "", "base_model": "",
         "published_at": "", "size_kb": 0.0, "file_id": "", "file_name": "",
         "file_type": "", "local_path": "", "local_version_id": "",
-        "versions": briefs, "default_checked": False,
+        "versions": briefs, "versions_count": len(versions), "default_checked": False,
+        "is_workflow": is_workflow, "dest_hint": "",
+        "local_hint": "", "local_hint_path": "", "manual": manual,
     }
+    if is_workflow:
+        item["dest_hint"] = "Workflows" if workflow_enabled else ""
     if version is None:
         latest = briefs[0] if briefs else {}
         item.update({
-            "status": "skipped_" + ("base" if reason == "base_not_allowed" else
-                                    "old" if reason == "too_old" else
-                                    "paid" if reason == "paid" else
-                                    "other" if reason in ("low_downloads", "no_versions") else "other"),
+            "status": _skip_status(reason),
             "reason": reason,
             "version_name": latest.get("version_name", ""),
             "base_model": latest.get("base_model", ""),
@@ -407,25 +547,47 @@ def evaluate_model(model, policy, local_index=None, kind="model", site_base=DEFA
             "size_kb": latest.get("size_kb", 0.0),
         })
         return item
-    brief = _version_brief(version, model_type)
+    brief = _version_brief(version, model_type, model, policy, now)
     local_same, local_any = _local_match(model_id, brief["version_id"], local_index)
     item.update(brief)
     item["version_id"] = brief["version_id"]
     if local_same:
-        item.update({"status": "local", "reason": "local",
+        item.update({"status": "local", "reason": "local", "local_hint": "model",
                      "local_path": str(local_same.get("path") or ""),
                      "local_version_id": brief["version_id"]})
     elif local_any:
-        item.update({"status": "update_available", "reason": "update",
+        item.update({"status": "update_available", "reason": "update", "local_hint": "model",
                      "local_path": str(local_any.get("path") or ""),
                      "local_version_id": str(local_any.get("version_id") or "")})
+    else:
+        file = primary_file(version, model_type)
+        hashes = (file or {}).get("hashes") if isinstance((file or {}).get("hashes"), dict) else {}
+        sha = str(hashes.get("SHA256") or "").strip().lower()
+        hash_path = (hash_index or {}).get(sha) if sha else None
+        if hash_path:
+            item.update({"status": "local", "reason": "local_hash", "local_hint": "hash",
+                         "local_path": str(hash_path), "local_version_id": brief["version_id"]})
+        else:
+            hint_entry, hint_kind = _local_hint(file, local_index)
+            if hint_entry:
+                item["local_hint"] = hint_kind
+                item["local_hint_path"] = str(hint_entry.get("path") or "")
     item["default_checked"] = item["status"] == "eligible"
     return item
 
 
-def build_plan(models, policy, local_index=None, kind="model", site_base=DEFAULT_SITE_BASE):
-    items = [evaluate_model(model, policy, local_index, kind=kind, site_base=site_base)
-             for model in models or [] if isinstance(model, dict)]
+def build_plan(models, policy, local_index=None, kind="model", site_base=DEFAULT_SITE_BASE,
+               hash_index=None, workflow_enabled=True, version_overrides=None):
+    overrides = version_overrides if isinstance(version_overrides, dict) else {}
+    items = []
+    for model in models or []:
+        if not isinstance(model, dict):
+            continue
+        model_id = str(model.get("id") or "")
+        items.append(evaluate_model(
+            model, policy, local_index, kind=kind, site_base=site_base,
+            version_id=str(overrides.get(model_id) or ""), hash_index=hash_index,
+            workflow_enabled=workflow_enabled))
     summary = {"total": len(items), "eligible": 0, "local": 0, "update": 0,
                "skipped": 0, "eligible_size_kb": 0.0, "by_base": {}}
     for item in items:
@@ -445,6 +607,20 @@ def build_plan(models, policy, local_index=None, kind="model", site_base=DEFAULT
         bucket["eligible" if status in ("eligible", "update_available") else "skipped"] += 1
     summary["eligible_size_kb"] = round(summary["eligible_size_kb"], 2)
     return {"items": items, "summary": summary}
+
+
+def build_hash_index(entries):
+    """把内容索引 entries（{path: {sha256, path, ...}}）转成 {sha256: path}。"""
+    index = {}
+    values = entries.values() if isinstance(entries, dict) else entries or []
+    for entry in values:
+        if not isinstance(entry, dict):
+            continue
+        sha = str(entry.get("sha256") or "").strip().lower()
+        path = str(entry.get("path") or "").strip()
+        if len(sha) == 64 and path and sha not in index:
+            index[sha] = path
+    return index
 
 
 # ---------------- 作者系列分组 ----------------
@@ -524,36 +700,83 @@ def collection_fallback_models(author_models, collection_name, seed_model=None, 
     return picked, confidence
 
 
-def recommended_plan_items(recommended, plan_defaults=None, site_base=DEFAULT_SITE_BASE):
-    """把模型页解析出的推荐资源转成计划条目（VAE/必需默认勾选）。"""
+def _recommended_policy(policy):
+    """推荐资源走统一评估，但不套底模白名单/时间/下载量门槛（它们是模型页显式列出的）。"""
+    base = normalize_policy(policy)
+    base["mode"] = "off"
+    base["max_age_months"] = 0
+    base["min_downloads"] = 0
+    return base
+
+
+def _recommended_model(rec, model=None):
+    """优先用接口取到的真实模型；取不到（或其中没有该版本）时按模型页字段拼最小模型对象。"""
+    version_id = str(rec.get("version_id") or "")
+    if isinstance(model, dict) and model.get("modelVersions"):
+        if not version_id or any(str(v.get("id")) == version_id
+                                 for v in model.get("modelVersions") or []
+                                 if isinstance(v, dict)):
+            return model
+    file_id = str(rec.get("file_id") or "")
+    return {
+        "id": str(rec.get("model_id") or ""),
+        "name": str(rec.get("model_name") or ""),
+        "type": str(rec.get("component_type") or ""),
+        "creator": {"username": ""},
+        "tags": [], "stats": {},
+        "modelVersions": [{
+            "id": version_id, "name": str(rec.get("version_name") or ""),
+            "baseModel": str(rec.get("base_model") or ""),
+            "publishedAt": "", "availability": "Public",
+            "files": [{
+                "id": file_id, "name": str(rec.get("file_name") or ""),
+                "type": "Model", "sizeKB": _float(rec.get("size_kb")), "primary": True,
+            }],
+        }],
+    }
+
+
+def recommended_plan_items(recommended, plan_defaults=None, site_base=DEFAULT_SITE_BASE,
+                           policy=None, local_index=None, hash_index=None, models=None,
+                           workflow_enabled=True):
+    """把模型页解析出的推荐资源转成计划条目（统一评估；VAE/必需默认勾选）。"""
     defaults = normalize_plan_defaults(plan_defaults)
+    rec_policy = _recommended_policy(policy)
+    models = models if isinstance(models, dict) else {}
     items = []
     for rec in recommended or []:
         if not isinstance(rec, dict):
             continue
         is_required = bool(rec.get("is_required"))
         is_vae = bool(rec.get("is_vae"))
+        model_id = str(rec.get("model_id") or "")
+        version_id = str(rec.get("version_id") or "")
+        file_id = str(rec.get("file_id") or "")
+        model = _recommended_model(rec, models.get(model_id))
+        item = evaluate_model(model, rec_policy, local_index, kind="recommended",
+                              site_base=site_base, version_id=version_id,
+                              hash_index=hash_index, workflow_enabled=workflow_enabled)
+        item.update({
+            "model_id": model_id,
+            "version_id": item.get("version_id") or version_id,
+            "file_id": file_id or item.get("file_id", ""),
+            "name": str(rec.get("model_name") or item.get("name") or ""),
+            "type": str(rec.get("component_type") or item.get("type") or ""),
+            "component_type": str(rec.get("component_type") or ""),
+            "version_name": str(rec.get("version_name") or item.get("version_name") or ""),
+            "file_name": str(rec.get("file_name") or item.get("file_name") or ""),
+            "size_kb": _float(rec.get("size_kb")) or _float(item.get("size_kb")),
+            "is_required": is_required,
+            "is_vae": is_vae,
+            "url": model_url(model_id, site_base),
+        })
+        if item["status"] == "eligible":
+            item["reason"] = "required" if is_required else ("vae" if is_vae else "optional")
         checked = (is_required and defaults["include_required"]) or \
                   (is_vae and defaults["include_vae"]) or \
                   (not is_required and not is_vae and defaults["include_optional"])
-        items.append({
-            "kind": "recommended",
-            "model_id": str(rec.get("model_id") or ""),
-            "version_id": str(rec.get("version_id") or ""),
-            "file_id": str(rec.get("file_id") or ""),
-            "name": str(rec.get("model_name") or ""),
-            "type": str(rec.get("component_type") or ""),
-            "component_type": str(rec.get("component_type") or ""),
-            "version_name": str(rec.get("version_name") or ""),
-            "file_name": str(rec.get("file_name") or ""),
-            "size_kb": _float(rec.get("size_kb")),
-            "is_required": is_required,
-            "is_vae": is_vae,
-            "status": "eligible",
-            "reason": "required" if is_required else ("vae" if is_vae else "optional"),
-            "default_checked": bool(checked),
-            "url": model_url(rec.get("model_id"), site_base),
-        })
+        item["default_checked"] = bool(checked) and item["status"] in ("eligible", "update_available")
+        items.append(item)
     return items
 
 
@@ -581,6 +804,7 @@ def normalize_model(model):
             "createdAt": version.get("createdAt") or "",
             "availability": version.get("availability") or "",
             "paidAccess": version.get("paidAccess") or None,
+            "earlyAccessDeadline": version.get("earlyAccessDeadline") or "",
             "stats": version.get("stats") if isinstance(version.get("stats"), dict) else {},
             "files": [f for f in version.get("files") or [] if isinstance(f, dict)],
         })

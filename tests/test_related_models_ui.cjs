@@ -1,4 +1,4 @@
-/* 关联发现面板 + 模型目录页：发现、默认勾选、入队、关注、决策、替代、策略设置。 */
+/* 关联发现面板 + 模型目录页：异步发现/取消、版本切换、入队确认/仅入队、目录分页/清理、设置导入导出。 */
 const fs = require('node:fs'), http = require('node:http'), path = require('node:path'), assert = require('node:assert/strict');
 const { chromium } = require(process.env.PLAYWRIGHT_PATH || 'playwright');
 const root = path.resolve(__dirname, '..'), web = path.join(root, 'web');
@@ -25,14 +25,21 @@ const seedModel = {
   url: 'https://civitai.com/models/100', status: 'eligible', reason: 'ok',
   version_id: '1001', version_name: 'v1.0', base_model: 'Anima', size_kb: 102400,
   file_id: '10001', file_name: 'bael.safetensors', default_checked: true, local_path: '',
+  versions: [{ version_id: '1001', version_name: 'v1.0', base_model: 'Anima', allowed: true, paid: false }],
+  versions_count: 1,
 };
 const prefixItems = [
   { kind: 'prefix', model_id: '101', name: 'Ars Goetia - Paimon', type: 'LORA', base_model: 'Anima',
     version_id: '1011', version_name: 'v1.0', size_kb: 204800, file_id: '10101', status: 'eligible',
-    reason: 'ok', default_checked: true, url: 'https://civitai.com/models/101' },
+    reason: 'ok', default_checked: true, url: 'https://civitai.com/models/101',
+    versions: [
+      { version_id: '1011', version_name: 'v1.0', base_model: 'Anima', allowed: true, paid: false },
+      { version_id: '1010', version_name: 'v0.9', base_model: 'Anima', allowed: true, paid: false },
+    ], versions_count: 2 },
   { kind: 'prefix', model_id: '102', name: 'Ars Goetia - Agares', type: 'LORA', base_model: 'Pony',
     version_id: '1021', version_name: 'v1.0', size_kb: 51200, file_id: '10201', status: 'skipped_base',
-    reason: 'base_not_allowed', default_checked: false, url: 'https://civitai.com/models/102' },
+    reason: 'base_not_allowed', default_checked: false, url: 'https://civitai.com/models/102',
+    versions: [{ version_id: '1021', version_name: 'v1.0', base_model: 'Pony', allowed: false, paid: false }] },
   { kind: 'prefix', model_id: '103', name: 'Ars Goetia - Vassago', type: 'LORA', base_model: 'Anima',
     version_id: '1031', version_name: 'v1.0', size_kb: 10240, file_id: '10301', status: 'local',
     reason: 'local', default_checked: false, local_path: 'D:/models/vassago.safetensors',
@@ -50,7 +57,7 @@ const recommended = [
 ];
 const catalogItems = [
   { model_id: '100', name: 'Ars Goetia - Bael', type: 'LORA', creator: 'Azriaelis', tags: ['ars goetia'],
-    url: 'https://civitai.com/models/100', status: 'eligible', local: false, local_path: '',
+    url: 'https://civitai.com/models/100', status: 'eligible', local: false, local_path: '', is_new: true,
     version: { version_id: '1001', name: 'v1.0', base_model: 'Anima', size_kb: 102400, file_id: '10001' },
     decision: { status: 'eligible', reason: 'ok' },
     sources: [{ source_kind: 'seed', source_name: 'Ars Goetia - Bael' }], last_seen: 1700000000 },
@@ -80,35 +87,73 @@ const catalogItems = [
     await page.evaluate(({ seedModel, prefixItems, recommended, catalogItems }) => {
       const original = api.call.bind(api);
       window.__rm = {
-        discover: [], group: [], enqueue: [], follow: [], unfollow: [], decide: [],
-        sync: 0, reeval: 0, alternatives: [], save: [], baseModels: 0, open: [],
+        discoverStart: [], discoverState: 0, cancel: [], group: [], enqueue: [], follow: [],
+        unfollow: [], decide: [], sync: 0, reeval: 0, alternatives: [], save: [], baseModels: 0,
+        open: [], evaluate: [], cleanup: [], markSeen: 0, exportSettings: 0, importSettings: [],
+        reset: 0,
       };
       window.__rmFollows = [];
-      window.__rmCatalog = catalogItems;
+      window.__rmCatalog = catalogItems.map((x) => Object.assign({}, x));
+      window.__rmCancelJob = null;
+      window.__rmPageSize = 0;
+      window.__rmMaxGb = 0.5;
+      window.__rmFailFollow = false;
+      const discoverResult = {
+        ok: true, seed: { kind: 'model', id: '100', model_id: '100' },
+        model: seedModel,
+        collections: [{ id: '17525824', name: 'Ars Goetia', item_count: 53 }],
+        recommended,
+        author: { username: 'Azriaelis', total: 4, groups: [
+          { kind: 'prefix', key: 'prefix:Ars Goetia', name: 'Ars Goetia', count: 3, confidence: 'medium' },
+          { kind: 'author', key: 'all', name: '', count: 4, confidence: 'low' },
+        ] },
+        notes: [{ code: 'related.note.authorFailed', params: {}, text: 'x' }],
+        policy: {}, plan_defaults: {}, follows: window.__rmFollows.slice(),
+        options: { max_plan_gb: window.__rmMaxGb, catalog_auto_sync: false, workflow_download_enabled: true },
+      };
       api.call = async (method, ...args) => {
-        if (method === 'related_discover') {
-          window.__rm.discover.push(args);
-          return {
-            ok: true, seed: { kind: 'model', id: '100', model_id: '100' },
-            model: seedModel,
-            collections: [{ id: '17525824', name: 'Ars Goetia', item_count: 53 }],
-            recommended,
-            author: { username: 'Azriaelis', total: 4, groups: [
-              { kind: 'prefix', key: 'prefix:Ars Goetia', name: 'Ars Goetia', count: 3, confidence: 'medium' },
-              { kind: 'author', key: 'all', name: '', count: 4, confidence: 'low' },
-            ] },
-            notes: [], policy: {}, plan_defaults: {},
-          };
+        if (method === 'related_discover_start') {
+          window.__rm.discoverStart.push(args);
+          return { ok: true, job_id: 'job1', status: 'running' };
+        }
+        if (method === 'related_discover_state') {
+          window.__rm.discoverState++;
+          if (window.__rmCancelJob === args[0]) return { ok: true, status: 'cancelled', progress: {} };
+          if (window.__rm.discoverState < 2) {
+            return { ok: true, status: 'running', progress: { stage: 'author', current: 1, total: 3 } };
+          }
+          return { ok: true, status: 'done', progress: { stage: 'done' }, result: discoverResult };
+        }
+        if (method === 'related_discover_cancel') {
+          window.__rm.cancel.push(args);
+          window.__rmCancelJob = args[0];
+          return { ok: true, status: 'running' };
         }
         if (method === 'related_group') {
           window.__rm.group.push(args);
           if (args[0] === 'prefix') return { ok: true, kind: 'prefix', confidence: 'medium', plan: { items: prefixItems } };
           return { ok: true, kind: args[0], confidence: 'low', plan: { items: prefixItems.slice(0, 1) } };
         }
+        if (method === 'related_evaluate') {
+          window.__rm.evaluate.push(args);
+          const base = prefixItems.find((x) => x.model_id === args[0]) || seedModel;
+          const ver = (base.versions || []).find((v) => v.version_id === args[1]) || {};
+          return { ok: true, item: Object.assign({}, base, {
+            version_id: args[1], version_name: ver.version_name || args[1], manual: true,
+            status: 'eligible', reason: 'ok', default_checked: true,
+          }) };
+        }
         if (method === 'related_enqueue') {
-          window.__rm.enqueue.push(args[0]);
+          window.__rm.enqueue.push({ items: args[0], options: args[1] || {} });
+          const options = args[1] || {};
+          const totalKb = (args[0] || []).reduce((s, it) => s + Number(it.size_kb || 0), 0);
+          if (Number(options.max_gb || 0) > 0 && !options.confirm && totalKb > Number(options.max_gb) * 1024 * 1024) {
+            return { ok: false, needs_confirm: true, total_kb: totalKb, max_gb: options.max_gb,
+              msg: 'too large', msg_code: 'related.msg.planTooLarge', msg_params: {} };
+          }
           const items = (args[0] || []).map((it) => ({ model_id: it.model_id, version_id: it.version_id, ok: true }));
-          return { ok: true, added: items.length, skipped: 0, failed: 0, items, msg: 'ok' };
+          return { ok: true, added: items.length, skipped: 0, failed: 0, items,
+            started: options.start !== false, msg: 'ok' };
         }
         if (method === 'catalog_follow') {
           window.__rm.follow.push(args);
@@ -121,7 +166,26 @@ const catalogItems = [
           return { ok: true, follows: window.__rmFollows.slice() };
         }
         if (method === 'catalog_search') {
-          return { ok: true, items: window.__rmCatalog, stats: { total: 3, by_status: { eligible: 1, skipped_policy: 1, local: 1 } }, follows: window.__rmFollows.slice() };
+          const query = String(args[0] || '').toLowerCase();
+          const filters = args[1] || {};
+          let rows = window.__rmCatalog.filter((item) => {
+            if (query && ![item.name, item.creator, (item.tags || []).join(' ')].join(' ').toLowerCase().includes(query)) return false;
+            if (filters.status && item.status !== filters.status) return false;
+            if (filters.base_model && (item.version || {}).base_model !== filters.base_model) return false;
+            return true;
+          });
+          const total = rows.length;
+          const size = window.__rmPageSize || 50;
+          const pages = Math.max(1, Math.ceil(total / size));
+          const page = Math.min(Number(filters.page || 1), pages);
+          rows = rows.slice((page - 1) * size, page * size);
+          const follows = window.__rmFollows.map((f) => Object.assign({}, f,
+            window.__rmFailFollow ? { last_error: 'boom', last_new_count: 0 } : { last_new_count: 1 }));
+          return { ok: true, items: rows, total, page, pages, page_size: size,
+            stats: { total: window.__rmCatalog.length, by_status: { eligible: 1, skipped_policy: 1, local: 1 },
+              new_count: window.__rmCatalog.filter((x) => x.is_new).length,
+              follows_failed: window.__rmFailFollow ? 1 : 0 },
+            follows };
         }
         if (method === 'catalog_decide') {
           window.__rm.decide.push(args);
@@ -129,11 +193,26 @@ const catalogItems = [
         }
         if (method === 'catalog_sync_follows') {
           window.__rm.sync++;
-          return { ok: true, synced: 1, total_new: 2, new_items: [] };
+          return { ok: true, synced: 1, failed: 0, total_new: 2, new_items: [], results: [] };
         }
         if (method === 'catalog_reevaluate') {
           window.__rm.reeval++;
           return { ok: true, total: 3, changed: 1 };
+        }
+        if (method === 'catalog_cleanup') {
+          window.__rm.cleanup.push(args);
+          const ids = args[3];
+          if (Array.isArray(ids)) {
+            window.__rmCatalog = window.__rmCatalog.filter((x) => !ids.includes(x.model_id));
+          }
+          return { ok: true, deleted_models: Array.isArray(ids) ? ids.length : 0, deleted_decisions: 0,
+            pruned: 0, msg: 'ok', msg_code: 'catalog.msg.cleanupDone',
+            msg_params: { models: 1, decisions: 0, pruned: 0 } };
+        }
+        if (method === 'catalog_mark_seen') {
+          window.__rm.markSeen++;
+          window.__rmCatalog.forEach((x) => { x.is_new = false; });
+          return { ok: true, cleared: 1 };
         }
         if (method === 'catalog_alternatives') {
           window.__rm.alternatives.push(args);
@@ -145,8 +224,12 @@ const catalogItems = [
           ] };
         }
         if (method === 'related_settings') {
-          return { ok: true, policy: { mode: 'allow', list: ['Anima', 'Krea 2'], version_pick: 'newest_allowed_base', max_age_months: 0, min_downloads: 0, exclude_early_access: true },
-            plan_defaults: { include_required: true, include_vae: true, include_optional: false }, base_models: ['Anima', 'Krea 2', 'Pony'] };
+          return { ok: true, policy: { mode: 'allow', list: ['Anima', 'Krea 2'], overrides: [],
+              version_pick: 'newest_allowed_base', max_age_months: 0, min_downloads: 0,
+              exclude_early_access: true },
+            plan_defaults: { include_required: true, include_vae: true, include_optional: false },
+            options: { max_plan_gb: window.__rmMaxGb, catalog_auto_sync: false, workflow_download_enabled: true },
+            base_models: ['Anima', 'Krea 2', 'Pony'] };
         }
         if (method === 'related_base_models') {
           window.__rm.baseModels++;
@@ -154,7 +237,26 @@ const catalogItems = [
         }
         if (method === 'related_save_settings') {
           window.__rm.save.push(args);
-          return { ok: true, policy: args[0], plan_defaults: args[1], msg: 'ok' };
+          return { ok: true, policy: args[0], plan_defaults: args[1], options: args[2], msg: 'ok' };
+        }
+        if (method === 'related_export_settings') {
+          window.__rm.exportSettings++;
+          return { ok: true, version: 1,
+            policy: { mode: 'allow', list: ['Anima'], overrides: [{ model_id: '100', mode: 'allow', list: ['Pony'] }] },
+            plan_defaults: { include_required: true, include_vae: true, include_optional: false },
+            options: { max_plan_gb: 3, catalog_auto_sync: true, workflow_download_enabled: true } };
+        }
+        if (method === 'related_import_settings') {
+          window.__rm.importSettings.push(args);
+          return { ok: true, policy: { mode: 'allow', list: ['Anima', 'Krea 2'], overrides: [] },
+            plan_defaults: { include_required: true, include_vae: true, include_optional: false },
+            options: { max_plan_gb: 3, catalog_auto_sync: true, workflow_download_enabled: true }, msg: 'ok' };
+        }
+        if (method === 'related_reset_settings') {
+          window.__rm.reset++;
+          return { ok: true, policy: { mode: 'allow', list: ['Anima', 'Krea 2'], overrides: [] },
+            plan_defaults: { include_required: true, include_vae: true, include_optional: false },
+            options: { max_plan_gb: 0, catalog_auto_sync: false, workflow_download_enabled: true }, msg: 'ok' };
         }
         if (method === 'open_url') { window.__rm.open.push(args[0]); return true; }
         return original(method, ...args);
@@ -168,13 +270,15 @@ const catalogItems = [
 
     await page.locator('#rmSeedUrl').fill('https://civitai.com/models/100');
     await page.locator('#rmDiscover').click();
-    await page.waitForFunction(() => window.__rm.discover.length === 1);
+    await page.waitForFunction(() => window.__rm.discoverStart.length === 1);
     await page.waitForFunction(() => document.querySelector('.rm-seed-card'));
+    const polls = await page.evaluate(() => window.__rm.discoverState);
+    assert(polls >= 2, 'progress polled');
     let text = await page.locator('#relatedPanel').innerText();
     assert(text.includes('Ars Goetia - Bael'));
     assert(text.includes('Ars Goetia'));
     assert(text.includes('SDXL VAE'));
-    ok('发现结果渲染种子模型、合集与推荐资源');
+    ok('异步发现：轮询进度并渲染种子模型、合集与推荐资源');
 
     const vaeChecked = await page.locator('[data-rm-check="140686:155933:233666"]').isChecked();
     const optionalChecked = await page.locator('[data-rm-check="200001:200002:200003"]').isChecked();
@@ -197,6 +301,16 @@ const catalogItems = [
     assert.equal(localDisabled, true, '本地已有条目不可勾选');
     ok('懒加载分组：白名单内默认勾选，白名单外/本地已有禁用');
 
+    const versionSelect = page.locator('[data-rm-version="101:1011:10101"]');
+    assert.equal(await versionSelect.count(), 1, '多版本条目显示版本下拉');
+    await versionSelect.selectOption('1010');
+    await page.waitForFunction(() => window.__rm.evaluate.length === 1);
+    const evalArgs = await page.evaluate(() => window.__rm.evaluate[0]);
+    assert.deepEqual(evalArgs, ['101', '1010', 'prefix']);
+    await page.waitForFunction(() => document.querySelector('[data-rm-check="101:1010:10101"]'));
+    assert.equal(await page.locator('[data-rm-check="101:1010:10101"]').isChecked(), true, '切换版本后保持勾选');
+    ok('计划逐项版本切换：调用 related_evaluate 并更新条目');
+
     await page.locator('[data-rm-selnone="author:prefix:Ars Goetia"]').click();
     await page.locator('[data-rm-selall="author:prefix:Ars Goetia"]').click();
     footer = await page.locator('.rm-footer-info').innerText();
@@ -209,34 +323,63 @@ const catalogItems = [
     assert.deepEqual(followArgs, ['collection', '17525824', 'Ars Goetia']);
     ok('关注合集调用 catalog_follow');
 
+    await page.locator('#rmStartNow').uncheck();
     await page.locator('#rmEnqueue').click();
     await page.waitForFunction(() => window.__rm.enqueue.length === 1);
-    const payload = await page.evaluate(() => window.__rm.enqueue[0]);
-    const ids = payload.map((p) => p.model_id).sort();
+    await page.waitForFunction(() => !document.querySelector('#rmConfirmMask').hidden);
+    const firstEnqueue = await page.evaluate(() => window.__rm.enqueue[0]);
+    assert.equal(firstEnqueue.options.max_gb, 0.5);
+    assert.equal(firstEnqueue.options.confirm, false);
+    assert.equal(firstEnqueue.options.start, false);
+    const ids = firstEnqueue.items.map((p) => p.model_id).sort();
     assert.deepEqual(ids, ['100', '101', '140686']);
-    const vae = payload.find((p) => p.model_id === '140686');
+    const vae = firstEnqueue.items.find((p) => p.model_id === '140686');
     assert.equal(vae.file_id, '233666');
     assert.equal(vae.source_kind, 'recommended');
-    const prefix = payload.find((p) => p.model_id === '101');
+    const prefix = firstEnqueue.items.find((p) => p.model_id === '101');
+    assert.equal(prefix.version_id, '1010');
     assert.equal(prefix.source_kind, 'prefix');
     assert.equal(prefix.source_ref, 'Azriaelis|Ars Goetia');
+    ok('超过体积上限先弹确认框，且提交勾选条目（含版本/文件/来源/选项）');
+
+    await page.locator('#rmConfirmOk').click();
+    await page.waitForFunction(() => window.__rm.enqueue.length === 2);
+    const secondEnqueue = await page.evaluate(() => window.__rm.enqueue[1]);
+    assert.equal(secondEnqueue.options.confirm, true);
+    assert.equal(secondEnqueue.options.start, false);
     await page.waitForFunction(() => document.querySelector('#rmStatus').textContent.includes('3'));
-    ok('加入下载队列提交勾选条目（含版本/文件/来源）');
+    const statusText = await page.locator('#rmStatus').innerText();
+    assert(statusText.includes('未开始') || statusText.includes('暂停'), statusText);
+    ok('确认后入队；仅入队不开始（start=false）并提示任务保持暂停');
 
     await page.evaluate(() => switchPage('catalog'));
     await page.waitForFunction(() => document.querySelectorAll('.rm-cat-row').length === 3);
     text = await page.locator('#page-catalog').innerText();
     assert(text.includes('Ars Goetia - Bael') && text.includes('Ars Goetia - Agares'));
-    assert(text.includes('已关注') || text.includes('Ars Goetia'));
-    ok('模型目录页加载并渲染目录条目与关注列表');
+    assert(text.includes('新'), 'new badge');
+    ok('模型目录页加载并渲染目录条目、新条目标记与关注列表');
 
     await page.locator('#catSearch').fill('vassago');
     await page.waitForFunction(() => document.querySelectorAll('.rm-cat-row').length === 1);
     await page.locator('#catSearch').fill('');
+    await page.waitForFunction(() => document.querySelectorAll('.rm-cat-row').length === 3);
     await page.locator('#catStatus').selectOption('skipped_policy');
     await page.waitForFunction(() => document.querySelectorAll('.rm-cat-row').length === 1);
     await page.locator('#catStatus').selectOption('');
-    ok('目录搜索与状态筛选生效');
+    await page.waitForFunction(() => document.querySelectorAll('.rm-cat-row').length === 3);
+    ok('目录搜索与状态筛选走服务端查询');
+
+    await page.evaluate(() => { window.__rmPageSize = 2; });
+    await page.locator('#catSearch').fill('a');
+    await page.waitForFunction(() => (document.querySelector('#catPager .rm-pager-info') || {}).textContent?.includes('/ 2'));
+    let pager = await page.locator('#catPager').innerText();
+    assert(pager.includes('2'), pager);
+    await page.locator('#catPager [data-cat-page="2"]').click();
+    await page.waitForFunction(() => document.querySelectorAll('.rm-cat-row').length === 1);
+    await page.evaluate(() => { window.__rmPageSize = 0; });
+    await page.locator('#catSearch').fill('');
+    await page.waitForFunction(() => document.querySelectorAll('.rm-cat-row').length === 3);
+    ok('目录分页：上一页/下一页与页码信息');
 
     await page.locator('[data-cat-decide="wanted_later"][data-cat-model="100"]').click();
     await page.waitForFunction(() => window.__rm.decide.length === 1);
@@ -250,7 +393,7 @@ const catalogItems = [
     text = await page.locator('#rmAltMask').innerText();
     assert(text.includes('Alt by author'));
     await page.locator('[data-rm-alt-enqueue]').click();
-    await page.waitForFunction(() => window.__rm.enqueue.length === 2);
+    await page.waitForFunction(() => window.__rm.enqueue.length === 3);
     await page.locator('[data-rm-alt-close]').click();
     ok('找替代弹窗展示替代模型并可加入队列');
 
@@ -259,6 +402,31 @@ const catalogItems = [
     await page.locator('#catReeval').click();
     await page.waitForFunction(() => window.__rm.reeval === 1);
     ok('同步关注与重新评估按钮调用对应 RPC');
+
+    await page.evaluate(() => { window.__rmFailFollow = true; });
+    await page.locator('#catReeval').click();
+    await page.waitForFunction(() => window.__rm.reeval === 2);
+    await page.waitForFunction(() => document.querySelector('.rm-follow-chip.error'));
+    text = await page.locator('#catFollows').innerText();
+    assert(text.includes('失败') || text.includes('Failed'), text);
+    await page.evaluate(() => { window.__rmFailFollow = false; });
+    ok('关注同步失败在关注列表可见');
+
+    await page.locator('#catMarkSeen').click();
+    await page.waitForFunction(() => window.__rm.markSeen === 1);
+    await page.waitForFunction(() => !document.querySelector('.rm-cat-row .rm-badge.new'));
+    ok('标为已读调用 catalog_mark_seen 并清除新标记');
+
+    await page.locator('[data-cat-delete="102"]').click();
+    await page.waitForFunction(() => window.__rm.cleanup.length === 1);
+    await page.waitForFunction(() => document.querySelectorAll('.rm-cat-row').length === 2);
+    const cleanupArgs = await page.evaluate(() => window.__rm.cleanup[0]);
+    assert.deepEqual(cleanupArgs, [0, true, false, ['102']]);
+    await page.locator('#catCleanup').click();
+    await page.waitForFunction(() => window.__rm.cleanup.length === 2);
+    const cleanupAll = await page.evaluate(() => window.__rm.cleanup[1]);
+    assert.equal(cleanupAll[0], 180);
+    ok('目录删除单条与清理过期条目调用 catalog_cleanup');
 
     await page.locator('#catSettings').click();
     await page.waitForFunction(() => !document.querySelector('#rmSettingsMask').hidden);
@@ -271,16 +439,50 @@ const catalogItems = [
     await page.locator('[data-rm-chip="Pony"]').click();
     listValue = await page.locator('#rmPolicyList').inputValue();
     assert(listValue.includes('Pony'));
+    await page.locator('#rmPolicyOverrides').fill('[{"model_id":"100","mode":"allow","list":["Pony"]}]');
+    await page.locator('#rmMaxPlanGb').fill('3');
+    await page.locator('#rmCatalogAutoSync').check();
     await page.locator('#rmIncludeVae').uncheck();
+    await page.locator('#rmExportSettings').click();
+    await page.waitForFunction(() => window.__rm.exportSettings === 1);
+    const exported = await page.locator('#rmPolicyIO').inputValue();
+    assert(exported.includes('"policy"'));
     await page.locator('#rmSettingsSave').click();
     await page.waitForFunction(() => window.__rm.save.length === 1);
     const saveArgs = await page.evaluate(() => window.__rm.save[0]);
     assert.equal(saveArgs[0].mode, 'allow');
     assert(saveArgs[0].list.includes('Pony'));
+    assert.equal(saveArgs[0].overrides[0].model_id, '100');
     assert.equal(saveArgs[1].include_vae, false);
     assert.equal(saveArgs[1].include_required, true);
+    assert.equal(saveArgs[2].max_plan_gb, 3);
+    assert.equal(saveArgs[2].catalog_auto_sync, true);
     await page.waitForFunction(() => document.querySelector('#rmSettingsMask').hidden);
-    ok('策略设置弹窗加载底模列表、切换 chip 并保存');
+    await page.locator('#catSettings').click();
+    await page.waitForFunction(() => !document.querySelector('#rmSettingsMask').hidden);
+    await page.waitForFunction(() => document.querySelector('#rmPolicyIO'));
+    await page.locator('#rmPolicyIO').fill(exported);
+    await page.locator('#rmImportSettings').click();
+    await page.waitForFunction(() => window.__rm.importSettings.length === 1);
+    await page.locator('#rmSettingsReset').click();
+    await page.waitForFunction(() => window.__rm.reset === 1);
+    await page.locator('[data-rm-settings-close]').first().click();
+    await page.waitForFunction(() => document.querySelector('#rmSettingsMask').hidden);
+    ok('策略设置：底模列表、覆盖规则、选项、导出/导入/恢复默认并保存');
+
+    await page.evaluate(() => switchPage('download'));
+    if (!(await page.locator('#relatedPanel').isVisible())) await page.locator('#btnRelatedDiscover').click();
+    await page.locator('#relatedPanel').waitFor({ state: 'visible' });
+    await page.evaluate(() => { window.__rmCancelJob = null; window.__rm.discoverState = 0; });
+    await page.locator('#rmSeedUrl').fill('https://civitai.com/models/100');
+    const beforeStart = await page.evaluate(() => window.__rm.discoverStart.length);
+    await page.locator('#rmDiscover').click();
+    await page.waitForFunction((n) => window.__rm.discoverStart.length === n, beforeStart + 1);
+    await page.waitForFunction(() => !document.querySelector('#rmCancel').hidden);
+    await page.locator('#rmCancel').click();
+    await page.waitForFunction(() => window.__rm.cancel.length === 1);
+    await page.waitForFunction(() => document.querySelector('#rmStatus').textContent.includes('取消'));
+    ok('发现过程可取消并显示已取消状态');
 
     assert.deepEqual(errors, []);
     ok('无页面脚本错误');

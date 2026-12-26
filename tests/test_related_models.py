@@ -69,10 +69,11 @@ def make_model(model_id=100, name="Ars Goetia - Bael", model_type="LORA", creato
 
 
 def make_version(version_id=1001, base="Anima", published="2026-06-01T00:00:00Z",
-                 availability="Public", files=None, downloads=500):
+                 availability="Public", files=None, downloads=500, paidAccess=None):
     return {
         "id": version_id, "modelId": 100, "name": "v1.0", "baseModel": base,
         "publishedAt": published, "availability": availability,
+        "paidAccess": paidAccess,
         "stats": {"downloadCount": downloads},
         "files": files if files is not None else [{
             "id": version_id * 10, "name": "model.safetensors", "type": "Model",
@@ -142,15 +143,103 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy["max_age_months"], 0)
         self.assertEqual(related_models.normalize_policy({"mode": "weird"})["mode"], "allow")
 
-    def test_choose_version_skips_disallowed_and_paid(self):
+    def test_choose_version_latest_disallowed_base_skips_model(self):
         model = make_model(versions=[
             make_version(3, base="Pony", published="2026-09-01T00:00:00Z"),
             make_version(2, base="Anima", availability="EarlyAccess", published="2026-08-01T00:00:00Z"),
             make_version(1, base="Anima", published="2026-07-01T00:00:00Z"),
         ])
         version, reason = related_models.choose_version(model, None)
-        self.assertEqual(version["id"], 1)
+        self.assertIsNone(version)
+        self.assertEqual(reason, "base_not_allowed")
+
+    def test_choose_version_latest_then_second_latest_when_paid(self):
+        model = make_model(versions=[
+            make_version(3, base="Anima", published="2026-09-01T00:00:00Z",
+                         paidAccess={"permanent": True}),
+            make_version(2, base="Anima", published="2026-08-01T00:00:00Z"),
+            make_version(1, base="Anima", published="2026-07-01T00:00:00Z"),
+        ])
+        version, reason = related_models.choose_version(model, None)
+        self.assertEqual(version["id"], 2)
         self.assertEqual(reason, "ok")
+
+    def test_choose_version_many_updates_only_top_two(self):
+        versions = [make_version(100 + i, base="Anima",
+                                 published="2026-%02d-01T00:00:00Z" % (i if i <= 12 else 12))
+                    for i in range(1, 31)]
+        versions[-1]["publishedAt"] = "2026-12-20T00:00:00Z"
+        versions[-1]["paidAccess"] = {"permanent": False, "endsAt": "2099-01-01T00:00:00Z"}
+        versions[-2]["publishedAt"] = "2026-12-10T00:00:00Z"
+        model = make_model(versions=versions)
+        version, reason = related_models.choose_version(model, None)
+        self.assertEqual(version["id"], 129)
+        self.assertEqual(reason, "ok")
+
+    def test_choose_version_skips_when_latest_and_second_paid(self):
+        model = make_model(versions=[
+            make_version(3, base="Anima", published="2026-09-01T00:00:00Z",
+                         availability="EarlyAccess"),
+            make_version(2, base="Anima", published="2026-08-01T00:00:00Z",
+                         paidAccess={"permanent": True}),
+            make_version(1, base="Anima", published="2026-07-01T00:00:00Z"),
+        ])
+        version, reason = related_models.choose_version(model, None)
+        self.assertIsNone(version)
+        self.assertEqual(reason, "paid")
+
+    def test_choose_version_latest_only_does_not_fall_back(self):
+        model = make_model(versions=[
+            make_version(3, base="Anima", published="2026-09-01T00:00:00Z",
+                         paidAccess={"permanent": True}),
+            make_version(2, base="Anima", published="2026-08-01T00:00:00Z"),
+        ])
+        version, reason = related_models.choose_version(
+            model, {"version_pick": "latest_only_if_allowed"})
+        self.assertIsNone(version)
+        self.assertEqual(reason, "paid")
+
+    def test_choose_version_exclude_early_access_false_allows_paid(self):
+        model = make_model(versions=[
+            make_version(3, base="Anima", published="2026-09-01T00:00:00Z",
+                         paidAccess={"permanent": True}),
+            make_version(2, base="Anima", published="2026-08-01T00:00:00Z"),
+        ])
+        version, reason = related_models.choose_version(
+            model, {"exclude_early_access": False})
+        self.assertEqual(version["id"], 3)
+        self.assertEqual(reason, "ok")
+
+    def test_is_paid_uses_time_latest_and_paid_window(self):
+        old = make_version(1, base="Anima", published="2026-01-01T00:00:00Z")
+        new = make_version(2, base="Anima", published="2026-09-01T00:00:00Z")
+        model = make_model(versions=[old, new])
+        model["hasActivePaidAccess"] = True
+        self.assertTrue(related_models._is_paid(new, model))
+        self.assertFalse(related_models._is_paid(old, model))
+        expired = make_version(3, base="Anima", published="2026-09-02T00:00:00Z",
+                               paidAccess={"permanent": False, "endsAt": "2020-01-01T00:00:00Z"})
+        self.assertFalse(related_models._is_paid(expired, {}))
+        future = make_version(4, base="Anima", published="2026-09-03T00:00:00Z")
+        future["earlyAccessDeadline"] = "2099-01-01T00:00:00Z"
+        self.assertTrue(related_models._is_paid(future, {}))
+
+    def test_policy_wildcards_and_overrides(self):
+        policy = related_models.normalize_policy({"list": ["Krea 2*", "Anima"]})
+        self.assertTrue(related_models._base_allowed("Krea 2 Turbo", policy))
+        self.assertTrue(related_models._base_allowed("Anima", policy))
+        self.assertFalse(related_models._base_allowed("Pony", policy))
+        override = related_models.normalize_policy({
+            "list": ["Anima"],
+            "overrides": [{"model_id": "100", "mode": "allow", "list": ["Pony"]},
+                          {"creator": "Azriaelis", "mode": "deny", "list": ["Anima"]}],
+        })
+        model = make_model(100, creator="Azriaelis")
+        self.assertTrue(related_models._base_allowed("Pony", override, model))
+        other = make_model(200, creator="Azriaelis")
+        self.assertFalse(related_models._base_allowed("Anima", override, other))
+        self.assertTrue(related_models._base_allowed("Anima", override, make_model(300, creator="x")))
+        self.assertEqual(related_models.normalize_policy({"overrides": [{"mode": "allow"}]})["overrides"], [])
 
     def test_choose_version_latest_only_if_allowed(self):
         model = make_model(versions=[
@@ -520,7 +609,9 @@ class RpcTests(unittest.TestCase):
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["collection_items"]["source"], "author_fallback")
         self.assertEqual(out["collection_items"]["count"], 2)
-        self.assertTrue(any("启发式" in n or "匹配" in n for n in out["notes"]))
+        self.assertTrue(any(n.get("code") == "related.note.collectionFallback" and
+                         ("启发式" in n.get("text", "") or "匹配" in n.get("text", ""))
+                         for n in out["notes"]))
         self.assertEqual(len(out["plan"]["items"]), 2)
 
     def test_related_discover_collection_api(self):
@@ -585,7 +676,8 @@ class RpcTests(unittest.TestCase):
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["model"]["model_id"], "100")
         self.assertEqual(out["author"]["total"], 0)
-        self.assertTrue(any("作者作品列表" in n for n in out["notes"]))
+        self.assertTrue(any(n.get("code") == "related.note.authorFailed" and
+                         "作者作品列表" in n.get("text", "") for n in out["notes"]))
 
     def test_related_group_author_failure_reports_error(self):
         self.api.fail_author = True
@@ -795,6 +887,227 @@ class RpcTests(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertTrue(out.get("requires_api_key"))
 
+
+
+class EvaluateV2Tests(unittest.TestCase):
+    def test_evaluate_explicit_version_and_manual_flag(self):
+        model = make_model(1, versions=[
+            make_version(11, base="Anima", published="2026-09-01T00:00:00Z"),
+            make_version(10, base="Anima", published="2026-08-01T00:00:00Z"),
+        ])
+        item = related_models.evaluate_model(model, None, {}, version_id="10")
+        self.assertEqual(item["version_id"], "10")
+        self.assertTrue(item["manual"])
+        self.assertEqual(item["status"], "eligible")
+        self.assertEqual(item["versions_count"], 2)
+        allowed = {v["version_id"]: v["allowed"] for v in item["versions"]}
+        self.assertTrue(allowed["11"] and allowed["10"])
+        bad = related_models.evaluate_model(model, None, {}, version_id="999")
+        self.assertEqual(bad["status"], "skipped_other")
+
+    def test_evaluate_versions_flags_and_workflow(self):
+        model = make_model(2, model_type="Workflows", versions=[
+            make_version(21, base="Anima", published="2026-09-01T00:00:00Z"),
+            make_version(20, base="Pony", published="2026-08-01T00:00:00Z"),
+        ])
+        item = related_models.evaluate_model(model, None, {})
+        self.assertTrue(item["is_workflow"])
+        self.assertEqual(item["dest_hint"], "Workflows")
+        flags = {v["version_id"]: v for v in item["versions"]}
+        self.assertTrue(flags["21"]["allowed"])
+        self.assertFalse(flags["20"]["allowed"])
+        disabled = related_models.evaluate_model(model, None, {}, workflow_enabled=False)
+        self.assertEqual(disabled["dest_hint"], "")
+
+    def test_evaluate_hash_match_and_local_hint(self):
+        model = make_model(3)
+        sha = "a" * 64
+        item = related_models.evaluate_model(model, None, {}, hash_index={sha: "D:/m/bael.safetensors"})
+        self.assertEqual(item["status"], "local")
+        self.assertEqual(item["reason"], "local_hash")
+        self.assertEqual(item["local_hint"], "hash")
+        self.assertEqual(item["local_path"], "D:/m/bael.safetensors")
+        hint = related_models.evaluate_model(model, None, {"999": [
+            {"version_id": "1", "path": "D:/m/other.safetensors", "file_name": "bael.safetensors"}]})
+        self.assertEqual(hint["status"], "eligible")
+        self.assertEqual(hint["local_hint"], "name")
+        self.assertEqual(hint["local_hint_path"], "D:/m/other.safetensors")
+        size_hint = related_models.evaluate_model(model, None, {"999": [
+            {"version_id": "1", "path": "D:/m/same.safetensors", "file_name": "x.safetensors",
+             "size_kb": 102400.0}]})
+        self.assertEqual(size_hint["local_hint"], "size")
+
+    def test_build_hash_index(self):
+        index = related_models.build_hash_index({
+            "p1": {"sha256": "A" * 64, "path": "D:/a.safetensors"},
+            "p2": {"sha256": "bad", "path": "D:/b.safetensors"},
+            "p3": {"sha256": "a" * 64, "path": "D:/dup.safetensors"},
+        })
+        self.assertEqual(index, {"a" * 64: "D:/a.safetensors"})
+
+    def test_build_plan_version_overrides(self):
+        models = [make_model(1, versions=[
+            make_version(11, base="Anima", published="2026-09-01T00:00:00Z"),
+            make_version(10, base="Anima", published="2026-08-01T00:00:00Z"),
+        ])]
+        plan = related_models.build_plan(models, None, {}, version_overrides={"1": "10"})
+        self.assertEqual(plan["items"][0]["version_id"], "10")
+        self.assertTrue(plan["items"][0]["manual"])
+
+    def test_recommended_unified_evaluation(self):
+        recs = related_models.parse_recommended(MODEL_PAGE_HTML)
+        local_index = {"140686": [{"version_id": "155933", "path": "D:/vae.safetensors"}]}
+        items = related_models.recommended_plan_items(recs, None, local_index=local_index)
+        by_id = {item["model_id"]: item for item in items}
+        self.assertEqual(by_id["140686"]["status"], "local")
+        self.assertFalse(by_id["140686"]["default_checked"])
+        self.assertEqual(by_id["300001"]["status"], "eligible")
+        self.assertTrue(by_id["300001"]["default_checked"])
+        paid_model = make_model(300001, "Text Encoder", model_type="Text Encoder", versions=[
+            make_version(300002, base="Anima", availability="EarlyAccess")])
+        items = related_models.recommended_plan_items(recs, None, models={"300001": paid_model})
+        by_id = {item["model_id"]: item for item in items}
+        self.assertEqual(by_id["300001"]["status"], "skipped_paid")
+        self.assertFalse(by_id["300001"]["default_checked"])
+
+
+class CatalogV2Tests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = os.path.join(self._tmp.name, "catalog.sqlite3")
+        self.cat = model_catalog.Catalog(self.path)
+
+    def test_migration_from_v1(self):
+        import sqlite3
+        from contextlib import closing
+        path = os.path.join(self._tmp.name, "old.sqlite3")
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            CREATE TABLE models (model_id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+              type TEXT NOT NULL DEFAULT '', creator TEXT NOT NULL DEFAULT '',
+              tags_json TEXT NOT NULL DEFAULT '[]', stats_json TEXT NOT NULL DEFAULT '{}',
+              nsfw INTEGER NOT NULL DEFAULT 0, url TEXT NOT NULL DEFAULT '',
+              cover_url TEXT NOT NULL DEFAULT '', recommended_json TEXT NOT NULL DEFAULT '[]',
+              raw_json TEXT NOT NULL DEFAULT '{}', first_seen REAL NOT NULL DEFAULT 0,
+              last_seen REAL NOT NULL DEFAULT 0);
+            CREATE TABLE decisions (model_id TEXT NOT NULL, version_id TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+              note TEXT NOT NULL DEFAULT '', decided_at REAL NOT NULL DEFAULT 0,
+              local_path TEXT NOT NULL DEFAULT '', PRIMARY KEY (model_id, version_id));
+            CREATE TABLE follows (kind TEXT NOT NULL, ref_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+              meta_json TEXT NOT NULL DEFAULT '{}', last_synced_at REAL NOT NULL DEFAULT 0,
+              last_seen_item_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (kind, ref_id));
+            PRAGMA user_version=1;
+        """)
+        conn.commit()
+        conn.close()
+        cat = model_catalog.Catalog(path)
+        with closing(cat._connect()) as c:
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(models)")}
+            self.assertIn("is_new", cols)
+            dcols = {r["name"] for r in c.execute("PRAGMA table_info(decisions)")}
+            self.assertIn("task_id", dcols)
+            fcols = {r["name"] for r in c.execute("PRAGMA table_info(follows)")}
+            self.assertIn("last_error", fcols)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0],
+                             model_catalog.SCHEMA_VERSION)
+            self.assertTrue(c.execute(
+                "SELECT name FROM sqlite_master WHERE name='author_cache'").fetchone())
+
+    def test_is_new_mark_seen_and_upsert(self):
+        self.cat.upsert_model(make_model(1), mark_new=True)
+        self.cat.upsert_model(make_model(2))
+        rows = {r["model_id"]: r for r in self.cat.search()}
+        self.assertTrue(rows["1"]["is_new"])
+        self.assertFalse(rows["2"]["is_new"])
+        self.assertEqual(self.cat.stats()["new_count"], 1)
+        self.assertEqual(self.cat.mark_seen(["1"]), 1)
+        self.assertFalse(next(r for r in self.cat.search() if r["model_id"] == "1")["is_new"])
+        self.cat.upsert_model(make_model(1), mark_new=True)
+        self.assertFalse(next(r for r in self.cat.search() if r["model_id"] == "1")["is_new"])
+
+    def test_effective_decision_and_stats(self):
+        self.cat.upsert_model(make_model(1, versions=[
+            make_version(11, base="Anima", published="2026-09-01T00:00:00Z"),
+            make_version(10, base="Anima", published="2026-08-01T00:00:00Z"),
+        ]))
+        self.cat.record_evaluation([{"model_id": "1", "version_id": "10", "status": "eligible",
+                                     "reason": "ok"}])
+        row = self.cat.search()[0]
+        self.assertEqual(row["status"], "eligible")
+        self.assertEqual(row["version"]["version_id"], "10")
+        self.cat.set_decision("1", "10", "wanted_later")
+        self.cat.record_evaluation([{"model_id": "1", "version_id": "11", "status": "skipped_policy",
+                                     "reason": "base_not_allowed"}])
+        row = self.cat.search()[0]
+        self.assertEqual(row["status"], "wanted_later")
+        self.assertEqual(self.cat.stats()["by_status"], {"wanted_later": 1})
+        self.cat.set_decision("1", "10", "new")
+        row = self.cat.search()[0]
+        self.assertEqual(row["status"], "new")
+        self.cat.record_evaluation([{"model_id": "1", "version_id": "11", "status": "eligible",
+                                     "reason": "ok"}])
+        row = self.cat.search()[0]
+        self.assertEqual(row["status"], "eligible")
+        self.assertEqual(row["version"]["version_id"], "11")
+
+    def test_cleanup_delete_clear_prune(self):
+        from contextlib import closing
+        self.cat.upsert_model(make_model(1))
+        self.cat.upsert_model(make_model(2))
+        self.cat.set_decision("1", "11", "wanted_later")
+        self.cat.set_decision("1", "999", "ignored")
+        self.cat.set_decision("404", "1", "ignored")
+        self.assertEqual(self.cat.cleanup_orphan_decisions(), 2)
+        self.assertEqual(self.cat.delete_models(["2"]), 1)
+        self.assertEqual(self.cat.known_model_ids(), {"1"})
+        self.cat.upsert_model(make_model(3))
+        with self.cat._lock, closing(self.cat._connect()) as conn, conn:
+            conn.execute("UPDATE models SET last_seen=0 WHERE model_id='3'")
+        self.cat.set_decision("3", "31", "ignored")
+        self.assertEqual(self.cat.prune(180), 0)
+        self.cat.set_decision("3", "31", "new")
+        self.assertEqual(self.cat.prune(180), 1)
+        self.assertEqual(self.cat.known_model_ids(), {"1"})
+        counts = self.cat.clear()
+        self.assertEqual(counts["models"], 1)
+        self.assertEqual(self.cat.known_model_ids(), set())
+
+    def test_reconcile_tasks(self):
+        self.cat.upsert_model(make_model(1))
+        self.cat.set_decision("1", "11", "queued", task_id="t1")
+        self.assertEqual(self.cat.reconcile_tasks([{"id": "t1", "status": "done"}]), 1)
+        self.assertEqual(self.cat.search()[0]["status"], "downloaded")
+        self.cat.set_decision("1", "11", "queued", task_id="t2")
+        self.assertEqual(self.cat.reconcile_tasks([{"id": "t2", "status": "canceled"}]), 1)
+        self.assertEqual(self.cat.search()[0]["status"], "eligible")
+
+    def test_follows_failure_and_author_cache(self):
+        self.cat.follow("collection", "1", "C")
+        self.cat.mark_sync_failed("collection", "1", "boom")
+        f = self.cat.follows()[0]
+        self.assertEqual(f["last_error"], "boom")
+        self.assertEqual(self.cat.stats()["follows_failed"], 1)
+        self.cat.mark_synced("collection", "1", "9", new_count=2)
+        f = self.cat.follows()[0]
+        self.assertEqual(f["last_error"], "")
+        self.assertEqual(f["last_new_count"], 2)
+        self.cat.author_cache_put("u", [make_model(1)])
+        self.assertEqual(len(self.cat.author_cache_get("u")), 1)
+        self.cat.author_cache_put("u", [make_model(1)], complete=False)
+        self.assertIsNone(self.cat.author_cache_get("u"))
+        self.cat.author_cache_put("u", [make_model(1)], complete=True)
+        self.assertEqual(len(self.cat.author_cache_get("u", max_age=86400)), 1)
+
+    def test_search_page(self):
+        for i in range(1, 8):
+            self.cat.upsert_model(make_model(i, "Model %d" % i))
+        page = self.cat.search_page(page=2, page_size=3)
+        self.assertEqual(page["total"], 7)
+        self.assertEqual(page["pages"], 3)
+        self.assertEqual(len(page["items"]), 3)
+        self.assertEqual(self.cat.search_page(page=99, page_size=3)["page"], 3)
 
 if __name__ == "__main__":
     unittest.main()

@@ -199,6 +199,35 @@
 .rm-chip.active { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 24%, var(--surface)); color: var(--text); font-weight: 600; }
 .rm-chip:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 
+/* 进度 / 版本切换 / 分页 / 确认弹窗 / 设置导入导出 */
+.rm-progress { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.rm-spinner {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid var(--border); border-top-color: var(--primary);
+  animation: rm-spin 0.8s linear infinite;
+}
+@keyframes rm-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .rm-spinner { animation: none; } }
+.rm-item-version { display: flex; align-items: center; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
+.rm-version-select { max-width: 100%; min-width: 0; height: 26px; padding: 2px 6px; font-size: calc(11px * var(--type-scale, 1)); }
+.rm-item-vcount { color: var(--text-dim); font-size: calc(10px * var(--type-scale, 1)); }
+.rm-badge.new { color: #18864b; border-color: #18864b55; background: #18864b12; }
+.rm-badge.warn { color: #a16207; border-color: #a1620755; background: #a1620712; }
+[data-theme^="dark"] .rm-badge.new { color: #5ee0a0; }
+[data-theme^="dark"] .rm-badge.warn { color: #f2c94c; }
+.rm-start-row { white-space: nowrap; }
+.rm-cat-pager { display: flex; align-items: center; justify-content: center; gap: 10px; padding-top: 6px; flex-wrap: wrap; }
+.rm-pager-info { color: var(--text-dim); font-size: calc(11px * var(--type-scale, 1)); }
+.rm-follow-chip.error { border-color: #b4231855; }
+.rm-follow-chip.error .rm-badge.warn { border-color: transparent; background: transparent; padding: 0 2px; }
+.rm-stat.warn { color: #a16207; }
+[data-theme^="dark"] .rm-stat.warn { color: #f2c94c; }
+.rm-confirm-dialog { width: min(460px, 96vw); }
+.rm-confirm-text { font-size: calc(13px * var(--type-scale, 1)); line-height: 1.6; overflow-wrap: anywhere; }
+.rm-io-area { font-family: ui-monospace, Consolas, monospace; font-size: calc(11px * var(--type-scale, 1)); }
+.rm-reset-btn { margin-right: auto; }
+.rm-dialog-actions { align-items: center; }
+
 @media (max-width: 760px) {
   .rm-item { grid-template-columns: 24px minmax(0, 1fr) auto; }
   .rm-item-tags { grid-column: 2 / 3; }
