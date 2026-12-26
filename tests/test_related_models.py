@@ -377,6 +377,7 @@ class FakeApi:
         self.enums = {"BaseModel": ["Anima", "Pony", "Krea 2"]}
         self.list_calls = []
         self.fail_collection = True
+        self.fail_author = False
 
     def get_model(self, model_id):
         model = self.models.get(str(model_id))
@@ -398,6 +399,8 @@ class FakeApi:
                 raise civitai_api.CivitaiError("collectionId invalid")
             return {"items": self.author_models}
         if "username" in params:
+            if self.fail_author:
+                raise civitai_api.CivitaiError("HTTP 503: busy", status=503)
             return {"items": self.author_models, "metadata": {}}
         if "baseModels" in params:
             return {"items": self.author_models[:1]}
@@ -533,12 +536,62 @@ class RpcTests(unittest.TestCase):
         self.assertEqual(out["collection_items"]["source"], "trpc")
         self.assertEqual(out["collection_items"]["count"], 2)
 
+    def test_related_discover_trpc_reuses_author_cache(self):
+        self.api.author_models = [make_model(100), make_model(101)]
+        self.api.trpc_result = {"status": "ok", "data": {"items": [
+            {"id": 100, "name": "Ars Goetia - Bael"}, {"id": 101, "name": "Ars Goetia - Paimon"}]}}
+        calls = []
+        original = self.api.get_model
+
+        def counting_get_model(model_id):
+            calls.append(str(model_id))
+            return original(model_id)
+
+        self.api.get_model = counting_get_model
+        out = self.ui.related_discover("https://civitai.com/collections/17525824")
+        self.assertEqual(out["collection_items"]["source"], "trpc")
+        self.assertEqual(out["collection_items"]["count"], 2)
+        self.assertEqual(calls, [])
+        self.assertTrue(all(item["version_id"] for item in out["plan"]["items"]))
+
+    def test_related_discover_trpc_fetches_unknown_items(self):
+        self.api.author_models = [make_model(100)]
+        self.api.models["101"] = make_model(101)
+        self.api.trpc_result = {"status": "ok", "data": {"items": [
+            {"id": 100, "name": "Ars Goetia - Bael"}, {"id": 101, "name": "Other author"}]}}
+        calls = []
+        original = self.api.get_model
+
+        def counting_get_model(model_id):
+            calls.append(str(model_id))
+            return original(model_id)
+
+        self.api.get_model = counting_get_model
+        out = self.ui.related_discover("https://civitai.com/collections/17525824")
+        self.assertEqual(out["collection_items"]["source"], "trpc")
+        self.assertEqual(out["collection_items"]["count"], 2)
+        self.assertEqual(calls, ["101"])
+
     def test_related_discover_author(self):
         self.api.author_models = [make_model(100), make_model(101), make_model(102)]
         out = self.ui.related_discover("https://civitai.com/user/Azriaelis")
         self.assertTrue(out["ok"])
         self.assertEqual(out["author"]["total"], 3)
         self.assertTrue(out["author"]["groups"])
+
+    def test_related_discover_author_failure_keeps_seed(self):
+        self.api.fail_author = True
+        out = self.ui.related_discover("https://civitai.com/models/100")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["model"]["model_id"], "100")
+        self.assertEqual(out["author"]["total"], 0)
+        self.assertTrue(any("作者作品列表" in n for n in out["notes"]))
+
+    def test_related_group_author_failure_reports_error(self):
+        self.api.fail_author = True
+        out = self.ui.related_group("prefix", "Azriaelis|Ars Goetia", "100")
+        self.assertFalse(out["ok"])
+        self.assertIn("作者作品列表", out["msg"])
 
     def test_related_discover_unknown_and_bad(self):
         out = self.ui.related_discover("https://example.com/foo")

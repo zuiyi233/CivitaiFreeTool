@@ -21,7 +21,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.13.16"
+APP_VERSION = "2.13.17"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
@@ -3258,8 +3258,9 @@ class Api:
         return os.path.join(base, "Workflows") if base else ""
 
     def _related_author_models(self, username, max_pages=5):
-        """作者模型列表（游标分页，内存缓存 24h）。"""
+        """作者模型列表（游标分页，内存缓存 24h）；单页失败返回已取到的部分。"""
         username = str(username or "").strip()
+        self._related_author_failed = False
         if not username:
             return []
         cache = getattr(self, "_related_author_cache", None)
@@ -3269,14 +3270,19 @@ class Api:
         hit = cache.get(username)
         if hit and now - hit[0] < 86400:
             return hit[1]
-        models, cursor, pages = [], None, 0
+        models, cursor, pages, failed = [], None, 0, False
         while pages < max_pages:
             params = {"username": username, "limit": 100}
             if cursor:
                 params["cursor"] = cursor
-            data = self.api.list_models(params)
+            try:
+                data = self.api.list_models(params)
+            except Exception:
+                failed = True
+                break
             items = data.get("items") if isinstance(data, dict) else None
             if not isinstance(items, list):
+                failed = True
                 break
             for item in items:
                 model = related_models.normalize_model(item)
@@ -3288,7 +3294,10 @@ class Api:
             if not cursor:
                 break
             time.sleep(0.25)
-        cache[username] = (now, models)
+        if failed:
+            self._related_author_failed = True
+        elif models:
+            cache[username] = (now, models)
         return models
 
     def _related_collection_items(self, collection_id, collection=None, seed_model=None):
@@ -3296,6 +3305,13 @@ class Api:
         cid = str(collection_id or "").strip()
         if not cid.isdigit():
             return [], "none", "合集 ID 无效"
+        owner = ""
+        if isinstance(collection, dict):
+            user = collection.get("user")
+            owner = str((user or {}).get("username") or "") if isinstance(user, dict) else str(user or "")
+        if not owner and seed_model:
+            creator = seed_model.get("creator")
+            owner = str((creator or {}).get("username") or "") if isinstance(creator, dict) else str(creator or "")
         try:
             data = self.api.list_models({"collectionId": cid, "limit": 100})
             items = data.get("items") if isinstance(data, dict) else None
@@ -3307,18 +3323,23 @@ class Api:
         try:
             res = self.api.trpc_query("model.getAll", {
                 "periodMode": "published", "collectionId": int(cid), "sort": "Newest",
-                "pending": False, "browsingLevel": 1, "direction": "forward",
+                "pending": False, "browsingLevel": 1, "direction": "forward", "limit": 100,
             })
             data = res.get("data") if isinstance(res, dict) else None
             if res.get("status") == "ok" and isinstance(data, dict):
                 items = data.get("items") or data.get("models") or []
                 if isinstance(items, list) and items:
+                    known = {}
+                    if owner:
+                        known = {str(m.get("id")): m for m in self._related_author_models(owner)}
                     models = []
                     for item in items:
                         if not isinstance(item, dict):
                             continue
                         if item.get("modelVersions"):
                             model = related_models.normalize_model(item)
+                        elif str(item.get("id") or "") in known:
+                            model = known[str(item.get("id"))]
                         elif item.get("id"):
                             try:
                                 model = related_models.normalize_model(self.api.get_model(item["id"]))
@@ -3332,13 +3353,6 @@ class Api:
                         return models, "trpc", ""
         except Exception:
             pass
-        owner = ""
-        if isinstance(collection, dict):
-            user = collection.get("user")
-            owner = str((user or {}).get("username") or "") if isinstance(user, dict) else str(user or "")
-        if not owner and seed_model:
-            creator = seed_model.get("creator")
-            owner = str((creator or {}).get("username") or "") if isinstance(creator, dict) else str(creator or "")
         if owner:
             author_models = self._related_author_models(owner)
             name = str((collection or {}).get("name") or "")
@@ -3395,6 +3409,8 @@ class Api:
                 author_models = self._related_author_models(creator)
                 out["author"] = {"username": creator, "total": len(author_models),
                                  "groups": related_models.group_author_series(author_models, model)}
+                if getattr(self, "_related_author_failed", False):
+                    out["notes"].append("作者作品列表读取失败（网络或接口限流），作者系列可能不完整")
             for rec in page["recommended"]:
                 try:
                     rec_model = related_models.normalize_model(self.api.get_model(rec["model_id"]))
@@ -3429,6 +3445,8 @@ class Api:
             author_models = self._related_author_models(username)
             out["author"] = {"username": username, "total": len(author_models),
                              "groups": related_models.group_author_series(author_models)}
+            if getattr(self, "_related_author_failed", False):
+                out["notes"].append("作者作品列表读取失败（网络或接口限流），作者系列可能不完整")
         elif seed["kind"] == "image":
             try:
                 parsed = json.loads(self.parse_image_models(url))
@@ -3478,6 +3496,8 @@ class Api:
         elif kind in ("prefix", "tag", "author"):
             username, _, value = ref.partition("|")
             author_models = self._related_author_models(username)
+            if getattr(self, "_related_author_failed", False) and not author_models:
+                return {"ok": False, "msg": "作者作品列表读取失败（网络或接口限流），请稍后重试"}
             models = related_models.filter_group(author_models, {"kind": kind, "name": value})
             source_name = username
             ref = username
