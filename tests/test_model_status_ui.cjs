@@ -334,7 +334,7 @@ const statusContentInit = () => {
         window.chrome.tabs.sendMessage = (tabId, msg, cb) => {
           const done = (v) => { if (typeof cb === 'function') setTimeout(() => cb(v), 0); };
           if (msg && msg.type === 'pageHealth') {
-            done({ ok: true, kind: 'list', path: '/search/models', version: '2.10.2',
+            done({ ok: true, kind: 'list', path: '/search/models', version: '2.11.0',
               ready: { util: true, log: true, modelStatus: true, listStatus: true } });
             return;
           }
@@ -374,7 +374,7 @@ const statusContentInit = () => {
           window.chrome.tabs.sendMessage = (tabId, msg, cb) => {
             const done = (v) => { if (typeof cb === 'function') setTimeout(() => cb(v), 0); };
             if (msg && msg.type === 'pageHealth') {
-              done({ ok: true, kind: 'list', path: '/user/VelvetS/models', version: '2.10.2',
+              done({ ok: true, kind: 'list', path: '/user/VelvetS/models', version: '2.11.0',
                 ready: { util: true, log: true, modelStatus: true, listStatus: true } });
               return;
             }

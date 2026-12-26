@@ -2,7 +2,17 @@
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.13.17），Chrome 2.10.2 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.13.17），Chrome 2.11.0 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## 扩展 2.11.0：模型搜索页 · 个人主页模型列表工作台（2026-12-27）
+
+> Chrome 扩展 2.10.2 → 2.11.0；桌面端保持 2.13.17、Firefox 扩展保持 1.9.3，固定扩展 ID/key 不变。解压覆盖后回到 `chrome://extensions` 点一次「重新加载」即可；不改变模型文件、配置、任务与历史。
+
+- **模型搜索页 `/search/models` 接入列表工作台**：manifest content_scripts 新增 `search/models*`；`list-status.js` / `guard.js` / `popup.js` 识别搜索页路径。卡片状态徽章、底部筛选条、勾选篮子与弹层聚合卡全部生效；搜索词/筛选只改查询串时重扫；卡片无 `/user/` 作者链接时徽章走绝对定位兜底，模型标题取链接 `aria-label`。
+- **个人主页模型列表接入**：manifest 首组注入新增 `/user/*`；`/user/<名字>/models` 与裸主页 `/user/<名字>` 同样生效，`/user/<名字>/images` 等其他标签页与 `/user/account`、`/user/settings` 等保留路径不激活；SPA 切页撤销徽章、切回恢复；共享 `lib/enrich.js` 的页面提示同步（Firefox 扩展不升版本，仅同步共享文件）。
+- **「其他版本」单独计数与筛选**：搜索页按 `?modelVersionId=` 版本键查询返回 `other_version`（本机已有同模型其他版本）时不再误计为“状态未知”；弹层聚合卡与底栏新增「其他版本」计数/筛选，`unknown` 只在真未查到；下载中、付费未解锁、EA 未解锁只在提示里报数。
+- **修复**：卡片 DOM 节点被站点复用给另一模型时清理旧模型徽章（`hostHasModel`），并在每次 `applyEntries` 开头清扫无主旧徽章，避免一卡两枚或张冠李戴。
+- **测试与文档**：`list-status.test.cjs`、`test_content_guard.cjs`、`test_extension_batch.cjs`、`test_extension_list_workspace.cjs`、`test_model_status_ui.cjs`、`test_extension_sources.cjs`、`test_extension_sidebar_manifest.py`、`test_release_preflight.py` 同步更新；README、`docs/extension-phase2.md`、`docs/extension-model-status.md`、`docs/extension-popup-ia.md` 记录新覆盖范围与取舍。
 
 ## v2.13.17：关联发现合集加载提速与作者列表失败容错（2026-12-26）
 
