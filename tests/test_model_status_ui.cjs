@@ -324,6 +324,87 @@ const statusContentInit = () => {
       await context.close();
     }
 
+    // ================= 1b. 弹层：模型搜索页（/search/models）也是列表页 =================
+    {
+      const context = await browser.newContext();
+      await context.addInitScript(statusPopupInit);
+      await context.addInitScript(() => {
+        window.__tabs[0] = { id: 9, windowId: 1, title: 'Civitai | Share your models',
+          url: 'https://civitai.red/search/models?category=style&modelType=LORA' };
+        window.chrome.tabs.sendMessage = (tabId, msg, cb) => {
+          const done = (v) => { if (typeof cb === 'function') setTimeout(() => cb(v), 0); };
+          if (msg && msg.type === 'pageHealth') {
+            done({ ok: true, kind: 'list', path: '/search/models', version: '2.11.0',
+              ready: { util: true, log: true, modelStatus: true, listStatus: true } });
+            return;
+          }
+          if (msg && msg.type === 'listSummary') {
+            window.__listSummaryAsked = true;
+            done({ ok: true, total: 3, today: 0, trialPending: 0, selected: 0,
+              counts: { downloaded: 2, not_downloaded: 1, update_available: 0, other_version: 1, unknown: 0 },
+              notDownloaded: ['https://civitai.red/models/3'] });
+            return;
+          }
+          done({ ok: true });
+        };
+      });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.goto(base + '/popup.html');
+      await page.waitForFunction(() => !document.getElementById('listPageBox').hidden
+        && /3 个模型/.test(document.getElementById('listPageTotal').textContent), null, { timeout: 5000 });
+      const countsText = await page.textContent('#listPageCounts');
+      assert.ok(countsText.includes('已下载 2') && countsText.includes('未下载 1') && countsText.includes('其他版本 1'), countsText);
+      assert.equal(await page.evaluate(() => window.__listSummaryAsked === true), true, '搜索页也要向页面脚本要 listSummary');
+      assert.equal(await page.evaluate(() => document.getElementById('listSendNotDownloaded').disabled), false, '有未下载项时可发送未下载');
+      await page.waitForFunction(() => document.getElementById('pageHealth').hidden, null, { timeout: 5000 });
+      assert.equal(errors.length, 0, '搜索页弹层脚本错误：' + errors.join('\n'));
+      await context.close();
+      ok('Chrome 弹层：/search/models 识别为模型列表页，显示本页聚合卡并可发送未下载');
+    }
+
+    // ================= 1c. 弹层：个人主页模型列表（/user/<名字>[/models]）也是列表页 =================
+    {
+      for (const profileUrl of ['https://civitai.red/user/VelvetS/models', 'https://civitai.red/user/VelvetS']) {
+        const context = await browser.newContext();
+        await context.addInitScript(statusPopupInit);
+        await context.addInitScript((u) => {
+          window.__tabs[0] = { id: 11, windowId: 1, title: 'VelvetS: 4.7k images and 43 AI models | Civitai', url: u };
+          window.chrome.tabs.sendMessage = (tabId, msg, cb) => {
+            const done = (v) => { if (typeof cb === 'function') setTimeout(() => cb(v), 0); };
+            if (msg && msg.type === 'pageHealth') {
+              done({ ok: true, kind: 'list', path: '/user/VelvetS/models', version: '2.11.0',
+                ready: { util: true, log: true, modelStatus: true, listStatus: true } });
+              return;
+            }
+            if (msg && msg.type === 'listSummary') {
+              window.__listSummaryAsked = true;
+              done({ ok: true, total: 2, today: 0, trialPending: 0, selected: 0,
+                counts: { downloaded: 1, not_downloaded: 1, update_available: 0, other_version: 0, unknown: 0 },
+                notDownloaded: ['https://civitai.red/models/22'] });
+              return;
+            }
+            done({ ok: true });
+          };
+        }, profileUrl);
+        const page = await context.newPage();
+        const errors = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        await page.goto(base + '/popup.html');
+        await page.waitForFunction(() => !document.getElementById('listPageBox').hidden
+          && /2 个模型/.test(document.getElementById('listPageTotal').textContent), null, { timeout: 5000 });
+        const countsText = await page.textContent('#listPageCounts');
+        assert.ok(countsText.includes('已下载 1') && countsText.includes('未下载 1'), profileUrl + ' 聚合卡：' + countsText);
+        assert.equal(await page.evaluate(() => window.__listSummaryAsked === true), true, profileUrl + ' 也要向页面脚本要 listSummary');
+        assert.equal(await page.evaluate(() => document.getElementById('listSendNotDownloaded').disabled), false, profileUrl + ' 有未下载项时可发送未下载');
+        await page.waitForFunction(() => document.getElementById('pageHealth').hidden, null, { timeout: 5000 });
+        assert.equal(errors.length, 0, profileUrl + ' 弹层脚本错误：' + errors.join('\n'));
+        await context.close();
+      }
+      ok('Chrome 弹层：/user/<名字> 与 /user/<名字>/models 识别为模型列表页，显示本页聚合卡');
+    }
+
     // ================= 2. 模型页胶囊 =================
     {
       const context = await browser.newContext();

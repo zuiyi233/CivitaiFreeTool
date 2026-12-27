@@ -3426,13 +3426,28 @@ async function pollMediaCleanup(sessionId) {
   }, 2000);
 }
 
-const CFT_PAGE_URL_RE = /^https:\/\/(www\.)?civitai\.(com|red)\/(models|images|posts)(\/|$|\?|#)/;
+const CFT_PAGE_URL_RE = /^https:\/\/(?:www\.)?civitai\.(?:com|red)\/(?:(?:models|search\/models|images|posts)(?:\/|$|\?|#)|user\/[^/?#]+(?:\/models)?(?:\/|$|\?|#))/;
 const PAGE_MODULE_LABELS = { util: '基础工具', log: '日志', modelStatus: '状态库',
   modelPage: '模型页胶囊', listStatus: '列表徽章', imageBadge: '图片徽章' };
 
+// 个人主页模型列表：/user/<名字>（作者链接落点）与 /user/<名字>/models；排除 /user/account 等站点保留路径
+const USER_RESERVED_PATH_SEGMENT = /^(?:account|settings|history|transactions|memberships|notifications|security|apps|rewards|referrals)$/i;
+function isUserProfilePath(path) {
+  const m = /^\/user\/([^/]+)(?:\/models)?\/?$/.exec(String(path || ''));
+  if (!m) return false;
+  let name = m[1];
+  try { name = decodeURIComponent(name); } catch (_) { /* 保留原样 */ }
+  return !USER_RESERVED_PATH_SEGMENT.test(name);
+}
+
+// 模型列表页：/models、/search/models（站内搜索模型页）与个人主页模型列表共用同一套列表工作台。
+function isListPath(path) {
+  return /^\/models\/?$/.test(path) || /^\/search\/models\/?$/.test(path) || isUserProfilePath(path);
+}
+
 function pageKindOfPath(path) {
   const p = String(path || '');
-  if (/^\/models\/?$/.test(p)) return 'list';
+  if (isListPath(p)) return 'list';
   if (/^\/models\/[1-9]\d*/.test(p)) return 'model';
   if (/^\/images\//.test(p)) return 'images';
   if (/^\/posts\//.test(p)) return 'posts';
@@ -3503,7 +3518,8 @@ async function refreshStatusStrip() {
       text.textContent = '本页 ' + (summary.total || 0) + ' 个模型'
         + (today ? ' · 今日下载 ' + today : '') + (pending ? ' · 待测 ' + pending : '')
         + ' · 未下载 ' + (counts.not_downloaded || 0)
-        + ' · 已下载 ' + (counts.downloaded || 0) + (counts.update_available ? ' · 有更新 ' + counts.update_available : '');
+        + ' · 已下载 ' + (counts.downloaded || 0) + (counts.update_available ? ' · 有更新 ' + counts.update_available : '')
+        + (counts.other_version ? ' · 其他版本 ' + counts.other_version : '');
       strip.hidden = false;
       strip.title = '来自页面里的状态徽章；点页面底部工具条可重查、筛选今日下载/待测或提交所选';
       return;
@@ -3556,6 +3572,7 @@ async function refreshListPageBox() {
     + ' · 未下载 ' + (counts.not_downloaded || 0)
     + ' · 已下载 ' + (counts.downloaded || 0)
     + (counts.update_available ? ' · 有更新 ' + counts.update_available : '')
+    + (counts.other_version ? ' · 其他版本 ' + counts.other_version : '')
     + (counts.unknown ? ' · 未知 ' + counts.unknown : '');
   btn.textContent = '发送未下载 (' + (counts.not_downloaded || 0) + ')';
   btn.disabled = !(counts.not_downloaded > 0);
@@ -3773,7 +3790,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
     if (active) {
       $('modelName').textContent = CftTabs.cleanTitle(tab.title);
       $('modelUrl').textContent = active.url;
-    } else if (/^\/models\/?$/.test((() => { try { return new URL(tab.url).pathname; } catch (_) { return ''; } })())) {
+    } else if (isListPath(pathnameOfUrl(tab.url))) {
       showListPageCard(tab);
     } else if (currentPage && (currentPage.kind === 'model' || currentPage.kind === 'image')) {
       $('modelName').textContent = currentPage.kind === 'image'

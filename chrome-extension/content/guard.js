@@ -18,9 +18,19 @@
     try { return String(chrome.runtime.getManifest().version || ''); } catch (_) { return ''; }
   }
 
+  // 个人主页模型列表：/user/<名字> 与 /user/<名字>/models；排除 /user/account 等站点保留路径
+  var USER_RESERVED_SEGMENT = /^(?:account|settings|history|transactions|memberships|notifications|security|apps|rewards|referrals)$/i;
+  function isUserProfilePath(p) {
+    var m = /^\/user\/([^/]+)(?:\/models)?\/?$/.exec(String(p || ''));
+    if (!m) return false;
+    var name = m[1];
+    try { name = decodeURIComponent(name); } catch (_) { /* 保留原样 */ }
+    return !USER_RESERVED_SEGMENT.test(name);
+  }
+
   function pageKind() {
     var p = String((window.location && window.location.pathname) || '');
-    if (/^\/models\/?$/.test(p)) return 'list';
+    if (/^\/(search\/)?models\/?$/.test(p) || isUserProfilePath(p)) return 'list';
     if (/^\/models\/[1-9]\d*/.test(p)) return 'model';
     if (/^\/images\//.test(p)) return 'images';
     if (/^\/posts\//.test(p)) return 'posts';
