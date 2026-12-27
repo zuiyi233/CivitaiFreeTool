@@ -381,3 +381,54 @@ def test_config_defaults_and_normalization_for_gallery():
     assert cfg["gallery_top_authors"] == 100 and cfg["gallery_per_author"] == 1
     assert cfg["archive_gallery"] is True          # 脏字符串不当关（默认开）
     assert cfg["gallery_include_videos"] is False
+
+
+# ---------------------------------------------------------------- 侧车随模型移动/归档
+
+def test_collect_sidecars_lists_manifest_and_media(tmp_path):
+    (tmp_path / "demo.safetensors").write_bytes(b"w")
+    (tmp_path / "demo_gallery.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "demo_gallery_001.jpg").write_bytes(b"i")
+    (tmp_path / "demo_gallery_002.mp4").write_bytes(b"v")
+    (tmp_path / "demo_gallery_abc.jpg").write_bytes(b"x")      # 非序号不算
+    (tmp_path / "demo_gallery_003.exe").write_bytes(b"x")      # 非媒体扩展名不算
+    (tmp_path / "other_gallery_001.jpg").write_bytes(b"x")     # 别的模型不算
+    got = gallery_archive.collect_sidecars(str(tmp_path / "demo.safetensors"))
+    names = sorted(os.path.basename(p) for p, _s in got)
+    assert names == ["demo_gallery.json", "demo_gallery_001.jpg", "demo_gallery_002.mp4"]
+    suffixes = {os.path.basename(p): s for p, s in got}
+    assert suffixes["demo_gallery_001.jpg"] == "_gallery_001.jpg"
+    assert suffixes["demo_gallery.json"] == "_gallery.json"
+    assert gallery_archive.is_gallery_suffix("_gallery.json")
+    assert gallery_archive.is_gallery_suffix("_gallery_010.mp4")
+    assert not gallery_archive.is_gallery_suffix("_gallery_abc.jpg")
+    assert not gallery_archive.is_gallery_suffix("_image_01.jpg")
+
+
+def test_rename_bundle_moves_gallery_sidecars(tmp_path):
+    import model_manager
+    src = tmp_path / "demo.safetensors"
+    src.write_bytes(b"w")
+    (tmp_path / "demo_gallery.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "demo_gallery_001.jpg").write_bytes(b"i")
+    dst = tmp_path / "renamed.safetensors"
+    ok, msgs = model_manager.rename_model_bundle(str(src), str(dst))
+    assert ok, msgs
+    assert (tmp_path / "renamed.safetensors").exists()
+    assert (tmp_path / "renamed_gallery.json").exists()
+    assert (tmp_path / "renamed_gallery_001.jpg").exists()
+    assert not (tmp_path / "demo_gallery_001.jpg").exists()
+
+
+def test_archive_sidecar_sources_include_gallery(tmp_path):
+    import model_archive
+    src = tmp_path / "demo.safetensors"
+    src.write_bytes(b"w")
+    (tmp_path / "demo_gallery.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "demo_gallery_001.jpg").write_bytes(b"i")
+    rows = model_archive.sidecar_sources(str(src))
+    suffixes = {r["suffix"] for r in rows}
+    assert "_gallery.json" in suffixes and "_gallery_001.jpg" in suffixes
+    assert model_archive.manifest_suffix_ok("_gallery.json")
+    assert model_archive.manifest_suffix_ok("_gallery_001.jpg")
+    assert not model_archive.manifest_suffix_ok("_gallery_abc.jpg")

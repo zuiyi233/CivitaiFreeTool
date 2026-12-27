@@ -210,6 +210,12 @@ def rename_model_bundle(model_path, destination):
             new = os.path.join(dst_dir, os.path.basename(fp).replace(src_stem, dst_stem, 1))
         if not os.path.lexists(new):
             pairs.append((fp, new))
+    # 社区 Gallery 产物（`<主干>_gallery.json` / `<主干>_gallery_NNN.*`）跟着模型改名。
+    import gallery_archive
+    for fp, suffix in gallery_archive.collect_sidecars(model_path):
+        new = dst_base + suffix
+        if not os.path.lexists(new):
+            pairs.append((fp, new))
     if any(os.path.lexists(dst) for src, dst in pairs):
         return False, ["目标存在同名模型或附属文件/图片文件夹，未改名"]
     try:
@@ -525,6 +531,14 @@ def organize_model(model_path, models_root, dry_run=True, log_cb=None, rules=Non
                 moved_sides.append(os.path.basename(fp))
             except Exception as e:
                 msgs.append("示例图移动失败: %s (%s)" % (os.path.basename(fp), e))
+        # 社区 Gallery 产物（`<主干>_gallery.json` / `<主干>_gallery_NNN.*`）跟着模型走。
+        import gallery_archive
+        for fp, suffix in gallery_archive.collect_sidecars(model_path):
+            try:
+                shutil.move(fp, os.path.join(dest_dir, os.path.basename(new_base) + suffix))
+                moved_sides.append(os.path.basename(fp))
+            except Exception as e:
+                msgs.append("Gallery 文件移动失败: %s (%s)" % (os.path.basename(fp), e))
         msgs.append("已移动: %s" % new_name)
         _log_move({"time": __import__("time").strftime("%Y-%m-%d %H:%M:%S"),
                    "src": model_path, "dest": dest, "mode": mode,

@@ -1954,6 +1954,10 @@ class Api(related_api.RelatedApiMixin):
     """一次社区 Gallery 归档的总墙钟预算（秒）：200 条图片/视频在慢代理下也够用；
     超预算的条目在清单里记 timeout，下次重跑收尾（postprocess repair）会补。"""
 
+    _GALLERY_GATE = threading.Semaphore(2)
+    """同时最多跑 2 个社区 Gallery 归档：一批下载同时完成多个任务时，不加闸会让几十个线程
+    一起抓「20 作者 × 10 条」，把代理与磁盘 IO 打满、拖慢还在进行的模型下载。"""
+
     def _archive_gallery_sidecar(self, task, base, repair=False):
         """下载完成后抓取社区 Gallery 精选（前 N 个不同作者各取 M 条，图片+视频，NSFW 全留）。
 
@@ -1974,7 +1978,8 @@ class Api(related_api.RelatedApiMixin):
 
         def _run():
             try:
-                stats = self._gallery_archive_run(task, base, model_id, version_id)
+                with self._GALLERY_GATE:
+                    stats = self._gallery_archive_run(task, base, model_id, version_id)
                 self._note_media_stats(task, "gallery", stats)
             except Exception as e:
                 self._note_postprocess_error(task, "gallery", e)
@@ -2175,6 +2180,9 @@ class Api(related_api.RelatedApiMixin):
         # 摊平后的示例帧（`<主干>_image_NN.*` / `<主干>_video_NN.*`）躺在窝里、不在任何子目录里，
         # 上面那串「主干+后缀」拼不出它们：不显式收进来，移动模型会把示例图丢在原地。
         candidates += [fp for fp, _k, _i in example_media.collect(path)]
+        # 社区 Gallery 产物（`<主干>_gallery.json` / `<主干>_gallery_NNN.*`）同样跟着模型走。
+        import gallery_archive
+        candidates += [fp for fp, _suffix in gallery_archive.collect_sidecars(path)]
         if any(os.path.lexists(os.path.join(dest_dir, os.path.basename(f))) for f in candidates if os.path.lexists(f)):
             return {"ok": False, "msg": "目标存在同名模型或附属文件，请先处理冲突"}
         moved = []

@@ -160,14 +160,21 @@ def sidecar_sources(model_path):
         out.append({"path": candidate, "suffix": suffix})
     for path, suffix in frame_suffixes(model_path):
         out.append({"path": path, "suffix": suffix})
+    # 社区 Gallery 产物（`<主干>_gallery.json` / `<主干>_gallery_NNN.*`）也随模型归档。
+    import gallery_archive
+    for path, suffix in gallery_archive.collect_sidecars(model_path):
+        out.append({"path": path, "suffix": suffix})
     return out
 
 
 def manifest_suffix_ok(text):
-    """清单里的附属名是否仍可用于恢复：固定后缀表 + 摊平帧的尾巴（`_image_01.jpg`）。"""
+    """清单里的附属名是否仍可用于恢复：固定后缀表 + 摊平帧的尾巴（`_image_01.jpg`）+ Gallery 产物。"""
     if not text:
         return False
     if text in _SIDE_SUFFIXES:
+        return True
+    import gallery_archive
+    if gallery_archive.is_gallery_suffix(text):
         return True
     # 帧的尾巴一定以 `_` 开头（`<主干>` 之后那一段）；不带 `_` 前缀的整名（`a_image_01.jpg`）
     # 会被主干规则误认成尾巴，恢复时拼出 `a` + `a_image_01.jpg` 这种谁也不属于的路径。

@@ -7,6 +7,7 @@
 本模块只做纯逻辑：tRPC 查询、分页收集作者、条目归一化、命名与 manifest 结构；
 下载与落盘守卫在 webui.Api._gallery_archive_run（复用现有下载助手与守卫）。
 """
+import os
 import time
 import urllib.parse
 
@@ -223,6 +224,50 @@ def fetch_gallery(client, model_id, version_id="", top_authors=DEFAULT_TOP_AUTHO
 def gallery_filename(trunk, index, ext):
     """落盘文件名：`<主干>_gallery_001.jpg` / `<主干>_gallery_001.mp4`（与示例帧 `_image_NN` 区分）。"""
     return "%s%s%03d.%s" % (trunk, FILE_TAG, int(index), str(ext or "jpg").lstrip("."))
+
+
+def is_gallery_suffix(text):
+    """「主干之后那一段」是不是 Gallery 产物：`_gallery.json` 或 `_gallery_NNN.<媒体扩展名>`。"""
+    s = str(text or "")
+    if s == MANIFEST_SUFFIX:
+        return True
+    if not s.startswith(FILE_TAG):
+        return False
+    stem, dot, ext = s[len(FILE_TAG):].partition(".")
+    return bool(dot and stem.isdigit() and ext.lower() in (_IMAGE_EXTS + _VIDEO_EXTS))
+
+
+def collect_sidecars(model_path):
+    """模型同窝里的 Gallery 产物：返回 [(绝对路径, 主干之后的后缀)]。
+
+    后缀形如 `_gallery.json` / `_gallery_001.jpg`，与 model_archive 的「清单存后缀、
+    恢复按主干拼回」口径一致；改名/移动/归档时跟着模型一起走。
+    """
+    path = str(model_path or "")
+    base = os.path.splitext(path)[0]
+    directory = os.path.dirname(base) or "."
+    trunk = os.path.basename(base)
+    if not trunk:
+        return []
+    out = []
+    manifest = base + MANIFEST_SUFFIX
+    if os.path.lexists(manifest):
+        out.append((manifest, MANIFEST_SUFFIX))
+    prefix = trunk + FILE_TAG
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return out
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        suffix = name[len(trunk):]
+        if not is_gallery_suffix(suffix):
+            continue
+        full = os.path.join(directory, name)
+        if os.path.isfile(full):
+            out.append((full, suffix))
+    return out
 
 
 def build_manifest(model_id, version_id="", authors=None, items=None, fetched_at=None,
