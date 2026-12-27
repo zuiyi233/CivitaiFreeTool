@@ -21,7 +21,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.14.2"
+APP_VERSION = "2.14.3"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
@@ -6643,9 +6643,11 @@ class Api(related_api.RelatedApiMixin):
         paid = v.get("paidAccess") or {}
         avail = str(v.get("availability") or m.get("availability") or "")
         # 模型级 hasActivePaidAccess 只对最新版生效：老版本可能早已免费，
-        # 拿模型级信号一刀切会把可下的旧版也拦掉。
-        versions = m.get("modelVersions") or []
-        latest_id = versions[0].get("id") if versions and isinstance(versions[0], dict) else None
+        # 拿模型级信号一刀切会把可下的旧版也拦掉。最新版按发布时间判定（与 related_models 一致），
+        # 接口返回顺序不保证按时间倒序（同批发布的版本可能把免费版排在前面）。
+        versions = [v for v in (m.get("modelVersions") or []) if isinstance(v, dict)]
+        latest = related_models._latest_version(versions) if versions else None
+        latest_id = latest.get("id") if latest else None
         model_paid = (m.get("hasActivePaidAccess") is True
                       and (latest_id is None or v.get("id") is None
                            or str(latest_id) == str(v.get("id"))))

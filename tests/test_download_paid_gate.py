@@ -98,6 +98,30 @@ class PaidGateTests(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         a.dl.add_task.assert_called_once()
 
+    def test_free_version_listed_first_before_newer_paid_version_is_allowed(self):
+        # 接口顺序把免费版排在前面，但按发布时间最新的是付费版：免费版仍应放行
+        a = self.api(version(id=123, publishedAt="2026-10-01T07:45:02.965Z"),
+                     model(hasActivePaidAccess=True,
+                           modelVersions=[
+                               {"id": 123, "publishedAt": "2026-10-01T07:45:02.965Z"},
+                               {"id": 999, "publishedAt": "2026-10-01T07:45:04.627Z"},
+                           ]))
+        r = a._enqueue_one(URL)
+        self.assertTrue(r["ok"], r)
+        a.dl.add_task.assert_called_once()
+
+    def test_time_latest_version_under_paid_model_is_blocked(self):
+        a = self.api(version(id=999, publishedAt="2026-10-01T07:45:04.627Z"),
+                     model(hasActivePaidAccess=True,
+                           modelVersions=[
+                               {"id": 123, "publishedAt": "2026-10-01T07:45:02.965Z"},
+                               {"id": 999, "publishedAt": "2026-10-01T07:45:04.627Z"},
+                           ]))
+        r = a._enqueue_one(URL)
+        self.assertTrue(r["paid"])
+        self.assertFalse(r["ok"])
+        a.dl.add_task.assert_not_called()
+
     def test_parse_urls_marks_paid_without_task(self):
         a = self.api(version(paidAccess={"permanent": True}),
                      model(hasActivePaidAccess=True))
