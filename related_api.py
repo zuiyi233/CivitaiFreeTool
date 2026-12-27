@@ -11,11 +11,13 @@ import time
 import uuid
 from functools import wraps
 
+import asset_state
 import civitai_api
 import config
 import model_catalog
 import model_integrity
 import related_models
+import tab_pending
 
 API_KEY_REQUIRED_MSG = "请先在设置 → 目录与账号填写并保存 Civitai API Key"
 _DISCOVER_JOB_TTL = 3600
@@ -137,6 +139,11 @@ class RelatedApiMixin:
             "catalog_enabled": bool(self.cfg.get("catalog_enabled", True)),
             "workflow_download_enabled": bool(self.cfg.get("workflow_download_enabled", True)),
             "catalog_auto_sync": bool(self.cfg.get("catalog_auto_sync", False)),
+            "tab_new_auto_download": self.cfg.get("tab_new_auto_download") is True,
+            "tab_new_auto_download_require_base": self.cfg.get("tab_new_auto_download_require_base", True) is not False,
+            "tab_new_auto_download_followed_only": self.cfg.get("tab_new_auto_download_followed_only") is True,
+            "tab_new_auto_download_min_dwell_s": max(0, int(self.cfg.get("tab_new_auto_download_min_dwell_s") or 0)),
+            "tab_new_auto_close_downloaded": self.cfg.get("tab_new_auto_close_downloaded") is True,
         }
 
     def _workflow_dest_dir(self):
@@ -1043,9 +1050,17 @@ class RelatedApiMixin:
                 self.cfg["max_plan_gb"] = max(0.0, float(options.get("max_plan_gb") or 0))
             except (TypeError, ValueError):
                 self.cfg["max_plan_gb"] = 0
-        for key in ("catalog_enabled", "workflow_download_enabled", "catalog_auto_sync"):
+        for key in ("catalog_enabled", "workflow_download_enabled", "catalog_auto_sync",
+                    "tab_new_auto_download", "tab_new_auto_download_require_base",
+                    "tab_new_auto_download_followed_only", "tab_new_auto_close_downloaded"):
             if key in options:
                 self.cfg[key] = bool(options.get(key))
+        if "tab_new_auto_download_min_dwell_s" in options:
+            try:
+                self.cfg["tab_new_auto_download_min_dwell_s"] = max(
+                    0, min(86400, int(options.get("tab_new_auto_download_min_dwell_s") or 0)))
+            except (TypeError, ValueError):
+                self.cfg["tab_new_auto_download_min_dwell_s"] = 0
 
     def _save_related_settings(self, policy=None, plan_defaults=None, options=None):
         if policy is not None:
@@ -1096,8 +1111,312 @@ class RelatedApiMixin:
             related_models.normalize_policy(None),
             related_models.normalize_plan_defaults(None),
             {"max_plan_gb": 0, "catalog_enabled": True,
-             "workflow_download_enabled": True, "catalog_auto_sync": False})
+             "workflow_download_enabled": True, "catalog_auto_sync": False,
+             "tab_new_auto_download": False, "tab_new_auto_download_require_base": True,
+             "tab_new_auto_download_followed_only": False,
+             "tab_new_auto_download_min_dwell_s": 0, "tab_new_auto_close_downloaded": False})
         if not saved.get("ok"):
             return saved
         saved.update({"msg": "已恢复默认策略", "msg_code": "related.msg.reset", "msg_params": {}})
         return saved
+
+    # ---------------- 新标签页待确认 ----------------
+
+    def _tab_pending_path(self):
+        return os.path.join(config.APP_DIR, tab_pending.FILE_NAME)
+
+    def _tab_pending_state(self):
+        return tab_pending.load(self._tab_pending_path())
+
+    def _tab_pending_save(self, data):
+        tab_pending.save(self._tab_pending_path(), data)
+
+    def _tab_pending_policy(self):
+        """待确认条目评估策略：只看最新版，付费/未解锁回退倒数第二新版；不按底模/时间/下载量过滤。"""
+        return related_models.normalize_policy({
+            "mode": "off", "version_pick": "newest_allowed_base",
+            "exclude_early_access": True, "max_age_months": 0, "min_downloads": 0})
+
+    def _tab_pending_downloaded(self, model_id):
+        try:
+            assets = self.asset_status_map() or {}
+        except Exception:
+            assets = {}
+        proof = assets.get("model:%s:*" % str(model_id))
+        return bool(proof and (proof.get("downloaded") or proof.get("archived")
+                               or asset_state.proof_status(proof)))
+
+    def _tab_pending_eval(self, model_id):
+        """评估单个待确认模型（新版本规则）；返回 (item, model) 或 (None, None)。"""
+        catalog = self._catalog()
+        model = catalog.get_model(model_id)
+        if not model:
+            try:
+                model = self._related_fetch_model(model_id)
+            except Exception:
+                model = None
+        if not model:
+            return None, None
+        options = self._related_options()
+        item = related_models.evaluate_model(
+            model, self._tab_pending_policy(), self._local_model_index(),
+            kind="model", site_base=self._site_base(), version_id="",
+            hash_index=self._hash_index(),
+            workflow_enabled=options["workflow_download_enabled"])
+        return item, model
+
+    def _tab_pending_summary(self, item):
+        return {
+            "name": item.get("name") or "",
+            "type": item.get("type") or "",
+            "creator": item.get("creator") or "",
+            "base_model": item.get("base_model") or "",
+            "version_id": item.get("version_id") or "",
+            "version_name": item.get("version_name") or "",
+            "size_kb": item.get("size_kb") or 0.0,
+            "status": item.get("status") or "",
+            "reason": item.get("reason") or "",
+            "downloaded": item.get("status") == "local",
+            "versions_count": item.get("versions_count") or 0,
+            "url": item.get("url") or "",
+        }
+
+    def tab_pending_list(self, refresh=False, limit=20):
+        """待确认的新标签页列表；对未评估条目按新版本规则评估（每次最多 limit 个）。"""
+        data = self._tab_pending_state()
+        items = tab_pending.pending_items(data)
+        evaluated = 0
+        changed = False
+        for entry in items:
+            if entry.get("eval") and not refresh:
+                continue
+            if evaluated >= max(1, int(limit or 20)):
+                break
+            item, _model = self._tab_pending_eval(entry["model_id"])
+            evaluated += 1
+            changed = True
+            if item is None:
+                entry["eval"] = {"name": entry.get("title") or "", "status": "not_found",
+                                 "reason": "not_found", "downloaded": False}
+            else:
+                summary = self._tab_pending_summary(item)
+                summary["downloaded"] = bool(summary["downloaded"]
+                                             or self._tab_pending_downloaded(entry["model_id"]))
+                entry["eval"] = summary
+        if changed:
+            self._tab_pending_save(data)
+        out = []
+        unevaluated = 0
+        for entry in items:
+            ev = entry.get("eval") or {}
+            if not ev:
+                unevaluated += 1
+            out.append({
+                "model_id": entry["model_id"],
+                "title": entry.get("title") or "",
+                "url": entry.get("url") or "",
+                "tab_ids": list(entry.get("tab_ids") or []),
+                "first_seen": entry.get("first_seen") or 0,
+                "status": entry.get("status") or "pending",
+                "eval": ev,
+            })
+        counts = {"pending": len(items)}
+        for entry in (data.get("items") or {}).values():
+            st = entry.get("status") or "pending"
+            if st != "pending":
+                counts[st] = counts.get(st, 0) + 1
+        return {"ok": True, "items": out, "counts": counts,
+                "evaluated": evaluated, "unevaluated": unevaluated}
+
+    def _tab_enqueue_models(self, model_ids, source_kind="browser_tab_pending", titles=None):
+        """按新版本规则评估并逐个入队；返回 {ok, items, added, skipped, failed, msg}。"""
+        ids = [str(x) for x in (model_ids or []) if str(x).isdigit()]
+        titles = titles if isinstance(titles, dict) else {}
+        data = self._tab_pending_state()
+        results = []
+        added = skipped = failed = 0
+        for mid in ids:
+            entry = (data.get("items") or {}).get(mid)
+            item, _model = self._tab_pending_eval(mid)
+            if item is None:
+                if entry is not None:
+                    tab_pending.decide(data, mid, "not_found")
+                results.append({"model_id": mid, "ok": False, "msg": "模型不存在或无法读取"})
+                failed += 1
+                continue
+            summary = self._tab_pending_summary(item)
+            if item.get("status") == "local" or self._tab_pending_downloaded(mid):
+                if entry is not None:
+                    tab_pending.decide(data, mid, "queued", eval=summary, reason="local")
+                results.append({"model_id": mid, "ok": True, "skipped": True, "msg": "本地已有"})
+                skipped += 1
+                continue
+            if item.get("status") != "eligible":
+                if entry is not None:
+                    status = "skipped_paid" if item.get("reason") == "paid" else "skipped_noversion"
+                    tab_pending.decide(data, mid, status, eval=summary)
+                results.append({"model_id": mid, "ok": False,
+                                "msg": item.get("reason") or "不可下载"})
+                failed += 1
+                continue
+            payload = {
+                "model_id": mid, "version_id": item.get("version_id") or "",
+                "file_id": item.get("file_id") or "", "size_kb": item.get("size_kb") or 0,
+                "source_kind": source_kind,
+                "source_ref": str((entry.get("tab_ids") or [""])[0]) if entry else "",
+                "source_name": (entry.get("title") if entry else "") or titles.get(mid)
+                               or item.get("name") or "",
+                "reason": source_kind,
+            }
+            out = self.related_enqueue([payload], {"start": True})
+            res = (out.get("items") or [{}])[0]
+            ok = bool(res.get("ok"))
+            if ok:
+                added += 1
+                if entry is not None:
+                    tab_pending.decide(data, mid, "queued", task_id=str(res.get("task_id") or ""),
+                                       eval=summary)
+            elif res.get("skipped"):
+                skipped += 1
+                if entry is not None:
+                    tab_pending.decide(data, mid, "queued", eval=summary)
+            else:
+                failed += 1
+            results.append({"model_id": mid, "ok": ok, "skipped": bool(res.get("skipped")),
+                            "msg": res.get("msg") or out.get("msg") or "",
+                            "task_id": res.get("task_id") or ""})
+        self._tab_pending_save(data)
+        msg = "已加入队列 %d 项" % added
+        if skipped:
+            msg += "，跳过 %d 项" % skipped
+        if failed:
+            msg += "，失败 %d 项" % failed
+        return {"ok": added > 0 or skipped > 0, "items": results, "added": added,
+                "skipped": skipped, "failed": failed, "msg": msg,
+                "msg_code": "related.msg.enqueueResult",
+                "msg_params": {"added": added, "skipped": skipped, "failed": failed}}
+
+    @requires_civitai_key("dict")
+    def tab_pending_download(self, model_ids=None):
+        """把选中的待确认标签页按新版本规则入队下载。"""
+        ids = [str(x) for x in (model_ids or []) if str(x).isdigit()]
+        if not ids:
+            return _fail("related.msg.noItems", {}, "没有选中任何条目")
+        return self._tab_enqueue_models(ids, "browser_tab_pending")
+
+    @requires_civitai_key("dict")
+    def tab_collect_download(self, model_ids=None, titles=None):
+        """扩展「收集模式」结束时的显式提交：按新版本规则评估并入队。"""
+        ids = [str(x) for x in (model_ids or []) if str(x).isdigit()]
+        if not ids:
+            return _fail("related.msg.noItems", {}, "没有收集到任何模型标签页")
+        out = self._tab_enqueue_models(ids, "browser_tab_collect", titles=titles)
+        data = self._tab_pending_state()
+        seen_list = [str(x) for x in data.get("seen") or []]
+        seen = set(seen_list)
+        for mid in ids:
+            if mid not in seen:
+                seen.add(mid)
+                seen_list.append(mid)
+            entry = (data.get("items") or {}).get(mid)
+            if entry is not None and entry.get("status") == "pending":
+                tab_pending.decide(data, mid, "queued", reason="collect")
+        data["seen"] = seen_list[-tab_pending.MAX_SEEN:]
+        self._tab_pending_save(data)
+        return out
+
+    def tab_pending_ignore(self, model_ids=None):
+        """忽略选中的待确认条目（不再出现在待确认列表）。"""
+        ids = [str(x) for x in (model_ids or []) if str(x).isdigit()]
+        data = self._tab_pending_state()
+        changed = 0
+        for mid in ids:
+            if tab_pending.decide(data, mid, "ignored") is not None:
+                changed += 1
+        if changed:
+            self._tab_pending_save(data)
+        return {"ok": True, "changed": changed, "msg": "已忽略 %d 项" % changed}
+
+    def tab_pending_clear(self):
+        """忽略全部待确认条目。"""
+        data = self._tab_pending_state()
+        items = tab_pending.pending_items(data)
+        for entry in items:
+            tab_pending.decide(data, entry["model_id"], "ignored")
+        if items:
+            self._tab_pending_save(data)
+        return {"ok": True, "changed": len(items), "msg": "已忽略 %d 项" % len(items)}
+
+    def _tab_pending_observe(self, rows):
+        """标签页索引上报后调用：新模型进入待确认；按设置触发自动下载。"""
+        data = self._tab_pending_state()
+        added = tab_pending.observe(data, rows)
+        self._tab_pending_save(data)
+        self._tab_pending_ensure_worker()
+        return added
+
+    def _tab_pending_ensure_worker(self):
+        if getattr(self, "_tab_pending_worker", None) is not None:
+            return
+        worker = threading.Thread(target=self._tab_pending_worker_loop, daemon=True,
+                                  name="cft-tab-pending")
+        self._tab_pending_worker = worker
+        worker.start()
+
+    def _tab_pending_worker_loop(self):
+        while True:
+            time.sleep(15)
+            try:
+                self._tab_pending_auto_tick()
+            except Exception:
+                pass
+
+    def _tab_pending_auto_tick(self):
+        """自动下载（默认关闭）：只对满足停留时长/底模白名单/关注作者/未下载的待确认条目入队。"""
+        if self.cfg.get("tab_new_auto_download") is not True:
+            return 0
+        data = self._tab_pending_state()
+        items = tab_pending.pending_items(data)
+        if not items:
+            return 0
+        dwell = max(0, int(self.cfg.get("tab_new_auto_download_min_dwell_s") or 0))
+        now = time.time()
+        due = [x for x in items if now - float(x.get("first_seen") or 0) >= dwell]
+        if not due:
+            return 0
+        require_base = self.cfg.get("tab_new_auto_download_require_base", True) is not False
+        followed_only = self.cfg.get("tab_new_auto_download_followed_only") is True
+        follows = set()
+        if followed_only:
+            try:
+                for f in self._catalog().follows() or []:
+                    if f.get("kind") == "creator":
+                        follows.add(str(f.get("ref_id") or "").casefold())
+            except Exception:
+                pass
+        policy = self._related_policy()
+        chosen = []
+        for entry in due:
+            mid = entry["model_id"]
+            if self._tab_pending_downloaded(mid):
+                tab_pending.decide(data, mid, "queued", reason="local")
+                continue
+            item, model = self._tab_pending_eval(mid)
+            if item is None:
+                continue
+            if item.get("status") == "local":
+                tab_pending.decide(data, mid, "queued", eval=self._tab_pending_summary(item),
+                                   reason="local")
+                continue
+            if item.get("status") != "eligible":
+                continue
+            if require_base and not related_models._base_allowed(item.get("base_model"), policy, model):
+                continue
+            if followed_only and str(item.get("creator") or "").casefold() not in follows:
+                continue
+            chosen.append(mid)
+        self._tab_pending_save(data)
+        if not chosen:
+            return 0
+        out = self.tab_pending_download(chosen)
+        return int(out.get("added") or 0)

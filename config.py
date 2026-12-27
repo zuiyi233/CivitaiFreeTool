@@ -73,6 +73,12 @@ DEFAULTS = {
     "tab_cleanup_skip_active": True,
     "tab_cleanup_skip_audible": True,
     "tab_cleanup_keep_last_tab": True,
+    # 新开模型标签页：默认只进待确认列表，不自动下载、不自动关闭
+    "tab_new_auto_download": False,
+    "tab_new_auto_download_require_base": True,
+    "tab_new_auto_download_followed_only": False,
+    "tab_new_auto_download_min_dwell_s": 0,
+    "tab_new_auto_close_downloaded": False,
     "video_limit_per_model": 0,         # 每个模型最多落几条视频原片（0=不限，2026-10-29 起）；磁盘余量闸与单条体积闸不受此影响
     "modelspec_inject": False,          # 往 safetensors 头写 modelspec/ss_*（默认关：改头=改字节，见 modelspec_meta.py 顶部）
     "proxy_enabled": False,
@@ -321,6 +327,15 @@ def load():
                 "tab_cleanup_skip_active", "tab_cleanup_skip_audible",
                 "tab_cleanup_keep_last_tab"):
         cfg[key] = cfg.get(key, True) is not False
+    cfg["tab_new_auto_download"] = cfg.get("tab_new_auto_download") is True
+    cfg["tab_new_auto_close_downloaded"] = cfg.get("tab_new_auto_close_downloaded") is True
+    cfg["tab_new_auto_download_require_base"] = cfg.get("tab_new_auto_download_require_base", True) is not False
+    cfg["tab_new_auto_download_followed_only"] = cfg.get("tab_new_auto_download_followed_only") is True
+    try:
+        cfg["tab_new_auto_download_min_dwell_s"] = max(
+            0, min(86400, int(cfg.get("tab_new_auto_download_min_dwell_s") or 0)))
+    except (TypeError, ValueError, OverflowError):
+        cfg["tab_new_auto_download_min_dwell_s"] = 0
     return cfg
 
 

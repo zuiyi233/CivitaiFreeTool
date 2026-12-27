@@ -510,6 +510,68 @@ class TabIndexBridgeTest(unittest.TestCase):
         self.assertEqual(d["limit_bytes"], browser_bridge.TAB_INDEX_MAX_BYTES)
 
 
+class TabPendingBridgeTest(unittest.TestCase):
+    """POST /api/ext/tabs 触发待确认观察；POST /api/ext/tabs/collect 显式提交入队。"""
+
+    def setUp(self):
+        boot_bridge()
+        self._prev = browser_bridge._api
+        self.observed = []
+        self.collected = []
+        outer = self
+
+        class PendingApi:
+            cfg = {"tab_new_auto_close_downloaded": False}
+
+            def _tab_pending_observe(self, rows):
+                outer.observed.append([r.get("modelId") for r in rows])
+
+            def tab_collect_download(self, model_ids, titles=None):
+                outer.collected.append((list(model_ids), dict(titles or {})))
+                return {"ok": True, "added": len(model_ids), "items": []}
+
+        browser_bridge._api = PendingApi()
+        with browser_bridge._TAB_INDEX_LOCK:
+            browser_bridge._TAB_INDEX.update(
+                {"at": 0.0, "source": "", "ext_version": "", "protocol": 1, "features": [],
+                 "counts": {}, "rows": [], "media_rows": []})
+
+    def tearDown(self):
+        browser_bridge._api = self._prev
+
+    def test_index_push_observes_rows(self):
+        payload = {"v": 1, "source": "chrome-extension", "tabs": [
+            {"tabId": 1, "windowId": 1, "title": "A",
+             "url": "https://civitai.com/models/100", "modelId": "100"}]}
+        st, d = req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(self.observed[-1], ["100"])
+
+    def test_collecting_index_skips_pending_observe(self):
+        payload = {"v": 1, "source": "chrome-extension", "collecting": True, "tabs": [
+            {"tabId": 1, "windowId": 1, "title": "A",
+             "url": "https://civitai.com/models/100", "modelId": "100"}]}
+        st, d = req("/api/ext/tabs", "POST", payload, origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(self.observed, [])
+
+    def test_collect_enqueues_explicit_urls(self):
+        st, d = req("/api/ext/tabs/collect", "POST", {"urls": [
+            "https://civitai.com/models/100/a?modelVersionId=1",
+            "https://civitai.com/models/200/b",
+            "https://example.com/models/300",
+            "https://civitai.com/models/100/dup"],
+            "titles": {"https://civitai.com/models/200/b": "B"}},
+            origin="chrome-extension://abc")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(self.collected[-1][0], ["100", "200"])
+        self.assertEqual(self.collected[-1][1].get("200"), "B")
+
+    def test_collect_rejects_non_extension_origin(self):
+        st, d = req("/api/ext/tabs/collect", "POST", {"urls": []}, origin="https://evil.example")
+        self.assertEqual(st, 403)
+
+
 class SyncEnqueueTest(unittest.TestCase):
     """dl_enqueue_url_sync：同步解析 + 真实入队（FakeAPI，不碰网络与磁盘）"""
 

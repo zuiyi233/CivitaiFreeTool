@@ -385,3 +385,14 @@ body:not(.side-panel) .batch-action-bar{bottom:0;margin-top:4px;padding-top:7px}
 .finalize-box label{display:flex;align-items:center;gap:6px;font-weight:600;cursor:pointer}
 .finalize-box p{margin:4px 0 0;font-size:11px;line-height:1.45}
 .finalize-box input:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+
+/* ---- 收集模式：显式开始/完成的一次浏览会话 ---- */
+.collect-panel{margin:8px 0;padding:9px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.collect-panel .tools{margin:4px 0;flex-wrap:wrap;justify-content:flex-start}
+.collect-panel .tools button{flex:1 1 auto;padding:6px 10px}
+.collect-panel button.primary{margin-top:0;width:auto}
+.collect-panel p{margin:4px 0;line-height:1.45}
+.collect-list{display:flex;flex-direction:column;gap:4px;margin-top:6px;max-height:150px;overflow:auto}
+.collect-row{display:flex;gap:6px;align-items:baseline;padding:4px 7px;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:11px}
+.collect-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.collect-meta{color:var(--dim);white-space:nowrap}

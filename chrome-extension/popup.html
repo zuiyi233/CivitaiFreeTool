@@ -22,6 +22,12 @@
 <section id="depPanel" hidden aria-label="当前页依赖"><div class="tools"><h3>当前页依赖</h3><button id="depCheck" class="quiet" type="button">检查</button></div><p id="depStatus" class="muted"></p><div id="depList"></div><div class="tools"><button id="depSend" class="primary" type="button" disabled>在桌面端补齐</button></div></section></section>
 <section id="batchPanel" hidden>
 <div class="tools batch-top"><input id="search" type="search" placeholder="搜索模型名、ID、类型、底模或标签" aria-label="搜索模型标签页"/><button id="refresh">刷新</button></div>
+<section id="collectPanel" class="collect-panel" aria-label="收集模式">
+<div class="tools"><strong>收集模式</strong><span id="collectStatus" class="muted">未开始</span></div>
+<p class="muted" id="collectHint">开始后正常浏览 C 站模型页；完成时把本次会话打开（含开始时已打开）的模型标签页整体提交到桌面端，按新版本规则下载。收集期间新标签页不会进入待确认列表。</p>
+<div class="tools"><button id="collectStart" class="quiet" type="button">开始收集</button><button id="collectFinish" class="primary" type="button" disabled>完成收集并提交</button><button id="collectCancel" class="quiet" type="button" disabled>取消收集</button></div>
+<div id="collectList" class="collect-list" hidden></div>
+</section>
 <details id="filterPanel" class="filter-panel"><summary><span>筛选与排序</span><span id="filterState" class="filter-state">全部</span></summary>
 <div class="filter-body">
 <div class="tools filters">

@@ -14,12 +14,14 @@ const TASK_KEY = 'cftExtTasks';   // 「下载任务」的跟踪快照：必须�
 const FILTER_KEY = 'cftExtFiltersV1';   // 只持久化筛选/排序，不持久化搜索词
 const FILTER_IDS = ['fType', 'fBase', 'fState', 'fSub', 'fDl', 'sort'];
 const HISTORY_KEY = 'cftPageHistoryV1';   // 页面级历史：只看过哪些模型页，与下载历史无关
+const COLLECT_KEY = 'cftCollectSession';   // 收集模式会话（bg 维护，popup 只读状态与发指令）
 let tabs = [], rows = [], selected = new Set(), seenKeys = new Set(), firstRows = true, active = null, job = null, online = false, busy = false, refreshSerial = 0;
 let currentPage = null, currentTitle = '', listPageTabId = null, diagTextCache = '';
 let depState = { loading: false, checked: false, sending: false, sent: false,
   refs: [], items: [], warnings: [], status: '', selected: new Set(), libraryReady: true };
 let depBatchState = { active: false, loading: false, sending: false, sent: false,
   data: null, refs: [], items: [], warnings: [], status: '', selected: new Set() };
+let collectState = { active: false, started_at: 0, count: 0, items: [], busy: false, status: '', error: '' };
 let built = { rows: [], others: [], summary: null }, enrichSummary = null, enriching = false;
 let taskState = { at: 0, items: [] };
 let viewMode = 'current';
@@ -362,6 +364,117 @@ async function sendBatchPageDependencies() {
     depBatchState.status = '交给桌面端失败：' + String((e && e.message) || e);
     renderDepBatchPanel();
   }
+}
+
+function renderCollectPanel() {
+  const status = $('collectStatus'), start = $('collectStart'), finish = $('collectFinish'),
+    cancel = $('collectCancel'), listEl = $('collectList'), hint = $('collectHint');
+  if (!status) return;
+  const c = collectState;
+  const busy = c.busy;
+  if (start) { start.disabled = busy || c.active; start.textContent = c.active ? '收集中…' : '开始收集'; }
+  if (finish) {
+    finish.disabled = busy || !c.active || !c.count;
+    finish.textContent = busy ? '正在提交…' : ('完成收集并提交' + (c.count ? '（' + c.count + '）' : ''));
+  }
+  if (cancel) cancel.disabled = busy || !c.active;
+  if (hint) hint.hidden = c.active;
+  if (c.error) status.textContent = c.error;
+  else if (c.active) {
+    const t = c.started_at ? new Date(c.started_at).toLocaleTimeString('zh-CN', { hour12: false }) : '';
+    status.textContent = '收集中' + (t ? '（' + t + ' 开始）' : '') + ' · 已收集 ' + c.count + ' 个模型标签页';
+  } else status.textContent = c.status || '未开始';
+  if (!listEl) return;
+  listEl.hidden = !c.active || !c.items.length;
+  if (listEl.hidden) return;
+  listEl.replaceChildren();
+  for (const item of c.items.slice(0, 50)) {
+    const row = document.createElement('div');
+    row.className = 'collect-row';
+    const name = document.createElement('span');
+    name.className = 'collect-name';
+    name.textContent = item.title || ('模型 #' + item.modelId);
+    const meta = document.createElement('span');
+    meta.className = 'collect-meta';
+    meta.textContent = '#' + item.modelId;
+    row.append(name, meta);
+    listEl.append(row);
+  }
+  if (c.items.length > 50) {
+    const more = document.createElement('p');
+    more.className = 'muted';
+    more.textContent = '还有 ' + (c.items.length - 50) + ' 个未列出';
+    listEl.append(more);
+  }
+}
+async function refreshCollectStatus() {
+  try {
+    const r = await depSendMessage('collectStatus', {});
+    if (r && r.ok) {
+      collectState.active = r.active === true;
+      collectState.started_at = Number(r.started_at) || 0;
+      collectState.count = Number(r.count) || 0;
+      collectState.items = Array.isArray(r.items) ? r.items : [];
+    }
+  } catch (_) {}
+  renderCollectPanel();
+}
+async function collectStart() {
+  if (collectState.busy || collectState.active) return;
+  collectState.busy = true; collectState.error = ''; renderCollectPanel();
+  try {
+    const r = await depSendMessage('collectStart', {});
+    collectState.busy = false;
+    if (!r || !r.ok) {
+      collectState.error = '开始收集失败：' + ((r && r.msg) || '扩展后台无响应');
+      renderCollectPanel();
+      return;
+    }
+    collectState.active = true; collectState.started_at = Number(r.started_at) || 0;
+    collectState.count = Number(r.count) || 0; collectState.items = Array.isArray(r.items) ? r.items : [];
+    collectState.status = '';
+  } catch (e) {
+    collectState.busy = false; collectState.error = '开始收集失败：' + String((e && e.message) || e);
+  }
+  renderCollectPanel();
+}
+async function collectCancel() {
+  if (collectState.busy || !collectState.active) return;
+  collectState.busy = true; collectState.error = ''; renderCollectPanel();
+  try {
+    const r = await depSendMessage('collectCancel', {});
+    collectState.busy = false;
+    if (!r || !r.ok) {
+      collectState.error = '取消收集失败：' + ((r && r.msg) || '扩展后台无响应');
+      renderCollectPanel();
+      return;
+    }
+    collectState.active = false; collectState.count = 0; collectState.items = []; collectState.started_at = 0;
+    collectState.status = '已取消收集，未提交任何标签页';
+  } catch (e) {
+    collectState.busy = false; collectState.error = '取消收集失败：' + String((e && e.message) || e);
+  }
+  renderCollectPanel();
+}
+async function collectFinish() {
+  if (collectState.busy || !collectState.active) return;
+  if (!online) { collectState.error = 'CFT 未连接：请先启动桌面版，扩展不会直接下载。'; renderCollectPanel(); return; }
+  collectState.busy = true; collectState.error = ''; renderCollectPanel();
+  try {
+    const r = await depSendMessage('collectFinish', {});
+    collectState.busy = false;
+    if (!r || !r.ok) {
+      collectState.error = '提交失败：' + ((r && r.msg) || '扩展后台无响应');
+      renderCollectPanel();
+      return;
+    }
+    collectState.active = false; collectState.count = 0; collectState.items = []; collectState.started_at = 0;
+    collectState.status = '已提交 ' + (Number(r.count) || 0) + ' 个模型标签页：' +
+      (r.msg || ('入队 ' + (Number(r.added) || 0) + '，跳过 ' + (Number(r.skipped) || 0) + '，失败 ' + (Number(r.failed) || 0)));
+  } catch (e) {
+    collectState.busy = false; collectState.error = '提交失败：' + String((e && e.message) || e);
+  }
+  renderCollectPanel();
 }
 
 function updateButtons() {
@@ -1916,6 +2029,7 @@ function setMode(next, opts) {
     loadTaskQueueStats();
   }
   if (viewMode === 'library') loadLibrary();
+  if (viewMode === 'batch') void refreshCollectStatus();
   for (const [id, on] of [['modeBatch', viewMode === 'batch'], ['modeCurrent', viewMode === 'current'], ['modeTasks', viewMode === 'tasks'], ['modeLibrary', viewMode === 'library']]) {
     const el = $(id); if (!el) continue;
     el.classList.toggle('active', on); el.setAttribute('aria-pressed', String(on));
@@ -2824,6 +2938,9 @@ if ($('depList')) $('depList').addEventListener('change', (e) => {
   renderDepPanel();
 });
 if ($('depBatchCollect')) $('depBatchCollect').onclick = collectAllPageDependencies;
+if ($('collectStart')) $('collectStart').onclick = collectStart;
+if ($('collectFinish')) $('collectFinish').onclick = collectFinish;
+if ($('collectCancel')) $('collectCancel').onclick = collectCancel;
 if ($('depBatchSend')) $('depBatchSend').onclick = sendBatchPageDependencies;
 if ($('depBatchList')) $('depBatchList').addEventListener('change', (e) => {
   const cb = e.target.closest('[data-dep-batch-index]');
@@ -2896,6 +3013,7 @@ try {
     ext.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local' || !changes) return;
       if (changes[HISTORY_KEY] || (MS && changes[MS.CACHE_KEY])) refreshPageHistory();
+      if (changes[COLLECT_KEY]) void refreshCollectStatus();
     });
   }
 } catch (_) {}
@@ -3675,6 +3793,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
     void refreshStatusStrip();
     await refreshMediaCleanup();
     await loadMediaCleanupPolicy();
+    await refreshCollectStatus();
     const finalizeAuto = $('finalizeAuto');
     if (finalizeAuto) finalizeAuto.onchange = onFinalizeToggle;
     await loadFinalizePrefs();

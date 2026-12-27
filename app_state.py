@@ -41,6 +41,7 @@ STATE_FILES = (
     ("smart_albums.json", "智能相册", "dict"),
     ("ext_archive_history.json", "扩展归档历史", "list"),
     ("tab_cleanup.json", "标签页清理账本", "dict"),
+    ("tab_pending.json", "新标签页待确认队列", "dict"),
     ("asset_state.json", "资产真相账本", "dict"),
     ("download_batches.json", "下载批次账本", "dict"),
     ("model_watch.json", "模型更新订阅", "dict"),

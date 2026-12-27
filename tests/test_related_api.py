@@ -292,5 +292,114 @@ class RelatedApiV2Tests(unittest.TestCase):
         self.ui.related_enqueue([{"model_id": "100", "version_id": "1001"}])
         self.assertEqual(calls, ["100"])
 
+    def _tab_row(self, tab_id, model_id, title="Tab"):
+        return {"tabId": tab_id, "windowId": 1, "title": title,
+                "url": "https://civitai.com/models/%s" % model_id, "modelId": str(model_id)}
+
+    def test_tab_pending_baseline_then_new_tab(self):
+        self.ui._tab_pending_observe([self._tab_row(1, "100")])
+        self.assertEqual(self.ui.tab_pending_list()["items"], [])
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686", "SDXL VAE")])
+        out = self.ui.tab_pending_list()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(len(out["items"]), 1)
+        item = out["items"][0]
+        self.assertEqual(item["model_id"], "140686")
+        self.assertEqual(item["eval"]["name"], "SDXL VAE")
+        self.assertEqual(item["eval"]["base_model"], "SDXL 1.0")
+        self.assertFalse(item["eval"]["downloaded"])
+        self.assertEqual(out["unevaluated"], 0)
+
+    def test_tab_pending_download_enqueues_and_marks_queued(self):
+        self.ui._tab_pending_observe([self._tab_row(1, "100")])
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686", "SDXL VAE")])
+        res = self.ui.tab_pending_download(["140686"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["added"], 1)
+        self.assertEqual(len(self.ui.dl.tasks), 1)
+        self.assertEqual(self.ui.tab_pending_list()["items"], [])
+        self.assertEqual(self.ui.tab_pending_list()["counts"].get("queued"), 1)
+
+    def test_tab_pending_ignore_and_clear(self):
+        self.ui._tab_pending_observe([self._tab_row(1, "100")])
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686")])
+        out = self.ui.tab_pending_ignore(["140686"])
+        self.assertEqual(out["changed"], 1)
+        self.assertEqual(self.ui.tab_pending_list()["items"], [])
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686"),
+                                      self._tab_row(3, "101")])
+        self.assertEqual(len(self.ui.tab_pending_list()["items"]), 1)
+        cleared = self.ui.tab_pending_clear()
+        self.assertEqual(cleared["changed"], 1)
+        self.assertEqual(self.ui.tab_pending_list()["items"], [])
+
+    def test_tab_pending_auto_download_off_by_default(self):
+        self.ui._tab_pending_observe([self._tab_row(1, "100")])
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686")])
+        self.assertEqual(self.ui._tab_pending_auto_tick(), 0)
+        self.assertEqual(len(self.ui.dl.tasks), 0)
+
+    def test_tab_pending_auto_download_respects_base_whitelist(self):
+        self.ui.cfg["base_model_policy"] = {"mode": "allow", "list": ["Anima"]}
+        self.ui.cfg["tab_new_auto_download"] = True
+        self.ui._tab_pending_observe([self._tab_row(1, "100")])
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686")])
+        self.assertEqual(self.ui._tab_pending_auto_tick(), 0)
+        self.assertEqual(len(self.ui.dl.tasks), 0)
+        self.ui.cfg["tab_new_auto_download_require_base"] = False
+        self.assertEqual(self.ui._tab_pending_auto_tick(), 1)
+        self.assertEqual(len(self.ui.dl.tasks), 1)
+
+    def test_tab_pending_auto_download_respects_dwell(self):
+        self.ui.cfg["tab_new_auto_download"] = True
+        self.ui.cfg["tab_new_auto_download_require_base"] = False
+        self.ui.cfg["tab_new_auto_download_min_dwell_s"] = 600
+        self.ui._tab_pending_observe([self._tab_row(1, "100")])
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686")])
+        self.assertEqual(self.ui._tab_pending_auto_tick(), 0)
+        data = self.ui._tab_pending_state()
+        data["items"]["140686"]["first_seen"] = time.time() - 700
+        self.ui._tab_pending_save(data)
+        self.assertEqual(self.ui._tab_pending_auto_tick(), 1)
+
+    def test_tab_collect_download_enqueues_explicit_models(self):
+        out = self.ui.tab_collect_download(["140686"], {"140686": "SDXL VAE"})
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["added"], 1)
+        self.assertEqual(len(self.ui.dl.tasks), 1)
+        self.assertEqual(self.ui.tab_collect_download([])["ok"], False)
+
+    def test_tab_collect_download_marks_seen_and_clears_pending(self):
+        self.ui._tab_pending_observe([self._tab_row(1, "100")])
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686")])
+        self.assertEqual(len(self.ui.tab_pending_list()["items"]), 1)
+        out = self.ui.tab_collect_download(["140686", "100"], {"140686": "SDXL VAE"})
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["added"], 2)
+        self.assertEqual(self.ui.tab_pending_list()["items"], [])
+        self.assertEqual(self.ui.tab_pending_list()["counts"].get("queued"), 1)
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686")])
+        self.assertEqual(self.ui.tab_pending_list()["items"], [])
+
+    def test_tab_new_settings_roundtrip(self):
+        out = self.ui.related_settings()
+        self.assertFalse(out["options"]["tab_new_auto_download"])
+        self.assertTrue(out["options"]["tab_new_auto_download_require_base"])
+        self.assertFalse(out["options"]["tab_new_auto_close_downloaded"])
+        saved = self.ui.related_save_settings(None, None, {
+            "tab_new_auto_download": True, "tab_new_auto_download_require_base": False,
+            "tab_new_auto_download_followed_only": True,
+            "tab_new_auto_download_min_dwell_s": 120, "tab_new_auto_close_downloaded": True})
+        self.assertTrue(saved["ok"], saved)
+        opts = saved["options"]
+        self.assertTrue(opts["tab_new_auto_download"])
+        self.assertFalse(opts["tab_new_auto_download_require_base"])
+        self.assertTrue(opts["tab_new_auto_download_followed_only"])
+        self.assertEqual(opts["tab_new_auto_download_min_dwell_s"], 120)
+        self.assertTrue(opts["tab_new_auto_close_downloaded"])
+        reset = self.ui.related_reset_settings()
+        self.assertFalse(reset["options"]["tab_new_auto_download"])
+        self.assertEqual(reset["options"]["tab_new_auto_download_min_dwell_s"], 0)
+
 if __name__ == "__main__":
     unittest.main()

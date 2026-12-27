@@ -106,6 +106,16 @@
 开发态若桥被 `POST /api/ext/dev/reload` 置过标记，响应额外带 `dev_reload_at`；
 扩展只在新时间戳时 `runtime.reload()`，详见 [extension-dev-mode.md](extension-dev-mode.md)。
 
+### 新标签页待确认与收集模式
+
+- 每次索引上报后，桥把新出现的模型 ID 交给待确认队列（`tab_pending.json`）：首次上报只建立基线，
+  之后新出现的模型进入 `pending`，在模型目录页「新标签页待确认」卡片里由用户勾选下载或忽略；
+  默认不自动下载。`tab_new_auto_download` 等设置可开启自动下载/自动关闭（默认关闭）。
+- 扩展「收集模式」期间索引上报带 `"collecting": true`，桥跳过待确认观察（这些标签页由收集会话整体提交）。
+- `POST /api/ext/tabs/collect`（仅扩展来源）：`{"urls": [...], "titles": {"<url 或 modelId>": "标题"}}`，
+  最多 500 条；桥按新版本规则评估并入队，同时把这些模型标记为已见，不再进入待确认列表。
+  响应含 `added / skipped / failed / items / msg`。
+
 ## 桥 → Agent：GET /api/ext/tabs
 
 参数：

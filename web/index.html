@@ -789,6 +789,18 @@
 
   <!-- 模型目录：发现过的模型与决策，稍后找回 -->
   <section class="page" id="page-catalog">
+    <div class="card rm-pending-card" id="tabPendingCard">
+      <div class="title-row">
+        <h2 class="page-title" data-ef-label="NEW TABS" data-i18n="tabPending.title">新标签页待确认</h2>
+        <span class="hint" data-i18n="tabPending.subtitle">新开的模型标签页只作为候选，确认后才会下载</span>
+        <span class="rm-spacer"></span>
+        <button class="btn" id="tabPendingRefresh" type="button" data-i18n-title="tabPending.refreshHint" title="重新读取并评估新标签页"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="tabPending.refresh">刷新</span></button>
+        <button class="btn btn-primary" id="tabPendingDownload" type="button" disabled data-i18n-title="tabPending.downloadHint" title="按新版本规则下载选中的模型"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="tabPending.download">下载选中</span></button>
+        <button class="btn" id="tabPendingIgnore" type="button" disabled data-i18n-title="tabPending.ignoreHint" title="忽略选中的标签页，不再提示"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-x"/></svg><span data-i18n="tabPending.ignore">忽略选中</span></button>
+        <button class="btn" id="tabPendingClear" type="button" data-i18n-title="tabPending.clearHint" title="忽略全部待确认标签页"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-trash"/></svg><span data-i18n="tabPending.clear">全部忽略</span></button>
+      </div>
+      <div class="rm-pending-list" id="tabPendingList"></div>
+    </div>
     <div class="card rm-catalog-card">
       <div class="title-row">
         <h2 class="page-title" data-ef-label="MODEL CATALOG" data-i18n="catalog.title">模型目录</h2>

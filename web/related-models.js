@@ -162,6 +162,10 @@
       autoSynced: false, searchTimer: null,
       alternatives: null, altLoading: false, altError: "", altModel: "",
     },
+    tabPending: {
+      loaded: false, loading: false, items: [], counts: {}, selected: new Set(),
+      busy: false, error: "", unevaluated: 0,
+    },
   };
 
   function toast(msg) {
@@ -820,6 +824,24 @@
             (defaults.include_optional ? " checked" : "") + "/><span>" +
             esc(t("related.includeOptional")) + "</span></label>" +
         "</fieldset>" +
+        '<fieldset class="rm-fieldset"><legend>' + esc(t("related.tabNewAutoDownload")) + "</legend>" +
+          '<p class="rm-field-hint">' + esc(t("related.tabNewAutoDownloadHint")) + "</p>" +
+          '<label class="rm-check-row"><input type="checkbox" id="rmTabNewAuto"' +
+            (options.tab_new_auto_download ? " checked" : "") + "/><span>" +
+            esc(t("related.tabNewAutoDownload")) + "</span></label>" +
+          '<label class="rm-check-row"><input type="checkbox" id="rmTabNewRequireBase"' +
+            (options.tab_new_auto_download_require_base !== false ? " checked" : "") + "/><span>" +
+            esc(t("related.tabNewRequireBase")) + "</span></label>" +
+          '<label class="rm-check-row"><input type="checkbox" id="rmTabNewFollowedOnly"' +
+            (options.tab_new_auto_download_followed_only ? " checked" : "") + "/><span>" +
+            esc(t("related.tabNewFollowedOnly")) + "</span></label>" +
+          '<div class="rm-field"><label for="rmTabNewMinDwell">' + esc(t("related.tabNewMinDwell")) + "</label>" +
+            '<input class="input" id="rmTabNewMinDwell" type="number" min="0" step="1" value="' +
+            esc(num(options.tab_new_auto_download_min_dwell_s)) + '"/></div>' +
+          '<label class="rm-check-row"><input type="checkbox" id="rmTabNewAutoClose"' +
+            (options.tab_new_auto_close_downloaded ? " checked" : "") + "/><span>" +
+            esc(t("related.tabNewAutoClose")) + "</span></label>" +
+        "</fieldset>" +
         '<div class="rm-field"><label for="rmPolicyIO">' + esc(t("related.importExport")) + "</label>" +
           '<p class="rm-field-hint">' + esc(t("related.importExportHint")) + "</p>" +
           '<textarea class="input rm-io-area" id="rmPolicyIO" rows="3" spellcheck="false"></textarea>' +
@@ -901,6 +923,11 @@
         max_plan_gb: num(val("rmMaxPlanGb")),
         workflow_download_enabled: checked("rmWorkflowEnabled"),
         catalog_auto_sync: checked("rmCatalogAutoSync"),
+        tab_new_auto_download: checked("rmTabNewAuto"),
+        tab_new_auto_download_require_base: checked("rmTabNewRequireBase"),
+        tab_new_auto_download_followed_only: checked("rmTabNewFollowedOnly"),
+        tab_new_auto_download_min_dwell_s: num(val("rmTabNewMinDwell")),
+        tab_new_auto_close_downloaded: checked("rmTabNewAutoClose"),
       },
     };
   }
@@ -1337,6 +1364,189 @@
     }
   }
 
+  function tabPendingRow(item) {
+    const ev = item.eval || {};
+    const mid = String(item.model_id || "");
+    const checked = st.tabPending.selected.has(mid);
+    const tags = [];
+    if (ev.type) tags.push(badge(ev.type, "type"));
+    if (ev.base_model) tags.push(badge(ev.base_model, "base"));
+    if (ev.downloaded || ev.status === "local") tags.push(badge(t("tabPending.downloaded"), "local"));
+    else if (ev.status === "skipped_paid" || ev.reason === "paid") tags.push(badge(t("tabPending.paid"), "warn"));
+    else if (ev.status === "not_found") tags.push(badge(t("tabPending.notFound"), "warn"));
+    else if (ev.status === "eligible") tags.push(badge(t("tabPending.ready"), "ok"));
+    else if (!ev.status) tags.push(badge(t("tabPending.evaluating"), "muted"));
+    const sub = [];
+    if (ev.name) sub.push(ev.name);
+    if (ev.version_name) sub.push(ev.version_name);
+    if (ev.size_kb) sub.push(fmtSizeKb(ev.size_kb));
+    if (ev.creator) sub.push(ev.creator);
+    if (item.first_seen) sub.push(t("tabPending.seenAt", { time: fmtClock(item.first_seen) }));
+    const disabled = !!ev.status && ev.status !== "eligible" && ev.status !== "local";
+    return '<div class="rm-pending-row' + (disabled ? " disabled" : "") + '" data-tab-pending-row="' + esc(mid) + '">' +
+      '<input type="checkbox" data-tab-pending-check="' + esc(mid) + '"' + (checked ? " checked" : "") +
+        (disabled ? " disabled" : "") + ' aria-label="' + esc(ev.name || item.title || mid) + '"/>' +
+      '<span class="rm-pending-main" data-tab-pending-toggle="' + esc(mid) + '">' +
+        '<span class="rm-pending-name" title="' + esc(item.title || ev.name || "") + '">' +
+          esc(ev.name || item.title || mid) + "</span>" +
+        '<span class="rm-pending-sub">' + esc(sub.join(" · ")) + "</span>" +
+        '<span class="rm-pending-tags">' + tags.join("") + "</span>" +
+      "</span>" +
+      (item.url ? '<button class="icon-btn" type="button" data-rm-open="' + esc(item.url) +
+        '" aria-label="' + esc(t("catalog.action.open")) + '" title="' + esc(t("catalog.action.open")) + '">' +
+        icon("external") + "</button>" : "") +
+      "</div>";
+  }
+
+  function renderTabPending() {
+    const p = st.tabPending;
+    const listEl = document.getElementById("tabPendingList");
+    if (!listEl) return;
+    const items = list(p.items);
+    const dlBtn = document.getElementById("tabPendingDownload");
+    const igBtn = document.getElementById("tabPendingIgnore");
+    const clrBtn = document.getElementById("tabPendingClear");
+    const refBtn = document.getElementById("tabPendingRefresh");
+    if (dlBtn) dlBtn.disabled = p.busy || !p.selected.size;
+    if (igBtn) igBtn.disabled = p.busy || !p.selected.size;
+    if (clrBtn) clrBtn.disabled = p.busy || !items.length;
+    if (refBtn) refBtn.disabled = p.busy || p.loading;
+    if (p.error) {
+      listEl.innerHTML = '<div class="rm-empty error">' + esc(p.error) + "</div>";
+      return;
+    }
+    if (p.loading && !p.loaded) {
+      listEl.innerHTML = '<div class="rm-empty">' + esc(t("tabPending.loading")) + "</div>";
+      return;
+    }
+    if (!items.length) {
+      listEl.innerHTML = '<div class="rm-empty">' + esc(t("tabPending.empty")) + "</div>";
+      return;
+    }
+    listEl.innerHTML = '<div class="rm-pending-head">' + esc(t("tabPending.count", { count: items.length })) +
+      (p.unevaluated ? " · " + esc(t("tabPending.unevaluated", { count: p.unevaluated })) : "") + "</div>" +
+      items.map(tabPendingRow).join("");
+  }
+
+  async function loadTabPending(refresh) {
+    const p = st.tabPending;
+    if (p.loading || p.busy) return;
+    p.loading = true;
+    p.error = "";
+    renderTabPending();
+    try {
+      const raw = asJson(await api.call("tab_pending_list", !!refresh, 20));
+      if (!raw.ok) throw new Error(msgText(raw, "tabPending.loadFailed", { msg: "" }));
+      p.items = list(raw.items);
+      p.counts = raw.counts || {};
+      p.unevaluated = num(raw.unevaluated);
+      p.loaded = true;
+      const ids = new Set(p.items.map((x) => String(x.model_id)));
+      p.selected = new Set(Array.from(p.selected).filter((id) => ids.has(id)));
+    } catch (e) {
+      p.error = t("tabPending.loadFailed", { msg: String((e && e.message) || e) });
+    }
+    p.loading = false;
+    renderTabPending();
+    if (p.unevaluated > 0 && !refresh) setTimeout(() => loadTabPending(false), 50);
+  }
+
+  async function tabPendingDownload() {
+    const p = st.tabPending;
+    const ids = Array.from(p.selected);
+    if (!ids.length || p.busy) return;
+    p.busy = true;
+    renderTabPending();
+    try {
+      const raw = asJson(await api.call("tab_pending_download", ids));
+      if (!raw.ok && !num(raw.added) && !num(raw.skipped)) {
+        throw new Error(msgText(raw, "tabPending.downloadFailed", { msg: "" }));
+      }
+      const parts = [t("related.enqueueDone", { added: num(raw.added) })];
+      if (num(raw.skipped)) parts.push(t("related.enqueueSkipped", { count: num(raw.skipped) }));
+      if (num(raw.failed)) parts.push(t("related.enqueueFailed", { count: num(raw.failed) }));
+      toast(parts.join(" · "));
+      p.selected.clear();
+      p.busy = false;
+      await loadTabPending(true);
+    } catch (e) {
+      toast(t("tabPending.downloadFailed", { msg: String((e && e.message) || e) }));
+    }
+    p.busy = false;
+    renderTabPending();
+  }
+
+  async function tabPendingIgnore() {
+    const p = st.tabPending;
+    const ids = Array.from(p.selected);
+    if (!ids.length || p.busy) return;
+    p.busy = true;
+    renderTabPending();
+    try {
+      const raw = asJson(await api.call("tab_pending_ignore", ids));
+      if (!raw.ok) throw new Error(msgText(raw, "tabPending.ignoreFailed", { msg: "" }));
+      toast(t("tabPending.ignored", { count: num(raw.changed) }));
+      p.selected.clear();
+      p.busy = false;
+      await loadTabPending(true);
+    } catch (e) {
+      toast(t("tabPending.ignoreFailed", { msg: String((e && e.message) || e) }));
+    }
+    p.busy = false;
+    renderTabPending();
+  }
+
+  async function tabPendingClear() {
+    const p = st.tabPending;
+    if (p.busy) return;
+    p.busy = true;
+    renderTabPending();
+    try {
+      const raw = asJson(await api.call("tab_pending_clear"));
+      if (!raw.ok) throw new Error(msgText(raw, "tabPending.ignoreFailed", { msg: "" }));
+      toast(t("tabPending.ignored", { count: num(raw.changed) }));
+      p.selected.clear();
+      p.busy = false;
+      await loadTabPending(true);
+    } catch (e) {
+      toast(t("tabPending.ignoreFailed", { msg: String((e && e.message) || e) }));
+    }
+    p.busy = false;
+    renderTabPending();
+  }
+
+  function bindTabPending() {
+    const card = document.getElementById("tabPendingCard");
+    if (!card) return;
+    const refBtn = document.getElementById("tabPendingRefresh");
+    if (refBtn) refBtn.addEventListener("click", () => loadTabPending(true));
+    const dlBtn = document.getElementById("tabPendingDownload");
+    if (dlBtn) dlBtn.addEventListener("click", tabPendingDownload);
+    const igBtn = document.getElementById("tabPendingIgnore");
+    if (igBtn) igBtn.addEventListener("click", tabPendingIgnore);
+    const clrBtn = document.getElementById("tabPendingClear");
+    if (clrBtn) clrBtn.addEventListener("click", tabPendingClear);
+    card.addEventListener("change", (e) => {
+      const cb = e.target.closest("[data-tab-pending-check]");
+      if (!cb) return;
+      const id = cb.dataset.tabPendingCheck;
+      if (cb.checked) st.tabPending.selected.add(id);
+      else st.tabPending.selected.delete(id);
+      renderTabPending();
+    });
+    card.addEventListener("click", (e) => {
+      const toggle = e.target.closest("[data-tab-pending-toggle]");
+      if (!toggle) return;
+      const id = toggle.dataset.tabPendingToggle;
+      const cb = card.querySelector('[data-tab-pending-check="' + id + '"]');
+      if (!cb || cb.disabled) return;
+      cb.checked = !cb.checked;
+      if (cb.checked) st.tabPending.selected.add(id);
+      else st.tabPending.selected.delete(id);
+      renderTabPending();
+    });
+  }
+
   async function openAlternatives(modelId) {
     const c = st.catalog;
     c.altModel = modelId;
@@ -1640,6 +1850,8 @@
       refreshCatalogI18n();
       if (!st.catalog.loaded) loadCatalog();
       else { refreshCatalogFilters(); renderCatalog(); maybeAutoSync(); }
+      if (!st.tabPending.loaded) loadTabPending(false);
+      else renderTabPending();
     }
   }
 
@@ -1659,6 +1871,7 @@
     bindConfirm();
     bindCatalog();
     bindAlternatives();
+    bindTabPending();
     refreshCatalogI18n();
     loadOptions();
     window.addEventListener("cft:page-changed", (e) => onPageChanged(e.detail && e.detail.page));
@@ -1669,6 +1882,7 @@
       renderSettings();
       renderAlternatives();
       renderConfirm();
+      renderTabPending();
     });
     if (window.CFTI18n) window.CFTI18n.refresh();
   }

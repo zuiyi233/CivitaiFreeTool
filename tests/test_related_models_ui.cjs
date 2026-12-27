@@ -90,8 +90,25 @@ const catalogItems = [
         discoverStart: [], discoverState: 0, cancel: [], group: [], enqueue: [], follow: [],
         unfollow: [], decide: [], sync: 0, reeval: 0, alternatives: [], save: [], baseModels: 0,
         open: [], evaluate: [], cleanup: [], markSeen: 0, exportSettings: 0, importSettings: [],
-        reset: 0,
+        reset: 0, pendingList: 0, pendingDownload: [], pendingIgnore: [], pendingClear: 0,
       };
+      window.__rmPending = [
+        { model_id: '140686', title: 'SDXL VAE | Civitai', url: 'https://civitai.com/models/140686',
+          tab_ids: [11], first_seen: 1700000000, status: 'pending',
+          eval: { name: 'SDXL VAE', type: 'VAE', creator: 'someone', base_model: 'SDXL 1.0',
+            version_id: '1406861', version_name: 'v1.0', size_kb: 342671, status: 'eligible',
+            reason: 'ok', downloaded: false } },
+        { model_id: '200001', title: 'Paid Pack | Civitai', url: 'https://civitai.com/models/200001',
+          tab_ids: [12], first_seen: 1700000100, status: 'pending',
+          eval: { name: 'Paid Pack', type: 'LORA', creator: 'x', base_model: 'Anima',
+            version_id: '200002', version_name: 'v2.0', size_kb: 68812, status: 'skipped_paid',
+            reason: 'paid', downloaded: false } },
+        { model_id: '300001', title: 'New Lora | Civitai', url: 'https://civitai.com/models/300001',
+          tab_ids: [13], first_seen: 1700000200, status: 'pending',
+          eval: { name: 'New Lora', type: 'LORA', creator: 'y', base_model: 'Anima',
+            version_id: '300002', version_name: 'v1.0', size_kb: 102400, status: 'eligible',
+            reason: 'ok', downloaded: false } },
+      ];
       window.__rmFollows = [];
       window.__rmCatalog = catalogItems.map((x) => Object.assign({}, x));
       window.__rmCancelJob = null;
@@ -228,8 +245,35 @@ const catalogItems = [
               version_pick: 'newest_allowed_base', max_age_months: 0, min_downloads: 0,
               exclude_early_access: true },
             plan_defaults: { include_required: true, include_vae: true, include_optional: false },
-            options: { max_plan_gb: window.__rmMaxGb, catalog_auto_sync: false, workflow_download_enabled: true },
+            options: { max_plan_gb: window.__rmMaxGb, catalog_auto_sync: false, workflow_download_enabled: true,
+              tab_new_auto_download: false, tab_new_auto_download_require_base: true,
+              tab_new_auto_download_followed_only: false, tab_new_auto_download_min_dwell_s: 0,
+              tab_new_auto_close_downloaded: false },
             base_models: ['Anima', 'Krea 2', 'Pony'] };
+        }
+        if (method === 'tab_pending_list') {
+          window.__rm.pendingList++;
+          return { ok: true, items: window.__rmPending.slice(),
+            counts: { pending: window.__rmPending.length }, evaluated: 0, unevaluated: 0 };
+        }
+        if (method === 'tab_pending_download') {
+          window.__rm.pendingDownload.push(args[0]);
+          const picked = args[0] || [];
+          window.__rmPending = window.__rmPending.filter((x) => !picked.includes(x.model_id));
+          return { ok: true, added: picked.length, skipped: 0, failed: 0,
+            items: picked.map((id) => ({ model_id: id, ok: true })), msg: 'ok' };
+        }
+        if (method === 'tab_pending_ignore') {
+          window.__rm.pendingIgnore.push(args[0]);
+          const picked = args[0] || [];
+          window.__rmPending = window.__rmPending.filter((x) => !picked.includes(x.model_id));
+          return { ok: true, changed: picked.length, msg: 'ok' };
+        }
+        if (method === 'tab_pending_clear') {
+          window.__rm.pendingClear++;
+          const n = window.__rmPending.length;
+          window.__rmPending = [];
+          return { ok: true, changed: n, msg: 'ok' };
         }
         if (method === 'related_base_models') {
           window.__rm.baseModels++;
@@ -359,6 +403,33 @@ const catalogItems = [
     assert(text.includes('新'), 'new badge');
     ok('模型目录页加载并渲染目录条目、新条目标记与关注列表');
 
+    await page.waitForFunction(() => document.querySelectorAll('#tabPendingList .rm-pending-row').length === 3);
+    let pendingText = await page.locator('#tabPendingCard').innerText();
+    assert(pendingText.includes('SDXL VAE') && pendingText.includes('Paid Pack'));
+    assert(pendingText.includes('付费') || pendingText.includes('Paid'), pendingText);
+    assert.equal(await page.locator('[data-tab-pending-check="200001"]').isDisabled(), true, '付费条目不可勾选');
+    assert.equal(await page.locator('[data-tab-pending-check="140686"]').isDisabled(), false);
+    await page.locator('[data-tab-pending-toggle="140686"]').click();
+    assert.equal(await page.locator('[data-tab-pending-check="140686"]').isChecked(), true);
+    assert.equal(await page.locator('#tabPendingDownload').isDisabled(), false);
+    await page.locator('#tabPendingDownload').click();
+    await page.waitForFunction(() => window.__rm.pendingDownload.length === 1);
+    const pendingDlArgs = await page.evaluate(() => window.__rm.pendingDownload[0]);
+    assert.deepEqual(pendingDlArgs, ['140686']);
+    await page.waitForFunction(() => document.querySelectorAll('#tabPendingList .rm-pending-row').length === 2);
+    ok('新标签页待确认：展示候选、付费禁用、勾选后下载选中');
+
+    await page.locator('[data-tab-pending-toggle="300001"]').click();
+    await page.locator('#tabPendingIgnore').click();
+    await page.waitForFunction(() => window.__rm.pendingIgnore.length === 1);
+    const pendingIgArgs = await page.evaluate(() => window.__rm.pendingIgnore[0]);
+    assert.deepEqual(pendingIgArgs, ['300001']);
+    await page.waitForFunction(() => document.querySelectorAll('#tabPendingList .rm-pending-row').length === 1);
+    await page.locator('#tabPendingClear').click();
+    await page.waitForFunction(() => window.__rm.pendingClear === 1);
+    await page.waitForFunction(() => document.querySelector('#tabPendingList .rm-empty'));
+    ok('新标签页待确认：忽略选中与全部忽略');
+
     await page.locator('#catSearch').fill('vassago');
     await page.waitForFunction(() => document.querySelectorAll('.rm-cat-row').length === 1);
     await page.locator('#catSearch').fill('');
@@ -443,6 +514,10 @@ const catalogItems = [
     await page.locator('#rmMaxPlanGb').fill('3');
     await page.locator('#rmCatalogAutoSync').check();
     await page.locator('#rmIncludeVae').uncheck();
+    assert.equal(await page.locator('#rmTabNewAuto').isChecked(), false, '新标签页自动下载默认关闭');
+    await page.locator('#rmTabNewAuto').check();
+    await page.locator('#rmTabNewMinDwell').fill('30');
+    await page.locator('#rmTabNewAutoClose').check();
     await page.locator('#rmExportSettings').click();
     await page.waitForFunction(() => window.__rm.exportSettings === 1);
     const exported = await page.locator('#rmPolicyIO').inputValue();
@@ -457,6 +532,10 @@ const catalogItems = [
     assert.equal(saveArgs[1].include_required, true);
     assert.equal(saveArgs[2].max_plan_gb, 3);
     assert.equal(saveArgs[2].catalog_auto_sync, true);
+    assert.equal(saveArgs[2].tab_new_auto_download, true);
+    assert.equal(saveArgs[2].tab_new_auto_download_min_dwell_s, 30);
+    assert.equal(saveArgs[2].tab_new_auto_close_downloaded, true);
+    assert.equal(saveArgs[2].tab_new_auto_download_require_base, true);
     await page.waitForFunction(() => document.querySelector('#rmSettingsMask').hidden);
     await page.locator('#catSettings').click();
     await page.waitForFunction(() => !document.querySelector('#rmSettingsMask').hidden);

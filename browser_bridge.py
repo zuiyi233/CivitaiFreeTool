@@ -1063,6 +1063,55 @@ def tab_index_snapshot():
         }
 
 
+def _tab_pending_after_index(observe=True):
+    """标签页索引更新后：新模型进入待确认；开启自动关闭时关闭已下载模型的新标签页。
+
+    observe=False 用于扩展「收集模式」期间：这些标签页由收集会话整体提交，不进待确认列表。
+    """
+    api = _api
+    if api is None:
+        return
+    snap = tab_index_snapshot()
+    rows = snap.get("rows") or []
+    fn = getattr(api, "_tab_pending_observe", None)
+    if observe and callable(fn):
+        try:
+            fn(rows)
+        except Exception:
+            pass
+    cfg = getattr(api, "cfg", None) or {}
+    if cfg.get("tab_new_auto_close_downloaded") is not True:
+        return
+    try:
+        assets = _asset_status_map()
+        targets = []
+        for row in rows:
+            mid = str(row.get("modelId") or "")
+            if not mid:
+                continue
+            proof = assets.get("model:%s:*" % mid)
+            if proof and (proof.get("downloaded") or proof.get("archived")
+                          or asset_state.proof_status(proof)):
+                targets.append(row.get("tabId"))
+        if not targets:
+            return
+        plan = plan_tab_close(targets, rows, require_downloaded=True, include_copies=True,
+                              assets=assets)
+        if not plan["will_close"]:
+            return
+        policy = tab_cleanup_policy()
+        queue_tab_close(plan["will_close"], label="自动关闭已下载模型的新标签页",
+                        idempotency_key="auto-new:" + ",".join(
+                            sorted(str(r.get("tabId")) for r in plan["will_close"])),
+                        require_downloaded=True,
+                        safety={"skipPinned": policy["skip_pinned"],
+                                "skipActive": policy["skip_active"],
+                                "skipAudible": policy["skip_audible"],
+                                "keepLastTab": policy["keep_last_tab"]})
+    except Exception:
+        pass
+
+
 def _enrich_media_rows(rows):
     """把本地下载账本状态并到媒体行；不把本地绝对路径透给扩展。"""
     ledger = _cleanup_data().get("ledger") or {}
@@ -2686,6 +2735,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(400, {"ok": False, "msg": str(e)}, origin)
         result["bridge"] = tab_capabilities()
         record_tab_close_result(data.get("command_result"))
+        _tab_pending_after_index(observe=data.get("collecting") is not True)
         with _EXT_DEV_LOCK:
             _EXT_DEV["pushed_at"] = time.time()
             reload_at = _EXT_DEV["reload_at"]
@@ -2758,6 +2808,52 @@ class _Handler(BaseHTTPRequestHandler):
                     "hint": "扩展下一次索引上报（≤1 分钟）时执行；"
                             "GET /api/ext/tabs/close?command_id=%d 查结果" % cmd_id})
         return self._json(200, out, origin)
+
+    def _handle_ext_tabs_collect(self, origin):
+        """POST /api/ext/tabs/collect：扩展「收集模式」结束时提交本次会话打开的模型标签页。
+
+        显式动作才入队：按新版本规则评估并加入下载队列（start=true）。
+        """
+        if origin and not _EXT_ORIGIN_RE.match(origin):
+            return self._json(403, {"ok": False, "msg": "只接受浏览器扩展来源"}, origin)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > TAB_INDEX_MAX_BYTES:
+            self._drain_rejected_body(length, TAB_INDEX_MAX_BYTES)
+            return self._json(413, {"ok": False, "msg": "收集请求过大",
+                                    "limit_bytes": TAB_INDEX_MAX_BYTES}, origin)
+        try:
+            raw = self.rfile.read(length) if length else b"{}"
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        if not isinstance(data, dict):
+            return self._json(400, {"ok": False, "msg": "请求格式错误"}, origin)
+        urls = data.get("urls") if isinstance(data.get("urls"), list) else []
+        titles = data.get("titles") if isinstance(data.get("titles"), dict) else {}
+        model_ids, clean_titles = [], {}
+        for value in urls[:500]:
+            cleaned = _tab_clean_url(str(value or ""), None, None)
+            if cleaned is None:
+                continue
+            _url, mid, _vid, _fid = cleaned
+            mid = str(mid)
+            if mid not in model_ids:
+                model_ids.append(mid)
+            title = str(titles.get(str(value)) or titles.get(mid) or "").strip()
+            if title:
+                clean_titles[mid] = _tab_clean_title(title)
+        api = _api
+        fn = getattr(api, "tab_collect_download", None) if api is not None else None
+        if not callable(fn):
+            return self._json(503, {"ok": False, "msg": "桌面端未就绪"}, origin)
+        try:
+            result = fn(model_ids, clean_titles)
+        except Exception as e:
+            return self._json(500, {"ok": False, "msg": str(e)[:200]}, origin)
+        return self._json(200, result, origin)
 
     def _handle_ext_tabs_close_state(self, origin):
         """GET /api/ext/tabs/close：查关闭指令状态与回执（只读）。"""
@@ -3085,6 +3181,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._handle_direct_download(origin)
         if path == "/api/ext/tabs/close":
             return self._handle_ext_tabs_close(origin)
+        if path == "/api/ext/tabs/collect":
+            return self._handle_ext_tabs_collect(origin)
         if path == "/api/ext/tabs/cleanup":
             return self._handle_ext_tabs_cleanup(origin)
         if path == "/api/ext/tabs/reopen":

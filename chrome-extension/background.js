@@ -215,6 +215,90 @@ async function bridgeFetch(path, opts) {
   }
 }
 
+// ---- 收集模式：显式「开始收集 → 浏览 → 完成收集并提交」的一次会话 ----
+// 只记录 C 站模型页的 URL/标题/模型 ID（与标签页索引同一份只读信息）；收集期间索引带
+// collecting:true，桌面端据此不把新标签页放进待确认列表，完成时由 /api/ext/tabs/collect 整体提交。
+const COLLECT_KEY = 'cftCollectSession';
+let collectCache = null;
+async function readCollectSession() {
+  if (collectCache) return collectCache;
+  try {
+    const raw = await ext.storage.local.get(COLLECT_KEY);
+    const s = raw && raw[COLLECT_KEY];
+    collectCache = s && s.active === true && typeof s === 'object' ? s : null;
+  } catch (_) { collectCache = null; }
+  return collectCache;
+}
+async function writeCollectSession(session) {
+  collectCache = session && session.active === true ? session : null;
+  try {
+    if (collectCache) await ext.storage.local.set({ [COLLECT_KEY]: collectCache });
+    else await ext.storage.local.remove(COLLECT_KEY);
+  } catch (_) {}
+}
+function collectAddTabs(session, tabs) {
+  const items = session.items && typeof session.items === 'object' ? session.items : {};
+  const now = Date.now();
+  for (const tab of tabs || []) {
+    const link = CftTabs && typeof CftTabs.modelLink === 'function' ? CftTabs.modelLink(tab && tab.url) : null;
+    if (!link) continue;
+    const title = CftTabs.cleanTitle(tab.title, 'Civitai 模型');
+    const prev = items[link.id];
+    if (!prev) items[link.id] = { modelId: link.id, url: link.url, title, first_seen: now };
+    else if (title && title !== 'Civitai 模型') prev.title = title;
+  }
+  session.items = items;
+  return session;
+}
+async function collectSnapshot(session) {
+  try {
+    const tabs = await ext.tabs.query({});
+    collectAddTabs(session, tabs);
+  } catch (_) {}
+  return session;
+}
+function collectStatusPayload(session) {
+  const items = session && session.items ? Object.values(session.items) : [];
+  return { ok: true, active: !!(session && session.active), started_at: (session && session.started_at) || 0,
+    count: items.length, items: items.slice(0, 500) };
+}
+async function handleCollectStart() {
+  const session = { active: true, started_at: Date.now(), items: {} };
+  await collectSnapshot(session);
+  await writeCollectSession(session);
+  scheduleTabIndexPush(200);
+  return collectStatusPayload(session);
+}
+async function handleCollectStatus() {
+  return collectStatusPayload(await readCollectSession());
+}
+async function handleCollectCancel() {
+  await writeCollectSession(null);
+  scheduleTabIndexPush(200);
+  return { ok: true, active: false, started_at: 0, count: 0, items: [] };
+}
+async function handleCollectFinish() {
+  const session = await readCollectSession();
+  if (!session) return { ok: false, msg: '当前没有进行中的收集' };
+  await collectSnapshot(session);
+  const items = Object.values(session.items || {});
+  if (!items.length) return { ok: false, msg: '本次收集没有模型标签页', count: 0 };
+  const urls = items.map((x) => x.url);
+  const titles = {};
+  for (const x of items) { titles[x.url] = x.title; titles[x.modelId] = x.title; }
+  const res = await bridgeFetch('/api/ext/tabs/collect', { method: 'POST', body: { urls, titles }, timeoutMs: 180000 });
+  if (!res.httpOk || !res.data || typeof res.data !== 'object') {
+    return { ok: false, msg: (res.data && res.data.msg) || ('桌面端未接受收集结果（HTTP ' + res.status + '）'), count: items.length };
+  }
+  await writeCollectSession(null);
+  scheduleTabIndexPush(200);
+  return Object.assign({}, res.data, {
+    ok: true, accepted: true, count: items.length,
+    added: Number(res.data.added) || 0, skipped: Number(res.data.skipped) || 0,
+    failed: Number(res.data.failed) || 0, msg: String(res.data.msg || ''),
+  });
+}
+
 // ---- 打开的模型页索引：只读上报给本机桥（契约见 docs/browser-tabs-bridge.md） ----
 // 只使用 tabs 的 title/url/id；不读页面正文、Cookie、API Key，也不上报非 C 站页面。
 let tabIndexTimer = null, tabIndexInFlight = false, tabIndexAgain = false;
@@ -237,6 +321,13 @@ async function pushTabIndex() {
     const payload = CftTabIndex.buildPayload(tabs, {
       source, extVersion: extensionVersion(), commandResult: sentCloseResult,
     });
+    const collectSession = await readCollectSession();
+    if (collectSession) {
+      const before = Object.keys(collectSession.items || {}).length;
+      collectAddTabs(collectSession, tabs);
+      if (Object.keys(collectSession.items || {}).length !== before) await writeCollectSession(collectSession);
+      payload.collecting = true;
+    }
     const res = await bridgeFetch('/api/ext/tabs', { method: 'POST', body: payload, timeoutMs: 5000 });
     try {
       const caps = res && res.data && res.data.bridge;
@@ -2538,6 +2629,24 @@ ext.runtime.onMessage.addListener((msg, sender, respond) => {
           respond(sender && sender.id === ext.runtime.id
             ? await handleFinalizeSet(payload)
             : { ok: false, msg: '拒绝来源不明的自动收尾设置' });
+          break;
+        case 'collectStart':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleCollectStart()
+            : { ok: false, msg: '拒绝来源不明的收集请求' });
+          break;
+        case 'collectStatus':
+          respond(await handleCollectStatus());
+          break;
+        case 'collectCancel':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleCollectCancel()
+            : { ok: false, msg: '拒绝来源不明的收集请求' });
+          break;
+        case 'collectFinish':
+          respond(sender && sender.id === ext.runtime.id
+            ? await handleCollectFinish()
+            : { ok: false, msg: '拒绝来源不明的收集请求' });
           break;
         default:
           respond({ ok: false, msg: '未知消息类型: ' + type });
