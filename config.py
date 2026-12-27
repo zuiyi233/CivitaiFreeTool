@@ -97,6 +97,13 @@ DEFAULTS = {
     "comfyui_url": "http://127.0.0.1:8188",  # 运行前体检读取 /object_info；不连接时退回离线清单
     "route_by_type": False,              # 默认关：保守发布。开=模型本体与全部附属文件落进嵌套类型目录
     "route_model_group": True,           # 开=类型目录下再分一层「模型窝」，权重与附属文件同窝同级；关=一文件一目录
+    "route_type_dirs": {},               # 按类型覆盖落点目录（如 {"loras": "E:\\loras"}）；空=用 <comfyui_models_root>\<类型key>
+    # 社区 Gallery 精选：下载完成后按点赞取前 N 个不同作者各 M 条（图片+视频，NSFW 全留），落盘模型同窝
+    "archive_gallery": True,
+    "gallery_top_authors": 20,
+    "gallery_per_author": 10,
+    "gallery_include_videos": True,
+    "gallery_nsfw_all": True,
     "gen_metadata": True,               # 下载完成后自动生成 json/info
     "download_cover": True,             # 下载完成后自动下载封面
     "update_keep_old": "keep",           # 更新下载完成后旧版处理：keep=保留（默认）/ delete=移入回收站（可还原）
@@ -454,6 +461,14 @@ def normalize_ui_preferences(cfg):
     # 分组只在分流开着时才有意义：默认开（一个模型一个窝），只有显式 false 才退回一文件一目录
     cfg['route_model_group']=cfg.get('route_model_group',True) is not False
     cfg['comfyui_models_root']=str(cfg.get('comfyui_models_root') or '').strip()
+    import model_routing as _model_routing
+    cfg['route_type_dirs']=_model_routing.normalize_type_dirs(cfg.get('route_type_dirs'))
+    cfg['archive_gallery']=cfg.get('archive_gallery',True) is not False
+    cfg['gallery_include_videos']=cfg.get('gallery_include_videos',True) is not False
+    cfg['gallery_nsfw_all']=cfg.get('gallery_nsfw_all',True) is not False
+    for _key,_default,_lo,_hi in (("gallery_top_authors",20,1,100),("gallery_per_author",10,1,50)):
+        try: cfg[_key]=max(_lo,min(_hi,int(cfg.get(_key,_default))))
+        except (TypeError,ValueError,OverflowError): cfg[_key]=_default
     cfg['comfyui_root']=str(cfg.get('comfyui_root') or '').strip()
     cfg['comfyui_url']=str(cfg.get('comfyui_url') or 'http://127.0.0.1:8188').strip()[:500]
     cfg['download_schedule_enabled']=cfg.get('download_schedule_enabled') is True

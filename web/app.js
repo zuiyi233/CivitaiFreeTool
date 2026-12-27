@@ -7403,6 +7403,7 @@ const SETTING_FIELDS = [
   ["下载", "download_target_dir", "下载目标文件夹（预设）", "dir"],
   ["下载", "route_by_type", "按类型自动分流到 ComfyUI", "bool"],
   ["下载", "route_model_group", "分流时按模型分组（一个模型一个窝）", "bool"],
+  ["下载", "route_type_dirs", "Per-type destination dirs (JSON)", "json"],
   ["下载", "comfyui_models_root", "ComfyUI 模型根目录（models）", "dir"],
   ["下载", "comfyui_root", "ComfyUI 根目录（含 custom_nodes，可留空自动推导）", "dir"],
   ["下载", "comfyui_url", "ComfyUI 地址（运行体检用，默认 127.0.0.1:8188）", "text"],

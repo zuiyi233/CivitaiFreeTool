@@ -21,7 +21,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.15.0"
+APP_VERSION = "2.16.0"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
@@ -431,9 +431,10 @@ def _frame_slot(fp):
 
 _VIDEO_FILE_EXTS = (".mp4", ".webm", ".mov", ".mkv", ".avi")
 
-_POST_STAGES = ("metadata", "comments", "cover", "examples", "video", "replace_old", "modelspec")
+_POST_STAGES = ("metadata", "comments", "gallery", "cover", "examples", "video", "replace_old", "modelspec")
 """下载收尾可单独重跑的阶段名。与 _handle_dl_done 里的 _want(stage) 一一对应，
 也是任务行 postprocess_errors[].stage 的取值域（重跑接口按它过滤/清理）。
+gallery = 社区 Gallery 精选（前 N 个不同作者各取 M 条，图片+视频，NSFW 全留），落盘模型同窝。
 examples = 把示例图补齐到权重同窝（`<主干>_image_NN.*`，张数按设置 max_images_per_model，0 就跳过）。
 modelspec = 往 safetensors 头写 modelspec/ss_*，排在最后：它要重写整份文件，必须等落点与旧版清理
 都定下来再动，而且默认关（config.modelspec_inject），因为它会让本地 SHA256 偏离 C 站那一份。"""
@@ -1695,6 +1696,16 @@ class Api(related_api.RelatedApiMixin):
                         self.log_error("comments", "评论归档异常（已跳过，不影响下载）: %s" % e)
                     except Exception:
                         pass
+            # 1.6) 社区 Gallery 精选（<名>_gallery_NNN.* + <名>_gallery.json）：tRPC image.getInfinite
+            #      前 N 个不同作者各取 M 条，图片+视频，NSFW 全留，落盘模型同窝；尽力而为。
+            if _want("gallery") and self.cfg.get("archive_gallery", True):
+                try:
+                    self._archive_gallery_sidecar(task, base, repair=repair)
+                except Exception as e:
+                    try:
+                        self.log_error("gallery", "社区 Gallery 归档异常（已跳过，不影响下载）: %s" % e)
+                    except Exception:
+                        pass
             # 2) 封面：先复用队列历史/详情缓存，没有再走本地代理下载；视频 mp4 同批落盘。
             if (_want("cover") or _want("video")) and self.cfg.get("download_cover", True):
                 imgs = (meta.get("info") or {}).get("images") or []
@@ -1939,6 +1950,182 @@ class Api(related_api.RelatedApiMixin):
             pass
         return status
 
+    _GALLERY_TOTAL_BUDGET_S = 3600
+    """一次社区 Gallery 归档的总墙钟预算（秒）：200 条图片/视频在慢代理下也够用；
+    超预算的条目在清单里记 timeout，下次重跑收尾（postprocess repair）会补。"""
+
+    def _archive_gallery_sidecar(self, task, base, repair=False):
+        """下载完成后抓取社区 Gallery 精选（前 N 个不同作者各取 M 条，图片+视频，NSFW 全留）。
+
+        产物：`<主干>_gallery_001.jpg` / `<主干>_gallery_001.mp4` … + `<主干>_gallery.json` 清单。
+        尽力而为：没 Key / 没模型 ID / 接口失败 / 下载失败只写 error.log 与清单状态，绝不影响下载任务。
+        默认后台线程执行（与视频原片同一套路），repair=True 时同步跑完再返回。
+        """
+        cfg = self.cfg or {}
+        if not str(cfg.get("api_key") or "").strip():
+            self.log_error("gallery", "未配置 Civitai API Key：跳过社区 Gallery 归档")
+            return {"ok": False, "skipped": "no_api_key",
+                    "msg": "未配置 Civitai API Key：已跳过社区 Gallery 归档"}
+        model_id, version_id = self._comments_source_ids(task)
+        if not str(model_id or "").isdigit():
+            self.log_error("gallery", "任务里没有模型 ID，无法抓取社区 Gallery（已跳过，不影响下载）: %s"
+                           % os.path.basename(str(getattr(task, "filename", "") or "")))
+            return {"ok": False, "skipped": "no_model_id", "msg": "任务缺少模型 ID，已跳过社区 Gallery 归档"}
+
+        def _run():
+            try:
+                stats = self._gallery_archive_run(task, base, model_id, version_id)
+                self._note_media_stats(task, "gallery", stats)
+            except Exception as e:
+                self._note_postprocess_error(task, "gallery", e)
+
+        if repair:
+            _run()
+            return {"ok": True, "started": True, "sync": True}
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "started": True}
+
+    def _gallery_archive_run(self, task, base, model_id, version_id):
+        """社区 Gallery 归档执行体：抓取 → 逐条下载（同窝）→ 写 `<主干>_gallery.json`。"""
+        import gallery_archive
+        cfg = self.cfg or {}
+        stats = {"total": 0, "downloaded": 0, "exists": 0, "failed": 0, "skipped": 0,
+                 "downscaled": 0, "authors": 0, "msg": ""}
+        target_dir = os.path.dirname(os.path.abspath(base))
+        if not _fill_root_writable(target_dir):
+            stats["msg"] = "模型目录不可写，或是指向别处的链接，已跳过社区 Gallery"
+            self.log_error("gallery", "%s: %s" % (stats["msg"], target_dir))
+            return stats
+        manifest_path = base + gallery_archive.MANIFEST_SUFFIX
+        if _is_reparse_path(manifest_path) or os.path.islink(manifest_path):
+            stats["msg"] = "Gallery 清单目标是符号链接/junction，已拒绝写入"
+            self.log_error("gallery", "%s: %s" % (stats["msg"], manifest_path))
+            return stats
+        try:
+            top_authors = max(1, min(100, int(cfg.get("gallery_top_authors", 20) or 20)))
+            per_author = max(1, min(50, int(cfg.get("gallery_per_author", 10) or 10)))
+        except (TypeError, ValueError, OverflowError):
+            top_authors, per_author = 20, 10
+        include_videos = cfg.get("gallery_include_videos", True) is not False
+        browsing_level = (gallery_archive.BROWSING_LEVEL_ALL
+                          if cfg.get("gallery_nsfw_all", True) is not False else 3)
+        try:
+            client = self._new_api()
+            gallery = gallery_archive.fetch_gallery(
+                client, model_id, version_id, top_authors=top_authors, per_author=per_author,
+                browsing_level=browsing_level, include_videos=include_videos,
+                site_base=self._site_base())
+        except Exception as e:
+            self.log_error("gallery", "抓取社区 Gallery 失败（已跳过，不影响下载）: %s" % e)
+            stats["msg"] = "抓取社区 Gallery 失败：%s" % str(e)[:120]
+            return stats
+        stats["authors"] = len(gallery.get("authors") or [])
+        stats["total"] = len(gallery.get("items") or [])
+        if gallery.get("status") != "ok":
+            self.log_error("gallery", "社区 Gallery 接口（%s，模型ID %s）：status=%s，原因: %s"
+                           % (gallery_archive.PROCEDURE, model_id, gallery.get("status"),
+                              gallery.get("error") or "接口无错误详情"))
+            stats["msg"] = "社区 Gallery 接口未返回数据（%s）" % (gallery.get("status") or "error")
+            return stats
+        proxy = cfg.get("proxy_address") if cfg.get("proxy_enabled") else None
+        verify = cfg.get("ssl_verify", True)
+        trunk = os.path.basename(base)
+        started = time.monotonic()
+        deadline = started + self._GALLERY_TOTAL_BUDGET_S
+        entries = []
+        for item in gallery.get("items") or []:
+            index = int(item.get("index") or (len(entries) + 1))
+            kind = item.get("type") or "image"
+            dest = os.path.join(target_dir,
+                                gallery_archive.gallery_filename(trunk, index, item.get("ext")))
+            entry = dict(item)
+            entry["file"] = os.path.basename(dest)
+            entry["status"] = "pending"
+            entry["error"] = ""
+            entries.append(entry)
+            if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+                entry["status"] = "exists"
+                stats["exists"] += 1
+                continue
+            if _is_reparse_path(dest) or os.path.islink(dest):
+                entry["status"] = "skipped"
+                entry["error"] = "落点是指向别处的链接，未跟随"
+                stats["skipped"] += 1
+                continue
+            left = deadline - time.monotonic()
+            if left <= 1:
+                entry["status"] = "timeout"
+                entry["error"] = "超出总时限 %ds，未下载" % int(self._GALLERY_TOTAL_BUDGET_S)
+                stats["skipped"] += 1
+                continue
+            enough, note = _fill_free_space_ok(
+                target_dir, cfg, "video" if kind == "video" else "image")
+            if not enough:
+                entry["status"] = "skipped"
+                entry["error"] = note
+                stats["skipped"] += 1
+                continue
+            if kind == "video":
+                ok = _download_video(item["url"], dest, timeout=min(180, max(5, int(left))),
+                                     proxy=proxy, verify=verify, max_bytes=_video_cap_bytes(cfg),
+                                     deadline=deadline)
+                if ok:
+                    entry["status"] = "downloaded"
+                    stats["downloaded"] += 1
+                else:
+                    entry["status"] = "failed"
+                    entry["error"] = ("视频下载失败（可能超过单条上限 %dMB）"
+                                      % max(1, _video_cap_bytes(cfg) // (1024 * 1024)))
+                    stats["failed"] += 1
+                continue
+            meta = {}
+            ok = _download_image_limited(item["url"], dest, timeout=min(60, max(5, int(left))),
+                                         proxy=proxy, verify=verify, max_bytes=_image_cap_bytes(cfg),
+                                         deadline=deadline, meta=meta)
+            if ok:
+                entry["status"] = "downloaded"
+                stats["downloaded"] += 1
+            elif meta.get("reason") == "too_large":
+                tier_url = _image_display_fallback(item["url"], cfg)
+                if tier_url and tier_url != item["url"]:
+                    meta2 = {}
+                    ok = _download_image_limited(
+                        tier_url, dest, timeout=min(60, max(5, int(left))), proxy=proxy,
+                        verify=verify, max_bytes=_image_cap_bytes(cfg), deadline=deadline,
+                        meta=meta2)
+                    if ok:
+                        entry["status"] = "downscaled"
+                        stats["downscaled"] += 1
+                    else:
+                        entry["status"] = "failed"
+                        entry["error"] = "原图超过体积上限，显示档也没取到"
+                        stats["failed"] += 1
+                else:
+                    entry["status"] = "failed"
+                    entry["error"] = "原图超过体积上限，且无法改用显示档"
+                    stats["failed"] += 1
+            else:
+                entry["status"] = "failed"
+                entry["error"] = _image_download_note(meta, cfg)
+                stats["failed"] += 1
+        manifest = gallery_archive.build_manifest(
+            model_id, version_id, authors=gallery.get("authors") or [], items=entries,
+            top_authors=top_authors, per_author=per_author, browsing_level=browsing_level,
+            include_videos=include_videos, status="ok", error=gallery.get("error") or "")
+        try:
+            config._save_json_atomic(manifest_path, manifest)
+        except Exception as e:
+            self.log_error("gallery", "Gallery 清单写入失败（不影响下载）: %s" % e)
+        if stats["failed"]:
+            self.log_error("gallery", "社区 Gallery 归档（模型ID %s）：%d 条失败 / %d 条成功 / "
+                           "%d 条已存在 / %d 条跳过"
+                           % (model_id, stats["failed"], stats["downloaded"],
+                              stats["exists"], stats["skipped"]))
+        stats["msg"] = ("社区 Gallery：%d 位作者，%d 条（新落 %d，显示档 %d，已有 %d，跳过 %d，失败 %d）"
+                        % (stats["authors"], stats["total"], stats["downloaded"],
+                           stats["downscaled"], stats["exists"], stats["skipped"], stats["failed"]))
+        return stats
+
     @requires_civitai_key("json")
     def fetch_model_comments(self, model_id, version_id=""):
         """按需取一个模型的评论/评价文本（前端与扩展都能经 /api/rpc 调；与下载归档同一通道）。
@@ -2167,6 +2354,13 @@ class Api(related_api.RelatedApiMixin):
         comfy = path_util.norm_root(str(self.cfg.get("comfyui_models_root") or ""))
         if self.cfg.get("route_by_type") and comfy and os.path.isdir(comfy) and comfy not in dirs:
             dirs.append(comfy)
+        # 按类型覆盖的落点目录（route_type_dirs，如 loras → E:\loras）也是模型目录：
+        # 不并入扫描，落到那里的模型在资源库/模型管理里就永远看不见。
+        import model_routing
+        for override in model_routing.normalize_type_dirs(self.cfg.get("route_type_dirs")).values():
+            override = path_util.norm_root(override)
+            if override and os.path.isdir(override) and override not in dirs:
+                dirs.append(override)
         # 去重保序（规范化后），每个候选标注可达状态
         seen, out = set(), []
         for d in dirs:
@@ -3126,8 +3320,7 @@ class Api(related_api.RelatedApiMixin):
                         continue
                     if len(files) > 1:
                         probe = (self._download_target_state()[0]
-                                 or (str(self.cfg.get("comfyui_models_root") or "")
-                                     if self.cfg.get("route_by_type") else "")
+                                 or self._route_probe_dir(model_obj, version, files[0])
                                  or self.cfg.get("download_dir") or "")
                         blockers, warnings = self._download_batch_space_check(files, probe)
                         if blockers:
@@ -6227,6 +6420,40 @@ class Api(related_api.RelatedApiMixin):
     """头部总读取上限（字节），并再被 model_routing.MAX_HEADER_SIZE 夹一次。
     实测 Pony SDXL 头 365KB、kohya LoRA 头 80KB，16MB 足够宽；上限只是「别被离谱的长度字段拖垮」。"""
 
+    def _route_type_root(self, folder_key):
+        """按类型覆盖的落点目录（route_type_dirs）：返回 (目录 or None, 错误文案)。
+
+        没配置该类型 → (None, "")，沿用 `<comfyui_models_root>\\<类型key>`；
+        配置了但目录不存在/不可写 → (None, 原因)，该类型不分流（绝不悄悄落回旧目录）。
+        """
+        import model_routing
+        override = model_routing.normalize_type_dirs(self.cfg.get("route_type_dirs")).get(folder_key)
+        if not override:
+            return None, ""
+        try:
+            if os.path.isdir(override) and os.access(override, os.W_OK):
+                return override, ""
+        except OSError:
+            pass
+        return None, "未分流：%s 的指定目录不可用：%s（保持现有落盘）" % (folder_key, override)
+
+    def _route_probe_dir(self, model_obj, version, f):
+        """多文件空间预算的探测目录：该文件会分流到类型覆盖目录时探那个盘，否则探模型根。"""
+        try:
+            import model_routing
+            if not self.cfg.get("route_by_type"):
+                return ""
+            decision = model_routing.classify((model_obj or {}).get("type"),
+                                              (f or {}).get("type"),
+                                              (version or {}).get("baseModel"))
+            override = model_routing.normalize_type_dirs(
+                self.cfg.get("route_type_dirs")).get(decision.folder or "")
+            if override and os.path.isdir(override):
+                return override
+            return str(self.cfg.get("comfyui_models_root") or "")
+        except Exception:
+            return str(self.cfg.get("comfyui_models_root") or "") if self.cfg.get("route_by_type") else ""
+
     def _route_dest_dir(self, model_obj, version, f, base_name, create=True,
                         decision=None, allow_sniff=True):
         """算「模型本体该落进哪个嵌套类型目录」。
@@ -6281,6 +6508,9 @@ class Api(related_api.RelatedApiMixin):
             if not decision.folder:
                 # 原因文案直接给人看：说清处理方式，不暴露内部配置键名
                 return None, "未分流：%s（保持现有落盘，不猜目录）" % decision.reason, decision.source
+            type_root, type_err = self._route_type_root(decision.folder)
+            if type_err:
+                return None, type_err, "type_dir"
             # 目录名跟模型文件名主干走（kurachi_mizuki\kurachi_mizuki.safetensors）：
             # 文件名已经过 download_name_mode / rename_clean_rules 清洗，比「模型名_版本名」干净得多
             # ——后者会得到 "Kurachi Mizuki - style [Anima Base] (Commission)_Anima Base v1.0" 这种
@@ -6292,12 +6522,13 @@ class Api(related_api.RelatedApiMixin):
             if self.cfg.get("route_model_group") is not False:
                 dest, blocked, note = self._route_grouped_dest(
                     models_root, decision.folder, model_obj, version, stem, final_name,
-                    f.get("sizeKB"))
+                    f.get("sizeKB"), type_root=type_root)
             else:
                 bundle = (model_routing.bundle_name_for(stem, "") if stem
                           else model_routing.bundle_name_for(model_obj.get("name") or "",
                                                              version.get("name") or ""))
-                dest = model_routing.resolve_dest_dir(models_root, decision.folder, bundle)
+                dest = model_routing.resolve_dest_dir(models_root, decision.folder, bundle,
+                                                      type_root=type_root)
                 note = ""
                 # 落点原因要先落成变量：写成 `return None, (原因, 来源)` 会变成 2 元组，调用方解包直接炸
                 blocked = ("未分流：%s，但 %s\\%s 不存在、不可写或被同名文件占用，"
@@ -6327,14 +6558,15 @@ class Api(related_api.RelatedApiMixin):
     宁可最后判「不分流」，也绝不为了塞进路径上限去改**文件名**——那是 model_naming 的事。"""
 
     def _route_grouped_dest(self, models_root, folder_key, model_obj, version, stem,
-                            final_name, size_kb=None):
-        """按模型分组的落点：`<类型key>\\<模型窝>`，权重与它的附属文件直接躺在窝里。
+                            final_name, size_kb=None, type_root=None):
+        """按模型分组的落点：`<类型目录>\\<模型窝>`，权重与它的附属文件直接躺在窝里。
 
         窝名 = 清洗过的 C 站模型名；窝内文件名照原样（`.civitai.info`/`.json`/封面/评论/
         示例帧 `<主干>_image_NN.*` 全部与权重同级），所以资源库里点一次模型就能看到图，
         不用再多钻一层。存量库里的 `<名>.images/` 子目录仍然能读（用户决定不搬家）。
         唯一性守卫见 _nest_slot_free：窝里同名的文件或侧车登记的是**别的版本**，才退回
         `<窝>\\<文件段_版本名>` 那一层，两个版本撞同一个文件名时谁也不会覆盖谁。
+        `type_root` 非空时类型目录就是它（route_type_dirs 按类型覆盖），否则 `<models_root>\\<类型key>`。
 
         返回 (落点 or None, 一句完整的「未分流：…」原因 or None, 撞名说明)。
         只收缩目录名预算，绝不动文件名；拿不到模型名就不猜。
@@ -6354,8 +6586,10 @@ class Api(related_api.RelatedApiMixin):
         for model_bytes, bundle_bytes in self._ROUTE_BUDGETS:
             segment = self._own_model_segment(
                 models_root, folder_key,
-                model_routing.bundle_name_for(model_name, "", max_bytes=model_bytes), model_id)
-            nest, reason = model_routing.resolve_nest_dir(models_root, folder_key, segment)
+                model_routing.bundle_name_for(model_name, "", max_bytes=model_bytes), model_id,
+                type_root=type_root)
+            nest, reason = model_routing.resolve_nest_dir(models_root, folder_key, segment,
+                                                          type_root=type_root)
             if not nest:
                 return None, "未分流：%s，保持现有落盘" % (reason or segment), ""
             dest = nest
@@ -6369,7 +6603,7 @@ class Api(related_api.RelatedApiMixin):
                           else model_routing.bundle_name_for(model_name, version.get("name") or "",
                                                              max_bytes=bundle_bytes))
                 dest, _model_dir, reason = model_routing.resolve_grouped_dest_dir(
-                    models_root, folder_key, segment, bundle)
+                    models_root, folder_key, segment, bundle, type_root=type_root)
                 if not dest:
                     return None, "未分流：%s，保持现有落盘" % (reason or bundle), ""
                 note = "窝内已有别的版本的权重或模型级附属文件，这一份单独放 %s\\%s" % (
@@ -6457,7 +6691,7 @@ class Api(related_api.RelatedApiMixin):
         except OSError:
             return False
 
-    def _own_model_segment(self, models_root, folder_key, segment, model_id):
+    def _own_model_segment(self, models_root, folder_key, segment, model_id, type_root=None):
         """同名模型窝的归属守卫：窝里登记的 C 站模型不是本次这个 → 追加模型 ID 另开一窝。
 
         只有「窝已存在 + 侧车读得出别人的 modelId」才改名；空窝、用户手建的目录、侧车读不出来
@@ -6465,7 +6699,8 @@ class Api(related_api.RelatedApiMixin):
         """
         if not model_id:
             return segment
-        owner = self._model_folder_owner(os.path.join(models_root, folder_key, segment))
+        base = type_root or os.path.join(models_root, folder_key)
+        owner = self._model_folder_owner(os.path.join(base, segment))
         if owner and owner != model_id:
             return segment + "_" + model_id
         return segment
@@ -6738,8 +6973,7 @@ class Api(related_api.RelatedApiMixin):
                     return {**item, "cancelled": True, "msg": "已取消文件下载"}
                 if len(files) > 1:
                     probe = (dest_dir or self._download_target_state()[0]
-                             or (str(self.cfg.get("comfyui_models_root") or "")
-                                 if self.cfg.get("route_by_type") else "")
+                             or self._route_probe_dir(_model_obj, version, files[0])
                              or self.cfg.get("download_dir") or "")
                     blockers, warnings = self._download_batch_space_check(files, probe)
                     if blockers:

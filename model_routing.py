@@ -502,30 +502,54 @@ def is_safe_segment(name):
     return len(s.encode("utf-8", "surrogatepass")) <= _MAX_NAME_BYTES
 
 
-def _child_dir_under_type(models_root, folder_key, child, create_missing=False):
-    r"""`<models_root>\<类型key>\<child>` 的唯一校验口：返回 (绝对路径 or None, 失败原因)。
+def normalize_type_dirs(raw):
+    r"""按类型覆盖落点目录（route_type_dirs）归一化：`{核心类型key: 绝对目录}`。
 
-    用户决策：类型 key 目录必须**已存在且可写**，缺目录就失败，绝不新建类型目录 ——
-    新建出来的 models/foo 没人注册，只会变成垃圾目录；调用方拿到 None 走旧行为。
+    只认 CORE_FOLDERS 里的类型 key（与分流落点同一张表）与绝对路径（相对路径会随工作目录
+    漂移，直接丢弃）；值只去首尾空白并 normpath。目录是否存在/可写留到落点判定时再查——
+    配置里留着一个暂时拔掉的盘不该让整份配置失效。
+    """
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, value in raw.items():
+        k = str(key or "").strip()
+        v = str(value or "").strip()
+        if k in CORE_FOLDERS and v and os.path.isabs(v):
+            out[k] = os.path.normpath(v)
+    return out
+
+
+def _child_dir_under_type(models_root, folder_key, child, create_missing=False, type_root=None):
+    r"""`<类型目录>\<child>` 的唯一校验口：返回 (绝对路径 or None, 失败原因)。
+
+    类型目录默认是 `<models_root>\<类型key>`；`type_root` 给了就用它（route_type_dirs 按类型
+    覆盖，例如 loras 单独放 E:\loras）。用户决策：类型目录必须**已存在且可写**，缺目录就失败，
+    绝不新建类型目录 —— 新建出来的 models/foo 没人注册，只会变成垃圾目录；调用方拿到 None 走旧行为。
     child 目录本身允许还不存在（正要往里下载），建目录是调用方的事（create_missing=True 才顺手建）。
     失败原因是一句可以直接拼进界面文案的话，不夹带内部配置键名。
     """
     root = str(models_root if models_root is not None else "").strip()
-    if not root or folder_key not in CORE_FOLDERS:
+    override = str(type_root or "").strip()
+    if folder_key not in CORE_FOLDERS:
         return None, "类型 key 不在允许落点的核心目录里"
+    if not override and not root:
+        return None, "模型根目录为空"
     child = str(child if child is not None else "")
     if not is_safe_segment(child):
         return None, "目录名 %s 不合法（分隔符/盘符/设备名/首尾点空格都不许当目录名）" % child
-    parent = os.path.join(root, folder_key)
+    parent = override or os.path.join(root, folder_key)
     if not os.path.isdir(parent) or not os.access(parent, os.W_OK):
+        if override:
+            return None, "%s 不存在或不可写（绝不新建类型目录）" % parent
         return None, "%s\\%s 不存在或不可写（绝不新建类型目录）" % (folder_key, child)
     dest = os.path.normpath(os.path.join(parent, child))
     if os.path.lexists(dest) and not os.path.isdir(dest):
         return None, "有同名文件占用了 %s\\%s 的位置" % (folder_key, child)
-    # 兜底 containment：清洗过输入，这里再确认一次没跳出 models_root（盘符/大小写/软链都算）
+    # 兜底 containment：清洗过输入，这里再确认一次没跳出类型目录（盘符/大小写/软链都算）
     try:
-        ar, ad = os.path.abspath(root), os.path.abspath(dest)
-        if os.path.commonpath([ar, ad]) != ar or os.path.dirname(ad) != os.path.abspath(parent):
+        ar, ad = os.path.abspath(parent), os.path.abspath(dest)
+        if os.path.commonpath([ar, ad]) != ar or os.path.dirname(ad) != ar:
             return None, "落点跳出模型根目录"
     except (ValueError, OSError):
         return None, "落点路径无法规范化"
@@ -537,17 +561,18 @@ def _child_dir_under_type(models_root, folder_key, child, create_missing=False):
     return dest, ""
 
 
-def resolve_dest_dir(models_root, folder_key, bundle_name, create_missing=False):
-    r"""落点 = `<models_root>\<folder_key>\<bundle_name>`；不合法或目录不齐就返回 None。
+def resolve_dest_dir(models_root, folder_key, bundle_name, create_missing=False, type_root=None):
+    r"""落点 = `<类型目录>\<bundle_name>`；不合法或目录不齐就返回 None。
 
     这是「关分组」时的旧形状：类型目录下面直接一个「一文件一目录」的 bundle。
     校验口径全部在 _child_dir_under_type（那里也回原因），本函数只保留 None 的老签名。
     """
-    return _child_dir_under_type(models_root, folder_key, bundle_name, create_missing)[0]
+    return _child_dir_under_type(models_root, folder_key, bundle_name, create_missing,
+                                 type_root=type_root)[0]
 
 
-def resolve_nest_dir(models_root, folder_key, model_segment):
-    r"""分组落点 = `<models_root>\<类型key>\<模型窝>`，权重与它的侧车**直接躺在窝里**。
+def resolve_nest_dir(models_root, folder_key, model_segment, type_root=None):
+    r"""分组落点 = `<类型目录>\<模型窝>`，权重与它的侧车**直接躺在窝里**。
 
     2.9.0 起分组只有两层：窝下面不再给每个文件套一层目录，`.civitai.info`/`.json`/封面/评论
     与权重同级。示例帧也是（2026-10-29 摊平，契约 docs/example-media-flatten-contract.md §1）：
@@ -556,22 +581,23 @@ def resolve_nest_dir(models_root, folder_key, model_segment):
     硬约束与 resolve_dest_dir 逐字相同（同一套 _child_dir_under_type），只是把「为什么不行」
     一起带出来，窝不存在也照常返回。返回 `(窝 or None, 原因)`。
     """
-    return _child_dir_under_type(models_root, folder_key, model_segment)
+    return _child_dir_under_type(models_root, folder_key, model_segment, type_root=type_root)
 
 
-def resolve_grouped_dest_dir(models_root, folder_key, model_segment, bundle_name):
-    r"""窝内再开一层的位置：`<models_root>\<类型key>\<模型窝>\<文件段>`。
+def resolve_grouped_dest_dir(models_root, folder_key, model_segment, bundle_name, type_root=None):
+    r"""窝内再开一层的位置：`<类型目录>\<模型窝>\<文件段>`。
 
     压平之后这条路只在**撞名**时走：窝里同名的文件或侧车登记的是别的版本，给它单独开一层，
     绝不覆盖别人的东西（契约见 docs/route-model-group-contract.md）。
-    - 只有 `<类型key>` 必须已存在且可写；模型窝与文件段都允许还不存在（正要往里下载），建目录是调用方的事。
+    - 只有类型目录必须已存在且可写；模型窝与文件段都允许还不存在（正要往里下载），建目录是调用方的事。
     - 两段目录名各自过 is_safe_segment，绝不因为「拼起来看着没问题」就放行。
     - 任何一层被**同名文件**占用就拒绝，不动别人的东西。
     - 不做总长度守卫：预算收缩由调用方决定（它才知道最终文件名）。
     返回 `(落点, 模型窝, 原因)`；失败时落点是 None，模型窝在「已经算得出来」时仍回给调用方
     （归属守卫要拿它去查这个窝属于哪个模型），原因是一句可以直接拼进界面文案的话。
     """
-    model_dir, reason = _child_dir_under_type(models_root, folder_key, model_segment)
+    model_dir, reason = _child_dir_under_type(models_root, folder_key, model_segment,
+                                               type_root=type_root)
     if not model_dir:
         return None, None, reason
     bundle = str(bundle_name if bundle_name is not None else "")
@@ -580,9 +606,9 @@ def resolve_grouped_dest_dir(models_root, folder_key, model_segment, bundle_name
     dest = os.path.join(model_dir, bundle)
     if os.path.lexists(dest) and not os.path.isdir(dest):
         return None, model_dir, "有同名文件占用了模型子目录的位置"
-    # 两段都清洗过了，这里照样兜一次跳出根目录的可能（盘符/大小写/软链/怪分隔符）
+    # 两段都清洗过了，这里照样兜一次跳出类型目录的可能（盘符/大小写/软链/怪分隔符）
     try:
-        ar, amodel, adest = (os.path.abspath(x) for x in (models_root, model_dir, dest))
+        ar, amodel, adest = (os.path.abspath(x) for x in (model_dir, model_dir, dest))
         if os.path.commonpath([ar, adest]) != ar or os.path.dirname(adest) != amodel:
             return None, None, "落点跳出模型根目录"
     except (ValueError, OSError):

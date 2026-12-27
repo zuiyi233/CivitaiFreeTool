@@ -68,6 +68,7 @@ class FakeApi:
     """
 
     _route_dest_dir = webui.Api._route_dest_dir
+    _route_type_root = webui.Api._route_type_root
     _route_grouped_dest = webui.Api._route_grouped_dest
     _own_model_segment = webui.Api._own_model_segment
     _model_folder_owner = webui.Api._model_folder_owner

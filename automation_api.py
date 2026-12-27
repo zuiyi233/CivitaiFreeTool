@@ -1902,6 +1902,7 @@ _CONFIG_HINTS = {
                                   "分组开时再套一层 <模型名>/（权重与附属文件同窝同级）"),
     "route_model_group": ("bool", "", "分流时在 <类型key>/ 下再分一层模型窝 <模型名>/，"
                                      "权重与附属文件同窝同级；关 = 退回一文件一目录"),
+    "route_type_dirs": ("dict", "", "按类型覆盖落点目录，如 {\"loras\": \"E:\\\\loras\"}；空 = 用 <comfyui_models_root>/<类型key>"),
     "comfyui_models_root": ("path", "", "ComfyUI 的 models 根目录；空或不存在 = 不分流"),
     "download_target_dir": ("path", "", "下载落地目录；空 = 用 download_dir"),
     "download_name_mode": ("enum", ["original", "civitai", "chinese"], "模型文件命名来源"),
@@ -1919,6 +1920,11 @@ _CONFIG_HINTS = {
     "gen_metadata": ("bool", "", "下载后生成 .civitai.info / .json"),
     "download_cover": ("bool", "", "下载后保存封面"),
     "archive_comments": ("bool", "", "下载后抓取评论"),
+    "archive_gallery": ("bool", "", "下载后抓取社区 Gallery 精选（前 N 个不同作者各取 M 条，图片+视频，NSFW 全留）"),
+    "gallery_top_authors": ("int", [1, 100], "社区 Gallery 取前几个不同作者（默认 20）"),
+    "gallery_per_author": ("int", [1, 50], "社区 Gallery 每个作者最多取几条（默认 10）"),
+    "gallery_include_videos": ("bool", "", "社区 Gallery 是否包含视频（默认是）"),
+    "gallery_nsfw_all": ("bool", "", "社区 Gallery 是否保留全部 NSFW（默认是）"),
     "translate_filename": ("bool", "", "下载时把模型名翻成中文作文件名"),
     "max_images_per_model": ("int", [0, 200], "自动补齐示例图时每个模型最多存几张（0=不自动补；"
                                              "详情里的「下载全部示例图」不受此限）"),
@@ -2721,7 +2727,7 @@ def _storage_migrate(api, ctx, body):
     return (200 if r.get("ok") else 400), r
 
 
-_REPAIR_STAGES = ("metadata", "comments", "cover", "examples", "video", "replace_old")
+_REPAIR_STAGES = ("metadata", "comments", "gallery", "cover", "examples", "video", "replace_old")
 """与 webui._POST_STAGES 同一张表：收尾阶段名，也是重跑接口能接受的全部取值。"""
 
 

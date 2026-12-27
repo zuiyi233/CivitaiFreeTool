@@ -101,6 +101,7 @@ function settingCategory(key, oldGroup) {
 const SETTING_NUMBER_DEFAULTS=Object.freeze({max_concurrent_downloads:5,download_connections_per_file:8,download_timeout:60,download_retry:5,hash_threads:4,name_scroll_speed:70,name_scroll_start_pause:350,name_scroll_end_pause:250,window_wait_seconds:30,effects_fps_limit:60,gallery_cache_mb:1024});
 function settingRow(key, label, type, opts, tip) {
   if(String(key||'').startsWith('translation_')){label=CFTI18n.t('translation.'+key);tip=CFTI18n.t('translation.help');}
+  if(key==='route_type_dirs'){label=CFTI18n.t('settings.routeTypeDirs');tip=CFTI18n.t('settings.routeTypeDirsHelp');}
   const value = (key==='translation_provider'?(state.cfg[key]||(state.cfg.baidu_appid&&state.cfg.baidu_key?'baidu':'mymemory')):state.cfg[key]) ?? ({...SETTING_NUMBER_DEFAULTS,ui_text_size:"standard",window_appearance:"theme",performance_profile:"custom",ui_animations:true,pause_effects_while_dragging:true,download_cover:true})[key];
   const numberDefault=SETTING_NUMBER_DEFAULTS[key];
   const numericHint=type==='number'&&numberDefault!==undefined?' data-default="'+numberDefault+'" placeholder="默认 '+numberDefault+'"':'';
@@ -125,6 +126,9 @@ function settingRow(key, label, type, opts, tip) {
     const dirs = (Array.isArray(value) && value.length) ? value : (state.cfg.models_dir ? [state.cfg.models_dir] : []);
     input = '<textarea class="input" rows="3"' + attrs + ' placeholder="D:\\ComfyUI\\models&#10;D:\\WebUI\\models&#10;\\\\192.168.1.10\\models（局域网共享）">' + esc(dirs.join("\n")) + '</textarea>' +
       '<button type="button" class="btn" data-dirtest="' + key + '">测试连接</button>';
+  } else if (type === "json") {
+    const obj = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    input = '<textarea class="input" rows="2" data-value-type="json"' + attrs + ' placeholder=\'{"loras": "E:\\\\loras"}\'>' + esc(Object.keys(obj).length ? JSON.stringify(obj) : "") + '</textarea>';
   } else if (type === "dir") {
     const ph = key === "comfyui_models_root" ? "填 ComfyUI 的 models 根目录，如 D:\\ComfyUI\\models" : "使用默认下载目录";
     input = '<div class="dir-pick"><input class="input"' + attrs + ' value="' + esc(value || "") + '" readonly placeholder="' + esc(ph) + '"/>' +
@@ -138,8 +142,10 @@ function settingRow(key, label, type, opts, tip) {
   }
   if(key === "window_appearance") input += '<p id="windowAppearanceStatus" role="status"></p>';
   const help = tip || "保持默认即可，按需要调整。";
+  const i18nLabel = key==='download_cover'?'settings.cover.local':(key==='route_type_dirs'?'settings.routeTypeDirs':'');
+  const i18nHelp = key==='download_cover'?'settings.cover.localHelp':(key==='route_type_dirs'?'settings.routeTypeDirsHelp':'');
   return '<div class="setting-row" data-setting-key="' + key + '" data-setting-search="' + esc((label + " " + help + " " + key).toLowerCase()) + '">' +
-    '<div class="setting-copy"><label '+(key==='download_cover'?'data-i18n="settings.cover.local" ':'')+'for="' + id + '">' + esc(key==='download_cover'?CFTI18n.t('settings.cover.local'):label) + '</label><p '+(key==='download_cover'?'data-i18n="settings.cover.localHelp" ':'')+'id="' + id + '-help">' + esc(key==='download_cover'?CFTI18n.t('settings.cover.localHelp'):help) + '</p></div><div class="setting-control">' + input + '</div></div>';
+    '<div class="setting-copy"><label '+(i18nLabel?'data-i18n="'+i18nLabel+'" ':'')+'for="' + id + '">' + esc(i18nLabel?CFTI18n.t(i18nLabel):label) + '</label><p '+(i18nHelp?'data-i18n="'+i18nHelp+'" ':'')+'id="' + id + '-help">' + esc(i18nHelp?CFTI18n.t(i18nHelp):help) + '</p></div><div class="setting-control">' + input + '</div></div>';
 }
 
 function parseOrganizeRules(raw) {

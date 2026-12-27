@@ -219,6 +219,83 @@ def test_normalize_keeps_model_group_on_unless_explicitly_off():
         assert cfg["route_model_group"] is want, given
 
 
+def test_route_type_dirs_default_empty_and_normalized(tmp_path):
+    assert config.DEFAULTS["route_type_dirs"] == {}
+    custom = str(tmp_path / "E_loras")
+    cfg = {"route_type_dirs": {" loras ": " %s " % custom, "bogus": custom,
+                               "vae": "", "checkpoints": "relative\\dir", "unet": 123}}
+    config.normalize_ui_preferences(cfg)
+    assert cfg["route_type_dirs"] == {"loras": os.path.normpath(custom)}
+    cfg = {"route_type_dirs": "not-a-dict"}
+    config.normalize_ui_preferences(cfg)
+    assert cfg["route_type_dirs"] == {}
+
+
+def test_route_type_dirs_override_lands_lora_in_custom_dir(tmp_path):
+    """route_type_dirs 按类型覆盖落点：loras 去 E:\\loras 这类独立目录，其它类型仍走模型根。"""
+    root = comfy_root(tmp_path, "vae")               # models 根下没有 loras 目录
+    custom = tmp_path / "E_loras"
+    custom.mkdir()
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root,
+                 route_type_dirs={"loras": str(custom)})
+    a.api.get_model = Mock(return_value={"id": 456, "name": "Demo Model", "type": "LORA"})
+    a.api.get_model_version = Mock(return_value=version_for([LORA_FILE]))
+    item, task = enqueue(a)
+    assert item["ok"] and task is not None
+    expect = gnest(str(custom), "", "Demo Model")
+    assert task.info["routed_dir"] == expect
+    assert task.info["route_source"] == "type"
+    assert os.path.isdir(expect)
+    assert not os.path.isdir(os.path.join(root, "loras"))
+    vae_file = {"id": 3, "name": "demo_vae.safetensors", "type": "VAE", "sizeKB": 1000,
+                "downloadUrl": "https://civitai.com/api/download/models/123?fileId=3",
+                "hashes": {"SHA256": "3" * 64}}
+    dest, reason, source = a._route_dest_dir({"id": 456, "name": "Demo VAE", "type": "VAE"},
+                                             version_for([vae_file]), vae_file, "demo_vae")
+    assert dest == gnest(root, "vae", "Demo VAE"), reason
+    assert source == "type"
+
+
+def test_route_type_dirs_missing_override_dir_does_not_fall_back(tmp_path):
+    """覆盖目录不可用时该类型不分流：绝不悄悄落回旧位置（旧位置存在也不行）。"""
+    root = comfy_root(tmp_path, "loras")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root,
+                 route_type_dirs={"loras": str(tmp_path / "gone")})
+    dest, reason, source = a._route_dest_dir({"type": "LORA", "name": "Demo Model"},
+                                             version_for([LORA_FILE]), LORA_FILE, "demo")
+    assert dest is None and source == "type_dir"
+    assert "指定目录不可用" in reason
+
+
+def test_route_type_dirs_override_dir_is_scanned_as_model_root(tmp_path):
+    root = comfy_root(tmp_path)
+    custom = tmp_path / "E_loras"
+    custom.mkdir()
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root,
+                 route_type_dirs={"loras": str(custom)})
+    roots = [os.path.normcase(os.path.abspath(r)) for r in a._models_roots()]
+    assert os.path.normcase(os.path.abspath(str(custom))) in roots
+    with_status = [os.path.normcase(os.path.abspath(r["path"]))
+                   for r in a._model_roots_with_status()]
+    assert os.path.normcase(os.path.abspath(str(custom))) in with_status
+
+
+def test_route_type_dirs_owner_guard_reads_override_dir(tmp_path):
+    """归属守卫也要看覆盖目录里的窝：别人的窝另开带模型 ID 的窝，绝不合流。"""
+    root = comfy_root(tmp_path)
+    custom = tmp_path / "E_loras"
+    custom.mkdir()
+    nest = custom / model_routing.bundle_name_for("Same Name", "")
+    nest.mkdir()
+    (nest / "old.civitai.info").write_text(json.dumps({"modelId": 111}), encoding="utf-8")
+    a = make_app(tmp_path, route_by_type=True, comfyui_models_root=root,
+                 route_type_dirs={"loras": str(custom)})
+    dest, reason, _ = a._route_dest_dir({"id": 222, "name": "Same Name", "type": "LORA"},
+                                        version_for([LORA_FILE]), LORA_FILE, "demo")
+    assert dest == str(custom / (model_routing.bundle_name_for("Same Name", "") + "_222")), reason
+    assert nest.is_dir()
+
+
 # ---------------------------------------------------------------- 关闭态＝回归护栏
 
 def test_disabled_routing_keeps_pre_change_destination(tmp_path):

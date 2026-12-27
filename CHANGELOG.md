@@ -1,8 +1,16 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.15.0）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.16.0）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.15.0），Chrome 2.11.1 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.16.0），Chrome 2.11.1 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## v2.16.0：社区 Gallery 精选归档 · 按类型覆盖落点目录（2026-12-28）
+
+> 桌面端 2.15.0 → 2.16.0；Chrome 扩展保持 2.11.1、Firefox 扩展保持 1.9.3，固定扩展 ID/key 不变。升级前请退出旧版桌面程序并替换 EXE；不改变模型文件、配置、任务与历史。
+
+- **社区 Gallery 精选归档**：下载完成后自动抓取该模型的社区 Gallery（tRPC `image.getInfinite`，按点赞排序 `Most Reactions` / `AllTime`，`browsingLevel=31` 全部 NSFW 放行）：按点赞顺序取前 20 个不同作者，每个作者在该模型/版本下取前 10 条，图片 + 视频都取；落盘到模型同窝 `<主干>_gallery_001.jpg` / `<主干>_gallery_001.mp4` …，并写 `<主干>_gallery.json` 清单（作者顺序、每条的作者 / 点赞 / 页面链接 / 类型 / 尺寸 / NSFW / 落盘文件 / 状态 / 失败原因）。无 Key、无模型 ID、接口失败、单条下载失败只写 `error.log` 与清单状态，绝不影响下载任务；已存在文件跳过（幂等）；原图超过 `image_max_mb` 回退显示档；视频受 `video_max_mb` 与磁盘余量闸约束；`repair` 重跑收尾时同步执行。新增设置 `archive_gallery`（默认开）、`gallery_top_authors`（20）、`gallery_per_author`（10）、`gallery_include_videos`（是）、`gallery_nsfw_all`（是）；下载收尾阶段表新增 `gallery`。
+- **按类型覆盖落点目录（`route_type_dirs`）**：新增配置 `route_type_dirs`（JSON 对象，如 `{"loras": "E:\\loras"}`）：开启「按类型自动分流」后，列出的类型直接落进指定目录（仍按模型分组 / 一文件一目录），其余类型继续用 ComfyUI 模型根目录；覆盖目录并入模型管理扫描范围；指定目录必须已存在且可写，否则该类型不分流（绝不悄悄落回旧目录）；归属守卫、多文件空间预算探测与自动化落点预测同步使用覆盖目录。设置页新增「按类型覆盖落点目录（JSON）」字段（10 语言 i18n），自动化配置白名单与 schema 同步。
+- **测试与发布**：新增 `tests/test_gallery_archive.py`（21 项）；`tests/test_download_routing.py` 新增 5 项 `route_type_dirs` 用例；`tests/test_postprocess_visibility.py` 阶段表更新；i18n 10 语言 × 1166 key；本地化门禁与符号地图通过；全量 pytest 通过；桌面端版本同步 2.16.0，重新构建并替换本机桌面 EXE，六个附件由 `scripts/build_release_assets.py` 从干净提交生成。
 
 ## v2.15.0：新标签页待确认 · 扩展收集模式（2026-12-27）
 
