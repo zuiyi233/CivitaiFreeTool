@@ -178,6 +178,44 @@ def parse_image_ref(ref):
     return None
 
 
+# ------------------------------------------------------------------ 纯函数：NSFW / 生成参数判定
+_NSFW_LEVEL_BITS = {
+    "none": 1, "pg": 1, "soft": 2, "pg13": 2,
+    "mature": 4, "r": 4, "x": 8, "xx": 16, "xxx": 16,
+}
+_GEN_META_KEYS = ("prompt", "negativePrompt", "Model", "seed", "steps", "cfgScale",
+                  "sampler", "scheduler", "resources", "comfy", "workflow", "Size",
+                  "VAE", "Clip skip", "Denoising strength", "Hires upscale")
+
+
+def nsfw_bits(item):
+    """C 站 item 的 NSFW 位值：优先 browsingLevel（int），其次 nsfwLevel（int 或字符串）。
+
+    实测 /api/v1/images 的 nsfwLevel 是 "None"/"Soft"/"Mature"/"X" 字符串，
+    旧实现直接塞进 INTEGER 列会被 _db_int 吞成 0，导致 nsfw=hide 永远挡不住。
+    """
+    if not isinstance(item, dict):
+        return 0
+    for key in ("browsingLevel", "nsfwLevel"):
+        value = item.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    text = str(item.get("nsfwLevel") or "").strip().lower()
+    return _NSFW_LEVEL_BITS.get(text, 0)
+
+
+def has_generation_meta(item):
+    """item.meta 里是否有可用的生成参数（prompt/Model/seed/...）；None/空 dict 不算。"""
+    gen = item.get("meta") if isinstance(item, dict) else None
+    if not isinstance(gen, dict) or not gen:
+        return False
+    for key in _GEN_META_KEYS:
+        value = gen.get(key)
+        if value not in (None, "", [], {}):
+            return True
+    return False
+
+
 # ------------------------------------------------------------------ 纯函数：localPath 分支幂等键
 LOCAL_ID_BASE = 9_000_000_000_000_000    # localPath 派生 id 段起点（16 位、9 开头）
 LOCAL_ID_SPAN = 1_000_000_000_000_000    # 段宽 1e15：sha1 64bit 取模后落 [9e15, 1e16)

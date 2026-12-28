@@ -42,6 +42,10 @@ class FakeApi(webui.Api):
         self.started.append("move-rollback")
         return {"ok": True, "msg": "回滚"}
 
+    def reference_import_user_start(self, body):
+        self.started.append(("reference_import", body))
+        return {"ok": True, "started": True, "job_id": "new-5"}
+
 
 class JobRecoveryApiTests(unittest.TestCase):
     def setUp(self):
@@ -87,6 +91,24 @@ class JobRecoveryApiTests(unittest.TestCase):
             self.assertTrue(out["ok"], (job["kind"], out))
         self.assertEqual(api.started, ["enrich_start", "trial", "trial-resume:t-old",
                                        "move-resume", "move-rollback"])
+
+    def test_restart_replays_reference_import(self):
+        job = self.store.create("reference_import", "ref", 1, status="running",
+                                meta={"username": "6vidit9", "collection": "风景",
+                                      "nsfw": "safe", "max_count": 20})
+        self.store.mark_interrupted()
+        api = FakeApi(self.store)
+        out = api.job_restart(job["id"])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(api.started, [("reference_import", {
+            "author": "6vidit9", "collection": "风景", "nsfw": "safe", "max_count": 20})])
+
+    def test_resume_info_reference_import(self):
+        self.assertEqual(job_store.resume_info("reference_import", {"username": "6vidit9"}),
+                         (True, "replay", "按上次作者重新扫描；已入库的图片会跳过"))
+        ok, mode, _msg = job_store.resume_info("reference_import", {})
+        self.assertFalse(ok)
+        self.assertEqual(mode, "discard")
 
     def test_restart_rejects_non_resumable_kind(self):
         job = self.store.create("trial", "trial", 1, status="paused")

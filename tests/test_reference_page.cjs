@@ -57,6 +57,7 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
       // 不同的值来证明前端真的在消费 facets 而不是自己数。
       facets:{all:{Pony:2,Illustrious:1},1:{Pony:2},2:{Illustrious:1}},
       nextColId:9, dupCreate:false,
+      importState:null, importFinish:false, importBusy:false, importCalls:[],
     };
     const parseBody=(init)=>{try{return JSON.parse((init&&init.body)||'{}');}catch(e){return {};}};
     window.__refApi=async(pathname,params,i)=>{
@@ -114,6 +115,31 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
         F.items=F.items.filter(r=>r.image_id!==Number(body.imageId));
         F.saved.delete(Number(body.imageId));
         return {ok:true};
+      }
+      if(pathname==='/api/reference/import-user'){
+        const body=parseBody(i);
+        F.importCalls.push({kind:'start',body});
+        if(String(body.author||'').includes('bad'))return {ok:false,reason:'bad_author',msg:'无法识别作者链接或用户名'};
+        if(F.importBusy)return {ok:false,reason:'busy',msg:'已有参考图导入任务在运行'};
+        F.importFinish=false;
+        F.importState={running:true,job_id:'job-9',username:'6vidit9',collection:body.collection||'未分类',nsfw:body.nsfw||'all',max_count:Number(body.max_count)||0,total:0,done:0,pages:1,scanned:3,saved:1,skipped:1,failed:0,no_meta:0,processed:2,msg:'',error:'',error_code:'',cancelled:false,failures:[],last_error:'',result:{},root:'D:/CFT/references',free_bytes:5*1024*1024*1024};
+        return {ok:true,started:true,job_id:'job-9',queued:false,root:'D:/CFT/references',free_bytes:5*1024*1024*1024,username:'6vidit9',collection:body.collection||'未分类',max_count:Number(body.max_count)||0,nsfw:body.nsfw||'all'};
+      }
+      if(pathname==='/api/reference/import-user/state'){
+        F.importCalls.push({kind:'state',params:Object.fromEntries(params)});
+        if(!F.importState)return {ok:true,state:null};
+        let st=Object.assign({},F.importState);
+        if(F.importFinish&&st.running){
+          st=Object.assign(st,{running:false,saved:3,skipped:1,failed:0,no_meta:1,pages:2,scanned:6,processed:4,done:3,result:{saved:3,skipped:1,failed:0,no_meta:1,pages:2,scanned:6,cancelled:false,error:''}});
+          F.importState=st;
+        }
+        return {ok:true,state:st};
+      }
+      if(pathname==='/api/reference/import-user/cancel'){
+        F.importCalls.push({kind:'cancel',body:parseBody(i)});
+        if(!F.importState||!F.importState.running)return {ok:false,msg:'没有正在运行的参考图导入任务'};
+        F.importState=Object.assign({},F.importState,{running:false,cancelled:true,saved:1,result:{saved:1,skipped:1,failed:0,no_meta:0,pages:1,scanned:3,cancelled:true,error:''}});
+        return {ok:true,msg:'已请求停止；当前下载完成后停止'};
       }
       return {ok:false,msg:'fixture: unknown endpoint '+pathname};
     };
@@ -566,6 +592,44 @@ let passed=0;function ok(s){console.log('OK '+s);passed++;}
   assert(mapped.noMeta.includes('扩展徽章'),'reason=no_meta 映射指路文案：'+mapped.noMeta);
   await page.locator('#refImportClose').click();
   ok('导入文案：成功行回显文件名，no_meta/英文报错映射中文并指路扩展徽章');
+
+  // ===== 按作者批量导入：空输入/坏作者/启动参数/进度/完成/停止 =====
+  await page.locator('#refImportBtn').click();
+  await page.waitForFunction(()=>!document.getElementById('refImportDialog').hidden,null,{timeout:5000});
+  assert(await page.evaluate(()=>!!document.querySelector('#refAuthorInput')&&!!document.querySelector('#refAuthorRun')&&!!document.querySelector('#refAuthorNsfw')),'作者导入区块存在');
+  await page.locator('#refAuthorRun').click();
+  await page.waitForFunction(()=>document.getElementById('refAuthorStat').textContent==='请先填写作者主页链接或用户名',null,{timeout:5000});
+  await page.fill('#refAuthorInput','https://example.com/user/bad');
+  await page.locator('#refAuthorRun').click();
+  await page.waitForFunction(()=>document.getElementById('refAuthorStat').textContent==='无法识别作者链接或用户名',null,{timeout:5000});
+  await page.fill('#refAuthorInput','https://civitai.com/user/6vidit9');
+  await page.selectOption('#refAuthorNsfw','safe');
+  await page.fill('#refAuthorMax','5');
+  await page.locator('#refAuthorRun').click();
+  await page.waitForFunction(()=>window.__refFixtures.importCalls.some(c=>c.kind==='start'&&c.body.author==='https://civitai.com/user/6vidit9'),null,{timeout:5000});
+  const authorStart=await page.evaluate(()=>window.__refFixtures.importCalls.find(c=>c.kind==='start'&&c.body.author==='https://civitai.com/user/6vidit9').body);
+  assert.equal(authorStart.nsfw,'safe');
+  assert.equal(authorStart.max_count,5);
+  assert.equal(authorStart.collection,'');
+  await page.waitForFunction(()=>/已保存 1 · 跳过 1 · 出错 0 · 已扫描 3（第 1 页）/.test(document.getElementById('refAuthorStat').textContent),null,{timeout:5000});
+  const runningUi=await page.evaluate(()=>({runDisabled:document.getElementById('refAuthorRun').disabled,stopHidden:document.getElementById('refAuthorStop').hidden,space:document.getElementById('refAuthorSpace').textContent}));
+  assert.equal(runningUi.runDisabled,true,'运行中禁用开始按钮');
+  assert.equal(runningUi.stopHidden,false,'运行中显示停止按钮');
+  assert(runningUi.space.includes('5.0 GB'),'显示磁盘剩余空间：'+runningUi.space);
+  await page.evaluate(()=>{window.__refFixtures.importFinish=true;});
+  await page.waitForFunction(()=>/完成：已保存 3 · 跳过 1 · 出错 0 · 无参数 1（共 2 页）/.test(document.getElementById('refAuthorStat').textContent),null,{timeout:8000});
+  const doneUi=await page.evaluate(()=>({runDisabled:document.getElementById('refAuthorRun').disabled,stopHidden:document.getElementById('refAuthorStop').hidden}));
+  assert.equal(doneUi.runDisabled,false,'完成后恢复开始按钮');
+  assert.equal(doneUi.stopHidden,true,'完成后收起停止按钮');
+  await page.locator('#refAuthorRun').click();
+  await page.waitForFunction(()=>window.__refFixtures.importCalls.filter(c=>c.kind==='start').length>=3,null,{timeout:5000});
+  await page.waitForFunction(()=>!document.getElementById('refAuthorStop').hidden,null,{timeout:5000});
+  await page.locator('#refAuthorStop').click();
+  await page.waitForFunction(()=>/已停止：已保存 1 · 跳过 1 · 出错 0/.test(document.getElementById('refAuthorStat').textContent),null,{timeout:8000});
+  const cancelCall=await page.evaluate(()=>window.__refFixtures.importCalls.find(c=>c.kind==='cancel'));
+  assert(cancelCall&&cancelCall.body.jobId==='job-9','停止请求带 jobId：'+JSON.stringify(cancelCall));
+  await page.locator('#refImportClose').click();
+  ok('按作者批量导入：空输入/坏作者/启动参数/进度/完成/停止全链路');
 
   // ===== 窗口模式（非 http/https）：refApi 与缩略图 URL 拼桥绝对地址 =====
   const bridge=await page.evaluate(()=>{

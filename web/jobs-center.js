@@ -15,6 +15,7 @@
     scan_models: t("jobs.kind.scan"), storage_scan: t("jobs.kind.storage"),
     storage_move: t("jobs.kind.move"), enrich: t("jobs.kind.enrich"),
     trial: t("jobs.kind.trial"),
+    reference_import: t("jobs.kind.referenceImport"),
   });
   const statusLabel = (s) => t("jobs.status." + (["queued", "running", "paused", "done", "failed", "cancelled", "interrupted"].includes(s) ? s : "failed"));
   const fmtTime = (ts) => {

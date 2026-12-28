@@ -1,8 +1,19 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.16.3）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.17.0）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.16.3），Chrome 2.11.1 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.17.0），Chrome 2.11.1 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## v2.17.0：按作者批量导入参考图（2026-12-28）
+
+> 桌面端 2.16.3 → 2.17.0；Chrome 扩展保持 2.11.1、Firefox 扩展保持 1.9.3，固定扩展 ID/key 不变。升级前请退出旧版桌面程序并替换 EXE；不改变模型文件、配置、任务与历史。
+
+- **按作者批量导入参考图**：参考图导入弹层新增「按作者批量导入」区块，支持 C 站作者主页链接（`civitai.com` / `civitai.red` 的 `/user/<name>`）、`@用户名` 或裸用户名；分页调用 `/api/v1/images`（`limit=200`、`sort=Newest`、`period=AllTime`、`type=image`、`withMeta=true`、`nsfw=X`、`browsingLevel=31`、cursor 翻页），只导入图片、不导入视频；NSFW 过滤提供「包含 NSFW（全部）/ 仅安全（隐藏 R+）」；`max_count` 只计新保存张数（0 = 全部），已入库图片跳过；每张图复用参考图库三级目录、sidecar 与 sqlite 登记，`extra_json` 记 `pageUrl` 与 `import:"author"`；下载/登记失败清理半成品并记入 `failures`（最多 20 条）与 `last_error`；参考图目录不可写或磁盘剩余 < 200MB 拒绝启动，弹层显示参考图目录所在磁盘剩余空间。
+- **后台作业与恢复**：导入作为作业中心长任务（kind `reference_import`，资源 `reference_import` 串行排队），同一时间只允许一个导入任务；支持停止（当前下载完成后停）与取消；重启后 `job_restart` 按上次 `username/collection/nsfw/max_count` 重放，已入库图片跳过；`job_store.resume_info` 返回 replay 说明。
+- **NSFW 位值修正**：`reference_library.nsfw_bits` 优先 `browsingLevel` 整数，其次 `nsfwLevel` 整数或字符串（None/PG=1、Soft/PG13=2、Mature/R=4、X=8、XX/XXX=16）；修复旧实现把字符串 `nsfwLevel` 吞成 0 导致 `nsfw=hide` 挡不住的问题；单图保存与批量导入共用同一口径；`has_generation_meta` 统一判定 `meta` 是否有可用生成参数。
+- **HTTP 端点**：新增 `POST /api/reference/import-user`、`GET /api/reference/import-user/state?jobId=`、`POST /api/reference/import-user/cancel`（桥 `_REFERENCE_ENDPOINTS` 分发）；契约 `docs/reference-library-contract.md` 更新为 11 个端点并新增 5.2 节。
+- **界面与本地化**：导入弹层标题改为「导入参考图」，新增作者导入区块（输入框、NSFW 下拉、最多张数、磁盘剩余提示、开始/停止按钮、状态行）；新增 `reference.importDialog.title`、`reference.importAuthor.*` 与 `jobs.kind.referenceImport` 共 35 个 key，10 语言词条与占位符一致；`web/jobs-center.js` 增加 `reference_import` 标签；本地化门禁 0 新增。
+- **测试与发布**：新增 `tests/test_reference_import.py`（17 例：作者链接解析、NSFW 位值/过滤、生成参数判定、分页/跳过/上限/失败清理/取消/API 错误映射）；`tests/test_reference_bridge.py` 新增 1 个桥分发用例与 4 个真实链路用例（共 35 例）；`tests/test_reference_page.cjs` 新增作者导入全链路用例（36 例）；`tests/test_job_recovery_api.py` 新增 `reference_import` 重放与 `resume_info` 用例；i18n 10 语言 × 1204 key；本地化门禁与符号地图通过；全量 `python -m pytest tests test_browser_bridge.py -q` 通过（`tests/test_plugin_testrun.py` 因仓库缺少 `test_templates` 模块在收集阶段失败，为既有问题，未纳入本次改动）；真实 API 小样本（6vidit9，3 张）导入临时目录验证通过；桌面端版本同步 2.17.0，重新构建并替换本机桌面 EXE，六个附件由 `scripts/build_release_assets.py` 从干净提交生成。
 
 ## 插件 0.11.0 / 0.6.0：Gallery 预览 · 参考图库用例 · 付费提示 · output 元数据（2026-12-28）
 

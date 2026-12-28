@@ -21,7 +21,7 @@ import uuid
 
 import webview
 
-APP_VERSION = "2.16.3"
+APP_VERSION = "2.17.0"
 
 # 模型扫描快照：只缓存展示行，启动先画旧快照，再由脏位后台校准。
 # 它不是状态备份，删掉只会让下一次进入模型页重新全量扫描。
@@ -318,6 +318,7 @@ import saved_searches
 import search_tools
 import model_filters
 import reference_library
+import reference_import
 from gui import (_download_image, _recycle_to_trash, _text_to_rules, _rules_to_text,
                  _folder_visible, _friendly_api_error)
 
@@ -7660,7 +7661,7 @@ class Api(related_api.RelatedApiMixin):
             # deadline 文案按调用方区分（契约 v1.1 第 4 条）：参考图保存没有补帧那套续扫兜底
             return {"ok": False, "msg": _image_download_note(note, self.cfg,
                                                              deadline_note="保存超时，请重试")}
-        has_meta = 1 if meta else 0
+        has_meta = 1 if reference_library.has_generation_meta(meta) else 0
         ens = lib.ensure_collection(collection_name)
         collection_name = ens.get("name") or collection_name   # 名字可能被 sanitize 微调
         try:
@@ -7678,7 +7679,7 @@ class Api(related_api.RelatedApiMixin):
             "height": (meta or {}).get("height"), "seed": params.get("seed"),
             "steps": params.get("steps"), "cfg": params.get("cfg"), "sampler": params.get("sampler"),
             "username": (meta or {}).get("username"), "post_id": (meta or {}).get("postId"),
-            "source_url": url, "nsfw": (meta or {}).get("nsfwLevel"),
+            "source_url": url, "nsfw": reference_library.nsfw_bits(meta),
             "created_at": (meta or {}).get("createdAt"),
             "saved_at": reference_library.now_stamp(saved_ts), "has_meta": has_meta,
             "extra_json": json.dumps(extra, ensure_ascii=False),
@@ -7771,6 +7772,131 @@ class Api(related_api.RelatedApiMixin):
             return {"ok": False, "msg": "参考图不存在或无法解码"}
         return {"ok": True, "dataUri": "data:image/jpeg;base64,"
                                        + base64.b64encode(data).decode("ascii")}
+
+    # ---------------- 按作者批量导入参考图（作业中心长任务） ----------------
+    def reference_import_user_start(self, body):
+        """POST /api/reference/import-user：按 C 站作者批量导入参考图。
+
+        body: {author, collection?, nsfw?("all"|"safe"), max_count?}
+        返回 {ok, started, job_id, queued, root, free_bytes, username, collection, max_count, nsfw}。
+        同一时间只允许一个导入任务（job_scheduler 资源 reference_import 串行排队）。
+        """
+        body = body if isinstance(body, dict) else {}
+        username = reference_import.parse_author_ref(
+            body.get("author") or body.get("username") or body.get("url"))
+        if not username:
+            return {"ok": False, "reason": "bad_author", "msg": "无法识别作者链接或用户名"}
+        collection = str(body.get("collection") or "").strip()
+        nsfw_mode = str(body.get("nsfw") or "all").strip().lower()
+        if nsfw_mode not in reference_import.NSFW_MODES:
+            nsfw_mode = "all"
+        try:
+            max_count = max(0, int(body.get("max_count") or 0))
+        except (TypeError, ValueError):
+            max_count = 0
+        max_count = min(max_count, 200000)
+        current = getattr(self, "_reference_import_state", None)
+        if isinstance(current, dict) and current.get("running"):
+            return {"ok": False, "reason": "busy", "msg": "已有参考图导入任务在运行"}
+        root = self._reference_root()
+        try:
+            os.makedirs(root, exist_ok=True)
+            free = int(shutil.disk_usage(root).free)
+        except OSError as exc:
+            return {"ok": False, "reason": "root_unwritable",
+                    "msg": "参考图目录不可写: %s" % str(exc)[:120]}
+        if free < reference_import.MIN_FREE_BYTES:
+            return {"ok": False, "reason": "low_disk", "free_bytes": free,
+                    "msg": "参考图目录所在磁盘剩余空间不足 200MB"}
+        collection_name = reference_library.sanitize_name(
+            collection, reference_library.UNFILED_COLLECTION) or reference_library.UNFILED_COLLECTION
+        state = {"running": True, "job_id": "", "username": username,
+                 "collection": collection_name, "nsfw": nsfw_mode, "max_count": max_count,
+                 "total": max_count if max_count > 0 else 0, "done": 0, "pages": 0,
+                 "scanned": 0, "saved": 0, "skipped": 0, "failed": 0, "no_meta": 0,
+                 "processed": 0, "msg": "正在读取作者图片列表…", "error": "",
+                 "error_code": "", "cancelled": False, "failures": [], "last_error": "",
+                 "result": {}, "root": root, "free_bytes": free}
+        self._reference_import_state = state
+        cancel = threading.Event()
+        self._reference_import_cancel = cancel
+        lock = threading.Lock()
+        meta = {"username": username, "collection": collection, "nsfw": nsfw_mode,
+                "max_count": max_count, "resumable": True,
+                "resume_hint": "按上次作者重新扫描；已入库的图片会跳过"}
+        job_id, queued, _acquired = self._job_gate_start(
+            "reference_import", "reference_import", "参考图导入 · %s" % username,
+            state["total"], state, meta)
+        state["job_id"] = job_id
+        state["queued"] = queued
+
+        def work():
+            if job_id and not self._job_gate_wait("reference_import", job_id, state):
+                state["running"] = False
+                state["cancelled"] = True
+                state["msg"] = "已取消排队"
+                self._job_gate_finish("reference_import", job_id, "cancelled", state["msg"])
+                return
+            try:
+                client = civitai_api.CivitaiAPI(
+                    self.cfg.get("api_key", ""), timeout=30,
+                    proxy=self.cfg.get("proxy_address") if self.cfg.get("proxy_enabled") else None,
+                    verify=self.cfg.get("ssl_verify", True),
+                    site_base=self.cfg.get("site_domain", ""))
+                reference_import.import_author(
+                    client, self._reference_lib(), root, username,
+                    collection=collection, nsfw_mode=nsfw_mode, max_count=max_count,
+                    download=self._reference_download, state=state, lock=lock,
+                    cancel=cancel,
+                    pause_wait=(lambda: self._job_pause_wait(job_id)) if job_id else None,
+                    workers=reference_import.DEFAULT_WORKERS)
+            except Exception as exc:
+                with lock:
+                    state["running"] = False
+                    state["error"] = str(exc)[:200]
+                    state["error_code"] = "internal"
+                    state["msg"] = "导入出错"
+            finally:
+                state["running"] = False
+                if job_id:
+                    status = ("cancelled" if state.get("cancelled") else
+                              "failed" if state.get("error") else "done")
+                    self._job_gate_finish("reference_import", job_id, status,
+                                          state.get("msg") or "", state.get("error") or "")
+
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True, "started": True, "job_id": job_id, "queued": queued,
+                "root": root, "free_bytes": free, "username": username,
+                "collection": collection_name, "max_count": max_count, "nsfw": nsfw_mode}
+
+    def reference_import_user_state(self, jobId=""):
+        """GET /api/reference/import-user/state?jobId=：返回当前导入状态与作业快照。"""
+        state = getattr(self, "_reference_import_state", None)
+        out = {"ok": True,
+               "state": reference_import.snapshot(state) if isinstance(state, dict) else None}
+        job_id = str(jobId or "").strip()
+        store = getattr(self, "job_store", None)
+        if not job_id and isinstance(state, dict):
+            job_id = str(state.get("job_id") or "").strip()
+        if job_id and store is not None:
+            job = store.get(job_id)
+            if job:
+                out["job"] = self._job_snapshot(job)
+        return out
+
+    def reference_import_user_cancel(self, body):
+        """POST /api/reference/import-user/cancel：请求停止当前导入（当前下载完成后停）。"""
+        body = body if isinstance(body, dict) else {}
+        job_id = str(body.get("jobId") or body.get("job_id") or "").strip()
+        state = getattr(self, "_reference_import_state", None)
+        if not isinstance(state, dict) or not state.get("running"):
+            return {"ok": False, "msg": "没有正在运行的参考图导入任务"}
+        if job_id:
+            self.job_cancel(job_id)
+        cancel = getattr(self, "_reference_import_cancel", None)
+        if cancel is not None:
+            cancel.set()
+        return {"ok": True, "msg": "已请求停止；当前下载完成后停止"}
 
     # ---------------- 归档桥（Chrome 扩展归档助手用） ----------------
     def archive_config(self):
@@ -13106,6 +13232,11 @@ class Api(related_api.RelatedApiMixin):
         if kind == "trial":
             state = getattr(self, "_trial_state", None) or {}
             return state.get("record")
+        if kind == "reference_import":
+            state = getattr(self, "_reference_import_state", None)
+            if isinstance(state, dict) and str(state.get("job_id") or "") == str((job or {}).get("id") or ""):
+                return state
+            return None
         st = getattr(self, "mm_progress", None)
         if isinstance(st, dict) and str(st.get("job_id") or "") == str(job.get("id")):
             return st
@@ -13200,6 +13331,10 @@ class Api(related_api.RelatedApiMixin):
             ev = getattr(self, "_toolbox_enrich_cancel", None)
             if ev is not None:
                 ev.set()
+        elif kind == "reference_import":
+            ev = getattr(self, "_reference_import_cancel", None)
+            if ev is not None:
+                ev.set()
         return {"ok": True, "msg": "已请求取消；当前步骤返回后停止"}
 
     def job_pause(self, job_id):
@@ -13267,6 +13402,14 @@ class Api(related_api.RelatedApiMixin):
             else:
                 out = self._storage_move_resume({"batch_id": batch_id})
             return bool(out.get("ok")), out.get("msg") or "", out
+        if kind == "reference_import":
+            out = self.reference_import_user_start({
+                "author": meta.get("username") or "",
+                "collection": meta.get("collection") or "",
+                "nsfw": meta.get("nsfw") or "all",
+                "max_count": meta.get("max_count") or 0,
+            })
+            return bool(out.get("ok")), out.get("msg") or ("已重新开始" if out.get("ok") else ""), out
         return False, "这类作业没有可重放的检查点，请放弃后重新发起", {}
 
     def job_restart(self, job_id):

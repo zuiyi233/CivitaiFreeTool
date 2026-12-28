@@ -715,7 +715,7 @@
       <!-- 导入弹层：留在 #page-reference 内，切页即随页面 display:none 消失（与资源库浮层同一约定） -->
       <div class="ref-mask" id="refImportMask" hidden></div>
       <div class="ref-import" id="refImportDialog" role="dialog" aria-modal="true" aria-labelledby="refImportTitle" hidden>
-        <div class="rd-title" id="refImportTitle">粘贴链接导入参考图</div>
+        <div class="rd-title" id="refImportTitle" data-i18n="reference.importDialog.title">导入参考图</div>
         <p class="hint">每行一条：图片链接（civitai.red / civitai.com 的 /images/&lt;id&gt;、带 ?imageId= 的链接）或裸数字 ID。最多 50 行，超出部分不会被提交。</p>
         <textarea class="input ref-import-text" id="refImportText" rows="7" aria-label="图片链接列表，每行一条" placeholder="https://civitai.red/images/123456&#10;123457&#10;https://civitai.com/images/123458?modelVersionId=1"></textarea>
         <div class="ref-import-actions">
@@ -725,6 +725,26 @@
           <span class="hint" id="refImportStat" role="status" aria-live="polite"></span>
         </div>
         <div class="ref-import-rows" id="refImportRows" aria-live="polite"></div>
+        <div class="ref-import-sep" role="separator"></div>
+        <div class="ref-import-author">
+          <div class="ref-import-subtitle" data-i18n="reference.importAuthor.title">按作者批量导入</div>
+          <p class="hint" data-i18n="reference.importAuthor.hint">粘贴 C 站作者主页链接或用户名（如 https://civitai.com/user/6vidit9），按最新顺序抓取该作者的图片并保存为参考图；已存在的图片会跳过，视频不会导入。</p>
+          <div class="ref-import-author-row">
+            <input class="input ref-import-author-input" id="refAuthorInput" type="text" autocomplete="off" data-i18n-placeholder="reference.importAuthor.placeholder" data-i18n-aria-label="reference.importAuthor.placeholder" placeholder="https://civitai.com/user/6vidit9 或 6vidit9"/>
+            <select class="input" id="refAuthorNsfw" data-i18n-aria-label="reference.importAuthor.nsfwLabel" aria-label="NSFW 过滤">
+              <option value="all" data-i18n="reference.importAuthor.nsfwAll">包含 NSFW（全部）</option>
+              <option value="safe" data-i18n="reference.importAuthor.nsfwSafe">仅安全（隐藏 R+）</option>
+            </select>
+            <label class="ref-import-max"><span data-i18n="reference.importAuthor.maxShort">最多张数</span><input class="input" id="refAuthorMax" type="number" min="0" step="1" value="0" data-i18n-aria-label="reference.importAuthor.maxLabel" data-i18n-title="reference.importAuthor.maxLabel" data-i18n-placeholder="reference.importAuthor.maxPlaceholder" aria-label="最多导入张数（0 = 全部）" title="最多导入张数（0 = 全部）" placeholder="0 = 全部"/></label>
+          </div>
+          <p class="hint" data-i18n="reference.importAuthor.collectionHint">导入到当前选中的集合；未选集合则归入「未分类」。</p>
+          <p class="hint ref-import-space" id="refAuthorSpace" hidden></p>
+          <div class="ref-import-actions">
+            <button class="btn btn-primary" id="refAuthorRun" type="button" data-i18n="reference.importAuthor.start">开始按作者导入</button>
+            <button class="btn" id="refAuthorStop" type="button" hidden data-i18n="reference.importAuthor.stop">停止</button>
+            <span class="hint" id="refAuthorStat" role="status" aria-live="polite"></span>
+          </div>
+        </div>
       </div>
     </div>
   </section>

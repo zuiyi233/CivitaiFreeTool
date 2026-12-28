@@ -3050,6 +3050,9 @@ class _Handler(BaseHTTPRequestHandler):
         ("POST", "/api/reference/collections"): "reference_collections_post",
         ("POST", "/api/reference/update"): "reference_update",
         ("POST", "/api/reference/delete"): "reference_delete",
+        ("POST", "/api/reference/import-user"): "reference_import_user_start",
+        ("GET", "/api/reference/import-user/state"): "reference_import_user_state",
+        ("POST", "/api/reference/import-user/cancel"): "reference_import_user_cancel",
     }
 
     def _handle_cover(self, origin):

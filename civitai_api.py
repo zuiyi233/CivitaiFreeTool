@@ -289,6 +289,41 @@ class CivitaiAPI:
             if isinstance(image,dict) and str(image.get('id'))==str(image_id):return image
         return {}
 
+    def get_user_images(self, username, cursor="", limit=200, sort="Newest", period="AllTime",
+                        image_type="image", with_meta=True, browsing_level=BROWSING_LEVEL_ALL,
+                        retries=4):
+        """按作者分页拉取图片（/api/v1/images?username=...）。
+
+        实测（2026-12-28）：limit=200 可用；type=image 排除视频；browsingLevel=31 才放行
+        非 PG 图片（与 get_image_metadata 同口径）；withMeta=true 让旧图直接带生成参数，
+        新图 meta 可能为 null，按接口实际返回说话。sort=Oldest 实测 403，默认 Newest。
+        """
+        name = str(username or "").strip()
+        if not name:
+            raise CivitaiError("作者用户名为空")
+        try:
+            lim = int(limit or 200)
+        except (TypeError, ValueError):
+            lim = 200
+        params = {
+            "username": name,
+            "limit": max(1, min(200, lim)),
+            "sort": str(sort or "Newest"),
+            "period": str(period or "AllTime"),
+            "type": str(image_type or "image"),
+            "withMeta": "true" if with_meta else "false",
+            "nsfw": "X",
+        }
+        try:
+            level = int(browsing_level)
+        except (TypeError, ValueError):
+            level = 0
+        if 1 <= level <= 63:
+            params["browsingLevel"] = str(level)
+        if cursor:
+            params["cursor"] = str(cursor)
+        return self._get("/images", params=params, retries=retries)
+
     # ---------------- tRPC：评论 / 评价（公开 /api/v1 没有这两个能力） ----------------
     def trpc_query(self, procedure, payload):
         """一次 tRPC GET → `{status, data, error}`；**任何情况下都不抛错**（降级由调用方决定文案）。
