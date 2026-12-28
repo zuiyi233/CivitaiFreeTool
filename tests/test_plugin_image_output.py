@@ -133,6 +133,22 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(plain["loras"], [])
         self.assertFalse(self.output.read_meta("missing.png")["ok"])
 
+    def test_read_meta_negative_slot_of_same_node(self):
+        from PIL import Image, PngImagePlugin
+        graph = {
+            "5": {"class_type": "TextEncodeQwenImage21",
+                  "inputs": {"prompt": "只把台灯关掉", "negative_prompt": ""}},
+            "8": {"class_type": "SamplerCustom",
+                  "inputs": {"noise_seed": 9, "cfg": 1.0, "positive": ["5", 0],
+                             "negative": ["5", 1], "sampler": ["6", 0]}},
+        }
+        info = PngImagePlugin.PngInfo()
+        info.add_text("prompt", json.dumps(graph, ensure_ascii=False))
+        Image.new("RGB", (16, 16)).save(self.out / "same.png", pnginfo=info)
+        same = self.output.read_meta("same.png")
+        self.assertEqual(same["prompt"], "只把台灯关掉")
+        self.assertEqual(same["negative"], "")
+
     def test_settings_defaults_and_validation(self):
         cfg = self.state.config()
         self.assertEqual(cfg["output_page_size"], 60)

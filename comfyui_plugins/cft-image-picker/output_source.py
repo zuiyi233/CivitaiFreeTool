@@ -92,16 +92,24 @@ def resolve(rel):
     return full if os.path.isfile(full) else None
 
 
-def _node_text(node):
-    """从文本编码节点里取提示词：CLIPTextEncode 用 text，Qwen 系用 prompt/negative_prompt。"""
+def _node_text(node, slot=None):
+    """从文本编码节点里取提示词：CLIPTextEncode 用 text，Qwen 系用 prompt/negative_prompt。
+
+    slot=1 是同一节点（如 TextEncodeQwenImage21）的负面输出口，只认 negative_prompt。"""
     inputs = node.get("inputs") if isinstance(node, dict) else None
     if not isinstance(inputs, dict):
         return ""
+    if slot == 1 and isinstance(inputs.get("negative_prompt"), str):
+        return inputs["negative_prompt"].strip()
     for key in ("text", "prompt", "negative_prompt"):
         val = inputs.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
     return ""
+
+
+def _link_slot(link):
+    return link[1] if isinstance(link, list) and len(link) > 1 else None
 
 
 def _linked_node(graph, link):
@@ -158,8 +166,9 @@ def read_meta(rel):
     sampler = _sampler_node(graph)
     if sampler is not None:
         inputs = sampler.get("inputs") if isinstance(sampler.get("inputs"), dict) else {}
-        out["prompt"] = _node_text(_linked_node(graph, inputs.get("positive")))
-        out["negative"] = _node_text(_linked_node(graph, inputs.get("negative")))
+        pos_link, neg_link = inputs.get("positive"), inputs.get("negative")
+        out["prompt"] = _node_text(_linked_node(graph, pos_link), _link_slot(pos_link))
+        out["negative"] = _node_text(_linked_node(graph, neg_link), _link_slot(neg_link))
         seed = inputs.get("seed", inputs.get("noise_seed"))
         if isinstance(seed, (int, float)) and not isinstance(seed, bool):
             out["seed"] = int(seed)
