@@ -187,6 +187,102 @@ class SegmentedDownloadTests(unittest.TestCase):
         self.assertIn("SHA256", task.error)
         self.assertFalse(Path(self.root, "model.bin").exists())
 
+    def test_resume_rebalances_remaining_segments_into_more_connections(self):
+        payload = os.urandom(32 * 1024 * 1024)
+        server = _RangeServer(payload)
+        self.addCleanup(server.close)
+        manager = self.manager(connections=4)
+        task = self.task(manager, server.url, hashlib.sha256(payload).hexdigest())
+        with patch.object(downloader, "SEGMENT_MIN_BYTES", 1024 * 1024):
+            thread = threading.Thread(target=manager._download_once, args=(task,))
+            thread.start()
+            deadline = time.time() + 5
+            while time.time() < deadline and task.downloaded < 1024 * 1024:
+                time.sleep(0.02)
+            manager._pause_events[task.id].set()
+            thread.join(10)
+            self.assertEqual(task.status, downloader.ST_PAUSED, task.error)
+            before = len([r for r in server.httpd.requests if r and r not in ("bytes=0-0", "bytes=0-")])
+            self.assertEqual(before, 4, server.httpd.requests)
+            manager.cfg["download_connections_per_file"] = 8
+            manager._pause_events[task.id].clear()
+            manager._download_once(task)
+        self.assertEqual(task.status, downloader.ST_DONE, task.error)
+        self.assertEqual(Path(self.root, "model.bin").read_bytes(), payload)
+        ranged = [r for r in server.httpd.requests if r and r not in ("bytes=0-0", "bytes=0-")]
+        self.assertEqual(len(ranged) - before, 8, ranged)
+
+    def test_rebalance_segments_splits_only_incomplete_and_keeps_bytes(self):
+        manager = self.manager(connections=8)
+        tmp = os.path.join(self.root, "model.bin.part")
+        meta_path = tmp + ".meta"
+        total = 40 * 1024 * 1024
+        ranges = [(0, 10 * 1024 * 1024 - 1), (10 * 1024 * 1024, 20 * 1024 * 1024 - 1),
+                  (20 * 1024 * 1024, 30 * 1024 * 1024 - 1), (30 * 1024 * 1024, total - 1)]
+        existing = [10 * 1024 * 1024, 3 * 1024 * 1024, 0, 0]
+        for index, size in enumerate(existing):
+            with open(downloader.Downloader._segment_path(tmp, index), "wb") as f:
+                f.write(b"\x01" * size)
+        downloader.Downloader._write_part_meta(meta_path, {
+            "v": 2, "mode": "seg", "total": total, "ranges": [list(r) for r in ranges],
+            "url_sha": "x", "expected_sha256": "", "etag": "", "last_modified": "", "updated_at": 0})
+        with patch.object(downloader, "SEGMENT_MIN_BYTES", 1024 * 1024):
+            new_ranges, new_existing = manager._rebalance_segments(tmp, meta_path, total, ranges, existing)
+        self.assertEqual(len(new_ranges), 8)
+        self.assertEqual(new_ranges[0], ranges[0])
+        self.assertEqual(new_ranges[-1][1], total - 1)
+        cursor = 0
+        for start, end in new_ranges:
+            self.assertEqual(start, cursor)
+            self.assertLessEqual(start, end)
+            cursor = end + 1
+        self.assertEqual(cursor, total)
+        self.assertEqual(new_existing[0], existing[0])
+        self.assertEqual(new_existing[1], existing[1])
+        self.assertEqual(sum(new_existing), sum(existing))
+        self.assertEqual(os.path.getsize(downloader.Downloader._segment_path(tmp, 1)), existing[1])
+        self.assertFalse(os.path.exists(downloader.Downloader._segment_path(tmp, 2)))
+        meta = downloader.Downloader._read_part_meta(meta_path)
+        self.assertEqual([tuple(r) for r in meta["ranges"]], new_ranges)
+        self.assertEqual(meta["total"], total)
+
+    def test_rebalance_skips_when_remaining_below_segment_floor(self):
+        manager = self.manager(connections=8)
+        tmp = os.path.join(self.root, "model.bin.part")
+        meta_path = tmp + ".meta"
+        total = 40 * 1024 * 1024
+        ranges = [(0, 10 * 1024 * 1024 - 1), (10 * 1024 * 1024, 20 * 1024 * 1024 - 1),
+                  (20 * 1024 * 1024, 30 * 1024 * 1024 - 1), (30 * 1024 * 1024, total - 1)]
+        existing = [10 * 1024 * 1024, 10 * 1024 * 1024, 10 * 1024 * 1024, 9 * 1024 * 1024]
+        for index, size in enumerate(existing):
+            with open(downloader.Downloader._segment_path(tmp, index), "wb") as f:
+                f.write(b"\x01" * size)
+        new_ranges, new_existing = manager._rebalance_segments(tmp, meta_path, total, ranges, existing)
+        self.assertEqual(new_ranges, ranges)
+        self.assertEqual(new_existing, existing)
+        self.assertEqual(os.path.getsize(downloader.Downloader._segment_path(tmp, 3)), existing[3])
+
+    def test_rebalance_rolls_back_when_meta_write_fails(self):
+        manager = self.manager(connections=8)
+        tmp = os.path.join(self.root, "model.bin.part")
+        meta_path = tmp + ".meta"
+        total = 40 * 1024 * 1024
+        ranges = [(0, 10 * 1024 * 1024 - 1), (10 * 1024 * 1024, 20 * 1024 * 1024 - 1),
+                  (20 * 1024 * 1024, 30 * 1024 * 1024 - 1), (30 * 1024 * 1024, total - 1)]
+        existing = [10 * 1024 * 1024, 3 * 1024 * 1024, 0, 0]
+        for index, size in enumerate(existing):
+            with open(downloader.Downloader._segment_path(tmp, index), "wb") as f:
+                f.write(b"\x01" * size)
+        with patch.object(downloader, "SEGMENT_MIN_BYTES", 1024 * 1024), \
+                patch.object(downloader.Downloader, "_write_part_meta", staticmethod(lambda *a, **k: False)):
+            new_ranges, new_existing = manager._rebalance_segments(tmp, meta_path, total, ranges, existing)
+        self.assertEqual(new_ranges, ranges)
+        self.assertEqual(new_existing, existing)
+        for index, size in enumerate(existing):
+            path = downloader.Downloader._segment_path(tmp, index)
+            self.assertEqual(os.path.getsize(path), size)
+        self.assertFalse(os.path.exists(downloader.Downloader._segment_path(tmp, 4)))
+
     def test_cancel_cleanup_removes_segments_only(self):
         payload = os.urandom(32 * 1024 * 1024)
         server = _RangeServer(payload)

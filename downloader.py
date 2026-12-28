@@ -761,8 +761,9 @@ class Downloader:
                         os.unlink(tmp)
                     except OSError:
                         pass
+            return True
         except OSError:
-            pass
+            return False
 
     def _retire_partial(self, tmp, reason):
         """把不能安全续传的 .part（以及分段文件）改名留档（不删除），并清掉 meta。"""
@@ -2097,6 +2098,128 @@ class Downloader:
             except OSError:
                 pass
 
+    def _rebalance_segments(self, tmp, meta_path, total, ranges, existing):
+        """续传时把剩余分段重新均分到更多连接。
+
+        分段下载的尾部只剩 1–2 个连接时，速度会掉到单连接水平（慢代理下尤其明显）。
+        每次进入分段下载（含暂停后继续）时，把未完成分段的剩余字节按比例切成更多段，
+        直到用满 connections_per_file（每段至少 SEGMENT_MIN_BYTES）。已下载的字节留在
+        原分段文件里成为新分段的第一段；重排或写 meta 失败则保持原计划不动。
+        """
+        want = min(SEGMENT_MAX_CONNECTIONS, self._connections_per_file())
+        if want < 2 or len(ranges) >= want:
+            return ranges, existing
+        incomplete = [i for i, (start, end) in enumerate(ranges)
+                      if existing[i] < end - start + 1]
+        if not incomplete or len(incomplete) >= want:
+            return ranges, existing
+        remaining = sum((ranges[i][1] - ranges[i][0] + 1) - existing[i] for i in incomplete)
+        complete = len(ranges) - len(incomplete)
+        target = min(want - complete, remaining // SEGMENT_MIN_BYTES)
+        if target <= len(incomplete):
+            return ranges, existing
+        shares = self._rebalance_shares(ranges, existing, incomplete, remaining, target)
+        new_ranges, sources = [], []
+        for i, (start, end) in enumerate(ranges):
+            expected = end - start + 1
+            have = existing[i]
+            k = shares.get(i, 1)
+            if k <= 1:
+                new_ranges.append((start, end))
+                sources.append(i)
+                continue
+            base, extra = divmod(expected - have, k)
+            cursor = start
+            for j in range(k):
+                part = base + (1 if j < extra else 0)
+                if j == 0:
+                    new_ranges.append((start, start + have + part - 1))
+                    sources.append(i)
+                    cursor = start + have + part
+                else:
+                    new_ranges.append((cursor, cursor + part - 1))
+                    sources.append(None)
+                    cursor += part
+        if not self._apply_segment_layout(tmp, len(ranges), sources):
+            return ranges, existing
+        meta = self._read_part_meta(meta_path)
+        meta.update({"v": 2, "mode": "seg", "total": total,
+                     "ranges": [list(r) for r in new_ranges], "updated_at": int(time.time())})
+        if not self._write_part_meta(meta_path, meta):
+            back = [None] * len(ranges)
+            for j, src in enumerate(sources):
+                if src is not None:
+                    back[src] = j
+            self._apply_segment_layout(tmp, len(new_ranges), back)
+            return ranges, existing
+        new_existing = [existing[src] if src is not None else 0 for src in sources]
+        return new_ranges, new_existing
+
+    @staticmethod
+    def _rebalance_shares(ranges, existing, incomplete, remaining, target):
+        """按剩余字节比例把 target 个分段分给未完成分段（每段至少 1 个）。"""
+        shares = {}
+        for i in incomplete:
+            rem = (ranges[i][1] - ranges[i][0] + 1) - existing[i]
+            shares[i] = max(1, int(round(target * rem / float(remaining))))
+        while sum(shares.values()) > target:
+            i = max(shares, key=lambda k: shares[k])
+            if shares[i] <= 1:
+                break
+            shares[i] -= 1
+        while sum(shares.values()) < target:
+            i = max(shares, key=lambda k: ((ranges[k][1] - ranges[k][0] + 1) - existing[k])
+                                           / float(shares[k]))
+            shares[i] += 1
+        return shares
+
+    def _apply_segment_layout(self, tmp, old_count, sources):
+        """把旧分段文件按 sources（新下标 → 旧下标或 None）重排；失败回滚并返回 False。"""
+        temps = {}
+        try:
+            for i in range(old_count):
+                path = self._segment_path(tmp, i)
+                if os.path.isfile(path):
+                    temp = path + ".rebal"
+                    os.replace(path, temp)
+                    temps[i] = temp
+        except OSError:
+            for i, temp in temps.items():
+                try:
+                    os.replace(temp, self._segment_path(tmp, i))
+                except OSError:
+                    pass
+            return False
+        placed = {}
+        try:
+            for j, src in enumerate(sources):
+                dst = self._segment_path(tmp, j)
+                if src is not None and src in temps:
+                    os.replace(temps[src], dst)
+                    placed[j] = src
+                    temps.pop(src, None)
+                elif os.path.isfile(dst):
+                    os.unlink(dst)
+        except OSError:
+            for j, src in placed.items():
+                try:
+                    os.replace(self._segment_path(tmp, j), self._segment_path(tmp, src) + ".rebal")
+                    temps[src] = self._segment_path(tmp, src) + ".rebal"
+                except OSError:
+                    pass
+            for i, temp in temps.items():
+                try:
+                    os.replace(temp, self._segment_path(tmp, i))
+                except OSError:
+                    pass
+            return False
+        for temp in temps.values():
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+        return True
+
     def _download_segmented(self, task, tmp, meta_path, plan, pause_ev, cancel_ev):
         """一个文件 N 个 Range 连接并发下载；断点、暂停、取消、哈希与合并都在这里闭环。"""
         total, ranges = plan
@@ -2115,6 +2238,7 @@ class Downloader:
                 self._resume_restart(task, tmp, "分段临时文件比计划更大")
                 return
             existing.append(size)
+        ranges, existing = self._rebalance_segments(tmp, meta_path, total, ranges, existing)
         task.downloaded = sum(existing)
         task.progress = min(100.0, task.downloaded * 100.0 / total) if total else 0.0
         self._notify(task)
