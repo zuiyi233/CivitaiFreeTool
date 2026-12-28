@@ -26,6 +26,7 @@ import http_retry
 CHUNK = 256 * 1024
 SEGMENT_MIN_BYTES = 8 * 1024 * 1024
 SEGMENT_MAX_CONNECTIONS = 16
+SEGMENT_MAX_RANGES = 64
 CONNECTION_HARD_LIMIT = 320
 
 # 有界自适应：30–60 秒窗口实测总吞吐；升档只在确实变快时保留，遇限速/断流降档。
@@ -2107,15 +2108,14 @@ class Downloader:
         原分段文件里成为新分段的第一段；重排或写 meta 失败则保持原计划不动。
         """
         want = min(SEGMENT_MAX_CONNECTIONS, self._connections_per_file())
-        if want < 2 or len(ranges) >= want:
+        if want < 2 or len(ranges) >= SEGMENT_MAX_RANGES:
             return ranges, existing
         incomplete = [i for i, (start, end) in enumerate(ranges)
                       if existing[i] < end - start + 1]
         if not incomplete or len(incomplete) >= want:
             return ranges, existing
         remaining = sum((ranges[i][1] - ranges[i][0] + 1) - existing[i] for i in incomplete)
-        complete = len(ranges) - len(incomplete)
-        target = min(want - complete, remaining // SEGMENT_MIN_BYTES)
+        target = min(want, remaining // SEGMENT_MIN_BYTES)
         if target <= len(incomplete):
             return ranges, existing
         shares = self._rebalance_shares(ranges, existing, incomplete, remaining, target)

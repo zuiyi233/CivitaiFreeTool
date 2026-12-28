@@ -228,7 +228,7 @@ class SegmentedDownloadTests(unittest.TestCase):
             "url_sha": "x", "expected_sha256": "", "etag": "", "last_modified": "", "updated_at": 0})
         with patch.object(downloader, "SEGMENT_MIN_BYTES", 1024 * 1024):
             new_ranges, new_existing = manager._rebalance_segments(tmp, meta_path, total, ranges, existing)
-        self.assertEqual(len(new_ranges), 8)
+        self.assertEqual(len(new_ranges), 9)
         self.assertEqual(new_ranges[0], ranges[0])
         self.assertEqual(new_ranges[-1][1], total - 1)
         cursor = 0
@@ -245,6 +245,31 @@ class SegmentedDownloadTests(unittest.TestCase):
         meta = downloader.Downloader._read_part_meta(meta_path)
         self.assertEqual([tuple(r) for r in meta["ranges"]], new_ranges)
         self.assertEqual(meta["total"], total)
+
+    def test_rebalance_tail_uses_full_connections_even_with_complete_ranges(self):
+        manager = self.manager(connections=16)
+        tmp = os.path.join(self.root, "model.bin.part")
+        meta_path = tmp + ".meta"
+        total = 160 * 1024 * 1024
+        step = total // 16
+        ranges = [(i * step, (i + 1) * step - 1 if i < 15 else total - 1) for i in range(16)]
+        existing = [end - start + 1 for start, end in ranges]
+        for index in (12, 13, 14, 15):
+            existing[index] = (ranges[index][1] - ranges[index][0] + 1) // 2
+        for index, size in enumerate(existing):
+            with open(downloader.Downloader._segment_path(tmp, index), "wb") as f:
+                f.write(b"\x01" * size)
+        with patch.object(downloader, "SEGMENT_MIN_BYTES", 1024 * 1024):
+            new_ranges, new_existing = manager._rebalance_segments(tmp, meta_path, total, ranges, existing)
+        self.assertEqual(len(new_ranges), 12 + 16)
+        self.assertEqual(sum(1 for have, (s, e) in zip(new_existing, new_ranges)
+                             if have < e - s + 1), 16)
+        self.assertEqual(sum(new_existing), sum(existing))
+        cursor = 0
+        for start, end in new_ranges:
+            self.assertEqual(start, cursor)
+            cursor = end + 1
+        self.assertEqual(cursor, total)
 
     def test_rebalance_skips_when_remaining_below_segment_floor(self):
         manager = self.manager(connections=8)
