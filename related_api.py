@@ -1165,8 +1165,8 @@ class RelatedApiMixin:
             workflow_enabled=options["workflow_download_enabled"])
         return item, model
 
-    def _tab_pending_summary(self, item):
-        return {
+    def _tab_pending_summary(self, item, model=None):
+        summary = {
             "name": item.get("name") or "",
             "type": item.get("type") or "",
             "creator": item.get("creator") or "",
@@ -1180,6 +1180,13 @@ class RelatedApiMixin:
             "versions_count": item.get("versions_count") or 0,
             "url": item.get("url") or "",
         }
+        if summary["status"] == "skipped_paid" and isinstance(model, dict):
+            versions = [v for v in model.get("modelVersions") or [] if isinstance(v, dict)]
+            info = self._paid_access_info(related_models._latest_version(versions), model)
+            if isinstance(info, dict):
+                summary["paid_kind"] = str(info.get("kind") or "")
+                summary["paid_deadline"] = int(info.get("deadline") or 0)
+        return summary
 
     def tab_pending_list(self, refresh=False, limit=20):
         """待确认的新标签页列表；对未评估条目按新版本规则评估（每次最多 limit 个）。"""
@@ -1192,14 +1199,14 @@ class RelatedApiMixin:
                 continue
             if evaluated >= max(1, int(limit or 20)):
                 break
-            item, _model = self._tab_pending_eval(entry["model_id"])
+            item, model = self._tab_pending_eval(entry["model_id"])
             evaluated += 1
             changed = True
             if item is None:
                 entry["eval"] = {"name": entry.get("title") or "", "status": "not_found",
                                  "reason": "not_found", "downloaded": False}
             else:
-                summary = self._tab_pending_summary(item)
+                summary = self._tab_pending_summary(item, model)
                 summary["downloaded"] = bool(summary["downloaded"]
                                              or self._tab_pending_downloaded(entry["model_id"]))
                 entry["eval"] = summary
@@ -1237,14 +1244,14 @@ class RelatedApiMixin:
         added = skipped = failed = 0
         for mid in ids:
             entry = (data.get("items") or {}).get(mid)
-            item, _model = self._tab_pending_eval(mid)
+            item, model = self._tab_pending_eval(mid)
             if item is None:
                 if entry is not None:
                     tab_pending.decide(data, mid, "not_found")
                 results.append({"model_id": mid, "ok": False, "msg": "模型不存在或无法读取"})
                 failed += 1
                 continue
-            summary = self._tab_pending_summary(item)
+            summary = self._tab_pending_summary(item, model)
             if item.get("status") == "local" or self._tab_pending_downloaded(mid):
                 if entry is not None:
                     tab_pending.decide(data, mid, "queued", eval=summary, reason="local")

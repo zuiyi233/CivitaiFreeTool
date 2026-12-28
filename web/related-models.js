@@ -1372,7 +1372,19 @@
     if (ev.type) tags.push(badge(ev.type, "type"));
     if (ev.base_model) tags.push(badge(ev.base_model, "base"));
     if (ev.downloaded || ev.status === "local") tags.push(badge(t("tabPending.downloaded"), "local"));
-    else if (ev.status === "skipped_paid" || ev.reason === "paid") tags.push(badge(t("tabPending.paid"), "warn"));
+    else if (ev.status === "skipped_paid" || ev.reason === "paid") {
+      const deadline = Number(ev.paid_deadline) || 0;
+      if (ev.paid_kind === "early_access" && deadline > Date.now() / 1000) {
+        const days = Math.max(1, Math.ceil((deadline - Date.now() / 1000) / 86400));
+        tags.push(badge(t("tabPending.paidUnlock", { days: days }), "warn"));
+      } else if (ev.paid_kind === "paid_permanent") {
+        tags.push(badge(t("tabPending.paidPermanent"), "warn"));
+      } else if (ev.paid_kind === "unavailable") {
+        tags.push(badge(t("tabPending.unavailable"), "warn"));
+      } else {
+        tags.push(badge(t("tabPending.paid"), "warn"));
+      }
+    }
     else if (ev.status === "not_found") tags.push(badge(t("tabPending.notFound"), "warn"));
     else if (ev.status === "eligible") tags.push(badge(t("tabPending.ready"), "ok"));
     else if (!ev.status) tags.push(badge(t("tabPending.evaluating"), "muted"));

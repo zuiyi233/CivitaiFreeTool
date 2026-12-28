@@ -310,6 +310,20 @@ class RelatedApiV2Tests(unittest.TestCase):
         self.assertFalse(item["eval"]["downloaded"])
         self.assertEqual(out["unevaluated"], 0)
 
+    def test_tab_pending_paid_summary_carries_kind_and_deadline(self):
+        self.ui._paid_access_info = webui.Api._paid_access_info
+        paid_model = make_model(200001, "Paid Pack", versions=[
+            make_version(200002, paidAccess={"permanent": False, "endsAt": "2099-01-01T00:00:00Z"})])
+        self.api.models["200001"] = paid_model
+        self.api.versions["200002"] = paid_model["modelVersions"][0]
+        self.ui._tab_pending_observe([self._tab_row(1, "100")])
+        self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "200001", "Paid Pack")])
+        out = self.ui.tab_pending_list()
+        item = out["items"][0]
+        self.assertEqual(item["eval"]["status"], "skipped_paid")
+        self.assertEqual(item["eval"]["paid_kind"], "early_access")
+        self.assertGreater(item["eval"]["paid_deadline"], int(time.time()))
+
     def test_tab_pending_download_enqueues_and_marks_queued(self):
         self.ui._tab_pending_observe([self._tab_row(1, "100")])
         self.ui._tab_pending_observe([self._tab_row(1, "100"), self._tab_row(2, "140686", "SDXL VAE")])

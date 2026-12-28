@@ -1,8 +1,15 @@
-# CivitaiFreeTool 更新日志（v1.5.1 → v2.16.2）
+# CivitaiFreeTool 更新日志（v1.5.1 → v2.16.3）
 
 > **上游同步说明（2026-11-29）**：已吸收官方 v3.0.10–v3.0.29 的兼容改进，包括查重页异步生命周期、独立模型详情与分享、翻译协议扩展、提示词解析修复、响应式瀑布流与渲染缓存、封面磁盘缓存、后台降占用、官网与更新检测降级等；本地参考图库、资源库、ComfyUI 工作流/运行状态、模型处置标记、扩展状态与归档能力均保留。
 >
-> 本次版本轨：桌面 2 系列（当前 2.16.2），Chrome 2.11.1 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+> 本次版本轨：桌面 2 系列（当前 2.16.3），Chrome 2.11.1 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
+
+## v2.16.3：待确认卡片区分限时解锁与永久付费（2026-12-28）
+
+> 桌面端 2.16.2 → 2.16.3；Chrome 扩展保持 2.11.1、Firefox 扩展保持 1.9.3，固定扩展 ID/key 不变。升级前请退出旧版桌面程序并替换 EXE；不改变模型文件、配置、任务与历史。
+
+- **待确认卡片区分付费类型**：`tab_pending_list` 的评估摘要新增 `paid_kind`（`paid_permanent` / `early_access` / `unavailable`）与 `paid_deadline`（epoch 秒，来自 `earlyAccessDeadline` / `earlyAccessEndsAt` / `paidAccess.endsAt`）；待确认卡片对限时解锁的模型显示「限时解锁 · 约 N 天后免费」，永久付费显示「付费（永久）」，不可下载显示「不可下载」。
+- **测试与发布**：`tests/test_related_api.py` 新增待确认摘要携带付费类型与截止时间用例；`tests/test_related_models_ui.cjs` 断言限时解锁徽章；i18n 10 语言 × 1169 key；全量 pytest 通过；桌面端版本同步 2.16.3，重新构建并替换本机桌面 EXE，六个附件由 `scripts/build_release_assets.py` 从干净提交生成。
 
 ## v2.16.2：续传再均衡补齐（2026-12-28）
 

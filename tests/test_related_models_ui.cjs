@@ -102,7 +102,8 @@ const catalogItems = [
           tab_ids: [12], first_seen: 1700000100, status: 'pending',
           eval: { name: 'Paid Pack', type: 'LORA', creator: 'x', base_model: 'Anima',
             version_id: '200002', version_name: 'v2.0', size_kb: 68812, status: 'skipped_paid',
-            reason: 'paid', downloaded: false } },
+            reason: 'paid', downloaded: false, paid_kind: 'early_access',
+            paid_deadline: Math.floor(Date.now() / 1000) + 3 * 86400 } },
         { model_id: '300001', title: 'New Lora | Civitai', url: 'https://civitai.com/models/300001',
           tab_ids: [13], first_seen: 1700000200, status: 'pending',
           eval: { name: 'New Lora', type: 'LORA', creator: 'y', base_model: 'Anima',
@@ -406,7 +407,7 @@ const catalogItems = [
     await page.waitForFunction(() => document.querySelectorAll('#tabPendingList .rm-pending-row').length === 3);
     let pendingText = await page.locator('#tabPendingCard').innerText();
     assert(pendingText.includes('SDXL VAE') && pendingText.includes('Paid Pack'));
-    assert(pendingText.includes('付费') || pendingText.includes('Paid'), pendingText);
+    assert(pendingText.includes('限时解锁') || pendingText.includes('Unlocks free'), pendingText);
     assert.equal(await page.locator('[data-tab-pending-check="200001"]').isDisabled(), true, '付费条目不可勾选');
     assert.equal(await page.locator('[data-tab-pending-check="140686"]').isDisabled(), false);
     await page.locator('[data-tab-pending-toggle="140686"]').click();
