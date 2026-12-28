@@ -143,7 +143,7 @@ python scripts/symbol-map.py --audit    # 候选符号排名，给人工挑选�
 | CFT_PAGE_CLOSE_GRACE | 多文件 | 首处 main_web.py:487 | `main_web.py:487` | 读取点 1 处；不设置就用代码里的默认值 |
 | CFT_PAGE_CLOSE_SILENCE | 多文件 | 首处 main_web.py:488 | `main_web.py:488` | 读取点 1 处；不设置就用代码里的默认值 |
 | CFT_SKIP_RELEASE_BUILD_IN_TESTS | 多文件 | 首处 tests/test_build_release_assets.py:167 | `tests/test_build_release_assets.py:167` | 读取点 1 处；不设置就用代码里的默认值 |
-| CFT_TESTRUN_DISABLE_WORKER | 多文件 | 首处 tests/test_plugin_testrun.py:735 | `tests/test_plugin_testrun.py:735`、`tests/test_plugin_testrun.py:950` | 读取点 2 处；不设置就用代码里的默认值 |
+| CFT_TESTRUN_DISABLE_WORKER | 多文件 | 首处 tests/test_plugin_testrun.py:749 | `tests/test_plugin_testrun.py:749`、`tests/test_plugin_testrun.py:964` | 读取点 2 处；不设置就用代码里的默认值 |
 | CFT_WD_APP_CMD | 多文件 | 首处 watchdog_ext.py:379 | `watchdog_ext.py:379` | 读取点 1 处；不设置就用代码里的默认值 |
 | CFT_WD_DIR | 多文件 | 首处 watchdog_ext.py:57 | `watchdog_ext.py:57` | 读取点 1 处；不设置就用代码里的默认值 |
 | CFT_WD_GRACE | 多文件 | 首处 watchdog_ext.py:589 | `watchdog_ext.py:589` | 读取点 1 处；不设置就用代码里的默认值 |

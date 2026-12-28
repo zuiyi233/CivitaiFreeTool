@@ -447,6 +447,20 @@ class StoreTests(unittest.TestCase):
         self.store.create_run(_run_payload())
         self.assertTrue(self.store.has_active_run())
 
+    def test_heartbeat_keeps_busy_node_online(self):
+        self.store.register_node({"node_id": "n1", "name": "桌面", "url": "http://x:8188",
+                                  "families": ["moss"], "models": {"moss": ["m.pt"]},
+                                  "has_loras": True})
+        self.store.create_run(_run_payload())
+        job = self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})[0]
+        with self.store._lock:
+            with self.store._conn:
+                self.store._conn.execute("UPDATE nodes SET last_seen=? WHERE node_id='n1'",
+                                         (testrun_store._now() - 300,))
+        self.assertFalse(self.store.list_nodes()[0]["online"])
+        self.store.heartbeat(job["id"], "n1")
+        self.assertTrue(self.store.list_nodes()[0]["online"])
+
 
 class LanIpTests(unittest.TestCase):
     def test_ip_kind_ranks_lan_and_skips_tun(self):

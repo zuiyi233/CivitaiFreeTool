@@ -551,6 +551,8 @@ class Store:
                 self._conn.execute(
                     "UPDATE jobs SET lease_until=? WHERE id=? AND node_id=? "
                     "AND status IN ('leased','running')", (now + LEASE_TTL, job_id, node_id))
+                self._conn.execute("UPDATE nodes SET last_seen=? WHERE node_id=?",
+                                   (now, node_id))
         return {"ok": True, "run_status": row["r_status"]}
 
     def complete_job(self, job_id, node_id, result):
