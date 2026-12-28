@@ -132,6 +132,10 @@ CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一�
   示例提示词取 `Trigger prompts` / `Example prompt` 供一键填入。
   本机 1442 条索引实测：298 条 `words`、5 条 `activation_text`、37 条从描述提取、78 条声明无触发词、
   36 条有建议强度、92 条有示例提示词。
+- **自动档案缓存**：提取结果按条目签名（权重 mtime/size + 侧车 mtime/size）缓存在
+  `user/cft-lora-picker/profile_cache.json`（与 `scan_index.json` 同目录），同一条目第二次打开面板 /
+  建批次不再重复提取；侧车或权重变化、提取规则版本（`CACHE_VERSION`）或模板版本变化时自动失效重算。
+  侧车元数据本身仍由 `scan_index.json` 缓存，只重读变化的文件。
 - **提示词书写规范**：每个家族模板带 `prompt_style`（`tags` 标签式：checkpoint / SDXL / Pony / Illustrious；
   其余 `natural` 自然语言）。档案可覆盖为 `family`（跟随家族）/ `tags` / `natural` / `custom`（自定义真实版 /
   卡通版提示词，支持 `{trigger}` 占位符）；触发词位置可选前置 / 后置 / 不注入。

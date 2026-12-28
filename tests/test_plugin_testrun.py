@@ -617,6 +617,21 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(testrun_profiles.has_override({"strength": 1.0}))
         self.assertFalse(testrun_profiles.has_override({}))
 
+    def test_extract_auto_and_resolve_with_auto(self):
+        entry = {"words": ["@artist"], "description": "Recommended weight: 0.6. "
+                                                        "Trigger prompts: armlock, solo"}
+        auto = testrun_profiles.extract_auto(entry, "moss")
+        self.assertEqual(auto["trigger"], "@artist")
+        self.assertEqual(auto["trigger_source"], "words")
+        self.assertEqual(auto["strength"], 0.6)
+        self.assertEqual(auto["prompt_style"], "natural")
+        self.assertEqual(auto["example_prompt"], "armlock, solo")
+        self.assertEqual(testrun_profiles.resolve(entry, {"strength": 1.0}, "moss", auto=auto),
+                         testrun_profiles.resolve(entry, {"strength": 1.0}, "moss"))
+        self.assertEqual(testrun_profiles.resolve(entry, {}, "checkpoint",
+                                                  auto=testrun_profiles.extract_auto(entry, "checkpoint"))
+                         ["prompt_style"], "tags")
+
     def test_store_profiles_lww(self):
         store = testrun.Store(str(self.tmp / "p.db"), results_dir=str(self.tmp / "r"),
                               lora_cache_dir=str(self.tmp / "c"))
@@ -1054,6 +1069,46 @@ class ManagerTests(unittest.TestCase):
             reset = self.mgr.reset_profile("a.safetensors")
             self.assertEqual(reset["trigger"], "@artist")
             self.assertEqual(reset["strength"], 0.6)
+
+    def test_profiles_for_caches_auto_by_sig(self):
+        entry = {"words": ["@artist"], "description": "Recommended weight: 0.6",
+                 "base": "MOSS Image"}
+        key = testrun.lora_key("a.safetensors")
+        calls = []
+        real = testrun_profiles.extract_auto
+
+        def counting(e, tid=""):
+            calls.append(1)
+            return real(e, tid)
+
+        self.addCleanup(testrun._PROFILE_CACHE.update,
+                        {"loaded": False, "path": "", "entries": {}})
+        with patch.object(self.mgr, "_entry_for", return_value=entry), \
+                patch.object(self.mgr, "_entry_sig", return_value="sig1"), \
+                patch.object(testrun_profiles, "extract_auto", side_effect=counting):
+            profs = self.mgr.profiles_for(["a.safetensors"])
+            self.assertEqual(profs[key]["trigger"], "@artist")
+            self.assertEqual(len(calls), 1)
+            self.mgr.profiles_for(["a.safetensors"])
+            self.assertEqual(len(calls), 1, "同签名命中缓存")
+            cache_file = self.tmp / "data" / "profile_cache.json"
+            self.assertTrue(cache_file.is_file())
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["entries"][key]["sig_key"], "sig1")
+            testrun._PROFILE_CACHE.update({"loaded": False, "path": "", "entries": {}})
+            self.mgr.profiles_for(["a.safetensors"])
+            self.assertEqual(len(calls), 1, "重启后从 profile_cache.json 恢复")
+            with patch.object(self.mgr, "_entry_sig", return_value="sig2"):
+                self.mgr.profiles_for(["a.safetensors"])
+            self.assertEqual(len(calls), 2, "签名变化后重新提取")
+            # 提取规则版本变化 → 旧缓存失效
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            data["v"] = 0
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+            testrun._PROFILE_CACHE.update({"loaded": False, "path": "", "entries": {}})
+            with patch.object(self.mgr, "_entry_sig", return_value="sig2"):
+                self.mgr.profiles_for(["a.safetensors"])
+            self.assertEqual(len(calls), 3, "缓存版本不符时重新提取")
 
     def test_create_run_uses_profiles(self):
         entry = {"words": ["@artist"], "description": "Recommended weight: 0.6",

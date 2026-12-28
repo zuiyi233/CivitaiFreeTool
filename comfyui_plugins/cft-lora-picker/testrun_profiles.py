@@ -20,6 +20,7 @@ MAX_TRIGGER = 400
 MAX_PROMPT = 4000
 MAX_NEGATIVE = 1000
 MAX_NOTES = 500
+CACHE_VERSION = 1  # 提取规则变化时 +1，旧 profile_cache.json 自动失效
 
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u2B50\u2B06\u2194-\u21AA]+")
 _LABEL_RE = re.compile(
@@ -243,13 +244,30 @@ def has_override(override):
                 or ov["prompt_mode"] != "family")
 
 
-def resolve(entry, override, template_id=""):
+def extract_auto(entry, template_id=""):
+    """从侧车条目提取自动档案（可缓存；不含手动覆盖）。"""
+    trigger, trigger_source = extract_trigger(entry)
+    base_style = testrun_templates.prompt_style(template_id) if template_id else "natural"
+    return {
+        "trigger": trigger,
+        "trigger_source": trigger_source,
+        "strength": extract_strength(entry),
+        "prompt_style": base_style,
+        "example_prompt": extract_example_prompt(entry),
+    }
+
+
+def resolve(entry, override, template_id="", auto=None):
     """合并自动提取与手动覆盖，返回有效档案（含来源标记，供前端展示）。"""
     entry = entry if isinstance(entry, dict) else {}
     ov = normalize_override(override)
-    auto_trigger, auto_trigger_source = extract_trigger(entry)
-    auto_strength = extract_strength(entry)
-    base_style = testrun_templates.prompt_style(template_id) if template_id else "natural"
+    if not isinstance(auto, dict):
+        auto = extract_auto(entry, template_id)
+    auto_trigger = str(auto.get("trigger") or "")
+    auto_trigger_source = str(auto.get("trigger_source") or "")
+    auto_strength = auto.get("strength")
+    base_style = str(auto.get("prompt_style") or (
+        testrun_templates.prompt_style(template_id) if template_id else "natural"))
     if ov["trigger"] is not None:
         trigger, trigger_source = ov["trigger"], "manual"
     else:
@@ -283,7 +301,7 @@ def resolve(entry, override, template_id=""):
             "trigger_source": auto_trigger_source,
             "strength": auto_strength,
             "prompt_style": base_style,
-            "example_prompt": extract_example_prompt(entry),
+            "example_prompt": str(auto.get("example_prompt") or ""),
         },
         "overrides": ov,
     }

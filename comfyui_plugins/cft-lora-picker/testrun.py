@@ -40,6 +40,61 @@ except ImportError:  # 顶层导入（relay.py 独立运行 / 测试脚本）
     from testrun_worker import Worker
 
 
+# ---------------------------------------------------------------- 自动档案缓存（按条目签名）
+
+_PROFILE_CACHE = {"loaded": False, "path": "", "entries": {}}
+_PROFILE_CACHE_LOCK = threading.RLock()
+_PROFILE_CACHE_MAX = 5000
+
+
+def _profile_cache_path():
+    try:
+        return os.path.join(state.data_dir(), "profile_cache.json")
+    except Exception:
+        return os.path.join(os.path.dirname(__file__), "data", "profile_cache.json")
+
+
+def _ensure_profile_cache():
+    """调用方持有 _PROFILE_CACHE_LOCK；返回共享的 entries 字典（路径或版本变化时重载）。"""
+    path = _profile_cache_path()
+    if _PROFILE_CACHE["loaded"] and _PROFILE_CACHE.get("path") == path:
+        return _PROFILE_CACHE["entries"]
+    _PROFILE_CACHE["loaded"] = True
+    _PROFILE_CACHE["path"] = path
+    _PROFILE_CACHE["entries"] = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = None
+    if (isinstance(data, dict) and data.get("v") == _profiles.CACHE_VERSION
+            and data.get("tpl") == testrun_templates.TEMPLATE_VERSION
+            and isinstance(data.get("entries"), dict)):
+        _PROFILE_CACHE["entries"] = data["entries"]
+    return _PROFILE_CACHE["entries"]
+
+
+def _save_profile_cache(entries):
+    path = _profile_cache_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"v": _profiles.CACHE_VERSION,
+                       "tpl": testrun_templates.TEMPLATE_VERSION,
+                       "entries": entries}, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _prune_profile_cache(entries):
+    if len(entries) <= _PROFILE_CACHE_MAX:
+        return
+    for old in list(entries)[:len(entries) - _PROFILE_CACHE_MAX]:
+        entries.pop(old, None)
+
+
 # ---------------------------------------------------------------- Manager（插件侧）
 
 class Manager:
@@ -545,6 +600,13 @@ class Manager:
         except Exception:
             return {}
 
+    def _entry_sig(self, name):
+        try:
+            from . import scanner
+            return scanner.entry_sig(name)
+        except Exception:
+            return None
+
     def _template_for_entry(self, entry):
         return testrun_templates.match_family((entry or {}).get("base") or "")
 
@@ -554,19 +616,41 @@ class Manager:
         except Exception:
             return {}
 
+    def _auto_for(self, name, entry, template_id, entries):
+        """取自动档案：命中签名缓存直接返回，否则提取并写入缓存（返回 (auto, dirty)）。"""
+        key = lora_key(name)
+        sig = self._entry_sig(name)
+        cached = entries.get(key) or {}
+        if sig and cached.get("sig_key") == sig and isinstance(cached.get("auto"), dict):
+            return cached["auto"], False
+        auto = _profiles.extract_auto(entry, template_id)
+        if not sig:
+            return auto, False
+        entries[key] = {"sig_key": sig, "auto": auto}
+        return auto, True
+
     def profiles_for(self, loras):
-        """返回 {lora_key: 有效档案}（自动提取 + 手动覆盖）。"""
+        """返回 {lora_key: 有效档案}（自动提取 + 手动覆盖；自动层按条目签名缓存）。"""
         stored = self._stored_profiles()
         out = {}
-        for name in loras or []:
-            name = str(name or "").strip()
-            if not name:
-                continue
-            key = lora_key(name)
-            entry = self._entry_for(name)
-            row = stored.get(key) or {}
-            out[key] = _profiles.resolve(entry, row.get("profile") or {},
-                                         self._template_for_entry(entry))
+        dirty = False
+        with _PROFILE_CACHE_LOCK:
+            entries = _ensure_profile_cache()
+            for name in loras or []:
+                name = str(name or "").strip()
+                if not name:
+                    continue
+                key = lora_key(name)
+                entry = self._entry_for(name)
+                template_id = self._template_for_entry(entry)
+                auto, changed = self._auto_for(name, entry, template_id, entries)
+                dirty = dirty or changed
+                row = stored.get(key) or {}
+                out[key] = _profiles.resolve(entry, row.get("profile") or {},
+                                             template_id, auto=auto)
+            if dirty:
+                _prune_profile_cache(entries)
+                _save_profile_cache(entries)
         return out
 
     def set_profile(self, lora_name, profile):
@@ -577,7 +661,14 @@ class Manager:
         data = _profiles.normalize_override(profile)
         self.store().set_profile(key, name, data, _now(), self.node_id())
         entry = self._entry_for(name)
-        return _profiles.resolve(entry, data, self._template_for_entry(entry))
+        template_id = self._template_for_entry(entry)
+        with _PROFILE_CACHE_LOCK:
+            entries = _ensure_profile_cache()
+            auto, dirty = self._auto_for(name, entry, template_id, entries)
+            if dirty:
+                _prune_profile_cache(entries)
+                _save_profile_cache(entries)
+        return _profiles.resolve(entry, data, template_id, auto=auto)
 
     def reset_profile(self, lora_name):
         return self.set_profile(lora_name, {})
