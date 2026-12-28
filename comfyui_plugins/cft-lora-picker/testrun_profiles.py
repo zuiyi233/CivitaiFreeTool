@@ -244,25 +244,43 @@ def has_override(override):
                 or ov["prompt_mode"] != "family")
 
 
+def normalize_auto(raw):
+    """把自动档案（本地提取或中转共享来的）规整成固定字段。"""
+    raw = raw if isinstance(raw, dict) else {}
+    trigger = _cap(_clean(raw.get("trigger")), MAX_TRIGGER)
+    source = str(raw.get("trigger_source") or "")
+    if source not in ("words", "activation", "description", "none", ""):
+        source = ""
+    style = str(raw.get("prompt_style") or "natural")
+    if style not in ("tags", "natural"):
+        style = "natural"
+    return {
+        "trigger": trigger,
+        "trigger_source": source,
+        "strength": _opt_float(raw.get("strength")),
+        "prompt_style": style,
+        "example_prompt": _cap(_clean(raw.get("example_prompt")), MAX_PROMPT),
+    }
+
+
 def extract_auto(entry, template_id=""):
     """从侧车条目提取自动档案（可缓存；不含手动覆盖）。"""
     trigger, trigger_source = extract_trigger(entry)
     base_style = testrun_templates.prompt_style(template_id) if template_id else "natural"
-    return {
+    return normalize_auto({
         "trigger": trigger,
         "trigger_source": trigger_source,
         "strength": extract_strength(entry),
         "prompt_style": base_style,
         "example_prompt": extract_example_prompt(entry),
-    }
+    })
 
 
 def resolve(entry, override, template_id="", auto=None):
     """合并自动提取与手动覆盖，返回有效档案（含来源标记，供前端展示）。"""
     entry = entry if isinstance(entry, dict) else {}
     ov = normalize_override(override)
-    if not isinstance(auto, dict):
-        auto = extract_auto(entry, template_id)
+    auto = normalize_auto(auto) if isinstance(auto, dict) else extract_auto(entry, template_id)
     auto_trigger = str(auto.get("trigger") or "")
     auto_trigger_source = str(auto.get("trigger_source") or "")
     auto_strength = auto.get("strength")

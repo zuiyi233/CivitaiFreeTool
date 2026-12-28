@@ -227,6 +227,16 @@ class RelayServer:
                                     data.get("node_id") or "")
             return self._json(200, {"ok": True, "profile": row})
 
+        if parts == ["auto_profiles"] and method == "GET":
+            return self._json(200, {"ok": True, "auto_profiles": store.list_auto_profiles()})
+        if parts == ["auto_profiles"] and method == "POST":
+            data = self._body_json(body)
+            row = store.set_auto_profile(data.get("lora_key"), data.get("lora_name"),
+                                         data.get("auto") or {}, data.get("sig_key") or "",
+                                         data.get("cache_v") or 0, data.get("updated_at"),
+                                         data.get("node_id") or "")
+            return self._json(200, {"ok": True, "auto_profile": row})
+
         if len(parts) == 4 and parts[0] == "files" and parts[1] == "results":
             run_id, filename = _safe_name(parts[2]), _safe_name(parts[3])
             target = store.result_path(run_id, filename)
@@ -361,6 +371,17 @@ class RelayClient:
         if updated_at is not None:
             payload["updated_at"] = updated_at
         return self._request("POST", "/profiles", payload).get("profile")
+
+    def list_auto_profiles(self):
+        return self._request("GET", "/auto_profiles").get("auto_profiles") or []
+
+    def set_auto_profile(self, lora_key, lora_name, auto, sig_key="", cache_v=0,
+                         updated_at=None, node_id=""):
+        payload = {"lora_key": lora_key, "lora_name": lora_name, "auto": auto,
+                   "sig_key": sig_key, "cache_v": cache_v, "node_id": node_id}
+        if updated_at is not None:
+            payload["updated_at"] = updated_at
+        return self._request("POST", "/auto_profiles", payload).get("auto_profile")
 
     def upload_result(self, run_id, filename, data):
         return self._request("POST", "/files/results/%s/%s" % (

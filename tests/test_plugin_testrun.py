@@ -632,6 +632,17 @@ class ProfileTests(unittest.TestCase):
                                                   auto=testrun_profiles.extract_auto(entry, "checkpoint"))
                          ["prompt_style"], "tags")
 
+    def test_normalize_auto(self):
+        auto = testrun_profiles.normalize_auto({
+            "trigger": "  @artist,  pixel art ", "trigger_source": "bogus",
+            "strength": "0.65", "prompt_style": "weird", "example_prompt": "a, b"})
+        self.assertEqual(auto["trigger"], "@artist, pixel art")
+        self.assertEqual(auto["trigger_source"], "")
+        self.assertEqual(auto["strength"], 0.65)
+        self.assertEqual(auto["prompt_style"], "natural")
+        self.assertEqual(auto["example_prompt"], "a, b")
+        self.assertIsNone(testrun_profiles.normalize_auto({"strength": "nan"})["strength"])
+
     def test_store_profiles_lww(self):
         store = testrun.Store(str(self.tmp / "p.db"), results_dir=str(self.tmp / "r"),
                               lora_cache_dir=str(self.tmp / "c"))
@@ -647,6 +658,24 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(store.get_profile("k1")["profile"]["strength"], 0.9)
         self.assertIsNone(store.get_profile("nope"))
 
+    def test_store_auto_profiles_lww(self):
+        store = testrun.Store(str(self.tmp / "a.db"), results_dir=str(self.tmp / "r"),
+                              lora_cache_dir=str(self.tmp / "c"))
+        self.addCleanup(store.close)
+        row = store.set_auto_profile("k1", "a.safetensors", {"trigger": "@a", "strength": 0.6},
+                                     "sig1", 1, 100, "n1")
+        self.assertEqual(row["auto"]["trigger"], "@a")
+        self.assertEqual(row["sig_key"], "sig1")
+        self.assertEqual(row["cache_v"], 1)
+        older = store.set_auto_profile("k1", "a.safetensors", {"trigger": "@old"}, "sig0", 1, 50, "n2")
+        self.assertEqual(older["auto"]["trigger"], "@a")
+        newer = store.set_auto_profile("k1", "a.safetensors", {"trigger": "@b"}, "sig2", 2, 200, "n2")
+        self.assertEqual(newer["auto"]["trigger"], "@b")
+        self.assertEqual(newer["node_id"], "n2")
+        self.assertEqual(len(store.list_auto_profiles()), 1)
+        self.assertEqual(store.get_auto_profile("k1")["auto"]["trigger"], "@b")
+        self.assertIsNone(store.get_auto_profile("nope"))
+
     def test_relay_profiles_roundtrip(self):
         store = testrun.Store(str(self.tmp / "relay.db"), results_dir=str(self.tmp / "rr"),
                               lora_cache_dir=str(self.tmp / "rc"))
@@ -660,6 +689,14 @@ class ProfileTests(unittest.TestCase):
         rows = client.list_profiles()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["lora_key"], "k1")
+        auto_row = client.set_auto_profile("k1", "a.safetensors",
+                                           {"trigger": "@auto", "strength": 0.8}, "sig1", 1,
+                                           100, "n1")
+        self.assertEqual(auto_row["auto"]["trigger"], "@auto")
+        self.assertEqual(auto_row["sig_key"], "sig1")
+        autos = client.list_auto_profiles()
+        self.assertEqual(len(autos), 1)
+        self.assertEqual(autos[0]["auto"]["strength"], 0.8)
 
     def test_build_graph_strength_clip(self):
         params = {"base_model": "m.pt", "clip_name": "c.pt", "vae_name": "v.pt",
@@ -1109,6 +1146,70 @@ class ManagerTests(unittest.TestCase):
             with patch.object(self.mgr, "_entry_sig", return_value="sig2"):
                 self.mgr.profiles_for(["a.safetensors"])
             self.assertEqual(len(calls), 3, "缓存版本不符时重新提取")
+
+    def test_profiles_for_publishes_auto_and_reads_shared(self):
+        entry = {"words": ["@artist"], "description": "Recommended weight: 0.6",
+                 "base": "MOSS Image"}
+        key = testrun.lora_key("a.safetensors")
+        self.addCleanup(testrun._PROFILE_CACHE.update,
+                        {"loaded": False, "path": "", "entries": {}})
+        with patch.object(self.mgr, "_entry_for", return_value=entry), \
+                patch.object(self.mgr, "_entry_sig", return_value="sig1"):
+            profs = self.mgr.profiles_for(["a.safetensors"])
+            self.assertEqual(profs[key]["trigger"], "@artist")
+        rows = self.mgr.local_store().list_auto_profiles()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["lora_key"], key)
+        self.assertEqual(rows[0]["auto"]["trigger"], "@artist")
+        self.assertEqual(rows[0]["auto"]["strength"], 0.6)
+        self.assertEqual(rows[0]["sig_key"], "sig1")
+        self.assertEqual(rows[0]["cache_v"], testrun_profiles.CACHE_VERSION)
+        with patch.object(self.mgr, "_entry_for", return_value={}), \
+                patch.object(self.mgr, "_entry_sig", return_value=None):
+            profs = self.mgr.profiles_for(["a.safetensors"])
+        self.assertEqual(profs[key]["trigger"], "@artist")
+        self.assertEqual(profs[key]["trigger_source"], "words")
+        self.assertEqual(profs[key]["strength"], 0.6)
+        self.assertEqual(profs[key]["auto"]["trigger"], "@artist")
+        self.assertEqual(len(self.mgr.local_store().list_auto_profiles()), 1)
+
+    def test_profiles_for_keeps_richer_shared_auto(self):
+        key = testrun.lora_key("a.safetensors")
+        self.addCleanup(testrun._PROFILE_CACHE.update,
+                        {"loaded": False, "path": "", "entries": {}})
+        self.mgr.local_store().set_auto_profile(
+            key, "a.safetensors", {"trigger": "@shared", "trigger_source": "words",
+                                   "strength": 0.7, "prompt_style": "natural",
+                                   "example_prompt": ""},
+            "sigOther", testrun_profiles.CACHE_VERSION, 100, "other")
+        entry = {"base": "MOSS Image"}
+        with patch.object(self.mgr, "_entry_for", return_value=entry), \
+                patch.object(self.mgr, "_entry_sig", return_value="sigLocal"):
+            profs = self.mgr.profiles_for(["a.safetensors"])
+        self.assertEqual(profs[key]["trigger"], "@shared")
+        self.assertEqual(profs[key]["strength"], 0.7)
+        row = self.mgr.local_store().get_auto_profile(key)
+        self.assertEqual(row["auto"]["trigger"], "@shared", "空自动层不覆盖更丰富的共享档案")
+        self.assertEqual(row["node_id"], "other")
+
+    def test_profiles_for_skips_publish_when_shared_newer(self):
+        key = testrun.lora_key("a.safetensors")
+        self.addCleanup(testrun._PROFILE_CACHE.update,
+                        {"loaded": False, "path": "", "entries": {}})
+        future = time.time() + 1000
+        self.mgr.local_store().set_auto_profile(
+            key, "a.safetensors", {"trigger": "@newer", "trigger_source": "words",
+                                   "strength": 0.9, "prompt_style": "natural",
+                                   "example_prompt": ""},
+            "sigOther", testrun_profiles.CACHE_VERSION, future, "other")
+        entry = {"words": ["@local"], "description": "Recommended weight: 0.6",
+                 "base": "MOSS Image"}
+        with patch.object(self.mgr, "_entry_for", return_value=entry), \
+                patch.object(self.mgr, "_entry_sig", return_value="sigLocal"):
+            profs = self.mgr.profiles_for(["a.safetensors"])
+        self.assertEqual(profs[key]["trigger"], "@local", "本机侧车优先用于本机")
+        row = self.mgr.local_store().get_auto_profile(key)
+        self.assertEqual(row["auto"]["trigger"], "@newer", "共享更新时不回写，避免多节点来回覆盖")
 
     def test_create_run_uses_profiles(self):
         entry = {"words": ["@artist"], "description": "Recommended weight: 0.6",

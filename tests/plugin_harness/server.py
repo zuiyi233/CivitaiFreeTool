@@ -420,13 +420,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                "facets": {"base": {"SDXL": 2, "Illustrious": 1}}})
         if path == "/cft/hello":
             return self._json({"ok": True, "protocol": 1,
-                               "plugin": {"name": "cft-lora-picker", "version": "0.13.0"},
+                               "plugin": {"name": "cft-lora-picker", "version": "0.13.1"},
                                "comfyui": "harness", "desktop": {"ok": False, "version": ""}})
         if path == "/cft/settings":
             return self._json({"ok": True, "settings": {"preflight": "warn"}})
         if path == "/cft/diag":
-            return self._json({"ok": True, "plugin": {"name": "cft-lora-picker", "version": "0.13.0"},
-                               "checks": [{"name": "插件版本", "ok": True, "detail": "0.13.0"}],
+            return self._json({"ok": True, "plugin": {"name": "cft-lora-picker", "version": "0.13.1"},
+                               "checks": [{"name": "插件版本", "ok": True, "detail": "0.13.1"}],
                                "errors": []})
         if path == "/cft/presets":
             return self._json({"ok": True, "items": [

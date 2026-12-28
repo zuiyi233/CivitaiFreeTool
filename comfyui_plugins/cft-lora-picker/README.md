@@ -2,7 +2,7 @@
 
 CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一个「看得见图、搜得到、能多选」的加载器。
 
-当前版本：0.13.0。
+当前版本：0.13.1。
 
 ## 功能
 
@@ -148,6 +148,17 @@ CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一�
   基线任务仍用模板提示词与统一强度。老库自动 `ALTER TABLE` 迁移，无需删库。
 - **接口**：`POST /cft/testrun/profiles {loras}` → `{ok, profiles, keys}`（按 lora_key 返回合并后的有效档案）；
   `POST /cft/testrun/profile {lora_name, profile}` 或 `{lora_name, reset:true}` → `{ok, profile}`。
+
+## v0.13.1 更新：自动档案进中转共享
+
+- **共享自动层**：Store 新增 `auto_profiles` 表（`lora_key / lora_name / data_json / sig_key / cache_v / updated_at / node_id`），
+  中转新增 `GET|POST /auto_profiles`（`RelayClient.list_auto_profiles / set_auto_profile`）。
+  节点在本地提取自动档案后按 LWW（`updated_at`）发布到中转；没有该 LoRA 侧车的节点（或打开别的节点创建的批次时）
+  直接读共享自动层，不再得到空档案。
+- **合并规则**：本机侧车优先用于本机；本机自动层为空而共享层有内容时用共享层，且不用空档案覆盖更丰富的共享档案；
+  共享层更新（`updated_at` 更大）时不回写，避免多节点来回覆盖；`cache_v` 与 `CACHE_VERSION` 不一致时重新发布。
+- **面板**：进入批次视图 / 切换批次 / 轮询刷新时，按批次里的 LoRA 补拉档案（`loadProfiles`），
+  别的节点创建的批次也能显示触发词/强度摘要并打开档案编辑器。
 
 ## 安装
 

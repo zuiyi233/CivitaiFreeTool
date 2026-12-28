@@ -291,6 +291,15 @@ CREATE TABLE IF NOT EXISTS profiles (
   updated_at REAL NOT NULL DEFAULT 0,
   node_id TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS auto_profiles (
+  lora_key TEXT PRIMARY KEY,
+  lora_name TEXT NOT NULL DEFAULT '',
+  data_json TEXT NOT NULL DEFAULT '{}',
+  sig_key TEXT NOT NULL DEFAULT '',
+  cache_v INTEGER NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL DEFAULT 0,
+  node_id TEXT NOT NULL DEFAULT ''
+);
 """
 
 _JOB_FIELDS = ("id", "run_id", "idx", "lora_name", "lora_key", "prompt_key", "prompt_idx",
@@ -749,6 +758,53 @@ class Store:
             rows = self._conn.execute(
                 "SELECT * FROM profiles ORDER BY updated_at DESC").fetchall()
         return [self._row_profile(row) for row in rows]
+
+    # ---- 自动档案（从侧车提取，节点发布到中转共享，LWW 合并） ----
+
+    def _row_auto(self, row):
+        try:
+            data = json.loads(row["data_json"] or "{}")
+        except ValueError:
+            data = {}
+        return {"lora_key": row["lora_key"], "lora_name": row["lora_name"],
+                "auto": data if isinstance(data, dict) else {},
+                "sig_key": row["sig_key"], "cache_v": row["cache_v"],
+                "updated_at": row["updated_at"], "node_id": row["node_id"]}
+
+    def set_auto_profile(self, lora_key, lora_name, auto, sig_key="", cache_v=0,
+                         updated_at=None, node_id=""):
+        key = str(lora_key or "").strip()
+        if not key:
+            raise ValueError("lora_key 不能为空")
+        now = float(updated_at) if updated_at is not None else _now()
+        payload = json.dumps(auto if isinstance(auto, dict) else {}, ensure_ascii=False)
+        with self._lock:
+            row = self._conn.execute("SELECT updated_at FROM auto_profiles WHERE lora_key=?",
+                                     (key,)).fetchone()
+            if row is not None and float(row["updated_at"] or 0) > now:
+                return self.get_auto_profile(key)
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO auto_profiles(lora_key,lora_name,data_json,sig_key,cache_v,"
+                    "updated_at,node_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(lora_key) DO UPDATE SET "
+                    "lora_name=excluded.lora_name, data_json=excluded.data_json, "
+                    "sig_key=excluded.sig_key, cache_v=excluded.cache_v, "
+                    "updated_at=excluded.updated_at, node_id=excluded.node_id",
+                    (key, str(lora_name or "")[:400], payload, str(sig_key or "")[:400],
+                     int(cache_v or 0), now, str(node_id or "")[:80]))
+        return self.get_auto_profile(key)
+
+    def get_auto_profile(self, lora_key):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM auto_profiles WHERE lora_key=?",
+                                     (str(lora_key or ""),)).fetchone()
+        return self._row_auto(row) if row else None
+
+    def list_auto_profiles(self):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM auto_profiles ORDER BY updated_at DESC").fetchall()
+        return [self._row_auto(row) for row in rows]
 
     # ---- files ----
 

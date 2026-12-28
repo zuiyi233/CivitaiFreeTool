@@ -95,6 +95,12 @@ def _prune_profile_cache(entries):
         entries.pop(old, None)
 
 
+def _auto_has_info(auto):
+    auto = auto if isinstance(auto, dict) else {}
+    return bool(auto.get("trigger") or auto.get("trigger_source") == "none"
+                or auto.get("strength") is not None or auto.get("example_prompt"))
+
+
 # ---------------------------------------------------------------- Manager（插件侧）
 
 class Manager:
@@ -616,24 +622,75 @@ class Manager:
         except Exception:
             return {}
 
-    def _auto_for(self, name, entry, template_id, entries):
-        """取自动档案：命中签名缓存直接返回，否则提取并写入缓存（返回 (auto, dirty)）。"""
+    def _shared_auto(self):
+        try:
+            return {row["lora_key"]: row for row in self.store().list_auto_profiles()}
+        except Exception:
+            return {}
+
+    def _auto_for(self, name, entry, template_id, entries, sig):
+        """取自动档案：命中签名缓存直接返回，否则提取并写入缓存（返回 (auto, dirty, at)）。"""
         key = lora_key(name)
-        sig = self._entry_sig(name)
         cached = entries.get(key) or {}
         if sig and cached.get("sig_key") == sig and isinstance(cached.get("auto"), dict):
-            return cached["auto"], False
+            entry_at = float(cached.get("updated_at") or 0)
+            if entry_at <= 0:
+                entry_at = _now()
+                cached["updated_at"] = entry_at
+                entries[key] = cached
+                return cached["auto"], True, entry_at
+            return cached["auto"], False, entry_at
         auto = _profiles.extract_auto(entry, template_id)
         if not sig:
-            return auto, False
-        entries[key] = {"sig_key": sig, "auto": auto}
-        return auto, True
+            return auto, False, 0.0
+        entry_at = _now()
+        entries[key] = {"sig_key": sig, "auto": auto, "updated_at": entry_at}
+        return auto, True, entry_at
+
+    def _resolve_auto(self, name, entry, template_id, entries, shared):
+        """本地自动层 + 中转共享自动层合并；返回 (auto, dirty, publish)。"""
+        key = lora_key(name)
+        shared_row = shared.get(key) or {}
+        shared_auto = shared_row.get("auto") if isinstance(shared_row.get("auto"), dict) else None
+        if entry:
+            sig = self._entry_sig(name)
+            local_auto, dirty, entry_at = self._auto_for(name, entry, template_id, entries, sig)
+            if _auto_has_info(local_auto):
+                auto = local_auto
+            elif shared_auto and _auto_has_info(shared_auto):
+                auto = shared_auto
+            else:
+                auto = local_auto
+            if not sig:
+                return auto, dirty, None
+            stale = (not shared_row
+                     or int(shared_row.get("cache_v") or 0) != _profiles.CACHE_VERSION
+                     or float(shared_row.get("updated_at") or 0) < entry_at)
+            if stale and (_auto_has_info(local_auto)
+                          or not (shared_auto and _auto_has_info(shared_auto))):
+                return auto, dirty, (key, name, local_auto, sig, entry_at)
+            return auto, dirty, None
+        if shared_auto and shared_auto:
+            return shared_auto, False, None
+        return _profiles.extract_auto(entry, template_id), False, None
+
+    def _publish_auto(self, publish):
+        if not publish:
+            return
+        key, name, auto, sig, entry_at = publish
+        try:
+            self.store().set_auto_profile(key, name, auto, sig, _profiles.CACHE_VERSION,
+                                          entry_at, self.node_id())
+        except Exception:
+            pass
 
     def profiles_for(self, loras):
-        """返回 {lora_key: 有效档案}（自动提取 + 手动覆盖；自动层按条目签名缓存）。"""
+        """返回 {lora_key: 有效档案}（本地自动层 + 中转共享自动层 + 手动覆盖）。"""
         stored = self._stored_profiles()
+        shared = self._shared_auto()
         out = {}
         dirty = False
+        publish = []
         with _PROFILE_CACHE_LOCK:
             entries = _ensure_profile_cache()
             for name in loras or []:
@@ -643,14 +700,18 @@ class Manager:
                 key = lora_key(name)
                 entry = self._entry_for(name)
                 template_id = self._template_for_entry(entry)
-                auto, changed = self._auto_for(name, entry, template_id, entries)
+                auto, changed, pub = self._resolve_auto(name, entry, template_id, entries, shared)
                 dirty = dirty or changed
+                if pub:
+                    publish.append(pub)
                 row = stored.get(key) or {}
                 out[key] = _profiles.resolve(entry, row.get("profile") or {},
                                              template_id, auto=auto)
             if dirty:
                 _prune_profile_cache(entries)
                 _save_profile_cache(entries)
+        for pub in publish:
+            self._publish_auto(pub)
         return out
 
     def set_profile(self, lora_name, profile):
@@ -662,12 +723,14 @@ class Manager:
         self.store().set_profile(key, name, data, _now(), self.node_id())
         entry = self._entry_for(name)
         template_id = self._template_for_entry(entry)
+        shared = self._shared_auto()
         with _PROFILE_CACHE_LOCK:
             entries = _ensure_profile_cache()
-            auto, dirty = self._auto_for(name, entry, template_id, entries)
+            auto, dirty, pub = self._resolve_auto(name, entry, template_id, entries, shared)
             if dirty:
                 _prune_profile_cache(entries)
                 _save_profile_cache(entries)
+        self._publish_auto(pub)
         return _profiles.resolve(entry, data, template_id, auto=auto)
 
     def reset_profile(self, lora_name):

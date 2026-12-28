@@ -460,8 +460,26 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
     } catch (_) { ui.runs = []; }
   }
 
+  async function loadProfiles(names) {
+    const want = [...new Set((names || []).map((x) => String(x || "")).filter(Boolean))]
+      .filter((n) => !Object.prototype.hasOwnProperty.call(ui.profileKeys, n));
+    if (!want.length) return;
+    try {
+      const pr = await jpost("/cft/testrun/profiles", { loras: want });
+      if (pr && pr.ok) {
+        Object.assign(ui.profiles, pr.profiles || {});
+        Object.assign(ui.profileKeys, pr.keys || {});
+      }
+    } catch (_) { /* 档案不可用就跳过摘要 */ }
+  }
+
+  function runLoraNames(detail) {
+    return ((detail && detail.jobs) || []).map((j) => j.lora_name).filter(Boolean);
+  }
+
   async function enterRunView() {
     await loadRuns();
+    await loadProfiles(runLoraNames(ui.detail));
     renderRun();
     startPoll();
   }
@@ -477,6 +495,7 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
     if (sig === ui.sig) return;
     ui.sig = sig;
     ui.detail = res.run;
+    await loadProfiles(runLoraNames(ui.detail));
     renderRun();
     const p = progressOf(ui.detail.run);
     if (ui.detail.run.status !== "running" || p.active === 0) stopPoll();
@@ -543,7 +562,11 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
     head.querySelector("[data-runs]").addEventListener("change", async (ev) => {
       ui.runId = ev.target.value;
       const res = await jget("/cft/testrun/run?id=" + encodeURIComponent(ui.runId));
-      if (res && res.ok) { ui.detail = res.run; ui.sig = ""; renderRun(); startPoll(); }
+      if (res && res.ok) {
+        ui.detail = res.run; ui.sig = "";
+        await loadProfiles(runLoraNames(ui.detail));
+        renderRun(); startPoll();
+      }
     });
     head.querySelector("[data-pause]").addEventListener("click", async () => {
       const action = run.status === "paused" ? "resume" : "pause";
