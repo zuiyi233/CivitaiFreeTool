@@ -129,10 +129,19 @@ class FakeComfy:
                         return self._json(200, {})
                     return self._json(200, {pid: entry})
                 if self.path.startswith("/view"):
+                    from urllib.parse import parse_qs, urlparse
+                    q = parse_qs(urlparse(self.path).query)
+                    fn = (q.get("filename") or [""])[0]
+                    sub = (q.get("subfolder") or [""])[0]
+                    path = os.path.join(fake.output_dir, sub, fn)
+                    if not os.path.isfile(path):
+                        return self._json(404, {"error": "not found"})
+                    with open(path, "rb") as fh:
+                        data = fh.read()
                     self.send_response(200)
-                    self.send_header("Content-Length", str(len(TINY_PNG)))
+                    self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
-                    self.wfile.write(TINY_PNG)
+                    self.wfile.write(data)
                     return
                 self._json(404, {})
 
@@ -726,6 +735,19 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(job["status"], "pending")
         self.assertIn("超时", job["error"])
         self.assertEqual(self.comfy.interrupted[0]["prompt_id"], "p1")
+
+    def test_store_image_reuses_existing_target_when_source_missing(self):
+        worker = self._worker()
+        target = self.out / "cft_test" / "run-moss" / "a__real__s42.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(TINY_PNG)
+        saved = worker._store_image("run-moss", "a__real__s42.png", {
+            "filename": "a__real__s42_00001_.png", "subfolder": "cft_test/run-moss",
+            "type": "output"})
+        self.assertEqual(saved["filename"], "a__real__s42.png")
+        self.assertEqual(saved["width"], 1)
+        self.assertEqual(saved["height"], 1)
+        self.assertEqual(target.read_bytes(), TINY_PNG)
 
 
 # ---------------------------------------------------------------- Manager
