@@ -147,3 +147,6 @@ dist_stage/
 node_modules/
 release_assets.json.tmp
 发布/
+
+# ===== ComfyUI 插件本地缓存（state.data_dir 回落目录）=====
+comfyui_plugins/*/data/
