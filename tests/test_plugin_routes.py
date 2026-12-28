@@ -325,6 +325,21 @@ class RouteTests(unittest.TestCase):
         self.routes_lora.scanner._MEMO.clear()
         return path
 
+    def test_loras_exposes_gallery_count(self):
+        path = self._add_lora("gallery_lora.safetensors")
+        trunk = path.with_suffix("")
+        Path(str(trunk) + "_gallery_001.jpg").write_bytes(b"jpg")
+        Path(str(trunk) + "_gallery.json").write_text(json.dumps({
+            "v": 1, "items": [{"file": "gallery_lora_gallery_001.jpg", "status": "downloaded"}],
+        }), encoding="utf-8")
+        self.routes_lora.scanner._MEMO.clear()
+        with patch.object(self.routes_lora.desktop_bridge, "get_enrichment",
+                          return_value={"ok": False, "favorites": [], "updates": {}, "proxy": ""}):
+            route = self.call("GET", "/cft/loras")
+        item = next(it for it in route["data"]["items"] if it["name"] == "gallery_lora.safetensors")
+        self.assertEqual(item["n_gallery"], 1)
+        self.assertEqual(item["n_imgs"], 1)
+
     def test_refcases_matches_reference_library_items(self):
         self._add_lora("white_dragon.safetensors")
         bridge = self.routes_lora.desktop_bridge

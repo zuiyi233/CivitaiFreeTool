@@ -136,6 +136,7 @@ def _entry_public(e, favs, updates):
         "activation_text": e.get("activation_text", ""),
         "has_comments": bool(e.get("has_comments")),
         "n_imgs": e["n_local_imgs"] + e["n_remote_imgs"],
+        "n_gallery": int(e.get("n_gallery") or 0),
         # k=0 恒可用：本地有图给本地，本地没有会落去远程补图（路由内部处理）
         "preview": "/cft/preview?p=%s&k=0" % _b64e(rel),
         "fav": bool(fav),
