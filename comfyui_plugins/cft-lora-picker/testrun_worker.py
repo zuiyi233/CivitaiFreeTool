@@ -11,11 +11,11 @@ import urllib.parse
 import urllib.request
 
 try:
-    from . import test_templates
+    from . import testrun_templates
     from .testrun_store import (HEARTBEAT_EVERY, JOB_TIMEOUT, POLL_INTERVAL, _json_bytes, _now,
                                 _safe_name, _safe_stem, lora_key)
 except ImportError:
-    import test_templates
+    import testrun_templates
     from testrun_store import (HEARTBEAT_EVERY, JOB_TIMEOUT, POLL_INTERVAL, _json_bytes, _now,
                                _safe_name, _safe_stem, lora_key)
 
@@ -114,11 +114,14 @@ class Worker:
             lora_name = str(job.get("lora_name") or "")
             if lora_name:
                 lora_name = self._ensure_lora(job)
-            prompt = str((params.get("prompts") or {}).get(job.get("prompt_key"), ""))
+            prompt = str(job.get("prompt") or (params.get("prompts") or {}).get(
+                job.get("prompt_key"), ""))
+            job_params = dict(params)
+            job_params["negative"] = job.get("negative") or params.get("negative") or ""
             stem = os.path.splitext(str(job.get("filename") or "out.png"))[0]
-            graph = test_templates.build_graph(template_id, params, {
+            graph = testrun_templates.build_graph(template_id, job_params, {
                 "lora_name": lora_name, "prompt": prompt, "seed": job.get("seed"),
-                "strength": job.get("strength"),
+                "strength": job.get("strength"), "strength_clip": job.get("strength_clip"),
                 "filename_prefix": "cft_test/%s/%s" % (run_id, stem)})
             prompt_id = self._submit(graph)
             entry = self._wait(prompt_id, job)

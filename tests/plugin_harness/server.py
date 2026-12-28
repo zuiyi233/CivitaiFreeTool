@@ -221,6 +221,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif action == "cancel":
                 run["run"]["status"] = "cancelled"
             return self._json({"ok": True, "run": _testrun_detail(rid)})
+        if path == "/cft/testrun/profiles":
+            loras = body.get("loras") or []
+            keys = {name: "k%d" % (abs(hash(name)) % 100000) for name in loras}
+            profiles = {keys[name]: _harness_profile(keys[name]) for name in loras}
+            return self._json({"ok": True, "profiles": profiles, "keys": keys})
+        if path == "/cft/testrun/profile":
+            name = body.get("lora_name") or ""
+            key = "k%d" % (abs(hash(name)) % 100000)
+            if body.get("reset"):
+                TESTRUN["profiles"].pop(key, None)
+            else:
+                TESTRUN["profiles"][key] = body.get("profile") or {}
+            return self._json({"ok": True, "profile": _harness_profile(key)})
         if path == "/cft/testrun/mark":
             rid = body.get("run") or ""
             key = body.get("lora_key") or ""
@@ -407,13 +420,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                "facets": {"base": {"SDXL": 2, "Illustrious": 1}}})
         if path == "/cft/hello":
             return self._json({"ok": True, "protocol": 1,
-                               "plugin": {"name": "cft-lora-picker", "version": "0.12.0"},
+                               "plugin": {"name": "cft-lora-picker", "version": "0.13.0"},
                                "comfyui": "harness", "desktop": {"ok": False, "version": ""}})
         if path == "/cft/settings":
             return self._json({"ok": True, "settings": {"preflight": "warn"}})
         if path == "/cft/diag":
-            return self._json({"ok": True, "plugin": {"name": "cft-lora-picker", "version": "0.12.0"},
-                               "checks": [{"name": "插件版本", "ok": True, "detail": "0.12.0"}],
+            return self._json({"ok": True, "plugin": {"name": "cft-lora-picker", "version": "0.13.0"},
+                               "checks": [{"name": "插件版本", "ok": True, "detail": "0.13.0"}],
                                "errors": []})
         if path == "/cft/presets":
             return self._json({"ok": True, "items": [
@@ -470,7 +483,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 STATUS = {}
-TESTRUN = {"runs": {}, "order": [], "marks": {}}
+TESTRUN = {"runs": {}, "order": [], "marks": {}, "profiles": {}}
+
+
+def _harness_profile(key):
+    ov = TESTRUN["profiles"].get(key) or {}
+    trigger = ov.get("trigger")
+    strength = ov.get("strength")
+    auto_trigger = "@harness, pixel art"
+    return {
+        "trigger": trigger if trigger is not None else auto_trigger,
+        "trigger_source": "manual" if trigger is not None else "words",
+        "trigger_mode": ov.get("trigger_mode") or "prepend",
+        "prompt_mode": ov.get("prompt_mode") or "family",
+        "prompt_style": "natural",
+        "prompt_real": ov.get("prompt_real") or "",
+        "prompt_cartoon": ov.get("prompt_cartoon") or "",
+        "strength": strength if strength is not None else None,
+        "strength_source": "manual" if strength is not None else "family",
+        "strength_clip": ov.get("strength_clip"),
+        "negative": ov.get("negative") or "",
+        "notes": ov.get("notes") or "",
+        "auto": {"trigger": auto_trigger, "trigger_source": "words", "strength": 0.9,
+                 "prompt_style": "natural", "example_prompt": "example prompt from description"},
+        "overrides": {
+            "trigger": trigger, "trigger_mode": ov.get("trigger_mode") or "prepend",
+            "prompt_mode": ov.get("prompt_mode") or "family",
+            "prompt_real": ov.get("prompt_real") or "",
+            "prompt_cartoon": ov.get("prompt_cartoon") or "",
+            "strength": strength, "strength_clip": ov.get("strength_clip"),
+            "negative": ov.get("negative") or "", "notes": ov.get("notes") or "",
+        },
+    }
 
 
 def _testrun_detail(run_id):
@@ -500,7 +544,7 @@ def _testrun_detail(run_id):
 def _testrun_templates():
     return [
         {"id": "moss", "label": "MOSS Image（Flux.2 系）", "base_models": ["moss image", "moss"],
-         "supported": True, "reason": "", "loader": "unet", "clip_type": "moss_image",
+         "supported": True, "reason": "", "loader": "unet", "clip_type": "moss_image", "prompt_style": "natural",
          "defaults": {"steps": 4, "cfg": 1.0, "sampler": "euler", "scheduler": "simple",
                       "width": 1024, "height": 1024, "resolution": 1024, "strength": 0.8},
          "prompts": {"real": "A realistic photograph of a young woman by a cafe window.",
@@ -511,7 +555,7 @@ def _testrun_templates():
          "clips": ["qwen3.5_9b_int8_convrot.safetensors"], "vaes": ["flux2-vae.safetensors"]},
         {"id": "checkpoint", "label": "Checkpoint（SDXL / Pony / Illustrious）",
          "base_models": ["sdxl", "pony", "illustrious"], "supported": True, "reason": "",
-         "loader": "checkpoint", "clip_type": "",
+         "loader": "checkpoint", "clip_type": "", "prompt_style": "tags",
          "defaults": {"steps": 25, "cfg": 6.0, "sampler": "dpmpp_2m", "scheduler": "karras",
                       "width": 1024, "height": 1024, "resolution": 1024, "strength": 0.8},
          "prompts": {"real": "masterpiece, photorealistic, 1girl, cafe",
@@ -521,7 +565,7 @@ def _testrun_templates():
          "clips": [], "vaes": []},
         {"id": "h3", "label": "MiniMax H3（视频 / 带音频）",
          "base_models": ["minimax h3"], "supported": False,
-         "reason": "视频 / 带音频模型，不参与图像批量试跑", "loader": "unet", "clip_type": "minimax",
+         "reason": "视频 / 带音频模型，不参与图像批量试跑", "loader": "unet", "clip_type": "minimax", "prompt_style": "natural",
          "defaults": {}, "prompts": {"real": "", "cartoon": ""}, "negative": "",
          "auto_model": "", "auto_clip": "", "auto_vae": "", "models": [], "clips": [], "vaes": []},
     ]

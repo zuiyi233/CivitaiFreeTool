@@ -25,8 +25,9 @@ LORA = ROOT / "comfyui_plugins" / "cft-lora-picker"
 if str(LORA) not in sys.path:
     sys.path.insert(0, str(LORA))
 
-import test_templates  # noqa: E402
+import testrun_templates  # noqa: E402
 import testrun  # noqa: E402
+import testrun_profiles  # noqa: E402
 import testrun_store  # noqa: E402
 import testrun_worker  # noqa: E402
 
@@ -230,7 +231,7 @@ class TemplateTests(unittest.TestCase):
         }
         for base, want in cases.items():
             with self.subTest(base=base):
-                self.assertEqual(test_templates.match_family(base), want)
+                self.assertEqual(testrun_templates.match_family(base), want)
 
     def test_graphs_per_family(self):
         params = _run_payload()["params"]
@@ -260,7 +261,7 @@ class TemplateTests(unittest.TestCase):
         }
         for tid, classes in expected.items():
             with self.subTest(template=tid):
-                graph = test_templates.build_graph(tid, params, {
+                graph = testrun_templates.build_graph(tid, params, {
                     "lora_name": "a.safetensors", "prompt": "REAL", "seed": 42,
                     "strength": 0.8, "filename_prefix": "cft_test/r/a__real__s42"})
                 got = {node["class_type"] for node in graph.values()}
@@ -273,7 +274,7 @@ class TemplateTests(unittest.TestCase):
 
     def test_baseline_has_empty_lora_list(self):
         params = _run_payload()["params"]
-        graph = test_templates.build_graph("moss", params, {
+        graph = testrun_templates.build_graph("moss", params, {
             "lora_name": "", "prompt": "REAL", "seed": 1, "strength": 0.8,
             "filename_prefix": "x"})
         stack = next(n for n in graph.values() if n["class_type"] == "CftLoraStack")
@@ -281,7 +282,7 @@ class TemplateTests(unittest.TestCase):
 
     def test_qwen_uses_text_encode_outputs(self):
         params = _run_payload()["params"]
-        graph = test_templates.build_graph("qwen21", params, {
+        graph = testrun_templates.build_graph("qwen21", params, {
             "lora_name": "a.safetensors", "prompt": "REAL", "seed": 7, "strength": 0.6,
             "filename_prefix": "x"})
         enc = next(n for n in graph.values() if n["class_type"] == "TextEncodeQwenImage21")
@@ -298,7 +299,7 @@ class TemplateTests(unittest.TestCase):
 
     def test_flux2klein_sampler_custom(self):
         params = _run_payload()["params"]
-        graph = test_templates.build_graph("flux2klein", params, {
+        graph = testrun_templates.build_graph("flux2klein", params, {
             "lora_name": "", "prompt": "REAL", "seed": 9, "strength": 0.8,
             "filename_prefix": "x"})
         sched = next(n for n in graph.values() if n["class_type"] == "Flux2Scheduler")
@@ -312,27 +313,27 @@ class TemplateTests(unittest.TestCase):
     def test_unsupported_and_missing_model(self):
         params = _run_payload()["params"]
         with self.assertRaises(ValueError):
-            test_templates.build_graph("h3", params, {"lora_name": "", "prompt": "x",
+            testrun_templates.build_graph("h3", params, {"lora_name": "", "prompt": "x",
                                                       "seed": 1, "strength": 1,
                                                       "filename_prefix": "x"})
         bad = dict(params)
         bad["base_model"] = ""
         with self.assertRaises(ValueError):
-            test_templates.build_graph("moss", bad, {"lora_name": "", "prompt": "x",
+            testrun_templates.build_graph("moss", bad, {"lora_name": "", "prompt": "x",
                                                      "seed": 1, "strength": 1,
                                                      "filename_prefix": "x"})
 
     def test_pick_assets_and_public_templates(self):
         avail = FAKE_CAPS["available"]
-        self.assertEqual(test_templates.pick_model("moss", avail),
+        self.assertEqual(testrun_templates.pick_model("moss", avail),
                          "moss加速\\moss_image_sft_int8_convrot.safetensors")
-        self.assertEqual(test_templates.pick_clip("moss", avail),
+        self.assertEqual(testrun_templates.pick_clip("moss", avail),
                          "qwen3.5_9b_int8_convrot.safetensors")
-        self.assertEqual(test_templates.pick_vae("moss", avail), "flux2-vae.safetensors")
-        self.assertEqual(test_templates.pick_model("moss", avail, "other.pt"), "")
-        self.assertEqual(test_templates.pick_model("moss", avail, avail["unet"][0]),
+        self.assertEqual(testrun_templates.pick_vae("moss", avail), "flux2-vae.safetensors")
+        self.assertEqual(testrun_templates.pick_model("moss", avail, "other.pt"), "")
+        self.assertEqual(testrun_templates.pick_model("moss", avail, avail["unet"][0]),
                          avail["unet"][0])
-        pub = {t["id"]: t for t in test_templates.public_templates(avail)}
+        pub = {t["id"]: t for t in testrun_templates.public_templates(avail)}
         self.assertTrue(pub["moss"]["auto_model"])
         self.assertTrue(pub["moss"]["prompts"]["real"])
         self.assertTrue(pub["moss"]["prompts"]["cartoon"])
@@ -506,6 +507,157 @@ class LanIpTests(unittest.TestCase):
         with patch.dict(sys.modules, {"psutil": None}), \
                 patch.object(testrun_store.socket, "getaddrinfo", return_value=infos):
             self.assertEqual(testrun_store._lan_ip(), "172.22.22.6")
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def test_extract_trigger_from_words_and_activation(self):
+        trig, src = testrun_profiles.extract_trigger(
+            {"words": ["@1041uuu, pixel art", "pixel art"]})
+        self.assertEqual(trig, "@1041uuu, pixel art")
+        self.assertEqual(src, "words")
+        trig, src = testrun_profiles.extract_trigger(
+            {"words": [], "activation_text": "armlock"})
+        self.assertEqual((trig, src), ("armlock", "activation"))
+
+    def test_extract_trigger_from_description(self):
+        entry = {"description": "Recommended weight： 1 Trigger prompts ： armlock "
+                                "Optional prompts ： spread arms"}
+        trig, src = testrun_profiles.extract_trigger(entry)
+        self.assertEqual(trig, "armlock")
+        self.assertEqual(src, "description")
+        trig, src = testrun_profiles.extract_trigger({"description": "No trigger word, enjoy it!"})
+        self.assertEqual((trig, src), ("", "none"))
+
+    def test_extract_trigger_from_chinese_words_block(self):
+        desc = ("💖💖💖💖words（Head）： yul蓝梦015. 彩色眼影. 💖💖💖💖words（Clothes）： 古风衣裳. "
+                "💖💖💖💖ps:huge breast")
+        trig, src = testrun_profiles.extract_trigger({"description": desc})
+        self.assertEqual(src, "description")
+        self.assertIn("yul蓝梦015", trig)
+        self.assertIn("古风衣裳", trig)
+        self.assertNotIn("💖", trig)
+        self.assertNotIn("huge breast", trig)
+
+    def test_extract_strength_and_example(self):
+        entry = {"description": "Recommended weight: 0.6. Trigger prompts: armlock, solo"}
+        self.assertEqual(testrun_profiles.extract_strength(entry), 0.6)
+        self.assertIsNone(testrun_profiles.extract_strength({"description": "nothing"}))
+        self.assertEqual(testrun_profiles.extract_example_prompt(entry), "armlock, solo")
+
+    def test_extract_strength_range_midpoint(self):
+        self.assertEqual(testrun_profiles.extract_strength(
+            {"description": "Recommended weight: 0.8 ~ 1.2"}), 1.0)
+        self.assertEqual(testrun_profiles.extract_strength(
+            {"description": "Recommended Strength: 0.6-0.8"}), 0.7)
+        self.assertEqual(testrun_profiles.extract_strength(
+            {"description": "Recommended Weight: 3 (Range: -4 ~ +4)"}), 3.0)
+
+    def test_extract_trigger_cuts_notes(self):
+        cases = [
+            ("Trigger word: mx_labia Works without trigger word too.", "mx_labia"),
+            ("Trigger word: hairu_r64 Suggestion: Use fewest quality prompts.", "hairu_r64"),
+            ("Trigger word: DY. Online Workflow Experience: try it", "DY"),
+            ("Trigger word: cbltcrm style (supports English & Chinese prompts)", "cbltcrm style"),
+            ("Trigger word: @timeless - Weight : 0.94 for original outfit", "@timeless"),
+            ("Trigger word: OnlyZankou Character: OnlyZankou, 1girl, solo", "OnlyZankou"),
+            ("触发词： @dream craft, 辅助提示词： detailed fabric folds", "@dream craft"),
+            ("触发词 @sy4 （放在提示词最前面）", "@sy4"),
+            ("触发词： xiaoyue （中文提示词用 xiaoyue画风 ），放在提示词最前面", "xiaoyue"),
+            ("触发词为 jpflim This LoRA was trained on 270 images", "jpflim"),
+            ("触发词：在正向提示词第一行输入 <|visual|>luminous<|/visual|>，换行后写画面",
+             "<|visual|>luminous<|/visual|>"),
+            ("已更新moss版本....(moss版触发词为wangzhe) 也许你仍然需要一个饱和度工具", "wangzhe"),
+        ]
+        for desc, want in cases:
+            trig, src = testrun_profiles.extract_trigger({"description": desc})
+            self.assertEqual((trig, src), (want, "description"), desc)
+
+    def test_extract_trigger_none_variants(self):
+        for desc in (
+            "Trigger Words: None (Plug and Play) ================",
+            "Trigger Word: None required (Plug-and-play environmental weather slider)",
+            "Trigger word: No specific trigger word",
+            "Zero Trigger Word / 零触发词 ：Works out of the box—no activation tags required.",
+            "触发词：无需触发词（纯滑块）",
+            "这个模型不需要触发词 This model doesn't need a trigger word",
+        ):
+            self.assertEqual(testrun_profiles.extract_trigger({"description": desc}),
+                             ("", "none"), desc)
+
+    def test_assemble_prompt_modes(self):
+        self.assertEqual(testrun_profiles.assemble_prompt("BASE", "trig"), "trig, BASE")
+        self.assertEqual(testrun_profiles.assemble_prompt("BASE", "trig", "append"), "BASE, trig")
+        self.assertEqual(testrun_profiles.assemble_prompt("BASE", "trig", "off"), "BASE")
+        self.assertEqual(testrun_profiles.assemble_prompt("BASE", "trig", "prepend",
+                                                          "CUSTOM {trigger}"), "CUSTOM trig")
+        self.assertEqual(testrun_profiles.assemble_prompt("BASE", "", "prepend", "CUSTOM"), "CUSTOM")
+
+    def test_resolve_merges_auto_and_override(self):
+        entry = {"words": ["@artist"], "description": "Recommended weight: 0.6"}
+        auto = testrun_profiles.resolve(entry, {}, "moss")
+        self.assertEqual(auto["trigger"], "@artist")
+        self.assertEqual(auto["trigger_source"], "words")
+        self.assertEqual(auto["strength"], 0.6)
+        self.assertEqual(auto["strength_source"], "description")
+        self.assertEqual(auto["prompt_style"], "natural")
+        manual = testrun_profiles.resolve(
+            entry, {"trigger": "my trigger", "strength": 1.0, "prompt_mode": "tags",
+                    "prompt_real": "R {trigger}"}, "moss")
+        self.assertEqual(manual["trigger"], "my trigger")
+        self.assertEqual(manual["trigger_source"], "manual")
+        self.assertEqual(manual["strength"], 1.0)
+        self.assertEqual(manual["strength_source"], "manual")
+        self.assertEqual(manual["prompt_style"], "tags")
+        self.assertEqual(manual["auto"]["trigger"], "@artist")
+        self.assertTrue(testrun_profiles.has_override({"strength": 1.0}))
+        self.assertFalse(testrun_profiles.has_override({}))
+
+    def test_store_profiles_lww(self):
+        store = testrun.Store(str(self.tmp / "p.db"), results_dir=str(self.tmp / "r"),
+                              lora_cache_dir=str(self.tmp / "c"))
+        self.addCleanup(store.close)
+        row = store.set_profile("k1", "a.safetensors", {"strength": 0.6}, 100, "n1")
+        self.assertEqual(row["profile"]["strength"], 0.6)
+        older = store.set_profile("k1", "a.safetensors", {"strength": 0.9}, 50, "n2")
+        self.assertEqual(older["profile"]["strength"], 0.6)
+        newer = store.set_profile("k1", "a.safetensors", {"strength": 0.9}, 200, "n2")
+        self.assertEqual(newer["profile"]["strength"], 0.9)
+        self.assertEqual(newer["node_id"], "n2")
+        self.assertEqual(len(store.list_profiles()), 1)
+        self.assertEqual(store.get_profile("k1")["profile"]["strength"], 0.9)
+        self.assertIsNone(store.get_profile("nope"))
+
+    def test_relay_profiles_roundtrip(self):
+        store = testrun.Store(str(self.tmp / "relay.db"), results_dir=str(self.tmp / "rr"),
+                              lora_cache_dir=str(self.tmp / "rc"))
+        self.addCleanup(store.close)
+        httpd, base, _server = _start_relay(store, token="tok")
+        self.addCleanup(_stop_httpd, httpd)
+        client = testrun.RelayClient(base, token="tok")
+        row = client.set_profile("k1", "a.safetensors", {"trigger": "trig", "strength": 0.7},
+                                 100, "n1")
+        self.assertEqual(row["profile"]["trigger"], "trig")
+        rows = client.list_profiles()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["lora_key"], "k1")
+
+    def test_build_graph_strength_clip(self):
+        params = {"base_model": "m.pt", "clip_name": "c.pt", "vae_name": "v.pt",
+                  "prompts": {"real": "R", "cartoon": "C"}, "negative": "", "seed": 1,
+                  "strength": 0.8, "steps": 4, "cfg": 1.0, "sampler": "euler",
+                  "scheduler": "simple", "width": 1024, "height": 1024, "resolution": 1024}
+        graph = testrun_templates.build_graph("moss", params, {
+            "lora_name": "a.safetensors", "prompt": "P", "seed": 1, "strength": 0.8,
+            "strength_clip": 0.5, "filename_prefix": "x"})
+        stack = next(n for n in graph.values() if n["class_type"] == "CftLoraStack")
+        loras = json.loads(stack["inputs"]["loras_json"])
+        self.assertEqual(loras[0]["sm"], 0.8)
+        self.assertEqual(loras[0]["sc"], 0.5)
 
 
 # ---------------------------------------------------------------- 中转
@@ -885,6 +1037,63 @@ class ManagerTests(unittest.TestCase):
         with patch.object(testrun, "_comfy_port", return_value=8189):
             self.assertEqual(self.mgr.node_name(), "%s-8189" % host)
 
+    def test_profiles_for_and_set_profile(self):
+        entry = {"words": ["@artist"], "description": "Recommended weight: 0.6",
+                 "base": "MOSS Image"}
+        key = testrun.lora_key("a.safetensors")
+        with patch.object(self.mgr, "_entry_for", return_value=entry):
+            profs = self.mgr.profiles_for(["a.safetensors"])
+            self.assertEqual(profs[key]["trigger"], "@artist")
+            self.assertEqual(profs[key]["strength"], 0.6)
+            saved = self.mgr.set_profile("a.safetensors", {"trigger": "manual", "strength": 1.0})
+            self.assertEqual(saved["trigger"], "manual")
+            self.assertEqual(saved["trigger_source"], "manual")
+            self.assertEqual(saved["strength"], 1.0)
+            profs = self.mgr.profiles_for(["a.safetensors"])
+            self.assertEqual(profs[key]["trigger"], "manual")
+            reset = self.mgr.reset_profile("a.safetensors")
+            self.assertEqual(reset["trigger"], "@artist")
+            self.assertEqual(reset["strength"], 0.6)
+
+    def test_create_run_uses_profiles(self):
+        entry = {"words": ["@artist"], "description": "Recommended weight: 0.6",
+                 "base": "MOSS Image"}
+        with patch.object(self.mgr, "_entry_for", return_value=entry):
+            self.mgr.set_profile("a.safetensors", {"prompt_real": "CUSTOM {trigger} photo",
+                                                   "strength_clip": 0.5})
+            detail = self.mgr.create_run({
+                "loras": ["a.safetensors"], "template_id": "moss",
+                "prompts": {"real": "R", "cartoon": "C"}, "seed": 7, "strength": 0.8})
+        jobs = detail["jobs"]
+        lora_jobs = [j for j in jobs if j["lora_key"] != "__baseline__"]
+        base_jobs = [j for j in jobs if j["lora_key"] == "__baseline__"]
+        real = next(j for j in lora_jobs if j["prompt_key"] == "real")
+        cartoon = next(j for j in lora_jobs if j["prompt_key"] == "cartoon")
+        self.assertEqual(real["prompt"], "CUSTOM @artist photo")
+        self.assertEqual(cartoon["prompt"], "@artist, C")
+        self.assertEqual(real["strength"], 0.6)
+        self.assertEqual(real["strength_clip"], 0.5)
+        self.assertEqual(cartoon["strength"], 0.6)
+        self.assertEqual(cartoon["strength_clip"], 0.5)
+        self.assertEqual(base_jobs[0]["prompt"], "R")
+        self.assertEqual(base_jobs[0]["strength"], 0.8)
+        self.assertTrue(detail["run"]["params"]["use_profiles"])
+
+    def test_create_run_uniform_ignores_profiles(self):
+        entry = {"words": ["@artist"], "description": "Recommended weight: 0.6",
+                 "base": "MOSS Image"}
+        with patch.object(self.mgr, "_entry_for", return_value=entry):
+            self.mgr.set_profile("a.safetensors", {"trigger": "manual", "strength": 1.0})
+            detail = self.mgr.create_run({
+                "loras": ["a.safetensors"], "template_id": "moss",
+                "prompts": {"real": "R", "cartoon": "C"}, "seed": 7, "strength": 0.8,
+                "use_profiles": False})
+        real = next(j for j in detail["jobs"]
+                    if j["prompt_key"] == "real" and j["lora_key"] != "__baseline__")
+        self.assertEqual(real["prompt"], "R")
+        self.assertEqual(real["strength"], 0.8)
+        self.assertFalse(detail["run"]["params"]["use_profiles"])
+
 
 # ---------------------------------------------------------------- 路由
 
@@ -979,7 +1188,7 @@ class RouteTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         saved = {}
         for name in ("folder_paths", "nodes", "aiohttp", "aiohttp.web", "server",
-                     "cft_lora_picker", "cft_image_picker", "testrun", "test_templates", "state"):
+                     "cft_lora_picker", "cft_image_picker", "testrun", "testrun_templates", "state"):
             saved[name] = sys.modules.get(name)
         self._saved = saved
         self.addCleanup(self._restore)
@@ -1077,6 +1286,24 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(got["data"]["run"]["marks_map"][key]["mark"], "keep")
         invalid = self.call("POST", "/cft/testrun/runs", {"loras": []})
         self.assertEqual(invalid["status"], 400)
+
+    def test_profiles_routes(self):
+        name = self._add_lora()
+        key = self.testrun.lora_key(name)
+        profs = self.call("POST", "/cft/testrun/profiles", {"loras": [name]})
+        self.assertTrue(profs["data"]["ok"])
+        self.assertIn(key, profs["data"]["profiles"])
+        saved = self.call("POST", "/cft/testrun/profile", {
+            "lora_name": name, "profile": {"trigger": "trig", "strength": 0.7}})
+        self.assertTrue(saved["data"]["ok"])
+        self.assertEqual(saved["data"]["profile"]["trigger"], "trig")
+        self.assertEqual(saved["data"]["profile"]["strength"], 0.7)
+        again = self.call("POST", "/cft/testrun/profiles", {"loras": [name]})
+        self.assertEqual(again["data"]["profiles"][key]["trigger"], "trig")
+        reset = self.call("POST", "/cft/testrun/profile", {"lora_name": name, "reset": True})
+        self.assertIsNone(reset["data"]["profile"]["overrides"]["trigger"])
+        bad = self.call("POST", "/cft/testrun/profile", {"lora_name": ""})
+        self.assertEqual(bad["status"], 400)
 
     def test_image_thumb_export_gallery(self):
         name = self._add_lora()

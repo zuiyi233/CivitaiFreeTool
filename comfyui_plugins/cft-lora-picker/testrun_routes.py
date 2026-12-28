@@ -173,6 +173,37 @@ async def _handle_mark(request):
     return web.json_response({"ok": True, "mark": row})
 
 
+async def _handle_profiles(request):
+    body = await _json_body(request)
+    if body is None:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    loras = body.get("loras") if isinstance(body.get("loras"), list) else []
+    loop = asyncio.get_running_loop()
+    profiles = await loop.run_in_executor(None, _manager().profiles_for, loras)
+    keys = {str(n): testrun.lora_key(str(n)) for n in loras if str(n or "").strip()}
+    return web.json_response({"ok": True, "profiles": profiles, "keys": keys})
+
+
+async def _handle_profile(request):
+    body = await _json_body(request)
+    if body is None:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    name = str(body.get("lora_name") or "")
+    loop = asyncio.get_running_loop()
+    try:
+        if body.get("reset"):
+            profile = await loop.run_in_executor(None, _manager().reset_profile, name)
+        else:
+            profile = await loop.run_in_executor(
+                None, _manager().set_profile, name, body.get("profile") or {})
+    except ValueError as exc:
+        return web.json_response({"ok": False, "msg": str(exc)[:200]}, status=400)
+    except Exception as exc:
+        return web.json_response({"ok": False, "msg": "%s: %s" % (
+            type(exc).__name__, str(exc)[:200])}, status=502)
+    return web.json_response({"ok": True, "profile": profile})
+
+
 async def _handle_lora(request):
     if not _token_ok(request):
         return web.json_response({"ok": False, "msg": "token 不匹配"}, status=403)
@@ -262,6 +293,8 @@ def register(routes):
     routes.get("/cft/testrun/image")(_handle_image)
     routes.get("/cft/testrun/thumb")(_handle_thumb)
     routes.post("/cft/testrun/mark")(_handle_mark)
+    routes.post("/cft/testrun/profiles")(_handle_profiles)
+    routes.post("/cft/testrun/profile")(_handle_profile)
     routes.get("/cft/testrun/lora")(_handle_lora)
     routes.get("/cft/testrun/export")(_handle_export)
     routes.get("/cft/testrun/gallery")(_handle_gallery)

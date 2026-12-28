@@ -4,6 +4,7 @@
 import { app } from "../../../scripts/app.js";
 import {
   groupRows, progressOf, inferTemplate, statusLabel, markLabel, nodeSummary, runStatusLabel,
+  profileSummary,
 } from "./cft_testrun_logic.js";
 
 const ACCENT = "#e05252";
@@ -91,6 +92,21 @@ const CSS = `
 .cfttr-lb-in img { max-width: 100%; max-height: 68vh; object-fit: contain; border-radius: 6px; background: #111; }
 .cfttr-lb-meta { font-size: 12px; line-height: 1.55; opacity: .85; white-space: pre-wrap; word-break: break-all; }
 .cfttr-lb-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.cfttr-prof { font-size: 10.5px; opacity: .72; line-height: 1.4; word-break: break-all; }
+.cfttr-profbtn { align-self: flex-start; font-size: 11px; padding: 2px 8px; }
+.cfttr-prof-in { width: min(760px, 94vw); max-height: 92vh; overflow: auto; display: flex; flex-direction: column; gap: 10px;
+  background: #1f1f23; color: #e8e8ec; border: 1px solid #3d3d46; border-radius: 10px; padding: 14px 16px; }
+.cfttr-prof-head { display: flex; align-items: center; gap: 8px; }
+.cfttr-prof-head b { font-size: 14px; }
+.cfttr-prof-head span[data-pname] { flex: 1; min-width: 0; font-size: 12px; opacity: .7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cfttr-prof-in label { display: block; font-size: 11.5px; opacity: .7; margin-bottom: 4px; }
+.cfttr-prof-in textarea, .cfttr-prof-in input[type=text], .cfttr-prof-in input[type=number], .cfttr-prof-in select {
+  background: #2b2b31; color: inherit; border: 1px solid #3d3d46; border-radius: 6px; padding: 5px 8px; font-size: 12px; outline: none; }
+.cfttr-prof-in textarea { width: 100%; resize: vertical; font-family: inherit; line-height: 1.45; }
+.cfttr-prof-in input[type=text] { width: 100%; }
+.cfttr-prof-in input[type=number] { width: 96px; }
+.cfttr-prof-in .cfttr-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cfttr-prof-in .cfttr-row label { display: inline; margin: 0; }
 `;
 
 let STYLE_INJECTED = false;
@@ -163,10 +179,20 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
     sig: "",
     showSettings: false,
     nodes: state.nodes || [],
+    profiles: {},
+    profileKeys: {},
+    useProfiles: true,
   };
   const itemByName = new Map((allItems || []).map((it) => [it.name, it]));
   const selectedItems = ui.loras.map((n) => itemByName.get(n)).filter(Boolean);
   ui.templateId = inferTemplate(selectedItems, templates) || "";
+  try {
+    const pr = await jpost("/cft/testrun/profiles", { loras: ui.loras });
+    if (pr && pr.ok) {
+      ui.profiles = pr.profiles || {};
+      ui.profileKeys = pr.keys || {};
+    }
+  } catch (_) { /* 档案不可用就退回统一提示词 */ }
 
   const back = document.createElement("div");
   back.className = "cfttr-back";
@@ -315,6 +341,10 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
         <div><label>卡通版提示词（cartoon）</label><textarea data-cartoon rows="3">${esc(prompts.cartoon || "")}</textarea></div>
       </div>
       <div><label>负面提示词</label><textarea data-neg rows="2">${esc((tpl && tpl.negative) || "")}</textarea></div>
+      <div class="cfttr-row">
+        <label><input type="checkbox" data-useprofiles ${ui.useProfiles ? "checked" : ""}> 按 LoRA 档案（触发词 / 强度 / 提示词规范）</label>
+        <span class="cfttr-hint">勾选：每个 LoRA 用自己档案里的触发词、强度与自定义提示词（自动从侧车提取，可在运行视图逐行编辑）；不勾选：所有 LoRA 用上面的统一提示词与强度。</span>
+      </div>
       <details class="cfttr-adv"><summary>高级参数（seed / 强度 / 步数 / CFG / 采样器 / 尺寸）</summary>
         <div class="cfttr-row">
           <label>seed</label><input type="number" data-seed value="20261228">
@@ -359,15 +389,24 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
       if (limit > 0) names = names.slice(0, limit);
       return names;
     };
+    const useProfilesEl = sec.querySelector("[data-useprofiles]");
     const updateHint = () => {
       const names = pickLoras();
+      const withProf = useProfilesEl.checked
+        ? names.filter((n) => {
+          const p = ui.profiles[ui.profileKeys[n]] || null;
+          return p && (p.trigger || p.strength != null || p.prompt_real || p.prompt_cartoon);
+        }).length
+        : 0;
       hintEl.textContent = names.length
         ? `将测试 ${names.length} 个 LoRA：每个 2 张（真实版 + 卡通版）+ 基线 2 张 = ${names.length * 2 + 2} 张`
+          + (useProfilesEl.checked ? ` · 按档案（${withProf} 个有触发词/强度/自定义提示词）` : " · 统一提示词与强度")
         : (ui.loras.length ? "当前筛选条件下没有 LoRA" : "没有选择 LoRA：请先在 LoRA 列表里勾选，再点「批量试跑」");
       sec.querySelector("[data-start]").disabled = !names.length;
     };
     limitEl.addEventListener("input", updateHint);
     noPrevEl.addEventListener("change", updateHint);
+    useProfilesEl.addEventListener("change", () => { ui.useProfiles = useProfilesEl.checked; updateHint(); });
     updateHint();
     sec.querySelector("[data-start]").addEventListener("click", async () => {
       const btn = sec.querySelector("[data-start]");
@@ -396,6 +435,7 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
         height: Number(sec.querySelector("[data-h]").value),
         resolution: Number(sec.querySelector("[data-res]").value),
         include_baseline: true,
+        use_profiles: sec.querySelector("[data-useprofiles]").checked,
       };
       try {
         const res = await jpost("/cft/testrun/runs", payload);
@@ -484,14 +524,18 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
         return `<div class="cfttr-cell"><div class="cfttr-cap">${label}</div>
           <div class="cfttr-ph ${esc(job.status)}">${esc(statusLabel(job.status))}${job.error ? `<div class="cfttr-err">${esc(job.error)}</div>` : ""}</div></div>`;
       }).join("");
+      const prof = ui.profiles[row.lora_key] || {};
+      const summary = row.lora_key === "__baseline__" ? "" : profileSummary(prof, row.cells.real || row.cells.cartoon || {});
       return `<div class="cfttr-rowitem ${esc(row.mark || "")}" data-key="${esc(row.lora_key)}">
         <div class="cfttr-meta">
           <div class="cfttr-name" title="${esc(name)}">${esc(name)}</div>
+          ${summary ? `<div class="cfttr-prof" title="${esc(prof.trigger || "")}">${esc(summary)}</div>` : ""}
           <div class="cfttr-marks">
             <button data-mark="keep" class="${row.mark === "keep" ? "on" : ""}">保留</button>
             <button data-mark="drop" class="${row.mark === "drop" ? "on" : ""}">淘汰</button>
             <button data-mark="maybe" class="${row.mark === "maybe" ? "on" : ""}">待定</button>
           </div>
+          ${row.lora_key === "__baseline__" ? "" : `<button class="cfttr-btn cfttr-profbtn" data-profile="${esc(row.lora_key)}">档案</button>`}
         </div>${cells}</div>`;
     }).join("");
     body.appendChild(grid);
@@ -549,6 +593,118 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
     grid.querySelectorAll(".cfttr-img").forEach((img) => {
       img.addEventListener("click", () => openLightbox(img.dataset.job));
     });
+    grid.querySelectorAll("[data-profile]").forEach((btn) => {
+      btn.addEventListener("click", () => openProfileEditor(btn.dataset.profile));
+    });
+  }
+
+  function profileName(key) {
+    const row = ((ui.detail && ui.detail.jobs) || []).find((j) => j.lora_key === key);
+    if (row && row.lora_name) return row.lora_name;
+    return Object.keys(ui.profileKeys).find((n) => ui.profileKeys[n] === key) || key;
+  }
+
+  function openProfileEditor(key) {
+    const name = profileName(key);
+    const prof = ui.profiles[key] || {};
+    const auto = prof.auto || {};
+    const ov = prof.overrides || {};
+    const autoTrig = auto.trigger || "";
+    const autoStrength = auto.strength != null ? `${auto.strength}（描述）` : "家族默认";
+    const srcLabel = {
+      manual: "手动", words: "侧车 trainedWords", activation: "侧车 activation_text",
+      description: "描述里的 Trigger prompts", none: "描述声明无触发词",
+    }[prof.trigger_source] || "无";
+    const lb = document.createElement("div");
+    lb.className = "cfttr-lb";
+    lb.innerHTML = `<div class="cfttr-prof-in">
+      <div class="cfttr-prof-head"><b>LoRA 测试档案</b><span data-pname title="${esc(name)}">${esc(name)}</span><span class="cfttr-x" data-pclose>✕</span></div>
+      <div class="cfttr-sec">
+        <div>
+          <label>触发词（留空 = 自动提取；填 - 表示明确不用触发词）</label>
+          <textarea data-p-trigger rows="2" placeholder="自动：${esc(autoTrig || "无")}">${esc(ov.trigger == null ? "" : ov.trigger)}</textarea>
+          <div class="cfttr-row"><span class="cfttr-hint">来源：${esc(srcLabel)}</span>
+            <button class="cfttr-btn" data-p-autotrigger ${autoTrig ? "" : "disabled"}>填入自动值</button></div>
+        </div>
+        <div class="cfttr-row">
+          <label>触发词位置</label>
+          <select data-p-triggermode>
+            <option value="prepend">前置（触发词, 提示词）</option>
+            <option value="append">后置（提示词, 触发词）</option>
+            <option value="off">不注入</option>
+          </select>
+          <label>提示词模式</label>
+          <select data-p-promptmode>
+            <option value="family">跟随家族（${esc(auto.prompt_style === "tags" ? "标签式" : "自然语言")}）</option>
+            <option value="tags">标签式（Danbooru tags）</option>
+            <option value="natural">自然语言</option>
+            <option value="custom">自定义提示词</option>
+          </select>
+        </div>
+        <div class="cfttr-grid2">
+          <div><label>自定义真实版提示词（留空 = 模板 + 触发词；支持 {trigger}）</label><textarea data-p-real rows="3">${esc(ov.prompt_real || "")}</textarea></div>
+          <div><label>自定义卡通版提示词（留空 = 模板 + 触发词；支持 {trigger}）</label><textarea data-p-cartoon rows="3">${esc(ov.prompt_cartoon || "")}</textarea></div>
+        </div>
+        <div class="cfttr-row">
+          <label>强度</label><input type="number" step="0.05" data-p-strength placeholder="自动：${esc(autoStrength)}" value="${ov.strength == null ? "" : esc(ov.strength)}">
+          <label>CLIP 强度</label><input type="number" step="0.05" data-p-clip placeholder="同强度" value="${ov.strength_clip == null ? "" : esc(ov.strength_clip)}">
+          <button class="cfttr-btn" data-p-example ${auto.example_prompt ? "" : "disabled"} title="把描述里的示例提示词填入真实版">用描述示例</button>
+        </div>
+        <div><label>追加负面词</label><textarea data-p-neg rows="2">${esc(ov.negative || "")}</textarea></div>
+        <div><label>备注</label><input type="text" data-p-notes value="${esc(ov.notes || "")}"></div>
+        <div class="cfttr-row cfttr-actions">
+          <span class="cfttr-hint" data-p-hint></span>
+          <button class="cfttr-btn" data-p-reset>恢复自动</button>
+          <button class="cfttr-btn cfttr-primary" data-p-save>保存档案</button>
+        </div>
+      </div>
+    </div>`;
+    lb.querySelector("[data-p-triggermode]").value = ov.trigger_mode || "prepend";
+    lb.querySelector("[data-p-promptmode]").value = ov.prompt_mode || "family";
+    const close = () => lb.remove();
+    lb.addEventListener("mousedown", (ev) => { if (ev.target === lb) close(); });
+    lb.querySelector("[data-pclose]").addEventListener("click", close);
+    lb.querySelector("[data-p-autotrigger]").addEventListener("click", () => {
+      lb.querySelector("[data-p-trigger]").value = autoTrig;
+    });
+    lb.querySelector("[data-p-example]").addEventListener("click", () => {
+      lb.querySelector("[data-p-real]").value = auto.example_prompt || "";
+      toast("已填入描述示例", "可继续修改真实版/卡通版提示词");
+    });
+    lb.querySelector("[data-p-save]").addEventListener("click", async () => {
+      const triggerRaw = lb.querySelector("[data-p-trigger]").value.trim();
+      const numOrNull = (el) => (el.value === "" ? null : Number(el.value));
+      const profile = {
+        trigger: triggerRaw === "" ? null : (triggerRaw === "-" ? "" : triggerRaw),
+        trigger_mode: lb.querySelector("[data-p-triggermode]").value,
+        prompt_mode: lb.querySelector("[data-p-promptmode]").value,
+        prompt_real: lb.querySelector("[data-p-real]").value.trim(),
+        prompt_cartoon: lb.querySelector("[data-p-cartoon]").value.trim(),
+        strength: numOrNull(lb.querySelector("[data-p-strength]")),
+        strength_clip: numOrNull(lb.querySelector("[data-p-clip]")),
+        negative: lb.querySelector("[data-p-neg]").value.trim(),
+        notes: lb.querySelector("[data-p-notes]").value.trim(),
+      };
+      try {
+        const res = await jpost("/cft/testrun/profile", { lora_name: name, profile });
+        if (!res || !res.ok) throw new Error((res && res.msg) || "保存失败");
+        ui.profiles[key] = res.profile;
+        close();
+        if (ui.detail) renderRun(); else renderForm();
+        toast("档案已保存", name);
+      } catch (e) { toast("保存失败", String((e && e.message) || e)); }
+    });
+    lb.querySelector("[data-p-reset]").addEventListener("click", async () => {
+      try {
+        const res = await jpost("/cft/testrun/profile", { lora_name: name, reset: true });
+        if (!res || !res.ok) throw new Error((res && res.msg) || "重置失败");
+        ui.profiles[key] = res.profile;
+        close();
+        if (ui.detail) renderRun(); else renderForm();
+        toast("已恢复自动", name);
+      } catch (e) { toast("重置失败", String((e && e.message) || e)); }
+    });
+    document.body.appendChild(lb);
   }
 
   function jobById(id) {
@@ -561,13 +717,13 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
     closeLightbox();
     const run = ui.detail.run;
     const params = run.params || {};
-    const prompt = (params.prompts || {})[job.prompt_key] || "";
+    const prompt = job.prompt || (params.prompts || {})[job.prompt_key] || "";
     const lb = document.createElement("div");
     lb.className = "cfttr-lb";
     lb.innerHTML = `<div class="cfttr-lb-in">
       <img src="${esc(job.image_url || job.thumb_url || "")}" alt="">
       <div class="cfttr-lb-meta">${esc(job.lora_name || "基线（无 LoRA）")} · ${job.prompt_key === "real" ? "真实版" : "卡通版"}
-seed ${esc(job.seed)} · 强度 ${esc(job.strength)} · ${esc(job.width || "?")}×${esc(job.height || "?")} · ${esc(job.worker_name || job.node_id || "")}${job.duration_ms ? " · " + Math.round(job.duration_ms / 100) / 10 + "s" : ""}
+seed ${esc(job.seed)} · 强度 ${esc(job.strength)}${job.strength_clip != null ? " / CLIP " + esc(job.strength_clip) : ""} · ${esc(job.width || "?")}×${esc(job.height || "?")} · ${esc(job.worker_name || job.node_id || "")}${job.duration_ms ? " · " + Math.round(job.duration_ms / 100) / 10 + "s" : ""}
 ${esc(prompt)}</div>
       <div class="cfttr-lb-btns">
         <button class="cfttr-btn" data-lb-mark="keep">保留</button>

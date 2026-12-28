@@ -15,6 +15,7 @@ const ok = (name) => { passed++; console.log("OK " + name); };
 (async () => {
   const {
     groupRows, progressOf, inferTemplate, statusLabel, markLabel, nodeSummary, runStatusLabel,
+    profileSummary,
   } = await import(logic);
 
   // 1) 网格分组：同一 LoRA 的 real/cartoon 合成一行，基线永远置顶，标记随行
@@ -78,6 +79,14 @@ const ok = (name) => { passed++; console.log("OK " + name); };
   assert.deepEqual(nodeSummary(nodes), ["桌面 · RTX 3090", "t10"]);
   assert.deepEqual(nodeSummary(null), []);
   ok("nodeSummary lists online nodes with GPU");
+
+  // 6) 档案摘要：触发词 / 强度 / 提示词模式
+  assert.equal(profileSummary({ trigger: "@artist", strength: 0.6 }, {}), "触发词：@artist · 强度 0.6");
+  assert.equal(profileSummary({ trigger: "x".repeat(40), strength: 0.8, prompt_mode: "custom" }, {}),
+    "触发词：" + "x".repeat(28) + "… · 强度 0.8 · 自定义提示词");
+  assert.equal(profileSummary({}, { trigger: "jobtrig", strength: 1 }), "触发词：jobtrig · 强度 1");
+  assert.equal(profileSummary({}, {}), "");
+  ok("profileSummary shows trigger, strength and prompt mode");
 
   console.log(`\nPASS cft testrun logic (${passed} checks)`);
 })().catch((err) => {

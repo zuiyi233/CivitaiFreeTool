@@ -2,7 +2,7 @@
 
 CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一个「看得见图、搜得到、能多选」的加载器。
 
-当前版本：0.12.0。
+当前版本：0.13.0。
 
 ## 功能
 
@@ -98,7 +98,7 @@ CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一�
   每个 LoRA 出 2 张图（`real` 真实版 + `cartoon` 卡通版），同 seed / 同强度 / 同底模 / 同模板版本；
   自动加 2 张无 LoRA 基线（网格置顶）。结果网格一行一个 LoRA、两列（真实 | 卡通），
   支持保留 / 淘汰 / 待定标记、点图放大看参数、复制提示词、把该 LoRA 插入堆栈。
-- **家族模板**（`test_templates.py`）：按侧车 baseModel 自动匹配——checkpoint（SDXL / Pony / Illustrious）、
+- **家族模板**（`testrun_templates.py`）：按侧车 baseModel 自动匹配——checkpoint（SDXL / Pony / Illustrious）、
   Qwen-Image 2.1、MOSS Image、Krea 2、Z-Image Turbo / Base、Anima、Flux.2 Klein；
   MiniMax H3（视频 / 带音频）明确标为不支持批量出图。模板按本机 ComfyUI 0.50 的
   `/object_info` 与官方 blueprints 核对节点名与字段；底模 / 文本编码器 / VAE 按偏好自动挑，
@@ -120,6 +120,30 @@ CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一�
   `GET|POST /cft/testrun/runs`、`GET /cft/testrun/run?id=`、`POST /cft/testrun/run/action`、
   `GET /cft/testrun/image|thumb|gallery|export|lora|nodes`、`POST /cft/testrun/mark`、
   `GET|POST /cft/testrun/relay/{tail:.*}`（嵌入式中转）。
+
+## v0.13 更新：LoRA 测试档案（触发词 / 提示词规范 / 强度）
+
+- **自动提取**（`testrun_profiles.py`）：从扫描索引的侧车元数据提取每个 LoRA 的测试档案——
+  触发词按 `words`（trainedWords）→ `activation_text` → 描述里的 `Trigger word(s)/prompt(s):` 行
+  （自动截断后面的强度 / 推荐 / 说明等注记）→ 中文 `触发词：` / `触发词为` / `触发词 @xxx` 行
+  → `words（Head）：` 分块 → 描述声明无触发词（`No trigger word` / `None` / `无触发词` / `无需触发词` /
+  `零触发词` 等）的顺序取值，并记录来源（`words / activation / description / none`）；
+  建议强度取描述里的 `Recommended weight/strength`（区间取中值，0–5 之外忽略）；
+  示例提示词取 `Trigger prompts` / `Example prompt` 供一键填入。
+  本机 1442 条索引实测：298 条 `words`、5 条 `activation_text`、37 条从描述提取、78 条声明无触发词、
+  36 条有建议强度、92 条有示例提示词。
+- **提示词书写规范**：每个家族模板带 `prompt_style`（`tags` 标签式：checkpoint / SDXL / Pony / Illustrious；
+  其余 `natural` 自然语言）。档案可覆盖为 `family`（跟随家族）/ `tags` / `natural` / `custom`（自定义真实版 /
+  卡通版提示词，支持 `{trigger}` 占位符）；触发词位置可选前置 / 后置 / 不注入。
+- **手动覆盖与同步**：面板每个 LoRA 行有「档案」按钮，可改触发词（留空=自动、填 `-`=明确不用）、
+  触发词位置、提示词模式、自定义真实版/卡通版提示词、强度、CLIP 强度、追加负面词、备注，或「恢复自动」。
+  覆盖存 Store 的 `profiles` 表（按 `lora_key`，LWW 按 `updated_at` 合并），本地与中转模式共用，
+  多节点共享同一份档案。表单顶部「按 LoRA 档案（触发词 / 强度 / 提示词规范）」开关可一键退回统一提示词与强度。
+- **任务落盘**：`create_run` 把解析后的最终提示词、负面词、强度、CLIP 强度写进每个 job
+  （`prompt / negative / strength / strength_clip`），Worker 直接用 job 的提示词与强度构图；
+  基线任务仍用模板提示词与统一强度。老库自动 `ALTER TABLE` 迁移，无需删库。
+- **接口**：`POST /cft/testrun/profiles {loras}` → `{ok, profiles, keys}`（按 lora_key 返回合并后的有效档案）；
+  `POST /cft/testrun/profile {lora_name, profile}` 或 `{lora_name, reset:true}` → `{ok, profile}`。
 
 ## 安装
 

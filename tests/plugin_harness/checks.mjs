@@ -315,7 +315,7 @@ export async function runPicker(base) {
 export async function runTestrun(base) {
   return withPage({ viewport: { width: 1280, height: 900 } }, async (page) => {
     const errors = [];
-    const posts = { runs: [], mark: [] };
+    const posts = { runs: [], mark: [], profile: [] };
     page.on("pageerror", (e) => errors.push(e.message));
     page.on("request", (req) => {
       if (req.method() !== "POST") return;
@@ -324,6 +324,7 @@ export async function runTestrun(base) {
       try { body = JSON.parse(req.postData() || "{}"); } catch { /* 忽略 */ }
       if (url.includes("/cft/testrun/runs")) posts.runs.push(body || {});
       if (url.includes("/cft/testrun/mark")) posts.mark.push(body || {});
+      if (new URL(url).pathname === "/cft/testrun/profile") posts.profile.push(body || {});
     });
     await page.goto(base + "/testrun");
     await page.waitForSelector(".cfttr", { timeout: 20000 });
@@ -339,8 +340,42 @@ export async function runTestrun(base) {
     await page.waitForFunction(() => document.querySelectorAll(".cfttr-rowitem.keep").length === 1,
       null, { timeout: 5000 });
     assert.equal(posts.mark.at(-1).mark, "keep");
+
+    // 档案编辑器：自动触发词 → 手动覆盖 → 保存 → 摘要更新 → 恢复自动
+    const loraRow = page.locator(".cfttr-rowitem").nth(1);
+    await loraRow.locator("[data-profile]").click();
+    await page.waitForSelector(".cfttr-prof-in", { timeout: 5000 });
+    assert.match(await page.locator("[data-p-trigger]").getAttribute("placeholder"), /@harness/,
+      "档案弹窗展示自动触发词");
+    await page.locator("[data-p-trigger]").fill("mychar, pixel art");
+    await page.locator("[data-p-strength]").fill("0.65");
+    await page.locator("[data-p-promptmode]").selectOption("custom");
+    await page.locator("[data-p-real]").fill("custom real {trigger}");
+    await page.locator("[data-p-save]").click();
+    await page.waitForFunction(() => !document.querySelector(".cfttr-prof-in"), null, { timeout: 5000 });
+    const saved = posts.profile.at(-1) || {};
+    assert.equal(saved.lora_name, "Qwen2.1-白龙娘.safetensors", "保存档案带 LoRA 名");
+    assert.equal(saved.profile.trigger, "mychar, pixel art");
+    assert.equal(saved.profile.strength, 0.65);
+    assert.equal(saved.profile.prompt_mode, "custom");
+    assert.equal(saved.profile.prompt_real, "custom real {trigger}");
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".cfttr-rowitem .cfttr-prof");
+      return el && el.textContent.includes("mychar");
+    }, null, { timeout: 5000 });
+    assert.match(await page.locator(".cfttr-rowitem").nth(1).locator(".cfttr-prof").innerText(),
+      /自定义提示词/, "摘要显示提示词模式");
+    await page.locator(".cfttr-rowitem").nth(1).locator("[data-profile]").click();
+    await page.waitForSelector(".cfttr-prof-in", { timeout: 5000 });
+    await page.locator("[data-p-reset]").click();
+    await page.waitForFunction(() => !document.querySelector(".cfttr-prof-in"), null, { timeout: 5000 });
+    assert.equal((posts.profile.at(-1) || {}).reset, true, "恢复自动提交 reset");
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".cfttr-rowitem .cfttr-prof");
+      return el && el.textContent.includes("@harness");
+    }, null, { timeout: 5000 });
     assert.deepEqual(errors, [], "no page errors");
-    console.log("PASS testrun: defaults / start / grid / mark");
+    console.log("PASS testrun: defaults / start / grid / mark / profile editor");
   });
 }
 

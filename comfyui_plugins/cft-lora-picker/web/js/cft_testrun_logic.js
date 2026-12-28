@@ -82,3 +82,16 @@ export function runStatusLabel(status) {
     running: "进行中", paused: "已暂停", cancelled: "已取消", done: "已完成",
   })[status] || status || "";
 }
+
+export function profileSummary(profile, job) {
+  const p = profile || {};
+  const trigger = String((job && job.trigger) || p.trigger || "").trim();
+  const strength = job && job.strength != null ? job.strength : p.strength;
+  const parts = [];
+  if (trigger) parts.push(`触发词：${trigger.length > 28 ? trigger.slice(0, 28) + "…" : trigger}`);
+  if (strength != null && strength !== "") parts.push(`强度 ${strength}`);
+  if (p.prompt_mode && p.prompt_mode !== "family") {
+    parts.push({ tags: "标签式", natural: "自然语言", custom: "自定义提示词" }[p.prompt_mode] || p.prompt_mode);
+  }
+  return parts.join(" · ");
+}

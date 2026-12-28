@@ -19,10 +19,10 @@ import time
 import uuid
 
 try:
-    from . import state, test_templates
+    from . import state, testrun_templates
 except ImportError:  # relay.py 独立运行时按顶层模块导入
     import state
-    import test_templates
+    import testrun_templates
 
 PROTOCOL = 1
 LEASE_TTL = 120.0
@@ -31,7 +31,7 @@ POLL_INTERVAL = 1.0
 HEARTBEAT_EVERY = 10.0
 JOB_TIMEOUT = 900.0
 MAX_LORAS = 500
-PROMPT_KEYS = test_templates.PROMPT_KEYS
+PROMPT_KEYS = testrun_templates.PROMPT_KEYS
 MARK_VALUES = ("", "keep", "drop", "maybe")
 RUN_STATUSES = ("running", "paused", "cancelled", "done")
 JOB_TERMINAL = ("done", "failed", "skipped")
@@ -241,6 +241,9 @@ CREATE TABLE IF NOT EXISTS jobs (
   prompt_idx INTEGER NOT NULL,
   seed INTEGER NOT NULL,
   strength REAL NOT NULL,
+  strength_clip REAL,
+  prompt TEXT NOT NULL DEFAULT '',
+  negative TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'pending',
   node_id TEXT NOT NULL DEFAULT '',
   lease_until REAL NOT NULL DEFAULT 0,
@@ -281,11 +284,18 @@ CREATE TABLE IF NOT EXISTS nodes (
   has_loras INTEGER NOT NULL DEFAULT 0,
   last_seen REAL NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS profiles (
+  lora_key TEXT PRIMARY KEY,
+  lora_name TEXT NOT NULL DEFAULT '',
+  data_json TEXT NOT NULL DEFAULT '{}',
+  updated_at REAL NOT NULL DEFAULT 0,
+  node_id TEXT NOT NULL DEFAULT ''
+);
 """
 
 _JOB_FIELDS = ("id", "run_id", "idx", "lora_name", "lora_key", "prompt_key", "prompt_idx",
-               "seed", "strength", "status", "node_id", "lease_until", "attempt",
-               "max_attempts", "prompt_id", "filename", "error", "duration_ms",
+               "seed", "strength", "strength_clip", "prompt", "negative", "status", "node_id", "lease_until",
+               "attempt", "max_attempts", "prompt_id", "filename", "error", "duration_ms",
                "started_at", "finished_at", "image_sha256", "width", "height", "worker_name")
 
 
@@ -316,6 +326,19 @@ class Store:
                     if attempt == 4:
                         raise
                     time.sleep(0.2)
+            self._migrate()
+
+    def _migrate(self):
+        """老库补列：jobs 的 prompt / strength_clip（SQLite 没有 ADD COLUMN IF NOT EXISTS）。"""
+        with self._lock:
+            cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            with self._conn:
+                if "prompt" not in cols:
+                    self._conn.execute("ALTER TABLE jobs ADD COLUMN prompt TEXT NOT NULL DEFAULT ''")
+                if "strength_clip" not in cols:
+                    self._conn.execute("ALTER TABLE jobs ADD COLUMN strength_clip REAL")
+                if "negative" not in cols:
+                    self._conn.execute("ALTER TABLE jobs ADD COLUMN negative TEXT NOT NULL DEFAULT ''")
 
     def close(self):
         with self._lock:
@@ -382,13 +405,17 @@ class Store:
                      str(run.get("template_id") or ""), int(run.get("template_version") or 1),
                      json.dumps(params, ensure_ascii=False), str(run.get("created_by") or "")))
                 for idx, job in enumerate(jobs):
+                    strength = float(job.get("strength") if job.get("strength") is not None else 0.8)
+                    clip = job.get("strength_clip")
                     self._conn.execute(
                         "INSERT INTO jobs(id,run_id,idx,lora_name,lora_key,prompt_key,prompt_idx,"
-                        "seed,strength,status,max_attempts,filename) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "seed,strength,strength_clip,prompt,negative,status,max_attempts,filename) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (uuid.uuid4().hex[:12], run_id, idx, str(job.get("lora_name") or ""),
                          str(job.get("lora_key") or ""), str(job.get("prompt_key") or ""),
                          int(job.get("prompt_idx") or 0), int(job.get("seed") or 0),
-                         float(job.get("strength") if job.get("strength") is not None else 0.8),
+                         strength, None if clip is None else float(clip),
+                         str(job.get("prompt") or ""), str(job.get("negative") or ""),
                          "pending", MAX_ATTEMPTS, str(job.get("filename") or "")))
         return self.get_run(run_id)
 
@@ -679,6 +706,49 @@ class Store:
                 "online": (now - float(row["last_seen"] or 0)) <= online_within,
             })
         return out
+
+    # ---- LoRA 测试档案（触发词 / 提示词规范 / 强度覆盖，LWW 合并） ----
+
+    def _row_profile(self, row):
+        try:
+            data = json.loads(row["data_json"] or "{}")
+        except ValueError:
+            data = {}
+        return {"lora_key": row["lora_key"], "lora_name": row["lora_name"],
+                "profile": data if isinstance(data, dict) else {},
+                "updated_at": row["updated_at"], "node_id": row["node_id"]}
+
+    def set_profile(self, lora_key, lora_name, profile, updated_at=None, node_id=""):
+        key = str(lora_key or "").strip()
+        if not key:
+            raise ValueError("lora_key 不能为空")
+        now = float(updated_at) if updated_at is not None else _now()
+        payload = json.dumps(profile if isinstance(profile, dict) else {}, ensure_ascii=False)
+        with self._lock:
+            row = self._conn.execute("SELECT updated_at FROM profiles WHERE lora_key=?",
+                                     (key,)).fetchone()
+            if row is not None and float(row["updated_at"] or 0) > now:
+                return self.get_profile(key)
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO profiles(lora_key,lora_name,data_json,updated_at,node_id) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(lora_key) DO UPDATE SET "
+                    "lora_name=excluded.lora_name, data_json=excluded.data_json, "
+                    "updated_at=excluded.updated_at, node_id=excluded.node_id",
+                    (key, str(lora_name or "")[:400], payload, now, str(node_id or "")[:80]))
+        return self.get_profile(key)
+
+    def get_profile(self, lora_key):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM profiles WHERE lora_key=?",
+                                     (str(lora_key or ""),)).fetchone()
+        return self._row_profile(row) if row else None
+
+    def list_profiles(self):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM profiles ORDER BY updated_at DESC").fetchall()
+        return [self._row_profile(row) for row in rows]
 
     # ---- files ----
 

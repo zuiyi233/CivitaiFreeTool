@@ -18,7 +18,7 @@ import urllib.request
 import uuid
 
 try:
-    from . import state, test_templates, testrun_store as _store
+    from . import state, testrun_templates, testrun_profiles as _profiles, testrun_store as _store
     from .testrun_store import (AUTOSTART, JOB_TERMINAL, LEASE_TTL, MARK_VALUES, MAX_ATTEMPTS,
                                 MAX_LORAS, POLL_INTERVAL, PROMPT_KEYS, PROTOCOL, RUN_STATUSES,
                                 LocalStore, Store, _comfy_port, _lan_ip, _now, _safe_name,
@@ -28,7 +28,8 @@ try:
     from .testrun_worker import Worker
 except ImportError:  # 顶层导入（relay.py 独立运行 / 测试脚本）
     import state
-    import test_templates
+    import testrun_templates
+    import testrun_profiles as _profiles
     import testrun_store as _store
     from testrun_store import (AUTOSTART, JOB_TERMINAL, LEASE_TTL, MARK_VALUES, MAX_ATTEMPTS,
                                MAX_LORAS, POLL_INTERVAL, PROMPT_KEYS, PROTOCOL, RUN_STATUSES,
@@ -208,10 +209,10 @@ class Manager:
             has_stack = bool((data or {}).get("CftLoraStack"))
         except Exception:
             has_stack = False
-        families = test_templates.supported_ids() if has_stack else []
+        families = testrun_templates.supported_ids() if has_stack else []
         models = {}
         for tid in families:
-            tpl = test_templates.get(tid)
+            tpl = testrun_templates.get(tid)
             models[tid] = list(available["ckpt"] if tpl["loader"] == "checkpoint"
                                else available["unet"])
         gpu, vram, comfyui = "", 0.0, ""
@@ -354,7 +355,7 @@ class Manager:
         counts = {}
         for name in loras:
             entry = scanner.entry_for(name) or {}
-            tid = test_templates.match_family(entry.get("base") or "")
+            tid = testrun_templates.match_family(entry.get("base") or "")
             if tid:
                 counts[tid] = counts.get(tid, 0) + 1
         if not counts:
@@ -389,7 +390,7 @@ class Manager:
         template_id = str(payload.get("template_id") or "").strip() or self._infer_template(loras)
         if not template_id:
             raise ValueError("无法从侧车判断模型家族，请选择模板（template_id）")
-        tpl = test_templates.get(template_id)
+        tpl = testrun_templates.get(template_id)
         if not tpl:
             raise ValueError("未知模板：%s" % template_id)
         if not tpl.get("supported"):
@@ -397,16 +398,16 @@ class Manager:
 
         caps = self.capabilities()
         available = caps.get("available") or {}
-        base_model = str(payload.get("base_model") or "").strip() or test_templates.pick_model(
+        base_model = str(payload.get("base_model") or "").strip() or testrun_templates.pick_model(
             template_id, available)
         if not base_model:
             raise ValueError("没有可用的底模（模板 %s），请手动选择 base_model" % template_id)
         model_list = available.get("ckpt" if tpl["loader"] == "checkpoint" else "unet") or []
         if model_list and base_model not in model_list:
             raise ValueError("底模不在 ComfyUI 可用列表：%s" % base_model)
-        clip_name = test_templates.pick_clip(template_id, available,
+        clip_name = testrun_templates.pick_clip(template_id, available,
                                              str(payload.get("clip_name") or "").strip())
-        vae_name = test_templates.pick_vae(template_id, available,
+        vae_name = testrun_templates.pick_vae(template_id, available,
                                            str(payload.get("vae_name") or "").strip())
         if tpl["loader"] != "checkpoint":
             if not clip_name:
@@ -414,8 +415,8 @@ class Manager:
             if not vae_name:
                 raise ValueError("没有可用的 VAE（模板 %s），请手动选择 vae_name" % template_id)
 
-        defaults = test_templates.default_params(template_id)
-        default_prompts = test_templates.default_prompts(template_id)
+        defaults = testrun_templates.default_params(template_id)
+        default_prompts = testrun_templates.default_prompts(template_id)
         raw_prompts = payload.get("prompts") if isinstance(payload.get("prompts"), dict) else {}
         prompts = {}
         for key in PROMPT_KEYS:
@@ -425,7 +426,7 @@ class Manager:
                 raise ValueError("提示词不能为空：%s" % key)
             prompts[key] = text
         negative = (str(payload.get("negative")) if payload.get("negative") is not None
-                    else test_templates.default_negative(template_id))
+                    else testrun_templates.default_negative(template_id))
 
         def _int(key, default, low, high):
             try:
@@ -459,24 +460,47 @@ class Manager:
         }
         include_baseline = payload.get("include_baseline", True)
         include_baseline = include_baseline if isinstance(include_baseline, bool) else True
+        use_profiles = payload.get("use_profiles", True)
+        use_profiles = use_profiles if isinstance(use_profiles, bool) else True
+        params["use_profiles"] = use_profiles
+        profiles = self.profiles_for(loras) if use_profiles else {}
 
         jobs = []
         for name in loras:
             key = lora_key(name)
+            prof = profiles.get(key) or {}
+            trigger = str(prof.get("trigger") or "") if use_profiles else ""
+            trigger_mode = str(prof.get("trigger_mode") or "prepend") if use_profiles else "off"
+            job_strength = strength
+            if use_profiles and prof.get("strength") is not None:
+                job_strength = float(prof["strength"])
+            job_clip = None
+            if use_profiles and prof.get("strength_clip") is not None:
+                job_clip = float(prof["strength_clip"])
+            extra_neg = str(prof.get("negative") or "").strip() if use_profiles else ""
+            job_negative = ", ".join(x for x in (negative.strip(), extra_neg) if x)
             for idx, pkey in enumerate(PROMPT_KEYS):
+                custom = ""
+                if use_profiles:
+                    custom = str(prof.get("prompt_real" if pkey == "real" else "prompt_cartoon") or "")
+                prompt = _profiles.assemble_prompt(prompts.get(pkey) or "", trigger,
+                                                   trigger_mode, custom)
                 jobs.append({"lora_name": name, "lora_key": key, "prompt_key": pkey,
-                             "prompt_idx": idx, "seed": seed, "strength": strength,
+                             "prompt_idx": idx, "seed": seed, "strength": job_strength,
+                             "strength_clip": job_clip, "prompt": prompt,
+                             "negative": job_negative,
                              "filename": job_filename(name, pkey, seed)})
         if include_baseline:
             for idx, pkey in enumerate(PROMPT_KEYS):
                 jobs.append({"lora_name": "", "lora_key": "__baseline__", "prompt_key": pkey,
                              "prompt_idx": idx, "seed": seed, "strength": strength,
+                             "prompt": prompts.get(pkey) or "", "negative": negative.strip(),
                              "filename": job_filename("", pkey, seed)})
         run = {
             "id": time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6],
             "name": str(payload.get("name") or "").strip()[:120] or (
                 "%s · %d 个 LoRA" % (tpl["label"], len(loras))),
-            "template_id": template_id, "template_version": test_templates.TEMPLATE_VERSION,
+            "template_id": template_id, "template_version": testrun_templates.TEMPLATE_VERSION,
             "params": params, "created_by": self.node_id(), "jobs": jobs,
         }
         detail = self.store().create_run(run)
@@ -491,7 +515,7 @@ class Manager:
         if not detail:
             return None
         run = detail["run"]
-        tpl = test_templates.get(run.get("template_id")) or {}
+        tpl = testrun_templates.get(run.get("template_id")) or {}
         run["template_label"] = tpl.get("label") or run.get("template_id") or ""
         marks = {m.get("lora_key"): m for m in detail.get("marks") or []}
         for job in detail.get("jobs") or []:
@@ -511,6 +535,52 @@ class Manager:
 
     def set_mark(self, run_id, key, mark, note=""):
         return self.store().set_mark(run_id, key, mark, note, _now(), self.node_id())
+
+    # ---- LoRA 测试档案（触发词 / 提示词规范 / 强度） ----
+
+    def _entry_for(self, name):
+        try:
+            from . import scanner
+            return scanner.entry_for(name) or {}
+        except Exception:
+            return {}
+
+    def _template_for_entry(self, entry):
+        return testrun_templates.match_family((entry or {}).get("base") or "")
+
+    def _stored_profiles(self):
+        try:
+            return {row["lora_key"]: row for row in self.store().list_profiles()}
+        except Exception:
+            return {}
+
+    def profiles_for(self, loras):
+        """返回 {lora_key: 有效档案}（自动提取 + 手动覆盖）。"""
+        stored = self._stored_profiles()
+        out = {}
+        for name in loras or []:
+            name = str(name or "").strip()
+            if not name:
+                continue
+            key = lora_key(name)
+            entry = self._entry_for(name)
+            row = stored.get(key) or {}
+            out[key] = _profiles.resolve(entry, row.get("profile") or {},
+                                         self._template_for_entry(entry))
+        return out
+
+    def set_profile(self, lora_name, profile):
+        name = str(lora_name or "").strip()
+        if not name:
+            raise ValueError("lora_name 不能为空")
+        key = lora_key(name)
+        data = _profiles.normalize_override(profile)
+        self.store().set_profile(key, name, data, _now(), self.node_id())
+        entry = self._entry_for(name)
+        return _profiles.resolve(entry, data, self._template_for_entry(entry))
+
+    def reset_profile(self, lora_name):
+        return self.set_profile(lora_name, {})
 
     def local_results_dir(self):
         return os.path.join(_store._default_output_dir(), "cft_test")
@@ -573,9 +643,9 @@ class Manager:
     def templates(self):
         caps = self.capabilities()
         available = caps.get("available") or {}
-        out = test_templates.public_templates(available)
+        out = testrun_templates.public_templates(available)
         for item in out:
-            tpl = test_templates.get(item["id"])
+            tpl = testrun_templates.get(item["id"])
             item["models"] = list(available.get("ckpt" if tpl["loader"] == "checkpoint"
                                                 else "unet") or [])
             item["clips"] = list(available.get("clip") or []) if tpl["loader"] != "checkpoint" else []

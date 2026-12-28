@@ -218,6 +218,15 @@ class RelayServer:
         if parts == ["marks"] and method == "GET":
             return self._json(200, {"ok": True, "marks": store.marks(str(query.get("run_id") or ""))})
 
+        if parts == ["profiles"] and method == "GET":
+            return self._json(200, {"ok": True, "profiles": store.list_profiles()})
+        if parts == ["profiles"] and method == "POST":
+            data = self._body_json(body)
+            row = store.set_profile(data.get("lora_key"), data.get("lora_name"),
+                                    data.get("profile") or {}, data.get("updated_at"),
+                                    data.get("node_id") or "")
+            return self._json(200, {"ok": True, "profile": row})
+
         if len(parts) == 4 and parts[0] == "files" and parts[1] == "results":
             run_id, filename = _safe_name(parts[2]), _safe_name(parts[3])
             target = store.result_path(run_id, filename)
@@ -342,6 +351,16 @@ class RelayClient:
     def marks(self, run_id):
         return self._request("GET", "/marks?run_id=" + urllib.parse.quote(str(run_id))).get(
             "marks") or []
+
+    def list_profiles(self):
+        return self._request("GET", "/profiles").get("profiles") or []
+
+    def set_profile(self, lora_key, lora_name, profile, updated_at=None, node_id=""):
+        payload = {"lora_key": lora_key, "lora_name": lora_name, "profile": profile,
+                   "node_id": node_id}
+        if updated_at is not None:
+            payload["updated_at"] = updated_at
+        return self._request("POST", "/profiles", payload).get("profile")
 
     def upload_result(self, run_id, filename, data):
         return self._request("POST", "/files/results/%s/%s" % (
