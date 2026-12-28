@@ -79,16 +79,75 @@ def _json_bytes(obj):
     return json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
 
 
+_VIRTUAL_IFACE_HINTS = ("vethernet", "hyper-v", "wsl", "docker", "vmware", "virtualbox",
+                        "tailscale", "zerotier", "mihomo", "clash", "tun", "loopback",
+                        "bluetooth", "npcap", "vpn", "wireguard", "openvpn")
+
+
+def _ip_kind(ip):
+    """候选 IP 的优先级：局域网私网 > Tailscale/CGNAT > 其他；回环/链路本地/代理 TUN 段返回 None。"""
+    try:
+        parts = [int(x) for x in str(ip).split(".")]
+    except (TypeError, ValueError):
+        return None
+    if len(parts) != 4 or any(p < 0 or p > 255 for p in parts):
+        return None
+    a, b = parts[0], parts[1]
+    if a == 127 or (a == 169 and b == 254):
+        return None
+    if a == 198 and b in (18, 19):  # Clash/Mihomo TUN 等代理虚拟网卡常用基准段
+        return None
+    if a == 192 and b == 168:
+        return 0
+    if a == 172 and 16 <= b <= 31:
+        return 1
+    if a == 10:
+        return 2
+    if a == 100 and 64 <= b <= 127:  # Tailscale / CGNAT
+        return 3
+    return 4
+
+
 def _lan_ip():
+    """挑本机局域网地址：优先真实私网网卡，跳过代理 TUN / Hyper-V / Tailscale 等虚拟网卡。"""
+    candidates = []
+    try:
+        import psutil
+        for name, addrs in psutil.net_if_addrs().items():
+            low = str(name or "").lower()
+            if any(hint in low for hint in _VIRTUAL_IFACE_HINTS):
+                continue
+            for addr in addrs:
+                if getattr(addr, "family", None) == socket.AF_INET:
+                    candidates.append(addr.address)
+    except Exception:
+        pass
+    if not candidates:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                candidates.append(info[4][0])
+        except Exception:
+            pass
+    ranked = []
+    for ip in candidates:
+        kind = _ip_kind(ip)
+        if kind is not None:
+            ranked.append((kind, ip))
+    if ranked:
+        ranked.sort()
+        return ranked[0][1]
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.connect(("8.8.8.8", 80))
-            return sock.getsockname()[0]
+            ip = sock.getsockname()[0]
+            if _ip_kind(ip) is not None:
+                return ip
         finally:
             sock.close()
     except Exception:
-        return "127.0.0.1"
+        pass
+    return "127.0.0.1"
 
 
 def _comfy_port():

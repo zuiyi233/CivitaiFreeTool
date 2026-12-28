@@ -448,6 +448,43 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(self.store.has_active_run())
 
 
+class LanIpTests(unittest.TestCase):
+    def test_ip_kind_ranks_lan_and_skips_tun(self):
+        self.assertEqual(testrun_store._ip_kind("192.168.1.20"), 0)
+        self.assertEqual(testrun_store._ip_kind("172.22.22.6"), 1)
+        self.assertEqual(testrun_store._ip_kind("10.0.0.5"), 2)
+        self.assertEqual(testrun_store._ip_kind("100.126.185.66"), 3)
+        self.assertIsNone(testrun_store._ip_kind("127.0.0.1"))
+        self.assertIsNone(testrun_store._ip_kind("169.254.84.28"))
+        self.assertIsNone(testrun_store._ip_kind("198.18.0.1"))
+        self.assertIsNone(testrun_store._ip_kind("not-an-ip"))
+
+    def test_lan_ip_prefers_private_over_proxy_tun(self):
+        fake = {"以太网 2": ["172.22.22.6"], "Mihomo": ["198.18.0.1"],
+                "Tailscale": ["100.126.185.66"], "vEthernet (Default Switch)": ["172.26.144.1"]}
+
+        class _Addr:
+            def __init__(self, address):
+                self.family = testrun_store.socket.AF_INET
+                self.address = address
+
+        class _Psutil:
+            @staticmethod
+            def net_if_addrs():
+                return {name: [_Addr(ip)] for name, ips in fake.items() for ip in ips}
+
+        with patch.dict(sys.modules, {"psutil": _Psutil}):
+            self.assertEqual(testrun_store._lan_ip(), "172.22.22.6")
+
+    def test_lan_ip_falls_back_to_hostname_resolution(self):
+        infos = [(None, None, None, None, ("198.18.0.1", 0)),
+                 (None, None, None, None, ("172.22.22.6", 0)),
+                 (None, None, None, None, ("169.254.1.2", 0))]
+        with patch.dict(sys.modules, {"psutil": None}), \
+                patch.object(testrun_store.socket, "getaddrinfo", return_value=infos):
+            self.assertEqual(testrun_store._lan_ip(), "172.22.22.6")
+
+
 # ---------------------------------------------------------------- 中转
 
 class RelayTests(unittest.TestCase):
