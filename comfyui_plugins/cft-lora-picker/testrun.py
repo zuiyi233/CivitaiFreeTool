@@ -139,17 +139,32 @@ class Manager:
     def node_id(self):
         with self._lock:
             if self._node is None:
+                port = str(_comfy_port())
                 data = state.load("testrun_node.json", {}) or {}
-                nid = str(data.get("id") or "")
+                ids = dict(data.get("ids") or {}) if isinstance(data.get("ids"), dict) else {}
+                nid = str(ids.get(port) or "")
                 if not nid:
-                    host = re.sub(r"[^0-9A-Za-z_-]+", "-", socket.gethostname().split(".")[0])[:20]
-                    nid = "%s-%s" % (host or "node", uuid.uuid4().hex[:6])
-                    state.save("testrun_node.json", {"id": nid})
+                    legacy = str(data.get("id") or "")
+                    if legacy and port == "8188" and "8188" not in ids:
+                        nid = legacy
+                    else:
+                        host = re.sub(r"[^0-9A-Za-z_-]+", "-", socket.gethostname().split(".")[0])[:20]
+                        nid = "%s-%s" % (host or "node", uuid.uuid4().hex[:6])
+                    fresh = state.load("testrun_node.json", {}) or {}
+                    merged = dict(fresh.get("ids") or {}) if isinstance(fresh.get("ids"), dict) else {}
+                    merged[port] = nid
+                    state.save("testrun_node.json", {"ids": merged,
+                                                     "id": legacy or str(fresh.get("id") or nid)})
                 self._node = nid
             return self._node
 
     def node_name(self):
-        return self.settings()["testrun_node_name"] or socket.gethostname().split(".")[0]
+        name = self.settings()["testrun_node_name"]
+        if name:
+            return name
+        host = socket.gethostname().split(".")[0]
+        port = _comfy_port()
+        return host if port == 8188 else "%s-%d" % (host, port)
 
     def node_url(self):
         url = self.settings()["testrun_node_url"]

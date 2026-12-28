@@ -129,10 +129,19 @@ class FakeComfy:
                         return self._json(200, {})
                     return self._json(200, {pid: entry})
                 if self.path.startswith("/view"):
+                    from urllib.parse import parse_qs, urlparse
+                    q = parse_qs(urlparse(self.path).query)
+                    fn = (q.get("filename") or [""])[0]
+                    sub = (q.get("subfolder") or [""])[0]
+                    path = os.path.join(fake.output_dir, sub, fn)
+                    if not os.path.isfile(path):
+                        return self._json(404, {"error": "not found"})
+                    with open(path, "rb") as fh:
+                        data = fh.read()
                     self.send_response(200)
-                    self.send_header("Content-Length", str(len(TINY_PNG)))
+                    self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
-                    self.wfile.write(TINY_PNG)
+                    self.wfile.write(data)
                     return
                 self._json(404, {})
 
@@ -447,6 +456,57 @@ class StoreTests(unittest.TestCase):
         self.store.create_run(_run_payload())
         self.assertTrue(self.store.has_active_run())
 
+    def test_heartbeat_keeps_busy_node_online(self):
+        self.store.register_node({"node_id": "n1", "name": "桌面", "url": "http://x:8188",
+                                  "families": ["moss"], "models": {"moss": ["m.pt"]},
+                                  "has_loras": True})
+        self.store.create_run(_run_payload())
+        job = self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})[0]
+        with self.store._lock:
+            with self.store._conn:
+                self.store._conn.execute("UPDATE nodes SET last_seen=? WHERE node_id='n1'",
+                                         (testrun_store._now() - 300,))
+        self.assertFalse(self.store.list_nodes()[0]["online"])
+        self.store.heartbeat(job["id"], "n1")
+        self.assertTrue(self.store.list_nodes()[0]["online"])
+
+
+class LanIpTests(unittest.TestCase):
+    def test_ip_kind_ranks_lan_and_skips_tun(self):
+        self.assertEqual(testrun_store._ip_kind("192.168.1.20"), 0)
+        self.assertEqual(testrun_store._ip_kind("172.22.22.6"), 1)
+        self.assertEqual(testrun_store._ip_kind("10.0.0.5"), 2)
+        self.assertEqual(testrun_store._ip_kind("100.126.185.66"), 3)
+        self.assertIsNone(testrun_store._ip_kind("127.0.0.1"))
+        self.assertIsNone(testrun_store._ip_kind("169.254.84.28"))
+        self.assertIsNone(testrun_store._ip_kind("198.18.0.1"))
+        self.assertIsNone(testrun_store._ip_kind("not-an-ip"))
+
+    def test_lan_ip_prefers_private_over_proxy_tun(self):
+        fake = {"以太网 2": ["172.22.22.6"], "Mihomo": ["198.18.0.1"],
+                "Tailscale": ["100.126.185.66"], "vEthernet (Default Switch)": ["172.26.144.1"]}
+
+        class _Addr:
+            def __init__(self, address):
+                self.family = testrun_store.socket.AF_INET
+                self.address = address
+
+        class _Psutil:
+            @staticmethod
+            def net_if_addrs():
+                return {name: [_Addr(ip)] for name, ips in fake.items() for ip in ips}
+
+        with patch.dict(sys.modules, {"psutil": _Psutil}):
+            self.assertEqual(testrun_store._lan_ip(), "172.22.22.6")
+
+    def test_lan_ip_falls_back_to_hostname_resolution(self):
+        infos = [(None, None, None, None, ("198.18.0.1", 0)),
+                 (None, None, None, None, ("172.22.22.6", 0)),
+                 (None, None, None, None, ("169.254.1.2", 0))]
+        with patch.dict(sys.modules, {"psutil": None}), \
+                patch.object(testrun_store.socket, "getaddrinfo", return_value=infos):
+            self.assertEqual(testrun_store._lan_ip(), "172.22.22.6")
+
 
 # ---------------------------------------------------------------- 中转
 
@@ -676,6 +736,19 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("超时", job["error"])
         self.assertEqual(self.comfy.interrupted[0]["prompt_id"], "p1")
 
+    def test_store_image_reuses_existing_target_when_source_missing(self):
+        worker = self._worker()
+        target = self.out / "cft_test" / "run-moss" / "a__real__s42.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(TINY_PNG)
+        saved = worker._store_image("run-moss", "a__real__s42.png", {
+            "filename": "a__real__s42_00001_.png", "subfolder": "cft_test/run-moss",
+            "type": "output"})
+        self.assertEqual(saved["filename"], "a__real__s42.png")
+        self.assertEqual(saved["width"], 1)
+        self.assertEqual(saved["height"], 1)
+        self.assertEqual(target.read_bytes(), TINY_PNG)
+
 
 # ---------------------------------------------------------------- Manager
 
@@ -787,6 +860,30 @@ class ManagerTests(unittest.TestCase):
             self.assertTrue(local.is_file())
             self.assertEqual(self.mgr.image_bytes(run_id, job["filename"]), TINY_PNG)
             self.assertEqual(self.mgr.sync_run(run_id), 0)
+
+    def test_node_id_is_per_port_and_keeps_legacy_for_8188(self):
+        (self.tmp / "data" / "testrun_node.json").write_text(
+            json.dumps({"id": "legacy-id"}), encoding="utf-8")
+        with patch.object(testrun, "_comfy_port", return_value=8188):
+            self.mgr._node = None
+            self.assertEqual(self.mgr.node_id(), "legacy-id")
+        with patch.object(testrun, "_comfy_port", return_value=8189):
+            self.mgr._node = None
+            other = self.mgr.node_id()
+        self.assertNotEqual(other, "legacy-id")
+        with patch.object(testrun, "_comfy_port", return_value=8188):
+            self.mgr._node = None
+            self.assertEqual(self.mgr.node_id(), "legacy-id")
+        with patch.object(testrun, "_comfy_port", return_value=8189):
+            self.mgr._node = None
+            self.assertEqual(self.mgr.node_id(), other)
+
+    def test_node_name_appends_port_for_secondary_instance(self):
+        host = testrun.socket.gethostname().split(".")[0]
+        with patch.object(testrun, "_comfy_port", return_value=8188):
+            self.assertEqual(self.mgr.node_name(), host)
+        with patch.object(testrun, "_comfy_port", return_value=8189):
+            self.assertEqual(self.mgr.node_name(), "%s-8189" % host)
 
 
 # ---------------------------------------------------------------- 路由

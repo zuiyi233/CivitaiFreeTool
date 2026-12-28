@@ -259,7 +259,7 @@ class Worker:
                         os.remove(src)
                     except OSError:
                         pass
-        else:
+        elif not os.path.isfile(target):
             query = urllib.parse.urlencode({"filename": fn, "subfolder": sub,
                                             "type": image.get("type") or "output"})
             data = self._get_bytes("/view?" + query)
