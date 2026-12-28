@@ -15,7 +15,7 @@ const ok = (name) => { passed++; console.log("OK " + name); };
 (async () => {
   const {
     folderFor, collectRefs, classify, problemCount, refSig, queryFor, versionFiles, modelKey,
-    candidateImage, thumbSrc, thumbNeedsBlur, downloadTaskView, graphSig,
+    candidateImage, thumbSrc, thumbNeedsBlur, downloadTaskView, graphSig, paidNote,
     SEARCH_PAGE, SEARCH_SORTS,
   } = await import(logic);
 
@@ -129,6 +129,20 @@ const ok = (name) => { passed++; console.log("OK " + name); };
   assert.equal(SEARCH_PAGE, 12);
   assert.deepEqual(SEARCH_SORTS.map((s) => s.value), ["", "Most Downloaded", "Newest", "Highest Rated"]);
   ok("unsupported bucket / downloadTaskView / graphSig / search sorts");
+
+  // 8) 付费 / 限时解锁提示：kind + deadline → 给用户看的一句话
+  const now = Date.UTC(2026, 11, 28, 0, 0, 0);
+  assert.equal(paidNote(null), "");
+  assert.equal(paidNote({ ok: false, msg: "x" }), "");
+  assert.equal(paidNote({ paid: true, kind: "paid_permanent" }), "付费（永久买断，未解锁）");
+  assert.equal(paidNote({ paid: true, kind: "unavailable" }), "模型当前不可下载");
+  const future = Math.floor((now + 3 * 86400000) / 1000);
+  const note = paidNote({ paid: true, kind: "early_access", deadline: future }, now);
+  assert.ok(note.includes("限时解锁") && note.includes("约 3 天后免费"), note);
+  assert.equal(paidNote({ paid: true, kind: "early_access", deadline: Math.floor(now / 1000) - 10 }, now),
+    "限时解锁已到期（重新搜索后再试）");
+  assert.equal(paidNote({ paid: true, msg: "需付费（Early Access，未解锁）" }), "需付费（Early Access，未解锁）");
+  ok("paidNote maps paid kind/deadline to a clear note");
 
   console.log(`PASS ${passed} checks (cft workflow health logic)`);
 })().catch((e) => {

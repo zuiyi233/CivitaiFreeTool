@@ -301,13 +301,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                "facets": {"base": {"SDXL": 2, "Illustrious": 1}}})
         if path == "/cft/hello":
             return self._json({"ok": True, "protocol": 1,
-                               "plugin": {"name": "cft-lora-picker", "version": "0.10.0"},
+                               "plugin": {"name": "cft-lora-picker", "version": "0.11.0"},
                                "comfyui": "harness", "desktop": {"ok": False, "version": ""}})
         if path == "/cft/settings":
             return self._json({"ok": True, "settings": {"preflight": "warn"}})
         if path == "/cft/diag":
-            return self._json({"ok": True, "plugin": {"name": "cft-lora-picker", "version": "0.10.0"},
-                               "checks": [{"name": "插件版本", "ok": True, "detail": "0.10.0"}],
+            return self._json({"ok": True, "plugin": {"name": "cft-lora-picker", "version": "0.11.0"},
+                               "checks": [{"name": "插件版本", "ok": True, "detail": "0.11.0"}],
                                "errors": []})
         if path == "/cft/presets":
             return self._json({"ok": True, "items": [
@@ -324,12 +324,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"ok": True, "stats": {"files": 0, "bytes": 0}, "cap_mb": 256})
         if path == "/cftimg/hello":
             return self._json({"ok": True, "protocol": 1,
-                               "plugin": {"name": "cft-image-picker", "version": "0.5.0"},
+                               "plugin": {"name": "cft-image-picker", "version": "0.6.0"},
                                "comfyui": "harness", "desktop": {"ok": False}})
         if path == "/cftimg/settings":
             return self._json({"ok": True, "settings": {"output_page_size": 60}})
         if path == "/cftimg/diag":
-            return self._json({"ok": True, "plugin": {"name": "cft-image-picker", "version": "0.5.0"},
+            return self._json({"ok": True, "plugin": {"name": "cft-image-picker", "version": "0.6.0"},
                                "checks": [], "errors": []})
         if path == "/cft/loras":
             return self._json({"ok": True, "desktop": False, "items": ITEMS})
@@ -337,6 +337,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             item = ITEMS[0]
             return self._json({"ok": True, "description": item["description"], "description_zh": "",
                                "activation_text": "", "comments": "", "info": item})
+        if path == "/cft/refcases":
+            return self._json({"ok": True, "desktop": True, "total": 1, "items": [
+                {"image_id": 101, "filename": "ref_case.png", "collection": "测试集合",
+                 "base_model": "SDXL", "prompt": "white dragon girl, neon city",
+                 "negative": "", "saved_at": 1700000000,
+                 "loras": [{"name": "White_Dragon_Girl", "weight": 0.8}]}]})
+        if path == "/cft/refthumb":
+            return self._send(200, base64.b64decode(TINY_PNG), "image/png")
+        if path == "/cftimg/output_meta":
+            return self._json({"ok": True, "width": 768, "height": 1024, "prompt": "a cat",
+                               "negative": "blurry",
+                               "loras": [{"name": "style\\a.safetensors", "weight": 0.7}],
+                               "seed": 42, "steps": 8, "cfg": 2.5, "sampler": "euler"})
         if path == "/cft/translate":
             return self._json({"ok": True, "items": ["这是一个用 60 张图训练的中国龙娘角色 LoRA。"]})
         if path.startswith("/web/js/"):

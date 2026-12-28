@@ -904,6 +904,22 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
     render();
   }
 
+  // output 图片的 PNG 元数据（prompt / LoRA / 生成参数）：按相对名缓存，打开详情才拉
+  const OUT_META = new Map();   // rel -> {status: "loading"|"ok"|"err", data}
+  function ensureOutputMeta(it) {
+    const rel = String(it.image_id || "");
+    if (!rel || OUT_META.has(rel)) return;
+    const entry = { status: "loading", data: null };
+    OUT_META.set(rel, entry);
+    fetch("/cftimg/output_meta?id=" + encodeURIComponent(rel))
+      .then(r => r.json())
+      .then(d => { entry.status = d?.ok ? "ok" : "err"; entry.data = d; })
+      .catch(e => { entry.status = "err"; entry.data = { ok: false, msg: String((e && e.message) || e) }; })
+      .finally(() => {
+        if (back.isConnected && state.detail === keyOf(it)) renderDetail();
+      });
+  }
+
   // 详情侧栏：大图 + 元信息 + prompt/negative/生成参数 + LoRA 回流 + 📂
   function renderDetail() {
     if (!state.detail) { aside.innerHTML = ""; return; }
@@ -911,13 +927,22 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
     if (!it) { state.detail = null; return; }
     const isRef = it.src === "reference";
     const isMedia = it.src === "media";
+    const isOutput = it.src === "output";
     const isVideo = isMedia && it.kind === "video";
+    const meta = isOutput ? (OUT_META.get(String(it.image_id || ""))?.data || null) : null;
     const hero = it.src === "reference"
       ? String(it.preview || "").replace(/w=\d+$/, "w=720")
       : (it.preview || "");
-    const loras = Array.isArray(it.loras) ? it.loras : [];
+    const loras = Array.isArray(it.loras) ? it.loras : (meta?.loras || []);
     const tags = isMedia && Array.isArray(it.tags) ? it.tags : [];
-    const snippet = isMedia ? String(it.snippet || "") : String(it.prompt || "");
+    const snippet = isMedia ? String(it.snippet || "") : String(it.prompt || meta?.prompt || "");
+    const negative = String(it.negative || meta?.negative || "");
+    const sampler = it.sampler || meta?.sampler || "";
+    const steps = it.steps ?? meta?.steps;
+    const cfg = it.cfg ?? meta?.cfg;
+    const seed = it.seed ?? meta?.seed;
+    const width = it.width || meta?.width;
+    const height = it.height || meta?.height;
     aside.innerHTML = `
       <div class="cftip-ah"><span class="cftip-an" title="${esc(it.label || it.filename)}">${esc(it.label || it.filename)}</span>
         <span class="cftip-ax" data-dx>✕</span></div>
@@ -929,11 +954,11 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
       </div>
       <div class="cftip-meta">
         ${isRef ? `<span class="k">集合</span><span>${esc(it.collection || "—")}</span>`
-          : `<span class="k">来源</span><span>${isMedia ? "媒体资源库" : "input 目录"}</span>`}
+          : `<span class="k">来源</span><span>${isMedia ? "媒体资源库" : isOutput ? "output 生成图" : "input 目录"}</span>`}
         ${isMedia && (it.dir_path || it.dir_path === "") ? `<span class="k">目录</span><span title="${esc(it.dir_path)}">${esc(it.dir_path || "（根目录）")}</span>` : ""}
         ${isRef && it.base_model ? `<span class="k">底模</span><span>${esc(it.base_model)}</span>` : ""}
         ${isMedia && it.checkpoint ? `<span class="k">checkpoint</span><span>${esc(it.checkpoint)}</span>` : ""}
-        ${it.width && it.height ? `<span class="k">尺寸</span><span>${it.width}×${it.height}${it.ratio ? "（" + esc(it.ratio) + "）" : ""}</span>` : ""}
+        ${width && height ? `<span class="k">尺寸</span><span>${width}×${height}${it.ratio ? "（" + esc(it.ratio) + "）" : ""}</span>` : ""}
         ${isMedia && it.duration ? `<span class="k">时长</span><span>${Number(it.duration).toFixed(1)}s</span>` : ""}
         ${isRef && it.username ? `<span class="k">作者</span><span>${esc(it.username)}</span>` : ""}
         ${isRef && it.saved_at ? `<span class="k">保存于</span><span>${esc(fmtDate(it.saved_at))}</span>` : ""}
@@ -946,15 +971,15 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
       ${snippet ? `<div class="cftip-sec"><div class="sk">${isMedia ? "提示词摘要（点复制）" : "提示词（点复制）"}<button class="cftip-tbtn" data-tr="prompt">译</button></div>
         <div class="cftip-prompt" data-copy="${esc(snippet)}">${esc(snippet)}</div>
         <div class="cftip-prompt cftip-zhdst" data-zh="prompt" hidden></div></div>` : ""}
-      ${it.negative ? `<div class="cftip-sec"><div class="sk">负面提示词（点复制）<button class="cftip-tbtn" data-tr="negative">译</button></div>
-        <div class="cftip-prompt" data-copy="${esc(it.negative)}">${esc(it.negative)}</div>
+      ${negative ? `<div class="cftip-sec"><div class="sk">负面提示词（点复制）<button class="cftip-tbtn" data-tr="negative">译</button></div>
+        <div class="cftip-prompt" data-copy="${esc(negative)}">${esc(negative)}</div>
         <div class="cftip-prompt cftip-zhdst" data-zh="negative" hidden></div></div>` : ""}
-      ${isRef && (it.sampler || it.steps != null || it.cfg != null || it.seed != null)
+      ${(isRef || isOutput) && (sampler || steps != null || cfg != null || seed != null)
         ? `<div class="cftip-sec"><div class="sk">生成参数</div>
-            ${[it.sampler && "🎯 " + it.sampler, it.steps != null && "步数 " + it.steps,
-               it.cfg != null && "CFG " + it.cfg, it.seed != null && "seed " + it.seed]
+            ${[sampler && "🎯 " + sampler, steps != null && "步数 " + steps,
+               cfg != null && "CFG " + cfg, seed != null && "seed " + seed]
               .filter(Boolean).map(x => `<span class="cftip-chip2">${esc(x)}</span>`).join("")}</div>` : ""}
-      ${isRef && loras.length ? `<div class="cftip-sec"><div class="sk">生成用 LoRA（${loras.length}）</div>
+      ${(isRef || isOutput) && loras.length ? `<div class="cftip-sec"><div class="sk">生成用 LoRA（${loras.length}）</div>
         ${loras.map((l, i) => `<div class="cftip-lora" title="${esc(l.name || "")}">
             <span class="nm">${esc(l.name || "?")}</span>
             <span class="hit" data-hit="${i}"></span>
@@ -967,7 +992,7 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
     aside.querySelectorAll("[data-copy]").forEach(el => el.addEventListener("click", () => copyFlash(el, el.dataset.copy)));
     aside.querySelectorAll("[data-tr]").forEach(btn => btn.addEventListener("click", async () => {
       const which = btn.dataset.tr;
-      const source = which === "negative" ? it.negative : snippet;
+      const source = which === "negative" ? negative : snippet;
       const dst = aside.querySelector(`[data-zh="${which}"]`);
       if (!dst || dst.dataset.busy) return;
       dst.hidden = false;
@@ -986,8 +1011,8 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
       render();
     });
     const stuff = aside.querySelector("[data-stuff]");
-    if (stuff) stuff.addEventListener("click", () => stuffLoras(it));
-    if (isRef && loras.length) {
+    if (stuff) stuff.addEventListener("click", () => stuffLoras({ ...it, loras }));
+    if ((isRef || isOutput) && loras.length) {
       fetchLoraNames().then(names => {
         aside.querySelectorAll("[data-hit]").forEach(el => {
           const l = loras[+el.dataset.hit];
@@ -998,6 +1023,7 @@ export async function openImgPicker({ current = null, onApply, onApplyMany } = {
         });
       }).catch(() => {});
     }
+    if (isOutput) ensureOutputMeta(it);
   }
 
   // 杀手锏：把参考图的生成用 LoRA 塞进图上的 CftLoraStack（多个取第一个）。

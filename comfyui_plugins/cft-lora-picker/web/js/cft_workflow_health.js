@@ -8,7 +8,7 @@
 // app 三级向上（与 cft_lora_picker.js 同布局约定）。
 import { app } from "../../../scripts/app.js";
 import { CIVITAI_TYPES, SEARCH_PAGE, SEARCH_SORTS, candidateImage, classify,
-  collectRefs as collectRefsFrom, downloadTaskView, graphSig, keyOf, modelKey,
+  collectRefs as collectRefsFrom, downloadTaskView, graphSig, keyOf, modelKey, paidNote,
   problemCount, queryFor, refSig, thumbNeedsBlur, thumbSrc, typeLabel, versionFiles }
   from "./cft_health_logic.js";
 
@@ -1104,14 +1104,18 @@ async function submitDownload(ref, modelIndex) {
       items: [{ model_id: model.id, version_id: version.id, file_ids: [file.id] }],
     });
     if (!data.ok) {
-      const detail = Array.isArray(data.items) && data.items[0] ? data.items[0].msg : "";
-      st.res = data.msg || detail || "下载提交失败";
+      const first = Array.isArray(data.items) && data.items[0] ? data.items[0] : null;
+      const paid = paidNote(first);
+      const detail = first ? first.msg : "";
+      st.res = paid || data.msg || detail || "下载提交失败";
+      if (paid) toast("未加入下载队列", paid, "warn");
     } else {
       const first = Array.isArray(data.items) ? data.items[0] : null;
       const task = (data.task_ids || [])[0] || (first && first.task_id) || "";
-      st.res = first && first.ok === false
+      const paid = paidNote(first);
+      st.res = paid || (first && first.ok === false
         ? (first.msg || "该文件未加入队列")
-        : "已加入桌面端下载队列" + (task ? " · " + task : "");
+        : "已加入桌面端下载队列" + (task ? " · " + task : ""));
       if (task) {
         state.download[keyOf(ref)] = {
           taskId: String(task), modelIndex, refIndex: state.refs.indexOf(ref), model, file,
@@ -1119,7 +1123,8 @@ async function submitDownload(ref, modelIndex) {
         };
         ensurePoll();
       }
-      toast("已提交下载", `${model.name} · ${file.name}`, "success");
+      if (paid) toast("未加入下载队列", paid, "warn");
+      else toast("已提交下载", `${model.name} · ${file.name}`, "success");
     }
   } catch (e) {
     st.res = String((e && e.message) || e);

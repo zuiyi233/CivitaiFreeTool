@@ -103,6 +103,37 @@ class LoraAliasTests(unittest.TestCase):
         self.assertEqual(entry["display_zh"], "白龙娘")
         self.assertIn("white_dragon_girl_v2.safetensors", entry["aliases"])
 
+    def test_gallery_archive_images_join_previews_in_manifest_order(self):
+        path = self.add_lora("gallery_lora.safetensors", {"name": "Gallery LoRA"})
+        trunk = os.path.splitext(str(path))[0]
+        Path(trunk + "_gallery_001.jpg").write_bytes(b"jpg1")
+        Path(trunk + "_gallery_002.jpg").write_bytes(b"jpg2")
+        Path(trunk + "_gallery_003.mp4").write_bytes(b"mp4")
+        Path(trunk + "_gallery.json").write_text(json.dumps({
+            "v": 1, "items": [
+                {"file": "gallery_lora_gallery_002.jpg", "status": "downloaded"},
+                {"file": "gallery_lora_gallery_003.mp4", "status": "downloaded"},
+                {"file": "gallery_lora_gallery_001.jpg", "status": "downloaded"},
+            ]}, ensure_ascii=False), encoding="utf-8")
+        self.scanner._MEMO.clear()
+        entry = next(e for e in self.scanner.list_loras()
+                     if e["name"] == "gallery_lora.safetensors")
+        self.assertEqual(entry["n_gallery"], 2)
+        local, _remote = self.scanner.preview_sources("gallery_lora.safetensors")
+        self.assertEqual([os.path.basename(p) for p in local[-2:]],
+                         ["gallery_lora_gallery_002.jpg", "gallery_lora_gallery_001.jpg"])
+        self.assertTrue(all(not p.endswith(".mp4") for p in local))
+
+    def test_gallery_previews_fall_back_to_glob_without_manifest(self):
+        path = self.add_lora("glob_lora.safetensors", {"name": "Glob LoRA"})
+        trunk = os.path.splitext(str(path))[0]
+        Path(trunk + "_gallery_001.jpg").write_bytes(b"jpg1")
+        Path(trunk + "_gallery_002.png").write_bytes(b"png2")
+        self.scanner._MEMO.clear()
+        entry = next(e for e in self.scanner.list_loras()
+                     if e["name"] == "glob_lora.safetensors")
+        self.assertEqual(entry["n_gallery"], 2)
+
     def test_node_executes_imported_english_reference(self):
         self.renamed_fixture()
         node = self.nodes.CftLoraStack()

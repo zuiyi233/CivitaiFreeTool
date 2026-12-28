@@ -212,6 +212,15 @@ const CSS = `
   border-radius: 7px; color: inherit; font-size: 11.5px; line-height: 1.6; font-family: Consolas, monospace;
   padding: 8px 10px; outline: none; }
 .cftpk-draft:focus { border-color: ${ACCENT}; }
+.cftpk-rcases { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.cftpk-rcase { border: 1px solid var(--cftpk-border, var(--border-color, #3d3d46)); border-radius: 7px; overflow: hidden;
+  background: var(--cftpk-input, var(--comfy-input-bg, #2b2b31)); cursor: pointer; }
+.cftpk-rcase img { width: 100%; height: 92px; object-fit: cover; display: block; background: #222; }
+.cftpk-rcase .p { font-size: 10px; line-height: 1.45; padding: 4px 6px; opacity: .75; max-height: 44px; overflow: hidden; }
+.cftpk-rcase:hover { border-color: ${ACCENT}; }
+.cftpk-rcase .ins { font-size: 10px; padding: 2px 6px; margin: 0 6px 5px; border: 1px solid var(--cftpk-border, var(--border-color, #3d3d46));
+  border-radius: 5px; background: transparent; color: inherit; cursor: pointer; }
+.cftpk-rcase .ins:hover { border-color: ${ACCENT}; color: ${ACCENT}; }
 .cftpk-cmeta { font-size: 10px; opacity: .5; margin: 2px 0 10px; line-height: 1.6; }
 .cftpk-crev { border: 1px solid var(--cftpk-border, var(--border-color, #3d3d46)); border-radius: 8px;
   padding: 8px 10px; margin-bottom: 8px; background: var(--cftpk-input, var(--comfy-input-bg, #2b2b31)); }
@@ -1098,6 +1107,7 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
         <span class="k">大小</span><span>${it.size_mb} MB</span>
         <span class="k">添加于</span><span>${fmtDate(it.mtime)}</span>
         <span class="k">所在目录</span><span title="${esc(it.name)}">${esc(it.nest || "(根目录)")}</span>
+        ${it.n_gallery ? `<span class="k">社区精选</span><span>${it.n_gallery} 张（Gallery 归档）</span>` : ""}
         ${link ? `<span class="k">C 站</span><a class="a" href="${esc(link)}" target="_blank" rel="noopener">打开模型页 ↗</a>` : ""}
       </div>
       ${it.words?.length ? `<div class="cftpk-sec"><div class="sk">触发词（点复制）</div>
@@ -1144,7 +1154,74 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
     });
   }
 
-  // 提示词 tab：触发词 + 激活词 + 草稿（触发词 + 输入主体，按条目记忆）+ 复制/插入 + 参考图库占位
+  // 参考图库用例（/cft/refcases）：该 LoRA 参与生成的收藏图 + 当时的 prompt。按 LoRA 名缓存，
+  // 打开提示词 tab 才拉；桌面端离线/无匹配都显式说明，不假装有数据。
+  const REFCASES = new Map();   // name -> {status: "loading"|"ok"|"err", data}
+  function ensureRefCases(name) {
+    if (REFCASES.has(name)) return REFCASES.get(name);
+    const entry = { status: "loading", data: null };
+    REFCASES.set(name, entry);
+    fetch("/cft/refcases?p=" + nameB64(name) + "&limit=12")
+      .then(r => r.json())
+      .then(d => { entry.status = d?.ok ? "ok" : "err"; entry.data = d; })
+      .catch(e => { entry.status = "err"; entry.data = { ok: false, msg: String((e && e.message) || e) }; })
+      .finally(() => refreshRefCases(name));
+    return entry;
+  }
+  function refCasesHtml(name) {
+    const entry = REFCASES.get(name);
+    if (!entry || entry.status === "loading") {
+      return `<div class="cftpk-pblock" style="opacity:.7">加载参考图库用例…</div>`;
+    }
+    const d = entry.data || {};
+    if (!d.ok) {
+      return `<div class="cftpk-pblock" style="opacity:.7">${esc(d.msg || "桌面端未运行，无法读取参考图库")}</div>`;
+    }
+    const items = Array.isArray(d.items) ? d.items : [];
+    if (!items.length) {
+      return `<div class="cftpk-pblock" style="opacity:.7">参考图库里还没有用这个 LoRA 生成的收藏图</div>`;
+    }
+    return `<div class="cftpk-rcases">${items.map((c, i) => `
+      <div class="cftpk-rcase" data-rc="${i}" title="${esc(c.prompt || c.filename || "")}">
+        <img loading="lazy" src="/cft/refthumb?p=${nameB64(name)}&id=${encodeURIComponent(c.image_id)}" alt=""
+          onerror="this.style.visibility='hidden'">
+        <div class="p">${esc(c.prompt || c.filename || "")}</div>
+        <button class="ins" data-rcins="${i}">✚ 插入草稿</button>
+      </div>`).join("")}</div>`;
+  }
+  function bindRefCases(name) {
+    const items = REFCASES.get(name)?.data?.items || [];
+    aside.querySelectorAll("[data-rc]").forEach(el => el.addEventListener("click", (ev) => {
+      if (ev.target.closest("[data-rcins]")) return;
+      const c = items[+el.dataset.rc];
+      if (!c?.prompt) return;
+      navigator.clipboard?.writeText(c.prompt)
+        .then(() => toast("已复制提示词", String(c.prompt).slice(0, 80), "success"))
+        .catch(() => {});
+    }));
+    aside.querySelectorAll("[data-rcins]").forEach(btn => btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const c = items[+btn.dataset.rcins];
+      if (!c?.prompt) return;
+      const cur = state.detailDraft.get(name) || "";
+      const next = cur.trim() ? cur.replace(/\s+$/, "") + "\n" + c.prompt : c.prompt;
+      state.detailDraft.set(name, next);
+      const ta = aside.querySelector("[data-draft]");
+      if (ta) ta.value = next;
+      const pv = aside.querySelector("[data-preview]");
+      if (pv) pv.textContent = buildDraft(DATA?.items?.find(x => x.name === name)?.words, next) || "（空草稿）";
+      toast("已插入草稿", "来自参考图库用例的提示词", "success");
+    }));
+  }
+  function refreshRefCases(name) {
+    if (!back.isConnected || state.detail !== name || state.detailTab !== "prompt") return;
+    const box = aside.querySelector("[data-refcases]");
+    if (!box) return;
+    box.innerHTML = refCasesHtml(name);
+    bindRefCases(name);
+  }
+
+  // 提示词 tab：触发词 + 激活词 + 草稿（触发词 + 输入主体，按条目记忆）+ 复制/插入 + 参考图库用例
   function promptTabHtml(it) {
     const body = state.detailDraft.get(it.name) || "";
     const hasWords = !!(it.words?.length);
@@ -1158,8 +1235,8 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
         <div class="cftpk-pblock" data-preview style="margin-top:6px">${esc(buildDraft(it.words, body)) || "（空草稿）"}</div>
         <div class="cftpk-pact"><button class="cftpk-pbtn" data-dcopy>📋 复制草稿</button>
           <button class="cftpk-pbtn" data-dinj>✚ 插入正向 CLIPTextEncode</button></div></div>
-      <div class="cftpk-sec"><div class="sk">参考图库用例（该 LoRA 参与生成的收藏图）<span style="opacity:.6"> — 二期联动</span></div>
-        <div class="cftpk-pblock" style="opacity:.7">从参考图库按 loras 筛出用例图与当时的 prompt（数据已有，二期接上）</div></div>`;
+      <div class="cftpk-sec"><div class="sk">参考图库用例（该 LoRA 参与生成的收藏图）</div>
+        <div data-refcases>${refCasesHtml(it.name)}</div></div>`;
   }
 
   function bindPromptTab(it) {
@@ -1181,6 +1258,8 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
       if (!d) { toast("草稿为空", "先输入主体描述或确认有触发词"); return; }
       injectDraftToPrompt(d);
     });
+    ensureRefCases(it.name);
+    bindRefCases(it.name);
   }
 
   // 评论 tab：meta 来源行（抓取时间 / Comments 段结论透明呈现数据质量）+ 评价卡片列表；

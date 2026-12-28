@@ -7,6 +7,7 @@
   `<主干>_评论.txt`      桌面端下载归档的评论全文（/cft/detail 按需读）；
   `<主干>.<ext>` / `<主干>.preview.*` / `<主干>.cover.*`  本地封面；
   `<主干>_image_NN.*`    摊平到窝里的示例帧；
+  `<主干>_gallery_NNN.*` 桌面端社区 Gallery 精选归档（清单 `<主干>_gallery.json`）；
   `<主干>.images/`       桌面端详情画廊目录。
 
 列表真源是 `folder_paths.get_filename_list("loras")`——lora_name 必须与
@@ -28,6 +29,7 @@ _INDEX_NAME = "scan_index.json"
 _INDEX_LOADED = False
 _SAVE_AT = {"at": 0.0}
 _FRAME_RE = re.compile(r"_image_\d+\.(jpg|jpeg|png|webp|gif)$", re.I)
+_GALLERY_RE = re.compile(r"_gallery_\d+\.(jpg|jpeg|png|webp|gif)$", re.I)
 _COVER_EXTS = ("png", "jpg", "jpeg", "webp")
 
 _WEIGHT_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx", ".sft")
@@ -192,6 +194,34 @@ def _parse_json_sidecar(trunk, out):
     out["activation_text"] = str(act)[:500]
 
 
+def _gallery_previews(trunk):
+    """社区 Gallery 归档里的图片预览（`<主干>_gallery_NNN.jpg`）。
+
+    清单 `<主干>_gallery.json` 优先（按 items 顺序，只取已落盘的图片条目；视频跳过——
+    预览条只吃图片）；清单缺失/损坏时退回 glob。"""
+    manifest = trunk + "_gallery.json"
+    out = []
+    try:
+        with open(manifest, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        items = data.get("items") if isinstance(data, dict) else None
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("file") or "")
+            if not name or not _GALLERY_RE.search(name):
+                continue
+            full = os.path.join(os.path.dirname(trunk), name)
+            if os.path.isfile(full):
+                out.append(full)
+    except (OSError, ValueError):
+        out = []
+    if not out:
+        out = sorted(p for p in glob.glob(glob.escape(trunk) + "_gallery_*.*")
+                     if _GALLERY_RE.search(p))
+    return out
+
+
 def _local_previews(trunk):
     """本地封面候选，按优先级排好序的绝对路径列表。"""
     found = []
@@ -219,13 +249,14 @@ def _local_previews(trunk):
                        if p.lower().endswith(_COVER_EXTS))
         if first:
             found.append(first[0])
+    found.extend(_gallery_previews(trunk))
     # 去重保序
     seen, uniq = set(), []
     for p in found:
         if p not in seen:
             seen.add(p)
             uniq.append(p)
-    return uniq[:8]
+    return uniq[:16]
 
 
 def _entry(rel, full):
@@ -268,6 +299,7 @@ def _entry(rel, full):
         "activation_text": info["activation_text"],
         "has_comments": os.path.isfile(trunk + "_评论.txt"),
         "n_local_imgs": len(_local_previews(trunk)),
+        "n_gallery": len(_gallery_previews(trunk)),
         "n_remote_imgs": len(info["remote_imgs"]),
         "_trunk": trunk,
         "_remote": info["remote_imgs"],

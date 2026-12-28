@@ -2,7 +2,7 @@
 
 CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一个「看得见图、搜得到、能多选」的加载器。
 
-当前版本：0.10.0。
+当前版本：0.11.0。
 
 ## 功能
 
@@ -77,6 +77,21 @@ CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一�
 - **索引与缓存硬化**：LoRA 解析结果按 mtime + 侧车签名落盘缓存（冷启动不必重读全部侧车）；
   缩略图缓存按设置 `thumb_cache_mb` 上限做 LRU 清理。
 
+## v0.11 更新
+
+- **社区 Gallery 精选进预览条**：桌面端 2.16 起下载完成会自动归档社区 Gallery 精选
+  （`<主干>_gallery_NNN.jpg` + 清单 `<主干>_gallery.json`）。选择器把归档里的图片按清单顺序
+  接进预览条（排在本地封面 / 示例帧 / `.images/` 之后，视频跳过），信息 tab 显示「社区精选 N 张」。
+- **参考图库用例（提示词 tab）**：`GET /cft/refcases` 经桌面端 `reference_items` 按该 LoRA 的
+  名称 / 别名筛出参考图库里参与生成的收藏图与当时的 prompt；卡片缩略图走 `/cft/refthumb` 代理，
+  点卡片复制提示词、「✚ 插入草稿」追加进提示词草稿。桌面端离线 / 无匹配都显式说明。
+- **付费 / 限时解锁提示**：缺失模型加入下载时，桌面端回 `paid:true, kind, deadline` 的条目
+  不再只显示笼统失败——限时解锁显示「限时解锁 · 约 N 天后免费（日期）」，永久付费显示
+  「付费（永久买断，未解锁）」，不可下载显示「模型当前不可下载」；下载队列里的同类条目同样落这句说明。
+- **翻译部分失败与快照排序**（0.10.0 之后的修复）：翻译接受桌面端部分失败结果（`failed` /
+  `failed_indexes`），长文本按 4000 字分块（≤20 块）；快照新增 `at_ns` 单调递增排序键，
+  避免同一时刻连建两份快照时列表顺序抖动。
+
 ## 安装
 
 把整个 `cft-lora-picker` 目录复制到 `<ComfyUI>/custom_nodes/`，重启 ComfyUI。无第三方依赖（Pillow 随 ComfyUI 自带）。
@@ -95,6 +110,8 @@ cp -r comfyui_plugins/cft-lora-picker D:/ComfyUI_Mie_2026_V8.0/ComfyUI/custom_no
 | `GET /cft/preview?p=<b64url(name)>&k=<n>` | 第 n 张预览，恒定 440px JPEG；本地不够 k 时落去远程补图 |
 | `POST /cft/translate {texts:[1-20 条]}` | 经桌面端 `translate_texts` RPC 批量翻译为简体中文，**只返回译文、不写盘**；桌面端离线/未配置翻译服务回 `{ok:false, desktop:false, msg}`，前端明确提示并保留原文 |
 | `GET /cft/detail?p=<b64url(name)>` | 单模型详情（选择器打开详情时按需调用）：`{ok, description, activation_text, comments, info:{…与 /cft/loras 条目同形}}`。`comments` 为 `<主干>_评论.txt` 全文（utf-8/replace 容错，读不到回空串）；5s 内存缓存（key=name+评论 mtime），评论/侧车改盘后最多 5s 或 mtime 变化即刷新 |
+| `GET /cft/refcases?p=<b64url(name)>&limit=12` | 参考图库用例：经桌面端 `reference_items` 按该 LoRA 的名称 / 别名筛出参与生成的收藏图，回 `{ok, desktop, items:[{image_id, filename, collection, base_model, prompt, negative, saved_at, loras}], total}`；桌面端离线回 `{ok:false, desktop:false, msg}` |
+| `GET /cft/refthumb?p=<b64url(name)>&id=<image_id>` | 参考图缩略图代理（桌面端 `/api/reference/thumbnail`，440px JPEG；离线 / 缺失回 404） |
 | `POST /cft/reveal {p: <b64url(name)>}` | 经桌面端 47531 `/api/reveal` 打开所在文件夹 |
 | `POST /cft/check {refs:[{type,name}]}` | 只读体检：`ok / alias（唯一对照名） / ambiguous（多候选） / missing / unsupported`；单次 ≤300 条，索引按类型缓存 60s |
 | `GET /cft/thumb?u=<url>` | C 站样图缓存代理（只认 https + `image.civitai.com`，7 天 TTL，按 `thumb_cache_mb` 淘汰） |

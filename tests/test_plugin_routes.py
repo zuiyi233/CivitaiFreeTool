@@ -317,6 +317,55 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(route["data"]["failed"], 1)
         self.assertEqual(route["data"]["failed_indexes"], [1])
 
+    def _add_lora(self, rel="white_dragon.safetensors"):
+        path = self.root / "loras" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"weights")
+        sys.modules["folder_paths"].files["loras"][rel] = str(path)
+        self.routes_lora.scanner._MEMO.clear()
+        return path
+
+    def test_refcases_matches_reference_library_items(self):
+        self._add_lora("white_dragon.safetensors")
+        bridge = self.routes_lora.desktop_bridge
+        payload = {"ok": True, "items": [
+            {"image_id": 11, "filename": "a.png", "collection": "收藏", "base_model": "SDXL",
+             "prompt": "white dragon girl", "saved_at": 100,
+             "loras": [{"name": "White_Dragon_Girl", "weight": 0.8}]},
+            {"image_id": 12, "filename": "b.png", "prompt": "other", "saved_at": 200,
+             "loras": [{"name": "unrelated_lora"}]},
+        ]}
+        with patch.object(bridge, "reference_items", return_value=payload) as mocked:
+            route = self.call("GET", "/cft/refcases",
+                              query={"p": self.routes_lora._b64e("white_dragon.safetensors")})
+        self.assertTrue(route["data"]["ok"])
+        self.assertEqual([it["image_id"] for it in route["data"]["items"]], [11])
+        self.assertEqual(route["data"]["items"][0]["prompt"], "white dragon girl")
+        self.assertTrue(mocked.called)
+        with patch.object(bridge, "reference_items", return_value=None):
+            offline = self.call("GET", "/cft/refcases",
+                                query={"p": self.routes_lora._b64e("white_dragon.safetensors")})
+        self.assertFalse(offline["data"]["ok"])
+        self.assertFalse(offline["data"]["desktop"])
+        missing = self.call("GET", "/cft/refcases",
+                            query={"p": self.routes_lora._b64e("nope.safetensors")})
+        self.assertEqual(missing["status"], 404)
+
+    def test_refthumb_proxies_bytes_and_offline_404(self):
+        self._add_lora("white_dragon.safetensors")
+        bridge = self.routes_lora.desktop_bridge
+        p = self.routes_lora._b64e("white_dragon.safetensors")
+        with patch.object(bridge, "reference_thumbnail", return_value=b"\xff\xd8\xff\xd9"):
+            ok = self.call("GET", "/cft/refthumb", query={"p": p, "id": "11"})
+        self.assertEqual(ok["status"], 200)
+        self.assertEqual(ok["body"], b"\xff\xd8\xff\xd9")
+        self.assertEqual(ok["content_type"], "image/jpeg")
+        with patch.object(bridge, "reference_thumbnail", return_value=None):
+            gone = self.call("GET", "/cft/refthumb", query={"p": p, "id": "11"})
+        self.assertEqual(gone["status"], 404)
+        bad = self.call("GET", "/cft/refthumb", query={"p": p, "id": "0"})
+        self.assertEqual(bad["status"], 400)
+
 
 class ImageRouteTests(RouteTests):
     def setUp(self):
@@ -327,7 +376,7 @@ class ImageRouteTests(RouteTests):
             sys.modules.pop(name, None)
         pkg_mod = types.ModuleType("cft_image_picker")
         pkg_mod.__path__ = [str(self.pkg_img)]
-        pkg_mod.VERSION = "0.5.0"
+        pkg_mod.VERSION = "0.6.0"
         sys.modules["cft_image_picker"] = pkg_mod
         self.img = pkg_mod
         self.routes_img = importlib.import_module("cft_image_picker.server_routes")
@@ -356,6 +405,34 @@ class ImageRouteTests(RouteTests):
         self.assertTrue(out["data"]["ok"])
         self.assertEqual(out["data"]["saved"], 0)
         self.assertEqual(out["data"]["results"][0]["reason"], "missing")
+
+    def test_output_meta_reads_png_prompt_graph(self):
+        from PIL import Image, PngImagePlugin
+        graph = {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "m.safetensors"}},
+            "2": {"class_type": "LoraLoaderModelOnly",
+                  "inputs": {"model": ["1", 0], "lora_name": "style\\a.safetensors",
+                             "strength_model": 0.7}},
+            "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "a cat"}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry"}},
+            "5": {"class_type": "KSampler",
+                  "inputs": {"seed": 42, "steps": 8, "cfg": 2.5, "sampler_name": "euler",
+                             "positive": ["3", 0], "negative": ["4", 0]}},
+        }
+        info = PngImagePlugin.PngInfo()
+        info.add_text("prompt", json.dumps(graph, ensure_ascii=False))
+        Image.new("RGB", (64, 48)).save(self.root / "output" / "gen.png", pnginfo=info)
+        route = self.call("GET", "/cftimg/output_meta", query={"id": "gen.png"})
+        data = route["data"]
+        self.assertTrue(data["ok"])
+        self.assertEqual((data["width"], data["height"]), (64, 48))
+        self.assertEqual(data["prompt"], "a cat")
+        self.assertEqual(data["negative"], "blurry")
+        self.assertEqual(data["loras"], [{"name": "style\\a.safetensors", "weight": 0.7}])
+        self.assertEqual((data["seed"], data["steps"], data["cfg"], data["sampler"]),
+                         (42, 8, 2.5, "euler"))
+        missing = self.call("GET", "/cftimg/output_meta", query={"id": "nope.png"})
+        self.assertEqual(missing["status"], 404)
 
 
 if __name__ == "__main__":

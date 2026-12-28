@@ -697,11 +697,123 @@ async def _handle_cache(request):
     return web.json_response({"ok": True, **result})
 
 
+def _norm_lora_name(text):
+    """LoRA 名归一化：去目录、去权重扩展名、小写、只留字母数字与 CJK。"""
+    s = str(text or "").strip().lower().replace("\\", "/")
+    s = s.rsplit("/", 1)[-1]
+    s = re.sub(r"\.(safetensors|ckpt|pt|pth|bin|gguf|sft)$", "", s)
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", s)
+
+
+def _ref_names(entry):
+    names = [entry.get("name"), entry.get("file"), entry.get("display"),
+             entry.get("name_zh"), entry.get("display_zh")]
+    names += list(entry.get("aliases") or [])
+    out = set()
+    for n in names:
+        k = _norm_lora_name(n)
+        if k:
+            out.add(k)
+    return out
+
+
+def _ref_case_match(item, names):
+    """参考图条目的 loras 里有没有和该 LoRA 对得上的名字（归一化相等，或 ≥6 字互相包含）。"""
+    loras = item.get("loras") if isinstance(item, dict) else None
+    for l in loras if isinstance(loras, list) else []:
+        if not isinstance(l, dict):
+            continue
+        k = _norm_lora_name(l.get("name"))
+        if not k:
+            continue
+        if k in names:
+            return True
+        for n in names:
+            if min(len(k), len(n)) >= 6 and (k in n or n in k):
+                return True
+    return False
+
+
+async def _handle_refcases(request):
+    """GET /cft/refcases?p=<b64>&limit=12：参考图库里用过这个 LoRA 的收藏图（只读）。"""
+    q = request.rel_url.query
+    try:
+        rel = _b64d(q.get("p", ""))
+        limit = max(1, min(24, int(q.get("limit", "12"))))
+    except Exception:
+        return web.json_response({"ok": False, "msg": "bad args"}, status=400)
+    full = scanner.resolve(rel)
+    if not full:
+        return web.json_response({"ok": False, "msg": "unknown lora"}, status=404)
+    entry = scanner.entry_for(rel) or {}
+    names = _ref_names(entry)
+    queries = []
+    for cand in (entry.get("display"), entry.get("file"), entry.get("name_zh")):
+        text = str(cand or "").strip()
+        if text and text not in queries:
+            queries.append(text)
+    loop = asyncio.get_running_loop()
+    matched, seen_ids, desktop_ok = [], set(), False
+    for text in queries[:2]:
+        data = await loop.run_in_executor(None, desktop_bridge.reference_items, text, 60)
+        if data is None:
+            continue
+        desktop_ok = True
+        for item in data.get("items") or []:
+            if not isinstance(item, dict) or not _ref_case_match(item, names):
+                continue
+            iid = item.get("image_id")
+            if iid in seen_ids:
+                continue
+            seen_ids.add(iid)
+            matched.append({
+                "image_id": iid,
+                "filename": str(item.get("filename") or "")[:200],
+                "collection": str(item.get("collection") or "")[:120],
+                "base_model": str(item.get("base_model") or "")[:120],
+                "prompt": str(item.get("prompt") or "")[:600],
+                "negative": str(item.get("negative") or "")[:300],
+                "saved_at": item.get("saved_at") or 0,
+                "loras": [{"name": str(l.get("name") or "")[:200], "weight": l.get("weight")}
+                          for l in (item.get("loras") or []) if isinstance(l, dict)][:8],
+            })
+        if len(matched) >= limit:
+            break
+    if not desktop_ok:
+        return web.json_response({"ok": False, "desktop": False,
+                                  "msg": "桌面端未运行，无法读取参考图库", "items": []})
+    matched.sort(key=lambda r: float(r.get("saved_at") or 0), reverse=True)
+    return web.json_response({"ok": True, "desktop": True, "items": matched[:limit],
+                              "total": len(matched)})
+
+
+async def _handle_refthumb(request):
+    """GET /cft/refthumb?p=<b64>&id=<image_id>：参考图缩略图代理（桌面端离线回 404）。"""
+    q = request.rel_url.query
+    try:
+        rel = _b64d(q.get("p", ""))
+        image_id = int(q.get("id", "0"))
+    except Exception:
+        return web.json_response({"ok": False, "msg": "bad args"}, status=400)
+    if not scanner.resolve(rel):
+        return web.json_response({"ok": False, "msg": "unknown lora"}, status=404)
+    if image_id <= 0:
+        return web.json_response({"ok": False, "msg": "bad id"}, status=400)
+    loop = asyncio.get_running_loop()
+    data = await loop.run_in_executor(None, desktop_bridge.reference_thumbnail, image_id, _THUMB_W)
+    if not data:
+        return web.json_response({"ok": False, "msg": "no thumb"}, status=404)
+    return web.Response(body=data, content_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=3600"})
+
+
 def register_routes():
     routes = PromptServer.instance.routes
     routes.get("/cft/loras")(_handle_loras)
     routes.get("/cft/preview")(_handle_preview)
     routes.get("/cft/detail")(_handle_detail)
+    routes.get("/cft/refcases")(_handle_refcases)
+    routes.get("/cft/refthumb")(_handle_refthumb)
     routes.post("/cft/reveal")(_handle_reveal)
     routes.post("/cft/translate")(_handle_translate)
     routes.post("/cft/check")(_handle_check)
@@ -729,7 +841,8 @@ def register_routes():
     routes.post("/cft/deps/queue/action")(_handle_queue_action)
     routes.get("/cft/cache")(_handle_cache)
     routes.post("/cft/cache")(_handle_cache)
-    print("[cft-lora-picker] 路由已注册：/cft/loras /cft/preview /cft/detail /cft/reveal "
-          "/cft/translate /cft/check /cft/deps/* /cft/thumb /cft/hello /cft/settings "
-          "/cft/diag /cft/preflight /cft/report /cft/snapshots* /cft/presets* /cft/cache")
+    print("[cft-lora-picker] 路由已注册：/cft/loras /cft/preview /cft/detail /cft/refcases "
+          "/cft/refthumb /cft/reveal /cft/translate /cft/check /cft/deps/* /cft/thumb "
+          "/cft/hello /cft/settings /cft/diag /cft/preflight /cft/report /cft/snapshots* "
+          "/cft/presets* /cft/cache")
 

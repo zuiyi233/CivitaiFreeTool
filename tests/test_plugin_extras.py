@@ -360,6 +360,36 @@ class QueueTests(_Base):
         self.assertEqual(rows[0]["status"], "queued")
         self.assertIn("桌面端未运行", rows[0]["msg"])
 
+    def test_paid_items_fail_with_clear_note(self):
+        import time as _time
+        future = int(_time.time()) + 3 * 86400
+        self.assertEqual(self.queue._paid_note({"items": [{"paid": True, "kind": "paid_permanent"}]}),
+                         "付费（永久买断，未解锁）")
+        self.assertEqual(self.queue._paid_note({"items": [{"paid": True, "kind": "unavailable"}]}),
+                         "模型当前不可下载")
+        note = self.queue._paid_note({"items": [{"paid": True, "kind": "early_access",
+                                                 "deadline": future}]})
+        self.assertIn("限时解锁", note)
+        self.assertIn("天后免费", note)
+        self.assertEqual(self.queue._paid_note({"items": [{"paid": True, "kind": "early_access",
+                                                           "deadline": int(_time.time()) - 10}]}),
+                         "限时解锁已到期（重新搜索后再试）")
+        self.assertEqual(self.queue._paid_note({"items": [{"ok": False, "msg": "x"}]}), "")
+        self.queue.desktop_bridge.download_dependencies = lambda _items: (
+            True, {"ok": False, "items": [{"paid": True, "kind": "paid_permanent",
+                                           "msg": "需付费（永久买断，未解锁）"}], "task_ids": []})
+        self.queue.AUTOSTART = True
+        self.queue.enqueue([self._item("paid")])
+        self.addCleanup(setattr, self.queue, "AUTOSTART", False)
+        for _ in range(100):
+            rows = self.queue.list_items()
+            if rows and rows[0].get("status") == "failed":
+                break
+            _time.sleep(0.01)
+        rows = self.queue.list_items()
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertEqual(rows[0]["msg"], "付费（永久买断，未解锁）")
+
 
 class PreflightTests(_Base):
     def setUp(self):

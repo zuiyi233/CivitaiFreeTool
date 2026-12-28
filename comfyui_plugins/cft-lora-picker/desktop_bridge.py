@@ -11,6 +11,7 @@
 """
 
 import json
+import urllib.parse
 import urllib.request
 
 _BASE = "http://127.0.0.1:47531"
@@ -178,6 +179,34 @@ def download_dependencies(items):
     if not isinstance(raw, dict):
         return False, "下载返回格式异常"
     return True, raw
+
+
+def reference_items(q="", page_size=60, timeout=5.0):
+    """桌面端 reference_items（参考图库筛选+分页，位置参对齐 webui.Api.reference_items）。
+
+    离线 / 超时 / 形状不对回 None（调用方按桌面端离线降级）。"""
+    try:
+        raw = _rpc("reference_items", ["all", str(q), "", "", "", "show", "saved", 1,
+                                       int(page_size)], timeout)
+        if isinstance(raw, dict) and raw.get("ok") is True:
+            return raw
+    except Exception:
+        pass
+    return None
+
+
+def reference_thumbnail(image_id, w=440):
+    """GET /api/reference/thumbnail?imageId=&w= → JPEG 字节；离线 / 图缺失回 None。"""
+    try:
+        url = "%s/api/reference/thumbnail?%s" % (
+            _BASE, urllib.parse.urlencode({"imageId": int(image_id), "w": int(w)}))
+        with urllib.request.urlopen(url, timeout=8.0) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "")
+            if not ctype.startswith("image/"):
+                return None
+            return resp.read()
+    except Exception:
+        return None
 
 
 def translate(texts, timeout=60.0):

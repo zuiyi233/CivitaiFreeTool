@@ -11,6 +11,7 @@
   · 任务失败保留错误信息，`retry` 才重排，不自动无限重试。
 """
 
+import math
 import threading
 import time
 import uuid
@@ -237,6 +238,10 @@ def _run_item(item):
         return
     task_id = _task_id_from(data)
     if not task_id:
+        note = _paid_note(data)
+        if note:
+            _patch(item["id"], status="failed", msg=note[:200])
+            return
         _patch(item["id"], status="failed", msg="桌面端没有返回任务号：%s" % str(data)[:160])
         return
     _patch(item["id"], task_id=task_id, msg="下载中")
@@ -271,6 +276,30 @@ def _current(item_id):
             if item.get("id") == item_id:
                 return item
     return None
+
+
+def _paid_note(data):
+    """桌面端对付费/未解锁模型回 {paid:true, kind, deadline(epoch 秒), msg}；翻成一句话。"""
+    items = data.get("items") if isinstance(data, dict) else None
+    first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else None
+    if not first or not first.get("paid"):
+        return ""
+    kind = str(first.get("kind") or "")
+    try:
+        deadline = int(first.get("deadline") or 0)
+    except (TypeError, ValueError):
+        deadline = 0
+    if kind == "early_access" and deadline > 0:
+        if deadline <= time.time():
+            return "限时解锁已到期（重新搜索后再试）"
+        days = max(1, int(math.ceil((deadline - time.time()) / 86400.0)))
+        when = time.strftime("%Y-%m-%d", time.localtime(deadline))
+        return "限时解锁 · 约 %d 天后免费（%s）" % (days, when)
+    if kind == "paid_permanent":
+        return "付费（永久买断，未解锁）"
+    if kind == "unavailable":
+        return "模型当前不可下载"
+    return str(first.get("msg") or "付费/未解锁，未加入下载队列")[:200]
 
 
 def _task_id_from(data):

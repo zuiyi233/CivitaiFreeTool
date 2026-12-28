@@ -602,10 +602,22 @@ async def _handle_collect(request):
                               "total": len(results)})
 
 
+async def _handle_output_meta(request):
+    """GET /cftimg/output_meta?id=<rel>：output 图片的 PNG 元数据（prompt/LoRA/生成参数）。"""
+    rel = str(request.rel_url.query.get("id", "") or "")
+    full = output_source.resolve(rel)
+    if not full:
+        return web.json_response({"ok": False, "msg": "output 文件不存在"}, status=404)
+    loop = asyncio.get_running_loop()
+    data = await loop.run_in_executor(None, output_source.read_meta, rel)
+    return web.json_response(data)
+
+
 def register_routes():
     routes = PromptServer.instance.routes
     routes.get("/cftimg/library")(_handle_library)
     routes.get("/cftimg/preview")(_handle_preview)
+    routes.get("/cftimg/output_meta")(_handle_output_meta)
     routes.post("/cftimg/resolve")(_handle_resolve)
     routes.post("/cftimg/reveal")(_handle_reveal)
     routes.post("/cftimg/save_to_reference")(_handle_save_to_reference)
@@ -615,6 +627,6 @@ def register_routes():
     routes.get("/cftimg/settings")(_handle_settings_get)
     routes.post("/cftimg/settings")(_handle_settings_post)
     routes.post("/cftimg/collect")(_handle_collect)
-    print("[cft-image-picker] 路由已注册：/cftimg/library /cftimg/preview /cftimg/resolve "
-          "/cftimg/reveal /cftimg/save_to_reference /cftimg/hello /cftimg/diag "
-          "/cftimg/settings /cftimg/collect")
+    print("[cft-image-picker] 路由已注册：/cftimg/library /cftimg/preview /cftimg/output_meta "
+          "/cftimg/resolve /cftimg/reveal /cftimg/save_to_reference /cftimg/hello "
+          "/cftimg/diag /cftimg/settings /cftimg/collect")

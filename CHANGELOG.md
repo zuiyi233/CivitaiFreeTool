@@ -4,6 +4,22 @@
 >
 > 本次版本轨：桌面 2 系列（当前 2.16.3），Chrome 2.11.1 / Firefox 1.9.3，固定扩展 ID/key 不变；继续由六附件脚本生成资产，扩展 ZIP 不带版本号，只发布到 `zuiyi233/CivitaiFreeTool`。不采用上游 3.0.29 版本号，也不把上游三形态清单设为默认；`CivitaiFreeToolWeb-onedir.spec` 仅保留为可选启动速度实验。上游逐版说明见 `docs/releases/v3.0.10.md` 至 `docs/releases/v3.0.29.md`。
 
+## 插件 0.11.0 / 0.6.0：Gallery 预览 · 参考图库用例 · 付费提示 · output 元数据（2026-12-28）
+
+> 桌面端仍为 2.16.3；本批只改 ComfyUI 插件（`comfyui_plugins/`），替换 `custom_nodes` 后重启 ComfyUI 生效。
+> 插件不走桌面 EXE 内置，六附件与 2.16.3 Release 不需要重发。
+
+- **cft-lora-picker 0.11.0**
+  - 社区 Gallery 精选进预览条：`<主干>_gallery_NNN.jpg` 按 `<主干>_gallery.json` 清单顺序接进预览条（排在本地封面 / 示例帧 / `.images/` 之后，视频跳过），信息 tab 显示「社区精选 N 张」；清单缺失时退回 glob。
+  - 参考图库用例（提示词 tab，原「二期联动」占位落地）：新增 `GET /cft/refcases`（经桌面端 `reference_items` 按该 LoRA 名称 / 别名筛出参与生成的收藏图与当时的 prompt）与 `GET /cft/refthumb`（参考图缩略图代理）；卡片点一下复制提示词、「✚ 插入草稿」追加进提示词草稿；桌面端离线 / 无匹配都显式说明。
+  - 付费 / 限时解锁提示：缺失模型加入下载时，桌面端回 `paid:true, kind, deadline` 的条目显示「限时解锁 · 约 N 天后免费（日期）」/「付费（永久买断，未解锁）」/「模型当前不可下载」；下载队列里的同类条目同样落这句说明。
+  - 并入 0.10.0 之后的修复：翻译接受桌面端部分失败结果（`failed` / `failed_indexes`）、长文本按 4000 字分块（≤20 块）；快照新增 `at_ns` 单调递增排序键。
+- **cft-image-picker 0.6.0**
+  - output 生成图元数据：新增 `GET /cftimg/output_meta`，读 PNG 文本块 `prompt` 图（ComfyUI API 格式）——详情侧栏展示提示词 / 负面提示词（点复制、可译）、生成参数（sampler / 步数 / CFG / seed）与生成用 LoRA 列表，支持「⇩ 把 LoRA 塞进工作流堆栈」；尺寸取图片实际宽高；非 PNG / 无文本块只显示基础信息。
+  - 来源标签修正：output 源详情侧栏显示「output 生成图」（此前误显示为 input 目录）。
+  - 并入 0.5.0 之后的修复：翻译接受部分失败结果、长文本分块。
+- **测试**：`tests/test_plugin_routes.py` 新增 `/cft/refcases`、`/cft/refthumb`、`/cftimg/output_meta` 用例；`tests/test_plugin_lora_alias.py` 新增 Gallery 预览（清单顺序 / 跳过视频 / 无清单 glob）用例；`tests/test_plugin_extras.py` 新增队列付费提示用例；`tests/test_plugin_image_output.py` 新增 `read_meta`（SamplerCustom + `prompt` 字段 + 无文本块）用例；`tests/test_plugin_health_logic.cjs` 新增 `paidNote` 断言；`tests/plugin_harness` 补 `/cft/refcases`、`/cft/refthumb`、`/cftimg/output_meta` 桩并跑通。
+
 ## v2.16.3：待确认卡片区分限时解锁与永久付费（2026-12-28）
 
 > 桌面端 2.16.2 → 2.16.3；Chrome 扩展保持 2.11.1、Firefox 扩展保持 1.9.3，固定扩展 ID/key 不变。升级前请退出旧版桌面程序并替换 EXE；不改变模型文件、配置、任务与历史。

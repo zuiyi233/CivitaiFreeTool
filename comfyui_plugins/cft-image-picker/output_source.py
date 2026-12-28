@@ -7,6 +7,7 @@
 只读：列目录、算尺寸/时间；收藏入库仍走 `save_to_reference_impl` → 桌面端。
 """
 
+import json
 import os
 
 import folder_paths
@@ -89,6 +90,108 @@ def resolve(rel):
     if full != root_real and not full.startswith(root_real + os.sep):
         return None
     return full if os.path.isfile(full) else None
+
+
+def _node_text(node):
+    """从文本编码节点里取提示词：CLIPTextEncode 用 text，Qwen 系用 prompt/negative_prompt。"""
+    inputs = node.get("inputs") if isinstance(node, dict) else None
+    if not isinstance(inputs, dict):
+        return ""
+    for key in ("text", "prompt", "negative_prompt"):
+        val = inputs.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _linked_node(graph, link):
+    """[node_id, slot] → 目标节点 dict；不是链接/找不到回 None。"""
+    if not isinstance(link, list) or not link:
+        return None
+    node = graph.get(str(link[0]))
+    return node if isinstance(node, dict) else None
+
+
+def _sampler_node(graph):
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        ct = str(node.get("class_type") or "")
+        if ct in ("KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced"):
+            return node
+    return None
+
+
+def read_meta(rel):
+    """output 图片的 PNG 文本块元数据：prompt/negative/loras/seed/steps/cfg/sampler/宽高。
+
+    读不到（非 PNG / 无文本块 / 解析失败）回 {ok: False, msg}，不抛异常。"""
+    full = resolve(rel)
+    if not full:
+        return {"ok": False, "msg": "output 文件不存在"}
+    try:
+        from PIL import Image
+        with Image.open(full) as img:
+            width, height = img.size
+            text = dict(getattr(img, "text", None) or {})
+    except Exception as e:
+        return {"ok": False, "msg": "读取元数据失败：%s" % str(e)[:120]}
+    out = {"ok": True, "width": width, "height": height, "prompt": "", "negative": "",
+           "loras": [], "seed": None, "steps": None, "cfg": None, "sampler": ""}
+    raw = text.get("prompt") or ""
+    try:
+        graph = json.loads(raw) if raw else None
+    except ValueError:
+        graph = None
+    if not isinstance(graph, dict):
+        return out
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        ct = str(node.get("class_type") or "")
+        if ct in ("LoraLoader", "LoraLoaderModelOnly"):
+            inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+            name = inputs.get("lora_name")
+            if isinstance(name, str) and name.strip():
+                weight = inputs.get("strength_model", inputs.get("strength_clip", 1.0))
+                out["loras"].append({"name": name.strip(), "weight": weight})
+    sampler = _sampler_node(graph)
+    if sampler is not None:
+        inputs = sampler.get("inputs") if isinstance(sampler.get("inputs"), dict) else {}
+        out["prompt"] = _node_text(_linked_node(graph, inputs.get("positive")))
+        out["negative"] = _node_text(_linked_node(graph, inputs.get("negative")))
+        seed = inputs.get("seed", inputs.get("noise_seed"))
+        if isinstance(seed, (int, float)) and not isinstance(seed, bool):
+            out["seed"] = int(seed)
+        steps = inputs.get("steps")
+        if isinstance(steps, (int, float)) and not isinstance(steps, bool):
+            out["steps"] = int(steps)
+        cfg = inputs.get("cfg")
+        if isinstance(cfg, (int, float)) and not isinstance(cfg, bool):
+            out["cfg"] = float(cfg)
+        sampler_name = inputs.get("sampler_name")
+        if not isinstance(sampler_name, str) or not sampler_name:
+            linked = _linked_node(graph, inputs.get("sampler"))
+            if isinstance(linked, dict):
+                li = linked.get("inputs") if isinstance(linked.get("inputs"), dict) else {}
+                sampler_name = li.get("sampler_name")
+        if isinstance(sampler_name, str):
+            out["sampler"] = sampler_name
+    if not out["prompt"]:
+        texts = []
+        for node in graph.values():
+            if not isinstance(node, dict):
+                continue
+            ct = str(node.get("class_type") or "")
+            if "TextEncode" in ct or ct == "CLIPTextEncode":
+                t = _node_text(node)
+                if t:
+                    texts.append(t)
+        if texts:
+            out["prompt"] = texts[0]
+            if len(texts) > 1 and not out["negative"]:
+                out["negative"] = texts[1]
+    return out
 
 
 def public_row(row):

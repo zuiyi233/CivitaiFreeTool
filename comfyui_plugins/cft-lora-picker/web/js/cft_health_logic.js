@@ -163,3 +163,21 @@ export function versionFiles(version) {
 export function queryFor(ref) {
   return String(ref?.name || "").replace(/\\/g, "/").split("/").pop().replace(/\.[^.]+$/, "");
 }
+
+// 桌面端 _enqueue_one 对付费/未解锁模型回 {paid:true, kind, deadline(epoch 秒), msg}。
+// 把 kind/deadline 翻成给用户看的一句话；非付费条目回空串。
+export function paidNote(item, nowMs = Date.now()) {
+  if (!item || typeof item !== "object" || !item.paid) return "";
+  const kind = String(item.kind || "");
+  const deadline = Number(item.deadline) || 0;
+  if (kind === "early_access" && deadline > 0) {
+    if (deadline * 1000 <= nowMs) return "限时解锁已到期（重新搜索后再试）";
+    const days = Math.max(1, Math.ceil((deadline * 1000 - nowMs) / 86400000));
+    const when = new Date(deadline * 1000);
+    const date = `${when.getFullYear()}-${String(when.getMonth() + 1).padStart(2, "0")}-${String(when.getDate()).padStart(2, "0")}`;
+    return `限时解锁 · 约 ${days} 天后免费（${date}）`;
+  }
+  if (kind === "paid_permanent") return "付费（永久买断，未解锁）";
+  if (kind === "unavailable") return "模型当前不可下载";
+  return String(item.msg || "付费/未解锁，未加入下载队列");
+}

@@ -58,7 +58,7 @@ class OutputTests(unittest.TestCase):
                 sys.modules.pop(name, None)
         pkg_mod = types.ModuleType("cft_image_picker")
         pkg_mod.__path__ = [str(pkg)]
-        pkg_mod.VERSION = "0.5.0"
+        pkg_mod.VERSION = "0.6.0"
         sys.modules["cft_image_picker"] = pkg_mod
         self.output = importlib.import_module("cft_image_picker.output_source")
         self.state = importlib.import_module("cft_image_picker.state")
@@ -103,6 +103,35 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(row["path"], "a.jpg")
         self.assertTrue(row["preview"].startswith("/cftimg/preview?src=output&id="))
         self.assertEqual(row["size"], 10)
+
+    def test_read_meta_parses_sampler_custom_and_prompt_field(self):
+        from PIL import Image, PngImagePlugin
+        graph = {
+            "1": {"class_type": "TextEncodeQwenImage21",
+                  "inputs": {"prompt": "neon city", "negative_prompt": ""}},
+            "2": {"class_type": "TextEncodeQwenImage21",
+                  "inputs": {"prompt": "", "negative_prompt": ""}},
+            "3": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+            "4": {"class_type": "SamplerCustom",
+                  "inputs": {"noise_seed": 7, "cfg": 1.0, "positive": ["1", 0],
+                             "negative": ["2", 0], "sampler": ["3", 0]}},
+        }
+        info = PngImagePlugin.PngInfo()
+        info.add_text("prompt", json.dumps(graph))
+        Image.new("RGB", (32, 32)).save(self.out / "q.png", pnginfo=info)
+        meta = self.output.read_meta("q.png")
+        self.assertTrue(meta["ok"])
+        self.assertEqual(meta["prompt"], "neon city")
+        self.assertEqual(meta["negative"], "")
+        self.assertEqual(meta["seed"], 7)
+        self.assertEqual(meta["sampler"], "euler")
+        self.assertIsNone(meta["steps"])
+        Image.new("RGB", (8, 8)).save(self.out / "plain.png")
+        plain = self.output.read_meta("plain.png")
+        self.assertTrue(plain["ok"])
+        self.assertEqual(plain["prompt"], "")
+        self.assertEqual(plain["loras"], [])
+        self.assertFalse(self.output.read_meta("missing.png")["ok"])
 
     def test_settings_defaults_and_validation(self):
         cfg = self.state.config()
