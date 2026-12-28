@@ -8,13 +8,13 @@
 
 > 免费的 Civitai / HuggingFace 模型下载与本地模型管理工作台；本仓库是保留本地功能并同步上游兼容改进的 fork。
 
-![Version](https://img.shields.io/badge/version-2.16.3-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.11.1-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
+![Version](https://img.shields.io/badge/version-2.17.0-blue) ![Chrome](https://img.shields.io/badge/Chrome-2.11.1-green) ![Firefox](https://img.shields.io/badge/Firefox-1.9.3-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey) ![CI](https://github.com/zuiyi233/CivitaiFreeTool/workflows/tests/badge.svg)
 
-[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.16.3](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.16.3) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
+[下载最新版](https://github.com/zuiyi233/CivitaiFreeTool/releases/latest) · [v2.17.0](https://github.com/zuiyi233/CivitaiFreeTool/releases/tag/v2.17.0) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/zuiyi233/CivitaiFreeTool/issues) · [Linux / macOS](LINUX.md) · [软件官网](https://zuiyi233.github.io/CivitaiFreeTool/)
 
 ## 当前工作台
 
-**本地稳定轨：桌面 2.16.3 · Chrome 扩展 2.11.1 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
+**本地稳定轨：桌面 2.17.0 · Chrome 扩展 2.11.1 · Firefox 扩展 1.9.3。** 已吸收上游 v3.0.10–v3.0.29 的兼容改进，但不采用上游 3.0.29 版本号或三形态默认发布清单；上游逐版说明保留在 `docs/releases/`。
 
 | 能力 | 当前功能 |
 | --- | --- |
@@ -24,7 +24,7 @@
 | 关联发现与模型目录 | 从模型/合集/作者/图片页链接发现作者系列、合集与推荐资源（VAE 默认勾选），按底模白名单（Krea 2 / Anima / MOSS Image / Qwen 2.1 / MiniMax H3 及 Turbo 变体）生成下载计划；工作流模型落到 `Workflows` 子目录；本地模型目录记录发现与决策，支持稍后找回、关注同步、重新评估与找替代 |
 | 空间与检索 | 存储中心按内容哈希预览跨目录重复副本，回收走系统回收站并可整批撤销；统一离线 FTS 覆盖模型提示词、媒体标签、工作流文本与下载失败原因，结果解释命中字段 |
 | 工作流复现 | 工作流环境锁记录节点包/节点 class/模型版本与 SHA256；导入只做差异预览，哈希不符不静默替换；迁移包可选保存工作流文件 |
-| 参考图库 | 收藏 C 站单图及生成元数据，两级集合、搜索/比例/底模/星标筛选、提示词与模型跳转 |
+| 参考图库 | 收藏 C 站单图及生成元数据，两级集合、搜索/比例/底模/星标筛选、提示词与模型跳转；支持粘贴链接导入与按作者批量导入（分页抓取、NSFW 过滤、张数上限、后台作业与停止） |
 | 资源库与 ComfyUI | 索引本地图片/视频和生成参数，查看队列、设备、历史与工作流就绪度；只读分析，不执行节点 |
 | ComfyUI 选图 / LoRA | [图像选择器](comfyui_plugins/cft-image-picker/README.md)从参考图库/资源库选图；[LoRA 选择器](comfyui_plugins/cft-lora-picker/README.md)可视化搜索、多选和展开标准链 |
 | 模型处置 | 持久标记永久买断（¥）与 Early Access 未解锁（E），扩展列表/徽章/弹层同步显示，EA 到期自动回落 |

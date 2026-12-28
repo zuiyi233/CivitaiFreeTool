@@ -11084,6 +11084,7 @@ const ref = {
   rows: [], total: 0, page: 1,
   current: "", inspOpen: true, importing: false, stopImport: false, loading: false, error: "",
   imp: { ok: 0, dup: 0, err: 0 },
+  authorJobId: "", authorImporting: false, authorTimer: 0, authorState: null, authorPollSeq: 0,
 };
 const REF_PAGE_SIZE = 100, REF_IMPORT_MAX = 50, REF_IMPORT_CONCURRENCY = 3;
 const REF_UNFILED = "未分类", REF_UNFILED_SENTINEL = "__unsorted__";
@@ -11496,10 +11497,17 @@ function refImportOpen() {
   refEl("refImportStat").textContent = "";
   const stop = refEl("refImportStop");
   if (stop) stop.hidden = true;
+  const authorRun = refEl("refAuthorRun"), authorStop = refEl("refAuthorStop");
+  if (authorRun) authorRun.disabled = !!ref.authorImporting;
+  if (authorStop) authorStop.hidden = !ref.authorImporting;
+  if (ref.authorJobId || ref.authorImporting) refAuthorPoll();
+  else { refAuthorSetStatus(""); refAuthorSetSpace(null); }
   refEl("refImportText").focus();
 }
 function refImportClose() {
   if (ref.importing) { setStatus("正在导入，请等这一批结束后再关闭"); return; }
+  refAuthorStopPoll();
+  if (ref.authorImporting) setStatus(refAuthorT("reference.importAuthor.jobHint"));
   const mask = refEl("refImportMask"), dlg = refEl("refImportDialog");
   if (mask) mask.hidden = true;
   if (dlg) dlg.hidden = true;
@@ -11599,6 +11607,175 @@ function refImportStop() {
   if (stop) { stop.disabled = true; stop.textContent = "停止中…"; }   // 在途请求等它跑完，不再发新的
 }
 
+// ---------- 按作者批量导入 ----------
+const REF_AUTHOR_MIN_FREE = 200 * 1024 * 1024;
+const REF_AUTHOR_ERROR_KEYS = {
+  api_forbidden: "reference.importAuthor.apiForbidden",
+  api_rate_limit: "reference.importAuthor.apiRateLimit",
+  api_error: "reference.importAuthor.apiError",
+  internal: "reference.importAuthor.internalError",
+};
+function refAuthorT(key, params) {
+  return (window.CFTI18n && typeof window.CFTI18n.t === "function") ? window.CFTI18n.t(key, params || {}) : key;
+}
+function refAuthorSetStatus(text) {
+  const el = refEl("refAuthorStat");
+  if (el) el.textContent = String(text || "");
+}
+function refAuthorSetSpace(info) {
+  const el = refEl("refAuthorSpace");
+  if (!el) return;
+  if (!info || info.free_bytes == null) { el.hidden = true; el.textContent = ""; el.classList.remove("is-warn"); return; }
+  const free = Number(info.free_bytes) || 0;
+  el.hidden = false;
+  el.textContent = free < REF_AUTHOR_MIN_FREE
+    ? refAuthorT("reference.importAuthor.lowSpace", { free: fmtSize(free) })
+    : refAuthorT("reference.importAuthor.space", { free: fmtSize(free) });
+  el.classList.toggle("is-warn", free < REF_AUTHOR_MIN_FREE);
+}
+function refAuthorErrorText(r) {
+  const reason = String((r && r.reason) || "");
+  const keys = {
+    bad_author: "reference.importAuthor.badAuthor",
+    busy: "reference.importAuthor.busy",
+    low_disk: "reference.importAuthor.lowDisk",
+    root_unwritable: "reference.importAuthor.rootUnwritable",
+  };
+  if (keys[reason]) return refAuthorT(keys[reason]);
+  return String((r && r.msg) || refAuthorT("reference.importAuthor.failed"));
+}
+function refAuthorSetBusy(running) {
+  const run = refEl("refAuthorRun"), stop = refEl("refAuthorStop");
+  if (run) run.disabled = !!running;
+  if (stop) {
+    stop.hidden = !running;
+    stop.disabled = false;
+    stop.textContent = refAuthorT("reference.importAuthor.stop");
+  }
+}
+function refAuthorProgressText(st) {
+  const params = {
+    saved: Number(st.saved) || 0, skipped: Number(st.skipped) || 0,
+    failed: Number(st.failed) || 0, scanned: Number(st.scanned) || 0,
+    pages: Number(st.pages) || 0, noMeta: Number(st.no_meta) || 0,
+  };
+  let text = refAuthorT("reference.importAuthor.progress", params);
+  if (st.last_error) text += " · " + refAuthorT("reference.importAuthor.lastError", { msg: String(st.last_error) });
+  return text;
+}
+function refAuthorRenderState(st) {
+  refAuthorSetBusy(!!st.running);
+  refAuthorSetStatus(refAuthorProgressText(st));
+  if (st.root) refAuthorSetSpace({ free_bytes: st.free_bytes });
+}
+function refAuthorRenderDone(st) {
+  refAuthorSetBusy(false);
+  if (!st) { refAuthorSetStatus(""); return; }
+  const params = {
+    saved: Number(st.saved) || 0, skipped: Number(st.skipped) || 0,
+    failed: Number(st.failed) || 0, noMeta: Number(st.no_meta) || 0,
+    pages: Number(st.pages) || 0,
+  };
+  let text;
+  if (st.error) {
+    const key = REF_AUTHOR_ERROR_KEYS[String(st.error_code || "")] || "reference.importAuthor.failed";
+    text = refAuthorT(key) + ": " + String(st.error);
+  } else if (st.cancelled) {
+    text = refAuthorT("reference.importAuthor.stopped", params);
+  } else {
+    text = refAuthorT("reference.importAuthor.done", params);
+  }
+  refAuthorSetStatus(text);
+  setStatus(text);
+}
+function refAuthorStopPoll() {
+  ref.authorPollSeq = (ref.authorPollSeq || 0) + 1;
+  if (ref.authorTimer) { clearTimeout(ref.authorTimer); ref.authorTimer = 0; }
+}
+async function refAuthorPoll() {
+  refAuthorStopPoll();
+  if (!ref.authorJobId && !ref.authorImporting) return;
+  const seq = ref.authorPollSeq;
+  const jobId = ref.authorJobId;
+  let r = null;
+  try {
+    r = await refApi("/api/reference/import-user/state" + (jobId ? "?jobId=" + encodeURIComponent(jobId) : ""));
+  } catch (e) { r = null; }
+  if (seq !== ref.authorPollSeq) return;
+  if (r && r.ok) {
+    const st = r.state || null;
+    ref.authorState = st;
+    if (st && st.running) {
+      ref.authorImporting = true;
+      refAuthorRenderState(st);
+      ref.authorTimer = setTimeout(refAuthorPoll, 1200);
+      return;
+    }
+    ref.authorImporting = false;
+    ref.authorJobId = "";
+    refAuthorRenderDone(st);
+    if (st) { refReloadCollections(); refLoad(1); }
+    return;
+  }
+  if (ref.authorImporting) ref.authorTimer = setTimeout(refAuthorPoll, 2000);
+}
+async function refAuthorStart() {
+  if (ref.authorImporting) return;
+  const input = refEl("refAuthorInput");
+  const author = String((input && input.value) || "").trim();
+  if (!author) {
+    refAuthorSetStatus(refAuthorT("reference.importAuthor.empty"));
+    if (input) input.focus();
+    return;
+  }
+  const nsfwEl = refEl("refAuthorNsfw");
+  const maxEl = refEl("refAuthorMax");
+  const maxRaw = Math.floor(Number((maxEl && maxEl.value) || 0));
+  const max_count = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : 0;
+  const collection = ref.colId !== "all" ? refColName(ref.colId) : "";
+  const run = refEl("refAuthorRun");
+  if (run) run.disabled = true;
+  refAuthorSetStatus(refAuthorT("reference.importAuthor.starting"));
+  try {
+    const r = await refApi("/api/reference/import-user", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ author, nsfw: String((nsfwEl && nsfwEl.value) || "all"), max_count, collection }),
+    });
+    if (!(r && r.ok)) {
+      refAuthorSetStatus(refAuthorErrorText(r));
+      if (run) run.disabled = false;
+      return;
+    }
+    ref.authorJobId = String(r.job_id || "");
+    ref.authorImporting = true;
+    ref.authorState = null;
+    refAuthorSetBusy(true);
+    refAuthorSetSpace({ free_bytes: r.free_bytes });
+    refAuthorSetStatus(refAuthorT(r.queued ? "reference.importAuthor.queued" : "reference.importAuthor.running"));
+    refAuthorPoll();
+  } catch (e) {
+    refAuthorSetStatus(refAuthorT("reference.importAuthor.failed") + ": " + String((e && e.message) || e));
+    if (run) run.disabled = false;
+  }
+}
+async function refAuthorStop() {
+  if (!ref.authorImporting) return;
+  const stop = refEl("refAuthorStop");
+  if (stop) { stop.disabled = true; stop.textContent = refAuthorT("reference.importAuthor.stopping"); }
+  try {
+    const r = await refApi("/api/reference/import-user/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jobId: ref.authorJobId || "" }),
+    });
+    if (!(r && r.ok)) refAuthorSetStatus(String((r && r.msg) || refAuthorT("reference.importAuthor.failed")));
+  } catch (e) {
+    refAuthorSetStatus(refAuthorT("reference.importAuthor.failed") + ": " + String((e && e.message) || e));
+  }
+  refAuthorPoll();
+}
+
 // ---------- 新建集合 ----------
 async function refCreateCollection() {
   if (typeof confirmBoxRaw !== "function") { setStatus("确认框不可用，请刷新页面后重试"); return; }
@@ -11654,6 +11831,8 @@ document.addEventListener("click", (e) => {
   if (t.closest("#refImportRun")) { refImportRun(); return; }
   if (t.closest("#refImportStop")) { refImportStop(); return; }
   if (t.closest("#refImportClose") || t.closest("#refImportMask")) { refImportClose(); return; }
+  if (t.closest("#refAuthorRun")) { refAuthorStart(); return; }
+  if (t.closest("#refAuthorStop")) { refAuthorStop(); return; }
   if (t.closest("#refRetry")) { refReloadCollections(); refLoad(1); return; }   // 失败卡片上的重试
   if (t.closest("#refMore")) { if (!ref.loading) refLoad(ref.page + 1); return; }   // 在途禁连点（按钮同时已 disabled）
   const card = t.closest("#refGrid .ref-item");

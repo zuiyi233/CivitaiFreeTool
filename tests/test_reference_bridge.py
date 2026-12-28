@@ -26,6 +26,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import browser_bridge
+import civitai_api
 import config
 import reference_library
 import webui
@@ -111,6 +112,23 @@ class FakeReferenceApi(object):
         self.calls.append(("thumbnail", imageId, w))
         return {"ok": True, "body": b"\xff\xd8fake-jpeg", "mime": "image/jpeg"}
 
+    def reference_import_user_start(self, body):
+        self.calls.append(("import_user_start", body))
+        if str(body.get("author")) == "bad":
+            return {"ok": False, "reason": "bad_author", "msg": "无法识别作者链接或用户名"}
+        return {"ok": True, "started": True, "job_id": "job-1", "queued": False,
+                "root": "R:/refs", "free_bytes": 1 << 30, "username": "6vidit9",
+                "collection": "未分类", "max_count": 0, "nsfw": "all"}
+
+    def reference_import_user_state(self, jobId=""):
+        self.calls.append(("import_user_state", jobId))
+        return {"ok": True, "state": {"running": False, "saved": 2, "skipped": 1, "failed": 0,
+                                      "no_meta": 0, "pages": 1, "scanned": 3}}
+
+    def reference_import_user_cancel(self, body):
+        self.calls.append(("import_user_cancel", body))
+        return {"ok": True, "msg": "已请求停止；当前下载完成后停止"}
+
 
 class BridgeBase(unittest.TestCase):
     """没服务器才启动（避免与别的桥测试抢端口/重复起服）；_api 保存、tearDown 恢复。"""
@@ -187,6 +205,25 @@ class DispatchTests(BridgeBase):
         _status, body, _ct = req("/api/reference/delete", method="POST", body={"imageId": "1"})
         self.assertEqual(body, {"ok": True})
         self.assertEqual(self._fake.calls[-1], ("delete", {"imageId": "1"}))
+
+    def test_import_user_endpoints(self):
+        _status, body, _ct = req("/api/reference/import-user", method="POST",
+                                 body={"author": "https://civitai.com/user/6vidit9",
+                                       "nsfw": "safe", "max_count": 10, "collection": "风景"})
+        self.assertTrue(body.get("ok"))
+        self.assertEqual(self._fake.calls[-1],
+                         ("import_user_start", {"author": "https://civitai.com/user/6vidit9",
+                                                "nsfw": "safe", "max_count": 10,
+                                                "collection": "风景"}))
+        _status, body, _ct = req("/api/reference/import-user/state?jobId=job-1")
+        self.assertEqual(body["state"]["saved"], 2)
+        self.assertEqual(self._fake.calls[-1], ("import_user_state", "job-1"))
+        _status, body, _ct = req("/api/reference/import-user/cancel", method="POST",
+                                 body={"jobId": "job-1"})
+        self.assertTrue(body.get("ok"))
+        self.assertEqual(self._fake.calls[-1], ("import_user_cancel", {"jobId": "job-1"}))
+        _status, body, _ct = req("/api/reference/import-user", method="POST", body={"author": "bad"})
+        self.assertEqual(body.get("reason"), "bad_author")
 
     def test_thumbnail_comes_back_as_raw_bytes(self):
         status, payload, ctype = req("/api/reference/thumbnail?imageId=1&w=64", raw=True)
@@ -664,6 +701,109 @@ class RealFlowTests(BridgeBase):
         # 显式传 mtime/size 也能算（stat 之外来源，节点侧/测试侧复用）
         c = reference_library.local_id_for_path(p, mtime=os.path.getmtime(p), size=os.path.getsize(p))
         self.assertEqual(c, a)
+
+    def _import_item(self, image_id, nsfw="None"):
+        return {
+            "id": image_id, "url": "https://image.civitai.com/x/%d.png" % image_id,
+            "type": "image", "nsfwLevel": nsfw, "baseModel": "Pony XL",
+            "username": "6vidit9", "width": 1024, "height": 1024,
+            "postId": 900 + image_id, "createdAt": "2026-01-02T03:04:05.000Z",
+            "meta": {"prompt": "masterpiece, cat %d" % image_id, "seed": image_id,
+                     "steps": 30, "cfgScale": 7.0, "sampler": "Euler", "Model": "Pony"},
+        }
+
+    def _wait_import_done(self, job_id="", timeout=10):
+        deadline = time.time() + timeout
+        state = None
+        while time.time() < deadline:
+            path = "/api/reference/import-user/state"
+            if job_id:
+                path += "?jobId=" + job_id
+            _status, out, _ct = req(path)
+            state = out.get("state")
+            if state and not state.get("running"):
+                return state
+            time.sleep(0.05)
+        self.fail("import did not finish: %r" % (state,))
+
+    def test_import_user_flow(self):
+        calls = self._patch_download()
+        pages = {"": {"items": [self._import_item(1901), self._import_item(1902, "Mature")],
+                      "metadata": {"nextCursor": ""}}}
+
+        class FakeCivitai(object):
+            def __init__(self, *a, **kw):
+                pass
+
+            def get_user_images(self, username, cursor="", limit=200, **kw):
+                self.username = username
+                return pages[cursor]
+
+        with patch.object(civitai_api, "CivitaiAPI", FakeCivitai):
+            status, body, _ct = req("/api/reference/import-user", method="POST",
+                                    body={"author": "https://civitai.com/user/6vidit9",
+                                          "collection": "风景", "nsfw": "safe", "max_count": 0})
+            self.assertEqual(status, 200, body)
+            self.assertTrue(body.get("ok"), body)
+            self.assertEqual(body["username"], "6vidit9")
+            self.assertEqual(body["collection"], "风景")
+            self.assertEqual(body["nsfw"], "safe")
+            state = self._wait_import_done(body.get("job_id") or "")
+        self.assertEqual(state["saved"], 1)
+        self.assertEqual(state["skipped"], 0)
+        self.assertEqual(state["failed"], 0)
+        self.assertEqual(state["pages"], 1)
+        self.assertEqual(state["scanned"], 2)
+        self.assertEqual(state["result"]["saved"], 1)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(os.path.isfile(calls[0]["dest"]))
+        lib = self.api_obj._reference_lib()
+        row = lib.get(1901)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["collection_name"], "风景")
+        self.assertEqual(row["username"], "6vidit9")
+        self.assertIsNone(lib.get(1902))
+
+    def test_import_user_bad_author(self):
+        _status, body, _ct = req("/api/reference/import-user", method="POST",
+                                 body={"author": "https://example.com/user/6vidit9"})
+        self.assertFalse(body.get("ok"))
+        self.assertEqual(body.get("reason"), "bad_author")
+
+    def test_import_user_busy_and_cancel(self):
+        self._patch_download()
+        gate = threading.Event()
+        started = threading.Event()
+
+        class SlowCivitai(object):
+            def __init__(self, *a, **kw):
+                pass
+
+            def get_user_images(self, username, cursor="", limit=200, **kw):
+                started.set()
+                gate.wait(5)
+                return {"items": [], "metadata": {"nextCursor": ""}}
+
+        with patch.object(civitai_api, "CivitaiAPI", SlowCivitai):
+            _status, body, _ct = req("/api/reference/import-user", method="POST",
+                                     body={"author": "6vidit9"})
+            self.assertTrue(body.get("ok"), body)
+            self.assertTrue(started.wait(5))
+            _status, busy, _ct = req("/api/reference/import-user", method="POST",
+                                     body={"author": "6vidit9"})
+            self.assertFalse(busy.get("ok"))
+            self.assertEqual(busy.get("reason"), "busy")
+            _status, cancel, _ct = req("/api/reference/import-user/cancel", method="POST",
+                                       body={"jobId": body.get("job_id") or ""})
+            self.assertTrue(cancel.get("ok"), cancel)
+            gate.set()
+            state = self._wait_import_done()
+        self.assertTrue(state.get("cancelled"))
+        self.assertEqual(state["saved"], 0)
+
+    def test_import_user_cancel_when_idle(self):
+        _status, body, _ct = req("/api/reference/import-user/cancel", method="POST", body={})
+        self.assertFalse(body.get("ok"))
 
     def test_reveal_whitelist_reference_dir(self):
         """契约 v1.1 第 2 条：realpath 落在 reference_dir 内放行（文件与目录），根外拒绝。"""

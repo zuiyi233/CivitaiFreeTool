@@ -47,7 +47,7 @@ API 返回空 items（NSFW/受限图匿名拉不到）＝「拿不到」不是�
 - **「算 NSFW」的门槛**：`NSFW_LEVEL_MIN = 4`（civitai nsfwLevel 位值：PG=1/PG13=2/R=4/X=8/XX=16），`nsfw=hide` 挡 R 及以上，PG/PG13 不算；
 - **starred 过滤语义**：请求参数 `starred=1` 才筛星标；`starred=0` 与缺省＝不过滤（页面 ★复选框未勾选发 `"0"`，与 `test_reference_page.cjs` mock 同语义——若把 `"0"` 也当过滤条件，默认视图会静默丢掉全部星标项）。
 
-## 五、HTTP 端点（8 个，路径即契约）
+## 五、HTTP 端点（11 个，路径即契约）
 
 | 端点 | 形状 |
 |---|---|
@@ -59,6 +59,9 @@ API 返回空 items（NSFW/受限图匿名拉不到）＝「拿不到」不是�
 | POST `/api/reference/update` | `{imageId, collection_id?, starred?}`；换集合=物理移动 |
 | POST `/api/reference/delete` | `{imageId}`；索引+文件一并删除，界面上先确认 |
 | GET `/api/reference/thumbnail?imageId=&w=` | 图片字节（`{"body": bytes}` 走桥的二进制通道；w 钳 64..1024；缓存写入必须 tmp + `os.replace` 原子落盘——ThreadingHTTPServer 下并发请求同键会直写冲突） |
+| POST `/api/reference/import-user` | body `{author, collection?, nsfw?("all"\|"safe"), max_count?}` → `{ok, started, job_id, queued, root, free_bytes, username, collection, max_count, nsfw}`；失败 `{ok:false, reason:"bad_author"\|"busy"\|"low_disk"\|"root_unwritable", msg}`（见 5.2） |
+| GET `/api/reference/import-user/state?jobId=` | → `{ok, state, job?}`；`state` 为当前导入进度快照（`running/saved/skipped/failed/no_meta/pages/scanned/processed/total/done/msg/error/error_code/cancelled/failures/last_error/result/root/free_bytes`），`job` 为作业中心快照 |
+| POST `/api/reference/import-user/cancel` | body `{jobId?}` → `{ok, msg}`；请求停止当前导入（当前下载完成后停） |
 
 ### 5.1 save 的 localPath 分支（v1.2 增补，ComfyUI CftSaveToReference 用）
 
@@ -68,6 +71,18 @@ API 返回空 items（NSFW/受限图匿名拉不到）＝「拿不到」不是�
 - 错误 reason 集合增补：`bad_local_path`（路径为空/文件不存在/stat 失败）、`not_an_image`（PIL 打不开）；目录不可写/sidecar/复制失败沿用 `{ok:false, msg:<中文>}` 形状。
 - 并发同键在进程内锁（`_reference_save_guard`）里串行，与 imageId 分支同一把锁机制。
 - imageId 分支的任何行为（解析规则、下载、sidecar 形状、already 语义、错误 reason）**不受本分支影响**。
+
+### 5.2 按作者批量导入（v1.3 增补，`reference_import.py`）
+
+- `POST /api/reference/import-user` 启动后台作业（作业中心 kind `reference_import`，资源 `reference_import` 串行排队）；同一时间只允许一个导入任务，运行中再启动返回 `reason:"busy"`；参考图目录不可写返回 `root_unwritable`，磁盘剩余 < 200MB 返回 `low_disk`。
+- `author` 支持 `https://civitai.com/user/<name>`、`https://civitai.red/user/<name>/...`、无 scheme 的 `civitai.com/user/<name>`、`@name`、裸用户名；拒绝其他站点、非 `/user/<name>` 路径、`.`/`..` 段、保留路径与非法字符，失败返回 `reason:"bad_author"`。
+- 分页调用 `CivitaiAPI.get_user_images`（`/api/v1/images?username=...&limit=200&sort=Newest&period=AllTime&type=image&withMeta=true&nsfw=X&browsingLevel=31`，cursor 翻页）；`type=image` 排除视频；`sort=Oldest` 实测 403，固定 Newest。
+- `nsfw:"all"` 收全部图片；`nsfw:"safe"` 只收 `nsfw_bits(item) < NSFW_LEVEL_MIN`（隐藏 R 及以上，与 `items?nsfw=hide` 同一门槛）。`nsfw_bits` 优先 `browsingLevel` 整数，其次 `nsfwLevel` 整数或字符串（None/PG=1、Soft/PG13=2、Mature/R=4、X=8、XX/XXX=16）。
+- 已入库的 `imageId` 跳过并计入 `skipped`；`max_count` 只计新保存张数（0 = 全部），每页提交前按剩余额度截断待下载列表；`no_meta` 统计 `meta` 无可用生成参数的已保存图（新图 `meta` 常为 null，旧图带参数）。
+- 每张图复用 `reference_save` 的落盘/登记口径：`rel_path_for` 三级目录、`build_sidecar` + `write_sidecar`、`lib.register`；`extra_json` 记 `{"pageUrl": "https://civitai.com/images/<id>", "import": "author"}`；下载失败/登记失败/写 sidecar 失败清理半成品并记入 `failures`（最多 20 条）与 `last_error`。
+- 取消：`cancel` 事件在页间与每张图开始前检查，当前下载完成后停止；`state.cancelled=true`，`result.cancelled=true`。API 错误映射 `error_code`：`api_forbidden`（401/403）、`api_rate_limit`（429）、`api_error`。
+- 作业中心：`job_store.resume_info("reference_import", meta)` 在 `meta.username` 存在时返回 `(True, "replay", "按上次作者重新扫描；已入库的图片会跳过")`；`job_restart` 按 `meta` 的 `username/collection/nsfw/max_count` 重新调用 `reference_import_user_start`。
+- 前端：参考图导入弹层新增「按作者批量导入」区块（`#refAuthorInput/#refAuthorNsfw/#refAuthorMax/#refAuthorSpace/#refAuthorRun/#refAuthorStop/#refAuthorStat`），全部文案走 `CFTI18n` 的 `reference.importAuthor.*` 与 `jobs.kind.referenceImport`（10 语言）；轮询 `import-user/state`，关闭弹层后任务继续在后台运行并可在作业中心查看。
 
 - **items 行与 facets（v1.1）**：每行新增可选字段 `negative / sampler / steps / cfg / seed / loras（JSON 数组）/ username / path`，**有值才输出**（无 meta 行没有这些键，前端按「字段存在」条件渲染）；顶层新增 `facets: {"base": {"<baseModel名>": 计数}}`，只随 collection 参数收窄（`all`=全库），q/base/ratio/starred/nsfw/sort/page 一概不影响；base_model 缺失/空的行计进 `"未标注"`。
 - **「打开所在目录」白名单（v1.1）**：`POST /api/reveal` → `webui#reveal_registered_path` 在原有「已登记落点」白名单之外，放行 **realpath 落在 reference_dir 内**且路径存在的请求（文件或目录均可；根内链接 realpath 指向根外的不放行）；其余白名单不动。参考图 items 行的 `path` 字段即用于此。
@@ -87,7 +102,7 @@ API 返回空 items（NSFW/受限图匿名拉不到）＝「拿不到」不是�
 
 ## 七、验证
 
-- Python：`tests/test_reference_library.py`（55 例）+ `tests/test_reference_bridge.py`（26 例，桥→webui→sqlite 全链路）；
-- 浏览器：`node tests/test_reference_page.cjs`（34 例，真实 Chromium；仓库根 `node_modules/playwright` 为指向本机 Python playwright driver 包的 junction，裸 `node` 可跑，若 junction 失效用 `PLAYWRIGHT_PATH=<driver包路径>` 兜底）；`tests/test_ui_preferences.cjs` 全绿；
+- Python：`tests/test_reference_library.py`（56 例）+ `tests/test_reference_bridge.py`（35 例，桥→webui→sqlite 全链路）+ `tests/test_reference_import.py`（17 例，作者链接解析/NSFW 过滤/分页编排/取消/错误映射）；
+- 浏览器：`node tests/test_reference_page.cjs`（36 例，真实 Chromium；仓库根 `node_modules/playwright` 为指向本机 Python playwright driver 包的 junction，裸 `node` 可跑，若 junction 失效用 `PLAYWRIGHT_PATH=<driver包路径>` 兜底）；`tests/test_ui_preferences.cjs` 全绿；
 - 真机未覆盖：扩展真加载、桌面端真实网络端到端保存（需浏览器装包与 C 站可达）。
 - 窗口模式（file://）：`refApi`/缩略图由 `refBridgeBase` 拼桥绝对地址（`browser_bridge#origin_allowed` 放行 file:///null origin；桥生产恒绑 47531）。

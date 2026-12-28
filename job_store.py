@@ -30,6 +30,10 @@ def resume_info(kind, meta=None):
         if str(meta.get("journal_id") or "").strip():
             return True, "journal", "从迁移日志续跑；已完成的文件不会重复移动"
         return False, "discard", "缺少迁移批次，只能放弃后重新发起"
+    if kind == "reference_import":
+        if str(meta.get("username") or "").strip():
+            return True, "replay", "按上次作者重新扫描；已入库的图片会跳过"
+        return False, "discard", "缺少作者信息，只能放弃后重新发起"
     return False, "discard", "这类作业没有可重放的检查点，只能放弃后重新发起"
 
 
