@@ -350,17 +350,34 @@ def resolve(rel):
 
 def entry_for(rel):
     """rel → 单个选择器条目（复用 list_loras 的 _MEMO 缓存；不在 loras 落点内回 None）。
-    /cft/detail 按需取单条用，不必全量 list_loras。"""
+    /cft/detail 按需取单条用，不必全量 list_loras；文件或侧车变化时按签名重算。"""
+    full = resolve(rel)
+    if not full:
+        return None
+    try:
+        st = os.stat(full)
+        sig_key = _sig_key((st.st_mtime, st.st_size, _sidecar_sig(full)))
+    except OSError:
+        return None
     with _LOCK:
         memo = _MEMO.get(rel)
-    if memo is None:
-        full = resolve(rel)
-        if not full:
-            return None
-        memo = {"sig_key": None, "entry": _entry(rel, full)}
+    if memo is None or memo.get("sig_key") != sig_key:
+        memo = {"sig_key": sig_key, "entry": _entry(rel, full)}
         with _LOCK:
             _MEMO[rel] = memo
     return memo["entry"]
+
+
+def entry_sig(rel):
+    """rel → 当前条目签名（与 list_loras 的 sig_key 同口径）；文件不在落点内回 None。"""
+    full = resolve(rel)
+    if not full:
+        return None
+    try:
+        st = os.stat(full)
+    except OSError:
+        return None
+    return _sig_key((st.st_mtime, st.st_size, _sidecar_sig(full)))
 
 
 def alias_index():
