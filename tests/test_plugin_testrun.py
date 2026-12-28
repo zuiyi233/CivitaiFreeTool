@@ -825,6 +825,30 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(self.mgr.image_bytes(run_id, job["filename"]), TINY_PNG)
             self.assertEqual(self.mgr.sync_run(run_id), 0)
 
+    def test_node_id_is_per_port_and_keeps_legacy_for_8188(self):
+        (self.tmp / "data" / "testrun_node.json").write_text(
+            json.dumps({"id": "legacy-id"}), encoding="utf-8")
+        with patch.object(testrun, "_comfy_port", return_value=8188):
+            self.mgr._node = None
+            self.assertEqual(self.mgr.node_id(), "legacy-id")
+        with patch.object(testrun, "_comfy_port", return_value=8189):
+            self.mgr._node = None
+            other = self.mgr.node_id()
+        self.assertNotEqual(other, "legacy-id")
+        with patch.object(testrun, "_comfy_port", return_value=8188):
+            self.mgr._node = None
+            self.assertEqual(self.mgr.node_id(), "legacy-id")
+        with patch.object(testrun, "_comfy_port", return_value=8189):
+            self.mgr._node = None
+            self.assertEqual(self.mgr.node_id(), other)
+
+    def test_node_name_appends_port_for_secondary_instance(self):
+        host = testrun.socket.gethostname().split(".")[0]
+        with patch.object(testrun, "_comfy_port", return_value=8188):
+            self.assertEqual(self.mgr.node_name(), host)
+        with patch.object(testrun, "_comfy_port", return_value=8189):
+            self.assertEqual(self.mgr.node_name(), "%s-8189" % host)
+
 
 # ---------------------------------------------------------------- 路由
 
