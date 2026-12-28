@@ -10783,6 +10783,101 @@ function libDetectRoots() {
   }).catch(() => setStatus("自动探测失败"));
 }
 
+// ---------- 试跑结果入库 / 社区 Gallery 补抓 ----------
+async function libImportTestrun() {
+  const btn = libEl("libImportTestrun");
+  if (btn) btn.disabled = true;
+  setStatus(CFTI18n.t("library.importTestrunBusy"));
+  try {
+    const raw = await api.call("lib_import_testrun", "");
+    const data = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    if (!data.ok) { setStatus(data.msg || CFTI18n.t("library.importTestrunFailed", { msg: "" })); return; }
+    setStatus(data.msg || CFTI18n.t("library.importTestrunDone"));
+    if (data.added_root) {
+      state.cfg = state.cfg || {};
+      const roots = Array.isArray(state.cfg.media_roots) ? state.cfg.media_roots.slice() : [];
+      if (!roots.some((r) => String(r).toLowerCase() === String(data.added_root).toLowerCase())) roots.push(data.added_root);
+      state.cfg.media_roots = roots;
+      libSetRootHint();
+    }
+    libSetScanHint(CFTI18n.t("library.importTestrunDone"));
+    libLoad(true);
+  } catch (e) {
+    setStatus(CFTI18n.t("library.importTestrunFailed", { msg: String((e && e.message) || e) }));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+let mmGalleryBackfillTimer = 0;
+let mmGalleryBackfillRunning = false;
+function mmGalleryBackfillSetButton() {
+  const btn = document.getElementById("mmGalleryBackfill");
+  if (!btn) return;
+  btn.disabled = false;
+  const label = btn.querySelector("[data-i18n]") || btn;
+  label.textContent = CFTI18n.t(mmGalleryBackfillRunning ? "models.galleryBackfillStop" : "models.galleryBackfill");
+}
+async function mmGalleryBackfillPoll() {
+  try {
+    const raw = await api.call("gallery_backfill_state");
+    const st = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    if (st.running) {
+      mmGalleryBackfillRunning = true;
+      mmGalleryBackfillSetButton();
+      setStatus(CFTI18n.t("models.galleryBackfillProgress", {
+        done: st.done || 0, total: st.total || 0, ok: st.succeeded || 0, failed: st.failed || 0,
+        current: st.current ? " · " + st.current : "",
+      }));
+      mmGalleryBackfillTimer = setTimeout(mmGalleryBackfillPoll, 1200);
+      return;
+    }
+    mmGalleryBackfillRunning = false;
+    mmGalleryBackfillSetButton();
+    setStatus(st.msg || CFTI18n.t("models.galleryBackfillDone"));
+  } catch (e) {
+    mmGalleryBackfillRunning = false;
+    mmGalleryBackfillSetButton();
+    setStatus(CFTI18n.t("models.galleryBackfillFailed", { msg: String((e && e.message) || e) }));
+  }
+}
+async function mmGalleryBackfill() {
+  if (mmGalleryBackfillRunning) {
+    try {
+      const raw = await api.call("gallery_backfill_cancel");
+      const data = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+      setStatus(data.msg || CFTI18n.t("models.galleryBackfillCancel"));
+    } catch (e) { setStatus(CFTI18n.t("models.galleryBackfillFailed", { msg: String((e && e.message) || e) })); }
+    return;
+  }
+  setStatus(CFTI18n.t("models.galleryBackfillChecking"));
+  let scan;
+  try {
+    const raw = await api.call("gallery_backfill_scan");
+    scan = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+  } catch (e) {
+    setStatus(CFTI18n.t("models.galleryBackfillFailed", { msg: String((e && e.message) || e) }));
+    return;
+  }
+  if (!scan.ok) { setStatus(scan.msg || CFTI18n.t("models.galleryBackfillFailed", { msg: "" })); return; }
+  if (!scan.missing) { setStatus(CFTI18n.t("models.galleryBackfillNone")); return; }
+  if (!scan.with_ids) { setStatus(CFTI18n.t("models.galleryBackfillNoIds", { count: scan.missing })); return; }
+  const ok = await confirmBox(CFTI18n.t("models.galleryBackfillConfirm", {
+    missing: scan.missing, withIds: scan.with_ids,
+  }));
+  if (!ok) return;
+  try {
+    const raw = await api.call("gallery_backfill_start", [], 0);
+    const data = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    if (!data.ok) { setStatus(data.msg || CFTI18n.t("models.galleryBackfillFailed", { msg: "" })); return; }
+    mmGalleryBackfillRunning = true;
+    mmGalleryBackfillSetButton();
+    setStatus(CFTI18n.t("models.galleryBackfillStarted", { total: data.total }));
+    mmGalleryBackfillPoll();
+  } catch (e) {
+    setStatus(CFTI18n.t("models.galleryBackfillFailed", { msg: String((e && e.message) || e) }));
+  }
+}
+
 // ---------- 切页清理 ----------
 function libReleaseGridVideos() {
   const grid = libEl("libGrid"); if (!grid) return;
@@ -10813,6 +10908,8 @@ document.addEventListener("click", (e) => {
   if (navTab && navTab.dataset.page !== "library") libLeavePage();
   if (id === "libScanBtn") { libStartScan(); return; }
   if (id === "libStopScanBtn") { libStopScan(); return; }
+  if (t.closest("#libImportTestrun")) { libImportTestrun(); return; }
+  if (t.closest("#mmGalleryBackfill")) { mmGalleryBackfill(); return; }
   // 标注导出／导入：按 closest 而不是 t.id——按钮里包着 <svg>/<use>，点在图标上时 target 自己没有 id
   if (t.closest("#libExportAnn")) { libExportAnnotations(); return; }
   if (t.closest("#libImportAnn")) { libPickImportFile(); return; }

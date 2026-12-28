@@ -253,6 +253,30 @@ async def _handle_gallery(request):
     return web.Response(body=data, content_type="text/html")
 
 
+async def _handle_import_library(request):
+    """把本批次试跑结果纳入桌面端资源库（经 desktop_bridge 调桌面端 RPC）。"""
+    body = await _json_body(request)
+    if body is None:
+        return web.json_response({"ok": False, "msg": "bad body"}, status=400)
+    run_id = str(body.get("run") or body.get("run_id") or body.get("id") or "")
+    loop = asyncio.get_running_loop()
+
+    def _run():
+        from . import desktop_bridge
+        try:
+            output_dir = os.path.dirname(_manager().local_results_dir())
+        except Exception:
+            output_dir = ""
+        return desktop_bridge.import_testrun(run_id, output_dir=output_dir)
+
+    ok, payload = await loop.run_in_executor(None, _run)
+    if not ok:
+        return web.json_response({"ok": False, "msg": str(payload)[:300]}, status=502)
+    data = dict(payload) if isinstance(payload, dict) else {"ok": True, "msg": str(payload)}
+    data.setdefault("ok", True)
+    return web.json_response(data)
+
+
 async def _handle_nodes(request):
     loop = asyncio.get_running_loop()
     try:
@@ -299,5 +323,6 @@ def register(routes):
     routes.get("/cft/testrun/export")(_handle_export)
     routes.get("/cft/testrun/gallery")(_handle_gallery)
     routes.get("/cft/testrun/nodes")(_handle_nodes)
+    routes.post("/cft/testrun/import_library")(_handle_import_library)
     routes.get("/cft/testrun/relay/{tail:.*}")(_handle_relay)
     routes.post("/cft/testrun/relay/{tail:.*}")(_handle_relay)

@@ -117,6 +117,9 @@ def extract_prompts(graph=None, workflow=None):
             return [weilin(ins, trail)]
         if kind.startswith('CLIPTextEncode') and slot == 0:
             return [resolve_text(ins[f], trail) for f in ('text', 'text_g', 'text_l') if f in ins]
+        if kind == 'TextEncodeQwenImage21' and slot in (0, 1):
+            field = 'prompt' if slot == 0 else 'negative_prompt'
+            return [resolve_text(ins.get(field, ''), trail)]
         if kind == 'Reroute' or kind == 'Reroute (rgthree)' or kind.startswith('Conditioning'):
             fields = ins.values() if kind.startswith('Reroute') else (
                 v for k, v in ins.items() if k.startswith('conditioning'))
@@ -199,7 +202,7 @@ def extract_model_references(graph=None, workflow=None):
             if isinstance(name, str) and name.strip() and len(name) < 4096: target.add(name.strip())
         if "lora" in str(kind).lower():
             before = set(enabled)
-            for field in ("loras", "lora_stack"):
+            for field in ("loras", "lora_stack", "loras_json"):
                 if field in inputs: stack(inputs[field])
             for field, value in inputs.items():
                 if str(field).startswith("lora_") and isinstance(value, dict): entry(value)

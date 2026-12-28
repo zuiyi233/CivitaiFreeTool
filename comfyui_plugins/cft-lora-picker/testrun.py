@@ -264,6 +264,7 @@ class Manager:
         available["ckpt"] = enum("CheckpointLoaderSimple", "ckpt_name")
         available["clip"] = enum("CLIPLoader", "clip_name")
         available["vae"] = enum("VAELoader", "vae_name")
+        available["loras"] = enum("LoraLoader", "lora_name")
         has_stack = False
         try:
             data = self._get_json(base + "/object_info/CftLoraStack")
@@ -476,8 +477,12 @@ class Manager:
             if not vae_name:
                 raise ValueError("没有可用的 VAE（模板 %s），请手动选择 vae_name" % template_id)
 
-        defaults = testrun_templates.default_params(template_id)
-        default_prompts = testrun_templates.default_prompts(template_id)
+        accel = testrun_templates.resolve_accel(template_id, base_model, available)
+        accel_lora = str(accel.get("lora") or "")
+        if accel_lora and accel_lora in loras:
+            accel_lora = ""  # 正在测试加速 LoRA 本身：不再重复挂载
+        defaults = testrun_templates.default_params(template_id, available, base_model)
+        default_prompts = testrun_templates.default_prompts(template_id, available, base_model)
         raw_prompts = payload.get("prompts") if isinstance(payload.get("prompts"), dict) else {}
         prompts = {}
         for key in PROMPT_KEYS:
@@ -487,7 +492,7 @@ class Manager:
                 raise ValueError("提示词不能为空：%s" % key)
             prompts[key] = text
         negative = (str(payload.get("negative")) if payload.get("negative") is not None
-                    else testrun_templates.default_negative(template_id))
+                    else testrun_templates.default_negative(template_id, available, base_model))
 
         def _int(key, default, low, high):
             try:
@@ -518,7 +523,15 @@ class Manager:
             "scheduler": str(payload.get("scheduler") or defaults.get("scheduler") or "simple")[:40],
             "width": width, "height": height,
             "resolution": _int("resolution", defaults.get("resolution", 1024), 64, 4096),
+            "accel": {"accelerated": bool(accel.get("accelerated")),
+                      "kind": str(accel.get("kind") or "none"),
+                      "label": str(accel.get("label") or ""),
+                      "lora": accel_lora,
+                      "strength": float(accel.get("strength") or 0.0) if accel_lora else 0.0},
         }
+        if accel_lora:
+            params["accel_lora"] = {"name": accel_lora,
+                                    "strength": float(accel.get("strength") or 1.0)}
         include_baseline = payload.get("include_baseline", True)
         include_baseline = include_baseline if isinstance(include_baseline, bool) else True
         use_profiles = payload.get("use_profiles", True)
@@ -578,6 +591,10 @@ class Manager:
         run = detail["run"]
         tpl = testrun_templates.get(run.get("template_id")) or {}
         run["template_label"] = tpl.get("label") or run.get("template_id") or ""
+        accel = (run.get("params") or {}).get("accel")
+        accel = accel if isinstance(accel, dict) else {}
+        run["accelerated"] = bool(accel.get("accelerated"))
+        run["accel_label"] = str(accel.get("label") or "")
         marks = {m.get("lora_key"): m for m in detail.get("marks") or []}
         for job in detail.get("jobs") or []:
             if job.get("status") == "done" and job.get("filename"):

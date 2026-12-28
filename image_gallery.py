@@ -356,22 +356,61 @@ def comfy_generation(graph):
             out.append(node);values=node.get('inputs') or {}
             if isinstance(values,dict):pending.extend(v for v in values.values() if isinstance(v,list))
         return out
+    def linked(reference):
+        if isinstance(reference,list) and len(reference)>=2 and str(reference[0]) in graph:
+            node=graph[str(reference[0])]
+            return node if isinstance(node,dict) else {}
+        return {}
     result=extract_prompts(graph)
     for key in ('seed','noise_seed','steps','cfg','sampler_name','scheduler','denoise'):
         value=inputs.get(key)
         if isinstance(value,(str,int,float)) and not isinstance(value,bool):result[{'cfg':'cfgScale','sampler_name':'sampler','noise_seed':'seed'}.get(key,key)]=value
+    if sampler.get('class_type')=='SamplerCustomAdvanced':
+        sigmas_node=linked(inputs.get('sigmas'))
+        sigmas=sigmas_node.get('inputs') or {}
+        flux2=sigmas_node.get('class_type')=='Flux2Scheduler'
+        guider_node=linked(inputs.get('guider'))
+        guider=guider_node.get('inputs') or {}
+        if flux2 and guider_node.get('class_type')=='CFGGuider':
+            cfg=guider.get('cfg')
+            if isinstance(cfg,(int,float)) and not isinstance(cfg,bool):result.setdefault('cfgScale',cfg)
+        if flux2:
+            noise=linked(inputs.get('noise')).get('inputs') or {}
+            seed=noise.get('noise_seed')
+            if isinstance(seed,(int,float)) and not isinstance(seed,bool):result.setdefault('seed',seed)
+            steps=sigmas.get('steps')
+            if isinstance(steps,(int,float)) and not isinstance(steps,bool):result.setdefault('steps',steps)
+            for key in ('width','height'):
+                if isinstance(sigmas.get(key),(int,float)) and not isinstance(sigmas.get(key),bool):result.setdefault(key,sigmas[key])
+            sampler_name=(linked(inputs.get('sampler')).get('inputs') or {}).get('sampler_name')
+            if isinstance(sampler_name,str) and sampler_name:result.setdefault('sampler',sampler_name)
     for node in nodes(inputs.get('latent_image')):
         values=node.get('inputs') or {}
         for key in ('width','height'):
             if isinstance(values.get(key),(int,float)):result.setdefault(key,values[key])
+    model_ref=inputs.get('model')
+    if model_ref is None and sampler.get('class_type')=='SamplerCustomAdvanced':
+        guider_node=linked(inputs.get('guider'))
+        if guider_node.get('class_type')=='CFGGuider':
+            model_ref=(guider_node.get('inputs') or {}).get('model')
     resources=[]
-    for node in nodes(inputs.get('model')):
+    for node in nodes(model_ref):
         values=node.get('inputs') or {}
         for field,kind in [('ckpt_name','CHECKPOINT'),('lora_name','LORA'),('unet_name','DIFFUSION_MODEL')]:
             name=values.get(field)
             if isinstance(name,str) and name:
                 resource={'name':name.replace('\\','/').split('/')[-1],'type':kind}
                 if resource not in resources:resources.append(resource)
+        loras_json=values.get('loras_json')
+        if isinstance(loras_json,str) and loras_json.strip():
+            try:entries=json.loads(loras_json)
+            except (ValueError,TypeError):entries=[]
+            for entry in entries if isinstance(entries,list) else []:
+                if not isinstance(entry,dict) or entry.get('on') is False:continue
+                name=entry.get('name')
+                if isinstance(name,str) and name:
+                    resource={'name':name.replace('\\','/').split('/')[-1],'type':'LORA'}
+                    if resource not in resources:resources.append(resource)
     if resources:result['resources']=resources
     return result
 

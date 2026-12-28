@@ -11,6 +11,9 @@
 """
 
 import json
+import os
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -25,8 +28,15 @@ def _rpc(method, args=None, timeout=2.0):
         data=json.dumps({"method": method, "args": list(args or [])}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read().decode("utf-8", "replace"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "replace")
+        except Exception:
+            detail = ""
+        raise ValueError("rpc %s -> HTTP %s %s" % (method, exc.code, detail[:200]))
     # 桌面端 _rpc 的包形状：成功 {"result": ...} / 失败 {"error": ...}（无 ok 键）
     if not isinstance(body, dict) or "result" not in body:
         raise ValueError("rpc %s -> %s" % (method, str(body)[:120]))
@@ -207,6 +217,63 @@ def reference_thumbnail(image_id, w=440):
             return resp.read()
     except Exception:
         return None
+
+
+def import_testrun(run_id="", output_dir="", timeout=120.0):
+    """让桌面端把试跑结果纳入资源库（资源库页可见）。
+
+    优先走桌面端 `lib_import_testrun`（新版本：增量扫描 + 试跑标签）；旧桌面端没有该 RPC 时
+    退回 get_config / save_config / lib_scan：把 <output>/cft_test 加进 media_roots 并触发扫描。
+    返回 (ok, payload|msg)。"""
+    rid = str(run_id or "").strip()
+    try:
+        raw = _rpc("lib_import_testrun", [rid], timeout)
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+        if isinstance(raw, dict):
+            return True, raw
+    except Exception as exc:
+        text = str(exc)
+        old_desktop = any(token in text for token in (
+            "方法不存在", "not found", "positional", "takes", "参数", "attribute"))
+        if not old_desktop:
+            return False, "桌面端入库失败：%s" % text[:160]
+    out = str(output_dir or "").strip()
+    if not out:
+        return False, "桌面端版本过旧且未提供输出目录，无法入库"
+    cft = os.path.join(out, "cft_test")
+    if not os.path.isdir(cft):
+        return False, "还没有试跑结果（%s 不存在）" % cft
+    try:
+        cfg = _rpc("get_config")
+        if isinstance(cfg, str):
+            cfg = json.loads(cfg)
+        if not isinstance(cfg, dict):
+            return False, "桌面端配置返回格式异常"
+        roots = cfg.get("media_roots") or []
+        if isinstance(roots, str):
+            roots = [roots]
+        norm = lambda value: os.path.normcase(os.path.abspath(str(value)))
+        keys = {norm(r) for r in roots if str(r or "").strip()}
+        added = ""
+        if norm(out) not in keys and norm(cft) not in keys:
+            roots = list(roots) + [cft]
+            _rpc("save_config", [{"media_roots": roots}], 15.0)
+            added = cft
+        _rpc("lib_scan", [], 15.0)
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline:
+            st = _rpc("lib_scan_state", [], 8.0)
+            if isinstance(st, str):
+                st = json.loads(st)
+            if isinstance(st, dict) and not st.get("running"):
+                msg = "已触发资源库扫描" + ("（已把 %s 加入扫描目录）" % added if added else "")
+                return True, {"ok": True, "msg": msg, "added_root": added, "scan": st}
+            time.sleep(0.5)
+        return True, {"ok": True, "msg": "已触发资源库扫描（仍在进行，稍后自动完成）",
+                      "added_root": added}
+    except Exception as exc:
+        return False, "桌面端未运行或入库失败：%s" % str(exc)[:160]
 
 
 def translate(texts, timeout=60.0):

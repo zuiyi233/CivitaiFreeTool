@@ -160,6 +160,29 @@ CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一�
 - **面板**：进入批次视图 / 切换批次 / 轮询刷新时，按批次里的 LoRA 补拉档案（`loadProfiles`），
   别的节点创建的批次也能显示触发词/强度摘要并打开档案编辑器。
 
+## v0.14.0 更新：加速模板 + 试跑结果入库
+
+- **加速路径**（`testrun_templates.py#resolve_accel`）：批量试跑默认走加速——按模板与底模自动解析
+  `accel`（`kind: base | lora | none`），并把生效的步数 / CFG / 采样器 / 调度器 / 提示词写进 `defaults`：
+  - MOSS Image：SFT 底模 + `MOSS-Image-SFT Mini Turbo LoRAs (4 Step)`（强度 1.0，4 步 CFG 1 `er_sde/simple`）；
+    Turbo 底模 8 步 CFG 1；4step 蒸馏底模 4 步。
+  - Anima：`anima-turbo-lora-v0.1`（强度 1.0，8 步 CFG 1 `euler/simple`），提示词去掉质量标签、卡通版加 `anime coloring`。
+  - Qwen-Image 2.1：Turbo 底模 8 步 CFG 1；普通底模 + viggle turbo 4 步 LoRA。
+  - Krea 2：Turbo 底模 8 步 CFG 1；RAW 52 步 CFG 3.5；`fp8` 底模的 `UNETLoader` 自动用 `weight_dtype=fp8_e4m3fn`
+    （默认 dtype 在 13GB fp8 权重上会卡 4 分钟以上）。
+  - Z-Image：Turbo 底模 8 步 CFG 1；Base 25 步 CFG 4（无加速）。
+  - Flux.2 Klein：优先蒸馏底模 4 步 CFG 1；Base 20 步 CFG 5。
+  - checkpoint（SDXL / Pony / Illustrious）：检测到 Lightning / Hyper / LCM LoRA 时 8 步 CFG 1.5。
+  加速 LoRA 挂在被测 LoRA 之前（基线也挂）；被测 LoRA 本身就是加速 LoRA 时不重复挂载。
+  `GET /cft/testrun/templates` 返回 `defaults / slow_defaults / accelerated / accel_kind / accel_label /
+  accel_note / accel_lora / accel_lora_strength / base_modes`；面板显示「⚡ 加速」徽章与说明，切底模自动套用对应步数/CFG。
+- **试跑结果入库**：`POST /cft/testrun/import_library {run}` 让桌面端把 `output/cft_test/<run_id>/` 纳入资源库：
+  优先调桌面端 `lib_import_testrun`（增量扫描 + 打「试跑 / 试跑·真实版 / 试跑·卡通版 / 试跑·保留·淘汰·待定」标签）；
+  旧桌面端没有该 RPC 时退回 `get_config → save_config → lib_scan → lib_scan_state`（把 `output/cft_test` 加进 `media_roots` 并触发扫描）。
+  面板运行头有「导入到资源库」按钮，批次从运行中变为完成时自动调用一次。
+- **元数据**：`comfy_metadata.py` 支持 `TextEncodeQwenImage21` 正/负面提示词与 `loras_json` 模型引用；
+  `image_gallery.py` 支持 `SamplerCustomAdvanced` + `Flux2Scheduler` 工作流（Krea 2 / Flux.2 Klein）的 seed / cfg / steps / 尺寸与 LoRA 链解析。
+
 ## 安装
 
 把整个 `cft-lora-picker` 目录复制到 `<ComfyUI>/custom_nodes/`，重启 ComfyUI。无第三方依赖（Pillow 随 ComfyUI 自带）。

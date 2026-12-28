@@ -349,6 +349,7 @@
             <div class="mm-menu" id="mmMoreMenu"><button type="button" class="mm-item" id="mmRandom" data-icon="shuffle" data-i18n="models.random">随机模型</button>
               <div class="mm-item" data-proxy="mmFolders" data-icon="folder">文件夹显隐</div>
               <div class="mm-item" data-proxy="mmCleanup" data-icon="trash">清理冗余文件</div>
+              <div class="mm-item" data-proxy="mmGalleryBackfill" data-icon="image" data-i18n="models.galleryBackfill">补抓社区 Gallery</div>
               <div class="mm-sep-h"></div>
               <div class="mm-item" data-act="logs" data-icon="file"><span class="emj">📂</span> 打开日志文件夹</div>
               <div class="mm-item" data-goto="settings" data-icon="settings">打开设置</div>
@@ -476,6 +477,7 @@
         </span>
         <button class="btn" id="mmJson" data-tip="生成 WebUI 能识别的「模型名.json」元数据文件"><span class="emj">📄</span> 生成 SD 可读 JSON</button>
         <button class="btn" id="mmCovers" data-tip="把 C 站第一张预览图下载到模型目录作为缩略图"><span class="emj">🖼️</span> 下载封面图</button>
+        <button class="btn" id="mmGalleryBackfill" data-tip="给缺少社区 Gallery 归档的旧模型补抓 C 站社区精选图（前 N 位作者各 M 条，落盘到模型同窝 _gallery_NNN.* + _gallery.json）；只补缺的，不覆盖已有归档" data-i18n-data-tip="models.galleryBackfillTip"><span class="emj">🖼️</span><span data-i18n="models.galleryBackfill">补抓社区 Gallery</span></button>
         <button class="btn" id="mmTranslate" data-tip="把 C 站模型简介翻译成中文（需在设置配置百度翻译）"><span class="emj">🌏</span> 翻译成中文</button>
         <button class="btn" id="mmSendRp" data-tip="把选中模型送去反向解析：从 C 站匹配名字/触发词/封面"><span class="emj">📤</span> 识别模型信息</button>
       </div>
@@ -534,6 +536,7 @@
           <h2 class="page-title" id="libTitle">资源库</h2>
           <span class="status-pill" id="libScanHint">未扫描</span>
           <button class="btn btn-primary" id="libScanBtn" data-tip="扫描设置页配置的资源目录：只解析新文件或改动过的文件，已入库的不重复读元数据"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-scan"/></svg>扫描资源</button>
+          <button class="btn" id="libImportTestrun" data-tip="把 ComfyUI 批量试跑结果（output/cft_test）纳入资源库：必要时把 output/cft_test 加进扫描目录，增量扫描并按试跑库打上「试跑 / 真实版 / 卡通版 / 保留·淘汰·待定」标签；不移动、不删除原文件" data-i18n-data-tip="library.importTestrunTip"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="library.importTestrun">导入试跑结果</span></button>
           <button class="btn" id="libStopScanBtn" disabled data-tip="停止本次扫描；已入库的内容保留，下次扫描从缺失处继续"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-x"/></svg>停止</button>
           <button class="btn" id="libDepsBtn" data-tip="按资源库里图片/视频的生成元数据，汇总本地缺少的底模、LoRA 与模型引用；只读索引，不会自动下载"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-layers"/></svg>依赖缺失</button>
           <button class="btn" id="libIntegrityBtn" data-tip="内容索引覆盖率、开始/暂停与只读完整性体检；发现截断、哈希不一致或可疑旧格式文件时，重新下载/回收站仍要二次确认"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-shield"/></svg>内容索引</button>

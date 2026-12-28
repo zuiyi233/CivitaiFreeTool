@@ -6,7 +6,7 @@
 无第三方依赖（Pillow 随 ComfyUI 自带）。
 """
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 WEB_DIRECTORY = "./web"
 
 from .nodes import CftLoraStack  # noqa: E402

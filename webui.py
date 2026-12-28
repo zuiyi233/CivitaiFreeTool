@@ -2132,6 +2132,195 @@ class Api(related_api.RelatedApiMixin):
                            stats["downscaled"], stats["exists"], stats["skipped"], stats["failed"]))
         return stats
 
+    # ===== 社区 Gallery 补抓（旧模型缺 _gallery.json 时补抓） =====
+
+    def _gallery_backfill_registry(self):
+        reg = getattr(self, "_gallery_backfill", None)
+        if reg is None:
+            reg = {"lock": threading.Lock(), "running": False, "cancel": threading.Event(),
+                   "state": {"running": False, "total": 0, "done": 0, "succeeded": 0, "failed": 0,
+                             "skipped": 0, "current": "", "msg": "", "results": [],
+                             "started_at": 0.0}}
+            self._gallery_backfill = reg
+        return reg
+
+    @staticmethod
+    def _gallery_model_ids(path, row=None):
+        """从扫描行 / .civitai.info / .json 侧车解析 (model_id, version_id)；取不到返回 ("", "")。"""
+        row = row if isinstance(row, dict) else {}
+        mid = str(row.get("modelId") or "").strip()
+        vid = str(row.get("verId") or "").strip()
+        if mid.isdigit():
+            return mid, vid
+        base = os.path.splitext(str(path or ""))[0]
+        for suffix in (".civitai.info", ".json", ".info.json"):
+            fp = base + suffix
+            if not os.path.isfile(fp):
+                continue
+            try:
+                with open(fp, "r", encoding="utf-8-sig") as fh:
+                    data = json.load(fh)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            m = data.get("modelId") or data.get("model_id")
+            if not m and not isinstance(data.get("version"), dict):
+                m = data.get("id")
+            if not m and isinstance(data.get("model"), dict):
+                m = data["model"].get("id")
+            v = data.get("versionId") or data.get("version_id")
+            if not v and isinstance(data.get("version"), dict):
+                v = data["version"].get("id")
+            if str(m or "").isdigit():
+                return str(m), str(v or "")
+        return "", ""
+
+    @staticmethod
+    def _gallery_sidecar_count(base):
+        """模型同窝已落盘的 Gallery 媒体文件数（不含清单）。"""
+        directory = os.path.dirname(base) or "."
+        prefix = os.path.basename(base) + "_gallery_"
+        count = 0
+        try:
+            for name in os.listdir(directory):
+                if name.startswith(prefix) and not name.endswith(".json"):
+                    count += 1
+        except OSError:
+            return 0
+        return count
+
+    def gallery_backfill_scan(self):
+        """列出本地缺社区 Gallery 归档的模型（只读，不发起网络请求）。"""
+        rows = self._scan_rows_payload()
+        items = []
+        for row in rows:
+            path = str(row.get("path") or "")
+            if not path or not os.path.isfile(path):
+                continue
+            base = os.path.splitext(path)[0]
+            manifest = base + "_gallery.json"
+            has_manifest = os.path.isfile(manifest)
+            files = self._gallery_sidecar_count(base)
+            if has_manifest and files > 0:
+                continue
+            mid, vid = self._gallery_model_ids(path, row)
+            items.append({"path": path, "name": row.get("name") or os.path.basename(path),
+                          "model_id": mid, "version_id": vid, "has_manifest": has_manifest,
+                          "gallery_files": files, "has_ids": bool(mid)})
+        return json.dumps({"ok": True, "total": len(rows), "missing": len(items),
+                           "with_ids": sum(1 for x in items if x["has_ids"]),
+                           "items": items[:2000]}, ensure_ascii=False)
+
+    def gallery_backfill_start(self, paths=None, limit=0):
+        """后台批量补抓社区 Gallery（缺 _gallery.json 的旧模型）；立即返回启动结果。"""
+        if not str((self.cfg or {}).get("api_key") or "").strip():
+            return json.dumps({"ok": False, "msg": "未配置 Civitai API Key：无法补抓社区 Gallery"},
+                              ensure_ascii=False)
+        reg = self._gallery_backfill_registry()
+        with reg["lock"]:
+            if reg["running"]:
+                return json.dumps({"ok": False, "msg": "社区 Gallery 补抓已在进行"}, ensure_ascii=False)
+            rows = self._scan_rows_payload()
+            wanted = None
+            if isinstance(paths, (list, tuple)) and paths:
+                wanted = {os.path.normcase(os.path.abspath(str(p)))
+                          for p in paths if str(p or "").strip()}
+            targets = []
+            skipped_no_id = 0
+            for row in rows:
+                path = str(row.get("path") or "")
+                if not path or not os.path.isfile(path):
+                    continue
+                key = os.path.normcase(os.path.abspath(path))
+                if wanted is not None and key not in wanted:
+                    continue
+                base = os.path.splitext(path)[0]
+                if os.path.isfile(base + "_gallery.json") and self._gallery_sidecar_count(base) > 0:
+                    continue
+                mid, vid = self._gallery_model_ids(path, row)
+                if not mid:
+                    skipped_no_id += 1
+                    continue
+                targets.append((path, mid, vid))
+            try:
+                limit = int(limit or 0)
+            except (TypeError, ValueError):
+                limit = 0
+            if limit > 0:
+                targets = targets[:limit]
+            if not targets:
+                return json.dumps({"ok": False, "skipped_no_id": skipped_no_id,
+                                   "msg": "没有需要补抓的模型（都已有 Gallery 归档或缺少模型 ID）"},
+                                  ensure_ascii=False)
+            reg["running"] = True
+            reg["cancel"].clear()
+            st = reg["state"]
+            st.update({"running": True, "total": len(targets), "done": 0, "succeeded": 0, "failed": 0,
+                       "skipped": 0, "current": "", "msg": "准备补抓社区 Gallery…",
+                       "results": [], "started_at": time.time()})
+
+        def work():
+            try:
+                for idx, (path, mid, vid) in enumerate(targets, 1):
+                    if reg["cancel"].is_set():
+                        st["msg"] = "已取消（完成 %d/%d）" % (idx - 1, len(targets))
+                        break
+                    base = os.path.splitext(path)[0]
+                    name = os.path.basename(path)
+                    st["current"] = name
+                    st["msg"] = "补抓 %d/%d：%s" % (idx, len(targets), name)
+                    try:
+                        with self._GALLERY_GATE:
+                            stats = self._gallery_archive_run(None, base, mid, vid)
+                        landed = (int(stats.get("downloaded") or 0)
+                                  + int(stats.get("downscaled") or 0)
+                                  + int(stats.get("exists") or 0))
+                        ok = (os.path.isfile(base + "_gallery.json")
+                              and int(stats.get("total") or 0) > 0 and landed > 0)
+                        if ok:
+                            st["succeeded"] += 1
+                        else:
+                            st["failed"] += 1
+                        st["results"].append({
+                            "path": path, "name": name, "ok": ok,
+                            "total": int(stats.get("total") or 0),
+                            "downloaded": int(stats.get("downloaded") or 0),
+                            "exists": int(stats.get("exists") or 0),
+                            "failed": int(stats.get("failed") or 0),
+                            "skipped": int(stats.get("skipped") or 0),
+                            "msg": str(stats.get("msg") or "")[:200]})
+                    except Exception as exc:
+                        st["failed"] += 1
+                        st["results"].append({"path": path, "name": name, "ok": False,
+                                              "msg": str(exc)[:200]})
+                    if len(st["results"]) > 200:
+                        st["results"] = st["results"][-200:]
+                    st["done"] = idx
+                    if idx < len(targets) and not reg["cancel"].is_set():
+                        time.sleep(0.4)
+                else:
+                    st["msg"] = "补抓完成：成功 %d · 失败 %d" % (st["succeeded"], st["failed"])
+            finally:
+                st["running"] = False
+                st["current"] = ""
+                reg["running"] = False
+
+        threading.Thread(target=work, daemon=True).start()
+        return json.dumps({"ok": True, "started": True, "total": len(targets),
+                           "skipped_no_id": skipped_no_id}, ensure_ascii=False)
+
+    def gallery_backfill_state(self):
+        reg = self._gallery_backfill_registry()
+        st = dict(reg["state"])
+        st["results"] = list(st.get("results") or [])[-50:]
+        return json.dumps({"ok": True, **st}, ensure_ascii=False)
+
+    def gallery_backfill_cancel(self):
+        reg = self._gallery_backfill_registry()
+        reg["cancel"].set()
+        return json.dumps({"ok": True, "msg": "已请求停止补抓"}, ensure_ascii=False)
+
     @requires_civitai_key("json")
     def fetch_model_comments(self, model_id, version_id=""):
         """按需取一个模型的评论/评价文本（前端与扩展都能经 /api/rpc 调；与下载归档同一通道）。
@@ -19775,9 +19964,15 @@ class Api(related_api.RelatedApiMixin):
         return {"ok": True, "msg": "已移入回收站"}
 
     def lib_autodetect_roots(self):
-        """§6 候选顺序：安装目录 → 用户主目录 → 每个模型目录的父目录下 ComfyUI/output；取存在者、去重保序"""
+        """§6 候选顺序：安装目录 → 用户主目录 → 配置的 ComfyUI 根/模型目录 → 每个模型目录的父目录下 ComfyUI/output；取存在者、去重保序"""
         cands = [os.path.join(config.INSTALL_DIR, "ComfyUI", "output"),
                  os.path.join(os.path.expanduser("~"), "ComfyUI", "output")]
+        root = str(self.cfg.get("comfyui_root") or "").strip()
+        if root:
+            cands.append(os.path.join(root, "output"))
+        models_root = str(self.cfg.get("comfyui_models_root") or "").strip()
+        if models_root:
+            cands.append(os.path.join(os.path.dirname(os.path.normpath(models_root)), "output"))
         for d in (self.cfg.get("models_dirs") or []):
             try:
                 if d:
@@ -19794,3 +19989,165 @@ class Api(related_api.RelatedApiMixin):
             except Exception:
                 continue
         return {"ok": True, "roots": out}
+
+    def _testrun_output_dir(self):
+        """推导本机 ComfyUI 的 output 目录（用于把试跑结果纳入资源库）；找不到返回 ''。"""
+        cfg = self.cfg or {}
+        cands = []
+        root = str(cfg.get("comfyui_root") or "").strip()
+        if root:
+            cands.append(os.path.join(root, "output"))
+        models_root = str(cfg.get("comfyui_models_root") or "").strip()
+        if models_root:
+            cands.append(os.path.join(os.path.dirname(os.path.normpath(models_root)), "output"))
+        for d in (cfg.get("models_dirs") or []):
+            try:
+                if d:
+                    cands.append(os.path.join(os.path.dirname(os.path.normpath(str(d))), "output"))
+            except Exception:
+                continue
+        for c in cands:
+            if os.path.isdir(os.path.join(c, "cft_test")):
+                return c
+        for c in cands:
+            if os.path.isdir(c):
+                return c
+        return ""
+
+    @staticmethod
+    def _testrun_db_path(output_dir):
+        """插件试跑库（<ComfyUI>/user/cft-lora-picker/test_runs.db）；不存在返回 ''。"""
+        comfy_root = os.path.dirname(os.path.normpath(str(output_dir or "")))
+        path = os.path.join(comfy_root, "user", "cft-lora-picker", "test_runs.db")
+        return path if os.path.isfile(path) else ""
+
+    @staticmethod
+    def _testrun_job_rows(db_path):
+        """只读插件试跑库：返回 {(run_id, filename): {lora_name, prompt_key, mark, ...}}。"""
+        if not db_path:
+            return {}
+        import sqlite3
+        out = {}
+        try:
+            conn = sqlite3.connect("file:%s?mode=ro" % db_path.replace("\\", "/"), uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+        except Exception:
+            return {}
+        try:
+            rows = conn.execute(
+                "SELECT j.run_id, j.lora_name, j.lora_key, j.prompt_key, j.seed, j.strength, "
+                "j.filename, j.status, j.duration_ms, r.name AS run_name, r.template_id, "
+                "m.mark AS mark FROM jobs j JOIN runs r ON r.id = j.run_id "
+                "LEFT JOIN marks m ON m.run_id = j.run_id AND m.lora_key = j.lora_key "
+                "WHERE j.status = 'done' AND j.filename <> ''").fetchall()
+            for row in rows:
+                item = dict(row)
+                out[(str(item.get("run_id") or ""), str(item.get("filename") or ""))] = item
+        except Exception:
+            out = {}
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return out
+
+    def lib_import_testrun(self, run_id=""):
+        """把批量试跑结果（output/cft_test/<run_id>/）纳入资源库。
+
+        必要时把 output/cft_test 加进 media_roots（只新增、不动其它目录），增量扫描后
+        按插件试跑库给结果图打「试跑 / 真实版 / 卡通版 / 保留·淘汰·待定」标签。"""
+        output_dir = self._testrun_output_dir()
+        if not output_dir:
+            return json.dumps({"ok": False, "msg": "找不到 ComfyUI 输出目录（请在设置里填写 ComfyUI 根目录或模型目录）"},
+                              ensure_ascii=False)
+        cft_dir = os.path.join(output_dir, "cft_test")
+        if not os.path.isdir(cft_dir):
+            return json.dumps({"ok": False, "msg": "还没有试跑结果（%s 不存在）" % cft_dir},
+                              ensure_ascii=False)
+        run_id = str(run_id or "").strip()
+        target = os.path.join(cft_dir, run_id) if run_id else cft_dir
+        if not os.path.isdir(target):
+            return json.dumps({"ok": False, "msg": "试跑批次不存在：%s" % run_id}, ensure_ascii=False)
+        norm = lambda value: os.path.normcase(os.path.abspath(str(value)))
+        roots = list(self._media_roots())
+        root_keys = {norm(r) for r in roots}
+        added_root = ""
+        if norm(output_dir) in root_keys:
+            scan_roots = [output_dir]
+        elif norm(cft_dir) in root_keys:
+            scan_roots = [cft_dir]
+        else:
+            roots.append(cft_dir)
+            self.cfg["media_roots"] = roots
+            if not config.save(self.cfg):
+                return json.dumps({"ok": False, "msg": "保存资源库目录失败"}, ensure_ascii=False)
+            added_root = cft_dir
+            scan_roots = [cft_dir]
+        exclude = self.cfg.get("media_exclude_dirs") or []
+        try:
+            res = self._media_lib().scan(scan_roots, exclude=exclude)
+        except Exception as exc:
+            return json.dumps({"ok": False, "msg": "扫描失败：%s" % str(exc)[:160]}, ensure_ascii=False)
+        res = res if isinstance(res, dict) else {}
+        self._lib_last_scan_at = time.time()
+        lib = self._media_lib()
+        jobs = self._testrun_job_rows(self._testrun_db_path(output_dir))
+        tag_ids = {}
+
+        def tag_id(name, color=""):
+            if name not in tag_ids:
+                try:
+                    tag_ids[name] = int(lib.save_tag(0, name, color, None) or 0)
+                except Exception:
+                    tag_ids[name] = 0
+            return tag_ids[name]
+
+        imported = with_meta = with_loras = tagged = 0
+        for root, _dirs, files in os.walk(target):
+            for name in files:
+                ext = os.path.splitext(name)[1].lower()
+                if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm", ".mkv"):
+                    continue
+                fp = os.path.join(root, name)
+                item = lib.get_item_by_path(fp)
+                if not item:
+                    continue
+                imported += 1
+                if item.get("has_meta"):
+                    with_meta += 1
+                if item.get("loras"):
+                    with_loras += 1
+                rel = os.path.relpath(fp, cft_dir).replace("\\", "/")
+                parts = rel.split("/")
+                job = jobs.get((parts[0], parts[-1])) if len(parts) >= 2 else None
+                names = ["试跑"]
+                if job:
+                    if job.get("prompt_key") == "real":
+                        names.append("试跑·真实版")
+                    elif job.get("prompt_key") == "cartoon":
+                        names.append("试跑·卡通版")
+                    mark = str(job.get("mark") or "").strip().lower()
+                    if mark == "keep":
+                        names.append("试跑·保留")
+                    elif mark == "drop":
+                        names.append("试跑·淘汰")
+                    elif mark == "maybe":
+                        names.append("试跑·待定")
+                ids = [tag_id(n) for n in names]
+                ids = [i for i in ids if i]
+                if ids:
+                    try:
+                        lib.add_tags([item["id"]], ids)
+                        tagged += 1
+                    except Exception:
+                        pass
+        msg = "试跑结果已入库：%d 张（带元数据 %d，含 LoRA %d）" % (imported, with_meta, with_loras)
+        if added_root:
+            msg += "；已把 %s 加入资源库扫描目录" % added_root
+        return json.dumps({"ok": True, "msg": msg, "dir": cft_dir, "added_root": added_root,
+                           "imported": imported, "with_meta": with_meta, "with_loras": with_loras,
+                           "tagged": tagged, "scan": {"added": int(res.get("added") or 0),
+                                                      "updated": int(res.get("updated") or 0),
+                                                      "total": int(res.get("total") or 0)}},
+                          ensure_ascii=False)

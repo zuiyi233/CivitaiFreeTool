@@ -48,6 +48,10 @@ const CSS = `
 .cfttr-adv .cfttr-row { margin-top: 8px; }
 .cfttr-actions { justify-content: flex-end; margin-top: 4px; }
 .cfttr-hint { flex: 1; font-size: 11.5px; opacity: .65; }
+.cfttr-accelrow { gap: 8px; }
+.cfttr-accel { font-size: 11px; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--cftpk-border, #3d3d46); white-space: nowrap; }
+.cfttr-accel.on { border-color: #3cb46e; color: #3cb46e; }
+.cfttr-accel.off { border-color: #b48a3c; color: #d8a84a; }
 .cfttr-runhead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
 .cfttr-runhead select { max-width: 320px; background: var(--cftpk-input, #2b2b31); color: inherit;
   border: 1px solid var(--cftpk-border, #3d3d46); border-radius: 6px; padding: 5px 8px; font-size: 12px; }
@@ -182,6 +186,8 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
     profiles: {},
     profileKeys: {},
     useProfiles: true,
+    importedRuns: new Set(),
+    autoImportTried: new Set(),
   };
   const itemByName = new Map((allItems || []).map((it) => [it.name, it]));
   const selectedItems = ui.loras.map((n) => itemByName.get(n)).filter(Boolean);
@@ -303,6 +309,22 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
 
   // ---------------- 表单 ----------------
 
+  function modeForModel(tpl, model) {
+    if (!tpl) return { accelerated: false, label: "未加速（标准参数）", defaults: {} };
+    const chosen = String(model || tpl.auto_model || "");
+    for (const mode of tpl.base_modes || []) {
+      if ((mode.models || []).includes(chosen)) {
+        return { accelerated: true, label: mode.label || tpl.accel_label || "加速底模",
+                 defaults: mode.defaults || {} };
+      }
+    }
+    if (tpl.accel_lora) {
+      return { accelerated: true, label: tpl.accel_label || "加速 LoRA",
+               defaults: tpl.accel_lora_defaults || {} };
+    }
+    return { accelerated: false, label: "未加速（标准参数）", defaults: tpl.slow_defaults || {} };
+  }
+
   function renderForm() {
     stopPoll();
     ui.detail = null;
@@ -323,12 +345,16 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
     sec.innerHTML = `
       <div class="cfttr-row">
         <label>模板</label>
-        <select data-tpl>${templates.map((t) => `<option value="${esc(t.id)}"${t.id === ui.templateId ? " selected" : ""}${t.supported ? "" : " disabled"}>${esc(t.label)}${t.supported ? "" : "（不支持）"}</option>`).join("")}</select>
+        <select data-tpl>${templates.map((t) => `<option value="${esc(t.id)}"${t.id === ui.templateId ? " selected" : ""}${t.supported ? "" : " disabled"}>${esc(t.label)}${t.supported ? (t.accelerated ? " · 加速" : "") : "（不支持）"}</option>`).join("")}</select>
         <label>底模</label>
         <select data-model>
           <option value="">自动${autoModel ? "（" + esc(autoModel) + "）" : "（无匹配，请手选）"}</option>
           ${modelOpts.map((m) => `<option value="${esc(m)}"${m === autoModel ? " selected" : ""}>${esc(m)}</option>`).join("")}
         </select>
+      </div>
+      <div class="cfttr-row cfttr-accelrow">
+        <span class="cfttr-accel ${tpl && tpl.accelerated ? "on" : "off"}" data-accelbadge>${tpl && tpl.accelerated ? "⚡ 加速" : "未加速"}</span>
+        <span class="cfttr-hint" data-accelnote>${esc((tpl && (tpl.accel_label || tpl.accel_note)) || "")}</span>
       </div>
       <div class="cfttr-row" data-assets style="${isCkpt ? "display:none" : ""}">
         <label>文本编码器</label>
@@ -374,6 +400,32 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
       ui.templateId = ev.target.value;
       renderForm();
     });
+    const modelSel = sec.querySelector("[data-model]");
+    const applyMode = () => {
+      const mode = modeForModel(tpl, modelSel.value || autoModel);
+      const md = mode.defaults || {};
+      const setVal = (sel, val) => {
+        const el = sec.querySelector(sel);
+        if (el && val !== undefined && val !== null) el.value = val;
+      };
+      setVal("[data-steps]", md.steps);
+      setVal("[data-cfg]", md.cfg);
+      setVal("[data-sampler]", md.sampler);
+      setVal("[data-scheduler]", md.scheduler);
+      const badge = sec.querySelector("[data-accelbadge]");
+      if (badge) {
+        badge.textContent = mode.accelerated ? "⚡ 加速" : "未加速";
+        badge.className = "cfttr-accel " + (mode.accelerated ? "on" : "off");
+      }
+      const note = sec.querySelector("[data-accelnote]");
+      if (note) {
+        note.textContent = mode.accelerated
+          ? (mode.label + (tpl && tpl.accel_note ? " · " + tpl.accel_note : ""))
+          : ((tpl && tpl.accel_note) || "当前配置未加速");
+      }
+    };
+    modelSel.addEventListener("change", applyMode);
+    applyMode();
     const limitEl = sec.querySelector("[data-limit]");
     const noPrevEl = sec.querySelector("[data-nopreview]");
     const hintEl = sec.querySelector("[data-hint]");
@@ -484,6 +536,22 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
     startPoll();
   }
 
+  async function importLibrary(runId, opts = {}) {
+    if (!runId) return null;
+    try {
+      const res = await jpost("/cft/testrun/import_library", { run: runId });
+      if (res && res.ok) {
+        ui.importedRuns.add(runId);
+        toast(opts.silent ? "试跑结果已入库" : "已导入资源库", res.msg || "");
+        return res;
+      }
+      if (!opts.silent) toast("导入资源库失败", (res && res.msg) || "桌面端未运行？");
+    } catch (e) {
+      if (!opts.silent) toast("导入资源库失败", String((e && e.message) || e));
+    }
+    return null;
+  }
+
   async function refreshRun() {
     if (!ui.runId) return;
     const res = await jget("/cft/testrun/run?id=" + encodeURIComponent(ui.runId));
@@ -493,12 +561,18 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
       (res.run.jobs || []).map((j) => [j.id, j.status, j.error, j.mark]),
     ]);
     if (sig === ui.sig) return;
+    const prevStatus = ui.detail && ui.detail.run ? ui.detail.run.status : "";
     ui.sig = sig;
     ui.detail = res.run;
     await loadProfiles(runLoraNames(ui.detail));
     renderRun();
     const p = progressOf(ui.detail.run);
     if (ui.detail.run.status !== "running" || p.active === 0) stopPoll();
+    if (ui.detail.run.status === "done" && prevStatus && prevStatus !== "done"
+        && !ui.autoImportTried.has(ui.runId)) {
+      ui.autoImportTried.add(ui.runId);
+      importLibrary(ui.runId, { silent: true });
+    }
   }
 
   function renderRun() {
@@ -521,12 +595,14 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
       <button class="cfttr-btn" data-cancel>取消</button>
       <button class="cfttr-btn" data-retry>重试失败</button>
       <button class="cfttr-btn" data-export>导出 gallery.html</button>
+      <button class="cfttr-btn" data-import>导入到资源库</button>
       <button class="cfttr-btn" data-newrun>新建批次</button>`;
     body.appendChild(head);
     const nodesLine = document.createElement("div");
     nodesLine.className = "cfttr-nodes";
     const online = nodeSummary(ui.nodes);
-    nodesLine.textContent = `在线节点：${online.length ? online.join(" · ") : "仅本机（未登记中转节点）"} · 模板 ${run.template_label || run.template_id} · 底模 ${run.params?.base_model || ""}`;
+    const accelText = run.accelerated ? ("⚡ " + (run.accel_label || "加速")) : "未加速";
+    nodesLine.textContent = `在线节点：${online.length ? online.join(" · ") : "仅本机（未登记中转节点）"} · 模板 ${run.template_label || run.template_id} · 底模 ${run.params?.base_model || ""} · ${accelText}`;
     body.appendChild(nodesLine);
     const grid = document.createElement("div");
     grid.className = "cfttr-grid";
@@ -591,6 +667,12 @@ export async function openTestRun({ loras = [], items = null, onInsert = null } 
       } catch (e) {
         toast("导出失败", String((e && e.message) || e));
       }
+    });
+    head.querySelector("[data-import]").addEventListener("click", async () => {
+      const btn = head.querySelector("[data-import]");
+      btn.disabled = true;
+      await importLibrary(run.id, { silent: false });
+      btn.disabled = false;
     });
     head.querySelector("[data-newrun]").addEventListener("click", () => renderForm());
 

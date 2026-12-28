@@ -54,7 +54,11 @@ FAKE_CAPS = {
                  "Z-Image-Turbo\\z_image_turbo_bf16.safetensors",
                  "Z-Image-Turbo\\z_image_bf16.safetensors",
                  "anima_baseV10.safetensors",
+                 "Flux.2-Klein\\flux-2-klein-4b-distilled.safetensors",
                  "Flux.2-Klein\\flux-2-klein-4b-fp8.safetensors"],
+        "loras": ["Anima\\anima-turbo-lora-v0.1(1).safetensors",
+                  "MOSS-Image-SFT Mini Turbo LoRAs (4 Step)\\moss_image_sft_4step_v2.0_rank1_bf16.safetensors",
+                  "[ Accelerator LoRAs ] Applicable to QW21 _ Minimax H3 _ HYVideo TURBO_L_554e873c\\Qwen-Image-2.1-viggle-turbo-4step-lora-r64.safetensors"],
         "ckpt": ["SDXL\\base.safetensors"],
         "clip": ["qwen3.5_9b_int8_convrot.safetensors", "qwen3vl_8b_int8_convrot.safetensors",
                  "qwen3vl_4b_fp8_scaled.safetensors", "qwen_3_4b.safetensors",
@@ -339,6 +343,104 @@ class TemplateTests(unittest.TestCase):
         self.assertTrue(pub["moss"]["prompts"]["cartoon"])
         self.assertFalse(pub["h3"]["supported"])
         self.assertNotEqual(pub["moss"]["prompts"]["real"], pub["checkpoint"]["prompts"]["real"])
+
+
+class AccelTests(unittest.TestCase):
+    def test_resolve_accel_per_family(self):
+        avail = FAKE_CAPS["available"]
+        moss = testrun_templates.resolve_accel(
+            "moss", "moss加速\\moss_image_sft_int8_convrot.safetensors", avail)
+        self.assertTrue(moss["accelerated"])
+        self.assertEqual(moss["kind"], "lora")
+        self.assertEqual(moss["lora"],
+                         "MOSS-Image-SFT Mini Turbo LoRAs (4 Step)\\moss_image_sft_4step_v2.0_rank1_bf16.safetensors")
+        self.assertEqual(moss["strength"], 1.0)
+        self.assertEqual((moss["defaults"]["steps"], moss["defaults"]["cfg"],
+                          moss["defaults"]["sampler"]), (4, 1.0, "er_sde"))
+        anima = testrun_templates.resolve_accel("anima", "anima_baseV10.safetensors", avail)
+        self.assertTrue(anima["accelerated"])
+        self.assertEqual(anima["kind"], "lora")
+        self.assertEqual(anima["lora"], "Anima\\anima-turbo-lora-v0.1(1).safetensors")
+        self.assertEqual((anima["defaults"]["steps"], anima["defaults"]["cfg"],
+                          anima["defaults"]["sampler"]), (8, 1.0, "euler"))
+        self.assertNotIn("score_9", anima["prompts"]["real"])
+        self.assertIn("anime coloring", anima["prompts"]["cartoon"])
+        qwen = testrun_templates.resolve_accel(
+            "qwen21", "qwen_image_2.1_turbo_int8_convrot.safetensors", avail)
+        self.assertEqual((qwen["kind"], qwen["accelerated"]), ("base", True))
+        self.assertEqual((qwen["defaults"]["steps"], qwen["defaults"]["cfg"]), (8, 1.0))
+        qwen_base = testrun_templates.resolve_accel(
+            "qwen21", "qwen_image_2.1_int8_convrot.safetensors", avail)
+        self.assertEqual(qwen_base["kind"], "lora")
+        self.assertIn("viggle", qwen_base["lora"])
+        self.assertEqual(qwen_base["defaults"]["steps"], 4)
+        krea = testrun_templates.resolve_accel(
+            "krea2", "Krea2\\krea2_turbo_fp8_scaled.safetensors", avail)
+        self.assertEqual((krea["kind"], krea["defaults"]["steps"]), ("base", 8))
+        krea_raw = testrun_templates.resolve_accel(
+            "krea2", "Krea2\\Krea2-kreamania_v3_int8.safetensors", avail)
+        self.assertFalse(krea_raw["accelerated"])
+        self.assertEqual(krea_raw["defaults"]["steps"], 52)
+        zt = testrun_templates.resolve_accel(
+            "zimage_turbo", "Z-Image-Turbo\\z_image_turbo_bf16.safetensors", avail)
+        self.assertEqual((zt["kind"], zt["defaults"]["steps"]), ("base", 8))
+        ck = testrun_templates.resolve_accel("checkpoint", "SDXL\\base.safetensors", avail)
+        self.assertFalse(ck["accelerated"])
+        self.assertEqual(ck["defaults"]["steps"], 25)
+        klein = testrun_templates.resolve_accel(
+            "flux2klein", "Flux.2-Klein\\flux-2-klein-4b-distilled.safetensors", avail)
+        self.assertEqual((klein["kind"], klein["defaults"]["steps"],
+                          klein["defaults"]["cfg"]), ("base", 4, 1.0))
+        klein_base = testrun_templates.resolve_accel(
+            "flux2klein", "Flux.2-Klein\\flux-2-klein-4b-fp8.safetensors", avail)
+        self.assertFalse(klein_base["accelerated"])
+        self.assertEqual(klein_base["defaults"]["steps"], 20)
+
+    def test_public_templates_expose_accel(self):
+        pub = {t["id"]: t for t in testrun_templates.public_templates(FAKE_CAPS["available"])}
+        self.assertTrue(pub["moss"]["accelerated"])
+        self.assertEqual(pub["moss"]["defaults"]["steps"], 4)
+        self.assertTrue(pub["moss"]["accel_lora"])
+        self.assertEqual(pub["moss"]["accel_lora_strength"], 1.0)
+        self.assertTrue(pub["anima"]["accelerated"])
+        self.assertNotIn("score_9", pub["anima"]["prompts"]["real"])
+        self.assertTrue(pub["qwen21"]["accelerated"])
+        self.assertTrue(pub["krea2"]["accelerated"])
+        self.assertTrue(pub["zimage_turbo"]["accelerated"])
+        self.assertTrue(pub["flux2klein"]["accelerated"])
+        self.assertEqual(pub["flux2klein"]["auto_model"],
+                         "Flux.2-Klein\\flux-2-klein-4b-distilled.safetensors")
+        self.assertEqual(pub["flux2klein"]["defaults"]["steps"], 4)
+        self.assertFalse(pub["checkpoint"]["accelerated"])
+        self.assertFalse(pub["zimage_base"]["accelerated"])
+
+    def test_build_graph_accel_lora_and_fp8(self):
+        params = _run_payload()["params"]
+        params.update({"base_model": "Krea2\\krea2_turbo_fp8_scaled.safetensors",
+                       "clip_name": "c.pt", "vae_name": "v.pt",
+                       "accel_lora": {"name": "accel.safetensors", "strength": 1.0}})
+        graph = testrun_templates.build_graph("krea2", params, {
+            "lora_name": "a.safetensors", "prompt": "REAL", "seed": 1, "strength": 0.8,
+            "filename_prefix": "x"})
+        stack = next(n for n in graph.values() if n["class_type"] == "CftLoraStack")
+        self.assertEqual(json.loads(stack["inputs"]["loras_json"]), [
+            {"name": "accel.safetensors", "sm": 1.0, "sc": 1.0},
+            {"name": "a.safetensors", "sm": 0.8, "sc": 0.8}])
+        unet = next(n for n in graph.values() if n["class_type"] == "UNETLoader")
+        self.assertEqual(unet["inputs"]["weight_dtype"], "fp8_e4m3fn")
+        base = testrun_templates.build_graph("krea2", params, {
+            "lora_name": "", "prompt": "REAL", "seed": 1, "strength": 0.8,
+            "filename_prefix": "x"})
+        stack = next(n for n in base.values() if n["class_type"] == "CftLoraStack")
+        self.assertEqual(json.loads(stack["inputs"]["loras_json"]),
+                         [{"name": "accel.safetensors", "sm": 1.0, "sc": 1.0}])
+        params2 = dict(params)
+        params2["base_model"] = "moss加速\\moss_image_sft_int8_convrot.safetensors"
+        g2 = testrun_templates.build_graph("moss", params2, {
+            "lora_name": "", "prompt": "x", "seed": 1, "strength": 1,
+            "filename_prefix": "x"})
+        unet2 = next(n for n in g2.values() if n["class_type"] == "UNETLoader")
+        self.assertEqual(unet2["inputs"]["weight_dtype"], "default")
 
 
 # ---------------------------------------------------------------- Store
@@ -1002,6 +1104,38 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.mgr.run_detail(run["id"])["run"]["template_label"],
                          "MOSS Image（Flux.2 系）")
 
+    def test_create_run_accel_defaults(self):
+        detail = self.mgr.create_run({
+            "loras": ["a.safetensors"], "template_id": "moss",
+            "prompts": {"real": "R", "cartoon": "C"}, "seed": 7, "strength": 0.8})
+        run = detail["run"]
+        self.assertTrue(run["accelerated"])
+        self.assertIn("4 步", run["accel_label"])
+        self.assertEqual(run["params"]["accel_lora"]["name"],
+                         "MOSS-Image-SFT Mini Turbo LoRAs (4 Step)\\moss_image_sft_4step_v2.0_rank1_bf16.safetensors")
+        self.assertEqual(run["params"]["accel_lora"]["strength"], 1.0)
+        self.assertEqual((run["params"]["steps"], run["params"]["cfg"],
+                          run["params"]["sampler"]), (4, 1.0, "er_sde"))
+        self.assertTrue(run["params"]["accel"]["accelerated"])
+        anima = self.mgr.create_run({
+            "loras": ["b.safetensors"], "template_id": "anima", "seed": 7})
+        arun = anima["run"]
+        self.assertEqual(arun["params"]["accel_lora"]["name"],
+                         "Anima\\anima-turbo-lora-v0.1(1).safetensors")
+        self.assertEqual((arun["params"]["steps"], arun["params"]["cfg"],
+                          arun["params"]["sampler"]), (8, 1.0, "euler"))
+        real = next(j for j in anima["jobs"]
+                    if j["prompt_key"] == "real" and j["lora_key"] != "__baseline__")
+        self.assertNotIn("score_9", real["prompt"])
+        self.assertIn("anime coloring", next(
+            j for j in anima["jobs"]
+            if j["prompt_key"] == "cartoon" and j["lora_key"] != "__baseline__")["prompt"])
+        testing_accel = self.mgr.create_run({
+            "loras": ["Anima\\anima-turbo-lora-v0.1(1).safetensors"],
+            "template_id": "anima", "seed": 7})
+        self.assertNotIn("accel_lora", testing_accel["run"]["params"])
+        self.assertTrue(testing_accel["run"]["accelerated"])
+
     def test_create_run_validation(self):
         with self.assertRaises(ValueError):
             self.mgr.create_run({"loras": []})
@@ -1512,6 +1646,25 @@ class RouteTests(unittest.TestCase):
         names = [it["name"] for it in data["data"]["items"]]
         self.assertIn("real.safetensors", names)
         self.assertNotIn("cfttest_abc123_x.safetensors", names)
+
+    def test_import_library_route(self):
+        name = self._add_lora()
+        detail = self.call("POST", "/cft/testrun/runs", {
+            "loras": [name], "template_id": "moss",
+            "prompts": {"real": "R", "cartoon": "C"}})["data"]["run"]
+        run_id = detail["run"]["id"]
+        bridge = importlib.import_module("cft_lora_picker.desktop_bridge")
+        with patch.object(bridge, "import_testrun",
+                          return_value=(True, {"ok": True, "msg": "已入库", "imported": 2})) as fn:
+            res = self.call("POST", "/cft/testrun/import_library", {"run": run_id})
+        self.assertEqual(res["status"], 200)
+        self.assertTrue(res["data"]["ok"])
+        self.assertEqual(res["data"]["imported"], 2)
+        self.assertEqual(fn.call_args[0][0], run_id)
+        with patch.object(bridge, "import_testrun", return_value=(False, "桌面端未运行")):
+            bad = self.call("POST", "/cft/testrun/import_library", {"run": run_id})
+        self.assertEqual(bad["status"], 502)
+        self.assertFalse(bad["data"]["ok"])
 
     def test_relay_wildcard(self):
         hello = self.call("GET", "/cft/testrun/relay/{tail:.*}", query={},
