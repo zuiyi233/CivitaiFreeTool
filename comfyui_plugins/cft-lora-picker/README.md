@@ -2,7 +2,7 @@
 
 CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一个「看得见图、搜得到、能多选」的加载器。
 
-当前版本：0.11.0。
+当前版本：0.12.0。
 
 ## 功能
 
@@ -91,6 +91,35 @@ CivitaiFreeTool 出品的 ComfyUI 自定义节点：给几百个 LoRA 的库一�
 - **翻译部分失败与快照排序**（0.10.0 之后的修复）：翻译接受桌面端部分失败结果（`failed` /
   `failed_indexes`），长文本按 4000 字分块（≤20 块）；快照新增 `at_ns` 单调递增排序键，
   避免同一时刻连建两份快照时列表顺序抖动。
+
+## v0.12 更新：批量试跑（每个 LoRA 两张：真实版 + 卡通版）
+
+- **批量试跑面板**：选择器标题栏「⚡ 批量试跑」或堆栈节点底部「⚡ 批量试跑」打开。
+  每个 LoRA 出 2 张图（`real` 真实版 + `cartoon` 卡通版），同 seed / 同强度 / 同底模 / 同模板版本；
+  自动加 2 张无 LoRA 基线（网格置顶）。结果网格一行一个 LoRA、两列（真实 | 卡通），
+  支持保留 / 淘汰 / 待定标记、点图放大看参数、复制提示词、把该 LoRA 插入堆栈。
+- **家族模板**（`test_templates.py`）：按侧车 baseModel 自动匹配——checkpoint（SDXL / Pony / Illustrious）、
+  Qwen-Image 2.1、MOSS Image、Krea 2、Z-Image Turbo / Base、Anima、Flux.2 Klein；
+  MiniMax H3（视频 / 带音频）明确标为不支持批量出图。模板按本机 ComfyUI 0.50 的
+  `/object_info` 与官方 blueprints 核对节点名与字段；底模 / 文本编码器 / VAE 按偏好自动挑，
+  也可在面板里手选。提示词与参数（seed / 强度 / 步数 / CFG / 采样器 / 尺寸）按家族给默认值，可改。
+- **任务队列与续跑**（`testrun.py`）：run → 每个 LoRA × 2 prompt = 2 个 job；
+  `pending → leased → running → done / failed / skipped`；Worker 拉取 + 租约 TTL + 心跳续租，
+  Worker 崩溃租约过期自动回收；失败重试上限 2 次；支持暂停 / 继续 / 取消 / 重试失败。
+  本地 ComfyUI 队列非空时默认让路给手动任务（可关）。
+- **多节点 / 中转**：单机模式 = 插件内嵌 SQLite（`<用户目录>/cft-lora-picker/test_runs.db`），
+  结果图落 `output/cft_test/<run_id>/<file>.png`。中转模式 = 各节点在「同步设置」里填同一个中转地址
+  与口令（`X-CFT-Token`），Worker 主动出站拉任务、上报能力（可用家族 / 底模来自 `/object_info`）、
+  回传结果图；调度只派给有对应底模的节点。中转可直接跑在某个插件的 `/cft/testrun/relay/*` 上，
+  也可独立运行 `python relay.py --port 47800 --data <目录> --token <口令>`（不依赖 ComfyUI）。
+  按需拉取的 LoRA 落 `models/loras/cft_test_cache/`（自动注册为 loras 文件夹），由有文件的节点经中转提供。
+- **结果同步与导出**：`GET /cft/testrun/image|thumb` 按需从本机或中转取图并缓存到本地；
+  标记按 `(run_id, lora_key)` 做 LWW 合并（`updated_at + node_id`）；「导出 gallery.html」把结果图
+  同步到本地 `output/cft_test/<run_id>/` 并生成单文件画廊（相对路径引用同目录图片）。
+- **接口**：`GET /cft/testrun/state`、`POST /cft/testrun/settings`、`GET /cft/testrun/templates`、
+  `GET|POST /cft/testrun/runs`、`GET /cft/testrun/run?id=`、`POST /cft/testrun/run/action`、
+  `GET /cft/testrun/image|thumb|gallery|export|lora|nodes`、`POST /cft/testrun/mark`、
+  `GET|POST /cft/testrun/relay/{tail:.*}`（嵌入式中转）。
 
 ## 安装
 

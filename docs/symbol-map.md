@@ -37,7 +37,7 @@ python scripts/symbol-map.py --audit    # 候选符号排名，给人工挑选�
 | 指标 | 数量 |
 | --- | --- |
 | Python 产品文件（定义域） | 118 |
-| Python 引用方文件（含 tests/scripts/skills） | 360 |
+| Python 引用方文件（含 tests/scripts/skills） | 361 |
 | JS 文件（TypeScript AST） | 110 |
 | CSS / HTML 文件 | 55 / 8 |
 | 模块级符号总数 | 2795 |
@@ -143,6 +143,7 @@ python scripts/symbol-map.py --audit    # 候选符号排名，给人工挑选�
 | CFT_PAGE_CLOSE_GRACE | 多文件 | 首处 main_web.py:487 | `main_web.py:487` | 读取点 1 处；不设置就用代码里的默认值 |
 | CFT_PAGE_CLOSE_SILENCE | 多文件 | 首处 main_web.py:488 | `main_web.py:488` | 读取点 1 处；不设置就用代码里的默认值 |
 | CFT_SKIP_RELEASE_BUILD_IN_TESTS | 多文件 | 首处 tests/test_build_release_assets.py:167 | `tests/test_build_release_assets.py:167` | 读取点 1 处；不设置就用代码里的默认值 |
+| CFT_TESTRUN_DISABLE_WORKER | 多文件 | 首处 tests/test_plugin_testrun.py:698 | `tests/test_plugin_testrun.py:698`、`tests/test_plugin_testrun.py:889` | 读取点 2 处；不设置就用代码里的默认值 |
 | CFT_WD_APP_CMD | 多文件 | 首处 watchdog_ext.py:379 | `watchdog_ext.py:379` | 读取点 1 处；不设置就用代码里的默认值 |
 | CFT_WD_DIR | 多文件 | 首处 watchdog_ext.py:57 | `watchdog_ext.py:57` | 读取点 1 处；不设置就用代码里的默认值 |
 | CFT_WD_GRACE | 多文件 | 首处 watchdog_ext.py:589 | `watchdog_ext.py:589` | 读取点 1 处；不设置就用代码里的默认值 |
@@ -166,7 +167,7 @@ python scripts/symbol-map.py --audit    # 候选符号排名，给人工挑选�
 | DEFAULT_PORT | browser_bridge.py | 53-53（`browser_bridge#DEFAULT_PORT`） | `main_web.py:469`(_activate_browser_ui)、`webui.py:2226`(open_in_browser) | 桌面端 HTTP 桥端口 47531；扩展与脚本读不到 Python 常量所以各自硬写（见 §三 的 fan-out 列表），换端口要按那张表逐处改 |
 | DEFAULT_MCP_HTTP_PORT | ai_contract.py | 15-15（`ai_contract#DEFAULT_MCP_HTTP_PORT`） | `ai_tools.py:766`(capabilities_payload)、`mcp_autostart.py:25`(build_args)、`mcp_server.py:1179`(_build_parser)、`openapi_projection.py:187`(build_document) | MCP HTTP 侧车端口 47532（Bearer 鉴权）；冻结版随桌面端自启，冒烟脚本起的侧车会占住这个端口把正式版的自启弄坏，验收时要专门判活 |
 | DEFAULT_BRIDGE | ai_contract.py | 14-14（`ai_contract#DEFAULT_BRIDGE`） | `ai_tools.py:770`(capabilities_payload)、`cft_cli.py:27`、`mcp_server.py:191`(__init__)、`openapi_projection.py:32`(server_url)、`scripts/smoke_mcp.py:80`(main)、`tests/test_ai_openapi.py:79`(test_servers_only_trust_loopback_host) | CLI/MCP 找桌面端的默认地址，可被 CFT_BRIDGE 环境变量覆盖；跨机器用要看 LAN 访问契约 |
-| comfyui_url（8188） | config.py | 37-241（`config#DEFAULTS`） | `ai_tools.py:234`(_comfy_base)、`comfy_install.py:162`(execute)、`comfy_runtime.py:418`(runtime_status)、`comfy_service.py:46`(_url)、`config.py:473`(normalize_ui_preferences)、`scripts/cft_health_cli.py:56`(main)、`tests/test_comfy_history.py:144`(test_fetch_builds_url_and_parses_json)、`tests/test_comfy_runtime.py:115`(test_object_info_is_authoritative_when_available)、`tests/test_comfy_runtime_api.py:17`(status_fixture)、`tests/test_comfy_runtime_install.py:92`(setUp) …共 19 个文件 | ComfyUI 运行前体检地址；8188 在 config.py 出现两次、comfy_runtime.py 又写一次，多实例并跑时要按这三处一起改 |
+| comfyui_url（8188） | config.py | 37-241（`config#DEFAULTS`） | `ai_tools.py:234`(_comfy_base)、`comfy_install.py:162`(execute)、`comfy_runtime.py:418`(runtime_status)、`comfy_service.py:46`(_url)、`config.py:473`(normalize_ui_preferences)、`scripts/cft_health_cli.py:56`(main)、`tests/plugin_harness/server.py:236`(do_POST)、`tests/test_comfy_history.py:144`(test_fetch_builds_url_and_parses_json)、`tests/test_comfy_runtime.py:115`(test_object_info_is_authoritative_when_available)、`tests/test_comfy_runtime_api.py:17`(status_fixture) …共 20 个文件 | ComfyUI 运行前体检地址；8188 在 config.py 出现两次、comfy_runtime.py 又写一次，多实例并跑时要按这三处一起改 |
 
 ### 3.1 端口 / 地址的字面量扩散点（自动，含脚本与扩展）
 
@@ -174,7 +175,7 @@ python scripts/symbol-map.py --audit    # 候选符号排名，给人工挑选�
 | --- | --- | --- | --- | --- |
 | 47531 | 见上方常量 | 全仓字面量 | `ai_contract.py:14`、`ai_tools.py:197`(_bridge_port)、`chrome-extension/background.js:1656`(interceptBrowserDownload)、`chrome-extension/popup.js:849`(showConnection)、`firefox-extension/background.js:9`、`firefox-extension/popup.js:738`(showConnection)、`main_web.py:206`(_activate_existing_instance)、`mcp_server.py:143`(_app_not_running)、`scripts/ai_flow_audit.py:3`、`scripts/ai_ui_audit.py:3`、`scripts/build_release_assets.py:50`、`scripts/dev_extension.py:29`、`scripts/mcp_setup.py:22`、`scripts/smoke_agent_transports.py:193`(main) …共 28 个文件 | 桌面端 HTTP 桥：JS 与脚本读不到 Python 常量所以各自硬写，换端口按这列表逐处改（共 28 个文件） |
 | 47532 | 见上方常量 | 全仓字面量 | `mcp_server.py:1058`(_watch_bridge)、`scripts/build_release_assets.py:51`、`scripts/mcp_setup.py:23`、`tests/test_ai_tools.py:45`(test_capabilities_reports_extension_and_mcp_http)、`tests/test_build_release_assets.py:227`(test_usage_text_only_swaps_version)、`tests/test_mcp_autostart.py:18`(test_build_args_uses_all_toolsets_and_watchdog)、`tests/test_mcp_setup.py:26`(test_http_entry_has_type_for_claude_only) | MCP HTTP 侧车：JS 与脚本读不到 Python 常量所以各自硬写，换端口按这列表逐处改（共 7 个文件） |
-| 8188 | 见上方常量 | 全仓字面量 | `ai_tools.py:234`(_comfy_base)、`comfy_install.py:162`(execute)、`comfy_runtime.py:418`(runtime_status)、`comfy_service.py:46`(_url)、`config.py:473`(normalize_ui_preferences)、`scripts/cft_health_cli.py:56`(main)、`tests/test_comfy_history.py:142`(test_fetch_builds_url_and_parses_json)、`tests/test_comfy_runtime.py:115`(test_object_info_is_authoritative_when_available)、`tests/test_comfy_runtime_api.py:17`(status_fixture)、`tests/test_comfy_runtime_install.py:92`(setUp)、`tests/test_comfy_status.py:110`(test_get_json_rejects_oversize)、`tests/test_workflow_bundle.py:19`(status_fixture)、`tests/test_workflow_library.py:20`(status_fixture)、`tests/test_workflow_prepare.py:17`(status_fixture) …共 20 个文件 | ComfyUI 默认端口：JS 与脚本读不到 Python 常量所以各自硬写，换端口按这列表逐处改（共 20 个文件） |
+| 8188 | 见上方常量 | 全仓字面量 | `ai_tools.py:234`(_comfy_base)、`comfy_install.py:162`(execute)、`comfy_runtime.py:418`(runtime_status)、`comfy_service.py:46`(_url)、`config.py:473`(normalize_ui_preferences)、`scripts/cft_health_cli.py:56`(main)、`tests/plugin_harness/server.py:236`(do_POST)、`tests/test_comfy_history.py:142`(test_fetch_builds_url_and_parses_json)、`tests/test_comfy_runtime.py:115`(test_object_info_is_authoritative_when_available)、`tests/test_comfy_runtime_api.py:17`(status_fixture)、`tests/test_comfy_runtime_install.py:92`(setUp)、`tests/test_comfy_status.py:110`(test_get_json_rejects_oversize)、`tests/test_plugin_testrun.py:437`(test_nodes_register_and_online)、`tests/test_workflow_bundle.py:19`(status_fixture) …共 22 个文件 | ComfyUI 默认端口：JS 与脚本读不到 Python 常量所以各自硬写，换端口按这列表逐处改（共 22 个文件） |
 
 ## 四、运行时单例
 

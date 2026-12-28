@@ -50,7 +50,7 @@ function waitFor(base, timeoutMs = 15000) {
   let failed = 0;
   try {
     await waitFor(base);
-    for (const name of ["runHealth", "runHealthOk", "runStack", "runPicker", "runImgs"]) {
+    for (const name of ["runHealth", "runHealthOk", "runStack", "runPicker", "runTestrun", "runImgs"]) {
       try {
         await checks[name](base);
       } catch (err) {
@@ -67,6 +67,6 @@ function waitFor(base, timeoutMs = 15000) {
     console.error(`\n${failed} harness suite(s) failed`);
     process.exitCode = 1;
   } else {
-    console.log("\nPASS cft plugin harness (health / health-ok / stack / image picker)");
+    console.log("\nPASS cft plugin harness (health / health-ok / stack / picker / testrun / image picker)");
   }
 })();

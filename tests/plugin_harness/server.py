@@ -88,6 +88,12 @@ HEALTH_HTML = PAGE_HEAD + (
 STACK_HTML = PAGE_HEAD + (
     '<script type="module">import "/web/js/cft_lora_stack.js"; window.__ready = true;</script>'
     '</body></html>')
+TESTRUN_HTML = PAGE_HEAD + (
+    '<script type="module">'
+    'import { openTestRun } from "/web/js/cft_testrun.js";'
+    'openTestRun({ loras: ["Qwen2.1-白龙娘.safetensors", "plain_style.safetensors"] });'
+    'window.__ready = true;'
+    '</script></body></html>')
 IMGS_HTML = PAGE_HEAD + (
     '<script type="module">'
     'import { openImgPicker } from "/web/js/cft_img_picker.js";'
@@ -166,6 +172,76 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/__reset":
             STATUS.clear()
             return self._json({"ok": True})
+        if path == "/cft/testrun/runs":
+            rid = "run-%d" % (len(TESTRUN["order"]) + 1)
+            loras = body.get("loras") or []
+            prompts = body.get("prompts") or {}
+            jobs = []
+            idx = 0
+            for name in loras:
+                key = "k%d" % (abs(hash(name)) % 100000)
+                for pkey in ("real", "cartoon"):
+                    jobs.append({"id": "j%d" % idx, "run_id": rid, "idx": idx, "lora_name": name,
+                                 "lora_key": key, "prompt_key": pkey, "prompt_idx": idx % 2,
+                                 "seed": body.get("seed", 0), "strength": body.get("strength", 0.8),
+                                 "status": "done" if idx < 2 else "pending", "error": "",
+                                 "filename": "%s__%s.png" % (name.split(".")[0], pkey),
+                                 "width": 1024, "height": 1024, "duration_ms": 1200,
+                                 "worker_name": "harness"})
+                    idx += 1
+            for pkey in ("real", "cartoon"):
+                jobs.append({"id": "j%d" % idx, "run_id": rid, "idx": idx, "lora_name": "",
+                             "lora_key": "__baseline__", "prompt_key": pkey,
+                             "prompt_idx": idx % 2, "seed": body.get("seed", 0),
+                             "strength": body.get("strength", 0.8), "status": "pending",
+                             "error": "", "filename": "_baseline__%s.png" % pkey,
+                             "width": 0, "height": 0, "duration_ms": 0, "worker_name": ""})
+                idx += 1
+            run = {"id": rid, "name": body.get("name") or "批量试跑", "created_at": 1765000000,
+                   "updated_at": 1765000000, "status": "running",
+                   "template_id": body.get("template_id") or "moss", "template_version": 1,
+                   "template_label": "MOSS Image（Flux.2 系）",
+                   "params": {"base_model": body.get("base_model") or "m.pt",
+                              "prompts": prompts, "seed": body.get("seed", 0),
+                              "strength": body.get("strength", 0.8)},
+                   "created_by": "harness"}
+            TESTRUN["runs"][rid] = {"run": run, "jobs": jobs}
+            TESTRUN["order"].append(rid)
+            return self._json({"ok": True, "run": _testrun_detail(rid)})
+        if path == "/cft/testrun/run/action":
+            rid = body.get("id") or ""
+            run = TESTRUN["runs"].get(rid)
+            if not run:
+                return self._json({"ok": False, "msg": "run 不存在"}, 404)
+            action = body.get("action")
+            if action == "pause":
+                run["run"]["status"] = "paused"
+            elif action == "resume":
+                run["run"]["status"] = "running"
+            elif action == "cancel":
+                run["run"]["status"] = "cancelled"
+            return self._json({"ok": True, "run": _testrun_detail(rid)})
+        if path == "/cft/testrun/mark":
+            rid = body.get("run") or ""
+            key = body.get("lora_key") or ""
+            mark = body.get("mark") or ""
+            TESTRUN["marks"].setdefault(rid, {})[key] = {
+                "run_id": rid, "lora_key": key, "mark": mark, "note": "",
+                "updated_at": 1765000000, "node_id": "harness"}
+            return self._json({"ok": True, "mark": TESTRUN["marks"][rid][key]})
+        if path == "/cft/testrun/settings":
+            return self._json({"ok": True, "mode": "local", "relay_url": "", "relay_ok": None,
+                               "has_token": False,
+                               "node": {"id": "harness", "name": "harness",
+                                        "url": "http://127.0.0.1:8188", "gpu": "harness",
+                                        "vram_gb": 0, "comfyui": "harness"},
+                               "nodes": [], "capabilities": {"families": ["moss"],
+                                                             "available": {}, "gpu": "harness",
+                                                             "vram_gb": 0, "comfyui": "harness"},
+                               "settings": {"testrun_relay_url": "", "testrun_node_name": "",
+                                            "testrun_node_url": "", "testrun_worker_enabled": True,
+                                            "testrun_yield_to_manual": True,
+                                            "testrun_lora_cache_gb": 50}})
         if path == "/cft/translate":
             return self._json({"ok": True, "items": ["这是一个用 60 张图训练的中国龙娘角色 LoRA。"]})
         if path == "/cftimg/resolve":
@@ -281,6 +357,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, STACK_HTML, "text/html; charset=utf-8")
         if path == "/imgs":
             return self._send(200, IMGS_HTML, "text/html; charset=utf-8")
+        if path == "/testrun":
+            return self._send(200, TESTRUN_HTML, "text/html; charset=utf-8")
+        if path == "/cft/testrun/state":
+            return self._json({"ok": True, "mode": "local", "relay_url": "", "relay_ok": None,
+                               "has_token": False,
+                               "node": {"id": "harness", "name": "harness",
+                                        "url": "http://127.0.0.1:8188", "gpu": "harness",
+                                        "vram_gb": 0, "comfyui": "harness"},
+                               "nodes": [], "capabilities": {"families": ["moss", "checkpoint"],
+                                                             "available": {}, "gpu": "harness",
+                                                             "vram_gb": 0, "comfyui": "harness"},
+                               "settings": {"testrun_relay_url": "", "testrun_node_name": "",
+                                            "testrun_node_url": "", "testrun_worker_enabled": True,
+                                            "testrun_yield_to_manual": True,
+                                            "testrun_lora_cache_gb": 50}})
+        if path == "/cft/testrun/templates":
+            return self._json({"ok": True, "templates": _testrun_templates()})
+        if path == "/cft/testrun/runs":
+            runs = [TESTRUN["runs"][rid]["run"] for rid in TESTRUN["order"]]
+            return self._json({"ok": True, "runs": runs})
+        if path == "/cft/testrun/run":
+            from urllib.parse import parse_qs, urlsplit
+            qs = parse_qs(urlsplit(self.path).query)
+            rid = (qs.get("id") or [""])[0]
+            detail = _testrun_detail(rid)
+            if not detail:
+                return self._json({"ok": False, "msg": "run 不存在"}, 404)
+            return self._json({"ok": True, "run": detail})
+        if path == "/cft/testrun/image":
+            return self._send(200, base64.b64decode(TINY_PNG), "image/png")
         if path == "/scripts/app.js":
             return self._send(200, APP_STUB, "application/javascript; charset=utf-8")
         if path == "/cft/thumb":
@@ -301,13 +407,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                "facets": {"base": {"SDXL": 2, "Illustrious": 1}}})
         if path == "/cft/hello":
             return self._json({"ok": True, "protocol": 1,
-                               "plugin": {"name": "cft-lora-picker", "version": "0.11.0"},
+                               "plugin": {"name": "cft-lora-picker", "version": "0.12.0"},
                                "comfyui": "harness", "desktop": {"ok": False, "version": ""}})
         if path == "/cft/settings":
             return self._json({"ok": True, "settings": {"preflight": "warn"}})
         if path == "/cft/diag":
-            return self._json({"ok": True, "plugin": {"name": "cft-lora-picker", "version": "0.11.0"},
-                               "checks": [{"name": "插件版本", "ok": True, "detail": "0.11.0"}],
+            return self._json({"ok": True, "plugin": {"name": "cft-lora-picker", "version": "0.12.0"},
+                               "checks": [{"name": "插件版本", "ok": True, "detail": "0.12.0"}],
                                "errors": []})
         if path == "/cft/presets":
             return self._json({"ok": True, "items": [
@@ -364,6 +470,61 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 STATUS = {}
+TESTRUN = {"runs": {}, "order": [], "marks": {}}
+
+
+def _testrun_detail(run_id):
+    run = TESTRUN["runs"].get(run_id)
+    if not run:
+        return None
+    jobs = run["jobs"]
+    counts = {"total": len(jobs), "pending": 0, "leased": 0, "running": 0, "done": 0,
+              "failed": 0, "skipped": 0}
+    for j in jobs:
+        counts[j["status"]] = counts.get(j["status"], 0) + 1
+    counts["active"] = counts["pending"] + counts["leased"] + counts["running"]
+    r = dict(run["run"])
+    r["progress"] = counts
+    marks = TESTRUN["marks"].get(run_id, {})
+    out_jobs = []
+    for j in jobs:
+        jj = dict(j)
+        jj["mark"] = (marks.get(jj["lora_key"]) or {}).get("mark") or ""
+        if jj["status"] == "done":
+            jj["image_url"] = "/cft/testrun/image?run=%s&file=%s" % (run_id, jj["filename"])
+            jj["thumb_url"] = "/cft/thumb"
+        out_jobs.append(jj)
+    return {"run": r, "jobs": out_jobs, "marks": list(marks.values()), "marks_map": marks}
+
+
+def _testrun_templates():
+    return [
+        {"id": "moss", "label": "MOSS Image（Flux.2 系）", "base_models": ["moss image", "moss"],
+         "supported": True, "reason": "", "loader": "unet", "clip_type": "moss_image",
+         "defaults": {"steps": 4, "cfg": 1.0, "sampler": "euler", "scheduler": "simple",
+                      "width": 1024, "height": 1024, "resolution": 1024, "strength": 0.8},
+         "prompts": {"real": "A realistic photograph of a young woman by a cafe window.",
+                     "cartoon": "An anime illustration of a young woman by a cafe window."},
+         "negative": "", "auto_model": "moss_image_sft_int8_convrot.safetensors",
+         "auto_clip": "qwen3.5_9b_int8_convrot.safetensors", "auto_vae": "flux2-vae.safetensors",
+         "models": ["moss_image_sft_int8_convrot.safetensors"],
+         "clips": ["qwen3.5_9b_int8_convrot.safetensors"], "vaes": ["flux2-vae.safetensors"]},
+        {"id": "checkpoint", "label": "Checkpoint（SDXL / Pony / Illustrious）",
+         "base_models": ["sdxl", "pony", "illustrious"], "supported": True, "reason": "",
+         "loader": "checkpoint", "clip_type": "",
+         "defaults": {"steps": 25, "cfg": 6.0, "sampler": "dpmpp_2m", "scheduler": "karras",
+                      "width": 1024, "height": 1024, "resolution": 1024, "strength": 0.8},
+         "prompts": {"real": "masterpiece, photorealistic, 1girl, cafe",
+                     "cartoon": "masterpiece, anime style, 1girl, cafe"},
+         "negative": "lowres, bad anatomy", "auto_model": "SDXL/base.safetensors",
+         "auto_clip": "", "auto_vae": "", "models": ["SDXL/base.safetensors"],
+         "clips": [], "vaes": []},
+        {"id": "h3", "label": "MiniMax H3（视频 / 带音频）",
+         "base_models": ["minimax h3"], "supported": False,
+         "reason": "视频 / 带音频模型，不参与图像批量试跑", "loader": "unet", "clip_type": "minimax",
+         "defaults": {}, "prompts": {"real": "", "cartoon": ""}, "negative": "",
+         "auto_model": "", "auto_clip": "", "auto_vae": "", "models": [], "clips": [], "vaes": []},
+    ]
 
 
 class Server(socketserver.ThreadingTCPServer):

@@ -17,6 +17,7 @@ import { app } from "../../../scripts/app.js";
 import { clampPanelSize, computePanelPosition, clampCtxMenu, createDetailCache, nameB64,
   sortByRecent, stepGridIndex }
   from "./cft_picker_logic.js";
+import { openTestRun } from "./cft_testrun.js";
 
 let DATA = null;            // { ok, desktop, items: [...] }
 let DATA_AT = 0;
@@ -559,7 +560,9 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
 
   back.innerHTML = `<div class="cftpk">
     <div class="cftpk-head"><span class="cftpk-title">从 LoRA 库选择</span>
-      <span class="cftpk-sub" data-sub>加载中…</span><span class="cftpk-x">✕</span></div>
+      <span class="cftpk-sub" data-sub>加载中…</span>
+      <button class="cftpk-btn" data-testrun title="批量试跑：每个 LoRA 两张（真实版 + 卡通版）">⚡ 批量试跑</button>
+      <span class="cftpk-x">✕</span></div>
     <div class="cftpk-search">🔍<input data-q placeholder="搜索名称 / 触发词 / 标签 / 作者 / 目录…"></div>
     <div class="cftpk-filters" data-filters></div>
     <div class="cftpk-body">
@@ -650,6 +653,17 @@ export async function openPicker({ current = [], onApply, onExpand, baseHint = "
   loadPresets();
 
   root.querySelector(".cftpk-x").addEventListener("click", close);
+  root.querySelector("[data-testrun]")?.addEventListener("click", () => {
+    const names = selMap.size ? [...selMap.keys()] : visible(DATA?.items || []).map(it => it.name);
+    if (!names.length) { toast("没有可测试的 LoRA", "先勾选或筛选出 LoRA"); return; }
+    openTestRun({
+      loras: names,
+      items: DATA?.items || [],
+      onInsert: (name) => {
+        if (!selMap.has(name)) { selMap.set(name, { sm: 0.8, sc: 0.8 }); refresh(); }
+      },
+    }).catch(e => console.error("[cft-lora-picker]", e));
+  });
   // 键盘导航：方向键移动高亮（网格按列跳）、Enter/Space 选中、/ 聚焦搜索；输入框里不抢键
   kbHandler = (ev) => {
     const tag = String(ev.target?.tagName || "").toUpperCase();

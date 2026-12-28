@@ -6,7 +6,7 @@
 无第三方依赖（Pillow 随 ComfyUI 自带）。
 """
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 WEB_DIRECTORY = "./web"
 
 from .nodes import CftLoraStack  # noqa: E402
@@ -19,6 +19,13 @@ try:
     register_routes()
 except Exception as e:  # 路由挂了只降级选择器数据面，节点本体必须能加载
     print("[cft-lora-picker] 路由注册失败（选择器将不可用，节点仍可手动配 JSON）：%s" % e)
+
+try:
+    from . import testrun  # noqa: E402
+    testrun.ensure_lora_cache_registered()
+    testrun.manager().autostart()
+except Exception as e:  # 批量试跑挂了只影响试跑，不影响选择器与节点
+    print("[cft-lora-picker] 批量试跑未启动：%s" % e)
 
 try:
     from . import preflight  # noqa: E402

@@ -315,6 +315,9 @@ def list_loras():
         result = []
         dirty = False
         for rel in names:
+            # 批量试跑按需拉取的缓存文件（cfttest_*）不进入选择器库，避免污染 LoRA 列表
+            if os.path.basename(rel).startswith("cfttest_"):
+                continue
             full = folder_paths.get_full_path("loras", rel)
             if not full:
                 continue

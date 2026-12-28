@@ -312,6 +312,38 @@ export async function runPicker(base) {
   });
 }
 
+export async function runTestrun(base) {
+  return withPage({ viewport: { width: 1280, height: 900 } }, async (page) => {
+    const errors = [];
+    const posts = { runs: [], mark: [] };
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("request", (req) => {
+      if (req.method() !== "POST") return;
+      const url = req.url();
+      let body = null;
+      try { body = JSON.parse(req.postData() || "{}"); } catch { /* 忽略 */ }
+      if (url.includes("/cft/testrun/runs")) posts.runs.push(body || {});
+      if (url.includes("/cft/testrun/mark")) posts.mark.push(body || {});
+    });
+    await page.goto(base + "/testrun");
+    await page.waitForSelector(".cfttr", { timeout: 20000 });
+    await page.waitForSelector("[data-real]", { timeout: 10000 });
+    assert.ok((await page.inputValue("[data-real]")).length > 0, "真实版提示词有默认值");
+    assert.ok((await page.inputValue("[data-cartoon]")).length > 0, "卡通版提示词有默认值");
+    await page.locator("[data-start]").click();
+    await page.waitForSelector(".cfttr-rowitem", { timeout: 10000 });
+    assert.equal((posts.runs.at(-1).loras || []).length, 2, "提交 2 个 LoRA");
+    assert.ok((posts.runs.at(-1).prompts || {}).real.length > 0, "提交真实版提示词");
+    assert.equal(await page.locator(".cfttr-rowitem").count(), 3, "基线 + 2 个 LoRA 共 3 行");
+    await page.locator(".cfttr-rowitem").nth(1).locator("[data-mark=keep]").click();
+    await page.waitForFunction(() => document.querySelectorAll(".cfttr-rowitem.keep").length === 1,
+      null, { timeout: 5000 });
+    assert.equal(posts.mark.at(-1).mark, "keep");
+    assert.deepEqual(errors, [], "no page errors");
+    console.log("PASS testrun: defaults / start / grid / mark");
+  });
+}
+
 export async function runImgs(base) {
   return withPage({ viewport: { width: 1280, height: 860 } }, async (page) => {
     const errors = [];

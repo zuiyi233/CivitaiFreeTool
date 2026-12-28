@@ -1,0 +1,1051 @@
+# -*- coding: utf-8 -*-
+"""批量试跑回归：家族模板 / SQLite 任务库 / 中转 HTTP / Worker / 插件路由。
+
+不启动真实 ComfyUI：Worker 用本地假 ComfyUI HTTP 服务；中转用真实 ThreadingHTTPServer
+（随机端口）验证 RelayClient ↔ RelayServer；路由用 stub aiohttp 直接调 handler。
+"""
+import asyncio
+import base64
+import importlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+LORA = ROOT / "comfyui_plugins" / "cft-lora-picker"
+if str(LORA) not in sys.path:
+    sys.path.insert(0, str(LORA))
+
+import test_templates  # noqa: E402
+import testrun  # noqa: E402
+import testrun_store  # noqa: E402
+import testrun_worker  # noqa: E402
+
+TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+
+FAKE_CAPS = {
+    "families": ["checkpoint", "qwen21", "moss", "krea2", "zimage_turbo", "zimage_base",
+                 "anima", "flux2klein"],
+    "models": {
+        "checkpoint": ["SDXL\\base.safetensors"],
+        "moss": ["moss加速\\moss_image_sft_int8_convrot.safetensors"],
+        "qwen21": ["qwen_image_2.1_turbo_int8_convrot.safetensors"],
+        "krea2": ["Krea2\\krea2_turbo_fp8_scaled.safetensors"],
+        "zimage_turbo": ["Z-Image-Turbo\\z_image_turbo_bf16.safetensors"],
+        "zimage_base": ["Z-Image-Turbo\\z_image_bf16.safetensors"],
+        "anima": ["anima_baseV10.safetensors"],
+        "flux2klein": ["Flux.2-Klein\\flux-2-klein-4b-fp8.safetensors"],
+    },
+    "available": {
+        "unet": ["moss加速\\moss_image_sft_int8_convrot.safetensors",
+                 "qwen_image_2.1_turbo_int8_convrot.safetensors",
+                 "Krea2\\krea2_turbo_fp8_scaled.safetensors",
+                 "Z-Image-Turbo\\z_image_turbo_bf16.safetensors",
+                 "Z-Image-Turbo\\z_image_bf16.safetensors",
+                 "anima_baseV10.safetensors",
+                 "Flux.2-Klein\\flux-2-klein-4b-fp8.safetensors"],
+        "ckpt": ["SDXL\\base.safetensors"],
+        "clip": ["qwen3.5_9b_int8_convrot.safetensors", "qwen3vl_8b_int8_convrot.safetensors",
+                 "qwen3vl_4b_fp8_scaled.safetensors", "qwen_3_4b.safetensors",
+                 "qwen_3_06b_base.safetensors"],
+        "vae": ["flux2-vae.safetensors", "qwen_image_2.1_vae_bf16.safetensors",
+                "qwen_image_vae.safetensors", "ae.sft", "krea2RealVae_v10.safetensors"],
+    },
+    "has_stack": True, "gpu": "RTX 3090", "vram_gb": 25.8, "comfyui": "0.50.0",
+}
+
+
+def _run_payload(loras=("a.safetensors",), template="moss", base="m.pt", baseline=True):
+    jobs = []
+    for name in loras:
+        key = testrun.lora_key(name)
+        for idx, pkey in enumerate(testrun.PROMPT_KEYS):
+            jobs.append({"lora_name": name, "lora_key": key, "prompt_key": pkey,
+                         "prompt_idx": idx, "seed": 42, "strength": 0.8,
+                         "filename": testrun.job_filename(name, pkey, 42)})
+    if baseline:
+        for idx, pkey in enumerate(testrun.PROMPT_KEYS):
+            jobs.append({"lora_name": "", "lora_key": "__baseline__", "prompt_key": pkey,
+                         "prompt_idx": idx, "seed": 42, "strength": 0.8,
+                         "filename": testrun.job_filename("", pkey, 42)})
+    return {
+        "id": "run-" + template, "name": "测试批次", "template_id": template,
+        "template_version": 1,
+        "params": {"base_model": base, "clip_name": "c.pt", "vae_name": "v.pt",
+                   "prompts": {"real": "REAL", "cartoon": "CARTOON"}, "negative": "NEG",
+                   "seed": 42, "strength": 0.8, "steps": 4, "cfg": 1.0, "sampler": "euler",
+                   "scheduler": "simple", "width": 1024, "height": 1024, "resolution": 1024},
+        "jobs": jobs,
+    }
+
+
+# ---------------------------------------------------------------- 假 ComfyUI
+
+class FakeComfy:
+    def __init__(self, output_dir, busy=False, fail=None, delay=0.0):
+        self.output_dir = output_dir
+        self.busy = busy
+        self.fail = fail
+        self.delay = delay
+        self.submitted = []
+        self.interrupted = []
+        self.history = {}
+        self.ready_at = {}
+        self.lock = threading.Lock()
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _json(self, code, obj):
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path == "/queue":
+                    return self._json(200, {
+                        "queue_running": [1] if fake.busy else [], "queue_pending": []})
+                if self.path.startswith("/history/"):
+                    pid = self.path.split("/history/", 1)[1]
+                    with fake.lock:
+                        entry = fake.history.get(pid)
+                        ready = fake.ready_at.get(pid, 0)
+                    if entry is None or time.time() < ready:
+                        return self._json(200, {})
+                    return self._json(200, {pid: entry})
+                if self.path.startswith("/view"):
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(TINY_PNG)))
+                    self.end_headers()
+                    self.wfile.write(TINY_PNG)
+                    return
+                self._json(404, {})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b"{}"
+                data = json.loads(body.decode("utf-8", "replace") or "{}")
+                if self.path == "/prompt":
+                    with fake.lock:
+                        fake.submitted.append(data)
+                        pid = "p%d" % len(fake.submitted)
+                    if fake.fail == "node_errors":
+                        return self._json(200, {"prompt_id": "", "node_errors": {
+                            "1": {"errors": ["bad model"]}}})
+                    prefix = ""
+                    for node in (data.get("prompt") or {}).values():
+                        if node.get("class_type") == "SaveImage":
+                            prefix = node["inputs"]["filename_prefix"]
+                    sub = os.path.dirname(prefix)
+                    fn = os.path.basename(prefix) + "_00001_.png"
+                    os.makedirs(os.path.join(fake.output_dir, sub), exist_ok=True)
+                    with open(os.path.join(fake.output_dir, sub, fn), "wb") as fh:
+                        fh.write(TINY_PNG)
+                    if fake.fail == "exec_error":
+                        entry = {"status": {"status_str": "error", "completed": False,
+                                            "messages": [["execution_error", {
+                                                "node_id": "1", "node_type": "UNETLoader",
+                                                "exception_type": "FileNotFoundError",
+                                                "exception_message": "missing model"}]]},
+                                 "outputs": {}}
+                    else:
+                        entry = {"status": {"status_str": "success", "completed": True},
+                                 "outputs": {"11": {"images": [{
+                                     "filename": fn, "subfolder": sub, "type": "output"}]}}}
+                    with fake.lock:
+                        fake.history[pid] = entry
+                        fake.ready_at[pid] = time.time() + fake.delay
+                    return self._json(200, {"prompt_id": pid, "number": 1, "node_errors": {}})
+                if self.path == "/interrupt":
+                    with fake.lock:
+                        fake.interrupted.append(data)
+                    return self._json(200, {})
+                self._json(404, {})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = "http://127.0.0.1:%d" % self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def _stop_httpd(httpd):
+    try:
+        httpd.shutdown()
+    except Exception:
+        pass
+    try:
+        httpd.server_close()
+    except Exception:
+        pass
+
+
+def _start_relay(store, token="", lora_source=None):
+    server = testrun.RelayServer(store, token=token, lora_source=lora_source)
+    sys.path.insert(0, str(LORA))
+    import relay as relay_mod
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), relay_mod.make_handler(server))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, "http://127.0.0.1:%d" % httpd.server_address[1], server
+
+
+# ---------------------------------------------------------------- 模板
+
+class TemplateTests(unittest.TestCase):
+    def test_family_matching(self):
+        cases = {
+            "MOSS Image": "moss", "Krea 2": "krea2", "Krea 2 Turbo": "krea2",
+            "Qwen 2.1": "qwen21", "Anima": "anima", "ZImageTurbo": "zimage_turbo",
+            "ZImageBase": "zimage_base", "Flux.2 Klein 9B": "flux2klein",
+            "Illustrious": "checkpoint", "Pony": "checkpoint", "SDXL 1.0": "checkpoint",
+            "MiniMax H3": "h3", "MiniMax H3 Image": "h3", "": "", "未知家族": "",
+        }
+        for base, want in cases.items():
+            with self.subTest(base=base):
+                self.assertEqual(test_templates.match_family(base), want)
+
+    def test_graphs_per_family(self):
+        params = _run_payload()["params"]
+        params.update({"base_model": "m.pt", "clip_name": "c.pt", "vae_name": "v.pt"})
+        expected = {
+            "checkpoint": {"CheckpointLoaderSimple", "CftLoraStack", "CLIPTextEncode",
+                           "EmptyLatentImage", "KSampler", "VAEDecode", "SaveImage"},
+            "qwen21": {"UNETLoader", "CLIPLoader", "CftLoraStack", "QwenImage21Cache",
+                       "TextEncodeQwenImage21", "VAELoader", "KSampler", "VAEDecode", "SaveImage"},
+            "moss": {"UNETLoader", "CLIPLoader", "CftLoraStack", "ModelSamplingAuraFlow",
+                     "CLIPTextEncode", "EmptyFlux2LatentImage", "KSampler", "VAELoader",
+                     "VAEDecode", "SaveImage"},
+            "krea2": {"UNETLoader", "CLIPLoader", "CftLoraStack", "CLIPTextEncode",
+                      "EmptyLatentImage", "KSampler", "VAELoader", "VAEDecode", "SaveImage"},
+            "zimage_turbo": {"UNETLoader", "CLIPLoader", "CftLoraStack", "ModelSamplingAuraFlow",
+                             "CLIPTextEncode", "EmptySD3LatentImage", "KSampler", "VAELoader",
+                             "VAEDecode", "SaveImage"},
+            "zimage_base": {"UNETLoader", "CLIPLoader", "CftLoraStack", "ModelSamplingAuraFlow",
+                            "CLIPTextEncode", "EmptySD3LatentImage", "KSampler", "VAELoader",
+                            "VAEDecode", "SaveImage"},
+            "anima": {"UNETLoader", "CLIPLoader", "CftLoraStack", "CLIPTextEncode",
+                      "EmptyLatentImage", "KSampler", "VAELoader", "VAEDecode", "SaveImage"},
+            "flux2klein": {"UNETLoader", "CLIPLoader", "CftLoraStack", "CLIPTextEncode",
+                           "EmptyFlux2LatentImage", "RandomNoise", "CFGGuider", "KSamplerSelect",
+                           "Flux2Scheduler", "SamplerCustomAdvanced", "VAELoader", "VAEDecode",
+                           "SaveImage"},
+        }
+        for tid, classes in expected.items():
+            with self.subTest(template=tid):
+                graph = test_templates.build_graph(tid, params, {
+                    "lora_name": "a.safetensors", "prompt": "REAL", "seed": 42,
+                    "strength": 0.8, "filename_prefix": "cft_test/r/a__real__s42"})
+                got = {node["class_type"] for node in graph.values()}
+                self.assertEqual(got, classes)
+                stack = next(n for n in graph.values() if n["class_type"] == "CftLoraStack")
+                entries = json.loads(stack["inputs"]["loras_json"])
+                self.assertEqual(entries, [{"name": "a.safetensors", "sm": 0.8, "sc": 0.8}])
+                save = next(n for n in graph.values() if n["class_type"] == "SaveImage")
+                self.assertEqual(save["inputs"]["filename_prefix"], "cft_test/r/a__real__s42")
+
+    def test_baseline_has_empty_lora_list(self):
+        params = _run_payload()["params"]
+        graph = test_templates.build_graph("moss", params, {
+            "lora_name": "", "prompt": "REAL", "seed": 1, "strength": 0.8,
+            "filename_prefix": "x"})
+        stack = next(n for n in graph.values() if n["class_type"] == "CftLoraStack")
+        self.assertEqual(stack["inputs"]["loras_json"], "[]")
+
+    def test_qwen_uses_text_encode_outputs(self):
+        params = _run_payload()["params"]
+        graph = test_templates.build_graph("qwen21", params, {
+            "lora_name": "a.safetensors", "prompt": "REAL", "seed": 7, "strength": 0.6,
+            "filename_prefix": "x"})
+        enc = next(n for n in graph.values() if n["class_type"] == "TextEncodeQwenImage21")
+        self.assertEqual(enc["inputs"]["prompt"], "REAL")
+        self.assertEqual(enc["inputs"]["negative_prompt"], "NEG")
+        self.assertEqual(enc["inputs"]["resolution"], 1024)
+        sampler = next(n for n in graph.values() if n["class_type"] == "KSampler")
+        self.assertEqual(sampler["inputs"]["positive"][1], 0)
+        self.assertEqual(sampler["inputs"]["negative"][1], 1)
+        self.assertEqual(sampler["inputs"]["latent_image"][1], 2)
+        self.assertEqual(sampler["inputs"]["seed"], 7)
+        clip = next(n for n in graph.values() if n["class_type"] == "CLIPLoader")
+        self.assertEqual(clip["inputs"]["type"], "qwen_image")
+
+    def test_flux2klein_sampler_custom(self):
+        params = _run_payload()["params"]
+        graph = test_templates.build_graph("flux2klein", params, {
+            "lora_name": "", "prompt": "REAL", "seed": 9, "strength": 0.8,
+            "filename_prefix": "x"})
+        sched = next(n for n in graph.values() if n["class_type"] == "Flux2Scheduler")
+        self.assertEqual(sched["inputs"]["steps"], 4)
+        self.assertEqual(sched["inputs"]["width"], 1024)
+        guider = next(n for n in graph.values() if n["class_type"] == "CFGGuider")
+        self.assertEqual(guider["inputs"]["cfg"], 1.0)
+        noise = next(n for n in graph.values() if n["class_type"] == "RandomNoise")
+        self.assertEqual(noise["inputs"]["noise_seed"], 9)
+
+    def test_unsupported_and_missing_model(self):
+        params = _run_payload()["params"]
+        with self.assertRaises(ValueError):
+            test_templates.build_graph("h3", params, {"lora_name": "", "prompt": "x",
+                                                      "seed": 1, "strength": 1,
+                                                      "filename_prefix": "x"})
+        bad = dict(params)
+        bad["base_model"] = ""
+        with self.assertRaises(ValueError):
+            test_templates.build_graph("moss", bad, {"lora_name": "", "prompt": "x",
+                                                     "seed": 1, "strength": 1,
+                                                     "filename_prefix": "x"})
+
+    def test_pick_assets_and_public_templates(self):
+        avail = FAKE_CAPS["available"]
+        self.assertEqual(test_templates.pick_model("moss", avail),
+                         "moss加速\\moss_image_sft_int8_convrot.safetensors")
+        self.assertEqual(test_templates.pick_clip("moss", avail),
+                         "qwen3.5_9b_int8_convrot.safetensors")
+        self.assertEqual(test_templates.pick_vae("moss", avail), "flux2-vae.safetensors")
+        self.assertEqual(test_templates.pick_model("moss", avail, "other.pt"), "")
+        self.assertEqual(test_templates.pick_model("moss", avail, avail["unet"][0]),
+                         avail["unet"][0])
+        pub = {t["id"]: t for t in test_templates.public_templates(avail)}
+        self.assertTrue(pub["moss"]["auto_model"])
+        self.assertTrue(pub["moss"]["prompts"]["real"])
+        self.assertTrue(pub["moss"]["prompts"]["cartoon"])
+        self.assertFalse(pub["h3"]["supported"])
+        self.assertNotEqual(pub["moss"]["prompts"]["real"], pub["checkpoint"]["prompts"]["real"])
+
+
+# ---------------------------------------------------------------- Store
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.store = testrun.LocalStore(data_dir=str(self.tmp / "data"),
+                                        output_dir=str(self.tmp / "out"),
+                                        lora_cache_dir=str(self.tmp / "cache"))
+        self.addCleanup(self.store.close)
+
+    def test_create_run_jobs_and_progress(self):
+        detail = self.store.create_run(_run_payload(loras=("a.safetensors", "b.safetensors")))
+        self.assertEqual(len(detail["jobs"]), 6)
+        self.assertEqual(detail["run"]["progress"]["total"], 6)
+        self.assertEqual(detail["run"]["progress"]["pending"], 6)
+        names = [j["filename"] for j in detail["jobs"]]
+        self.assertIn("a__real__s42.png", names)
+        self.assertIn("a__cartoon__s42.png", names)
+        self.assertIn("_baseline__real__s42.png", names)
+        self.assertEqual(detail["jobs"][0]["lora_key"], testrun.lora_key("a.safetensors"))
+        self.assertEqual(detail["jobs"][-1]["lora_key"], "__baseline__")
+
+    def test_claim_heartbeat_complete(self):
+        self.store.create_run(_run_payload())
+        jobs = self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})
+        self.assertEqual(len(jobs), 1)
+        job = jobs[0]
+        self.assertEqual(job["status"], "leased")
+        self.assertEqual(job["attempt"], 1)
+        self.assertEqual(job["params"]["base_model"], "m.pt")
+        self.assertEqual(self.store.heartbeat(job["id"], "n1")["run_status"], "running")
+        self.assertTrue(self.store.complete_job(job["id"], "n1", {
+            "filename": job["filename"], "image_sha256": "abc", "width": 512, "height": 512,
+            "duration_ms": 12, "prompt_id": "p1"}))
+        detail = self.store.get_run("run-moss")
+        self.assertEqual(detail["jobs"][0]["status"], "done")
+        self.assertEqual(detail["run"]["progress"]["done"], 1)
+
+    def test_capability_routing(self):
+        self.store.create_run(_run_payload())
+        self.assertEqual(self.store.claim_jobs("n1", 1, ["qwen21"], {"qwen21": ["m.pt"]}), [])
+        self.assertEqual(self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["other.pt"]}), [])
+        self.assertEqual(len(self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})), 1)
+
+    def test_fail_retry_then_failed_and_retry_action(self):
+        self.store.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        job = self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})[0]
+        self.store.fail_job(job["id"], "n1", "boom")
+        detail = self.store.get_run("run-moss")
+        self.assertEqual(detail["jobs"][0]["status"], "pending")
+        self.assertEqual(detail["jobs"][0]["error"], "boom")
+        job2 = self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})[0]
+        self.assertEqual(job2["attempt"], 2)
+        self.store.fail_job(job2["id"], "n1", "boom2")
+        detail = self.store.get_run("run-moss")
+        self.assertEqual(detail["jobs"][0]["status"], "failed")
+        self.assertEqual(detail["run"]["status"], "running")
+        detail = self.store.run_action("run-moss", "retry_failed")
+        self.assertEqual(detail["jobs"][0]["status"], "pending")
+        self.assertEqual(detail["run"]["status"], "running")
+        other = self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})[0]
+        self.store.complete_job(other["id"], "n1", {"filename": other["filename"]})
+        self.store.run_action("run-moss", "cancel")
+        self.assertEqual(self.store.get_run("run-moss")["run"]["status"], "cancelled")
+
+    def test_lease_expiry_reclaim(self):
+        self.store.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        job = self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})[0]
+        self.assertEqual(self.store.reclaim_expired(time.time() + testrun.LEASE_TTL + 5), 1)
+        detail = self.store.get_run("run-moss")
+        self.assertEqual(detail["jobs"][0]["status"], "pending")
+        job2 = self.store.claim_jobs("n2", 1, ["moss"], {"moss": ["m.pt"]})[0]
+        self.assertEqual(job2["attempt"], 2)
+        self.assertEqual(job2["node_id"], "n2")
+
+    def test_pause_resume_cancel(self):
+        self.store.create_run(_run_payload())
+        self.store.run_action("run-moss", "pause")
+        self.assertEqual(self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]}), [])
+        self.store.run_action("run-moss", "resume")
+        job = self.store.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})[0]
+        self.store.run_action("run-moss", "cancel")
+        detail = self.store.get_run("run-moss")
+        self.assertEqual(detail["run"]["status"], "cancelled")
+        self.assertTrue(all(j["status"] == "skipped" for j in detail["jobs"]))
+        self.assertEqual(self.store.heartbeat(job["id"], "n1")["run_status"], "cancelled")
+        self.store.fail_job(job["id"], "n1", "已取消")
+        self.assertEqual(self.store.get_run("run-moss")["jobs"][0]["status"], "skipped")
+
+    def test_marks_lww(self):
+        key = testrun.lora_key("a.safetensors")
+        self.store.set_mark("run-moss", key, "keep", "好", 100, "n1")
+        old = self.store.set_mark("run-moss", key, "drop", "", 50, "n2")
+        self.assertEqual(old["mark"], "keep")
+        new = self.store.set_mark("run-moss", key, "drop", "", 200, "n2")
+        self.assertEqual(new["mark"], "drop")
+        self.assertEqual(self.store.marks("run-moss")[0]["node_id"], "n2")
+        with self.assertRaises(ValueError):
+            self.store.set_mark("run-moss", key, "nope")
+
+    def test_nodes_register_and_online(self):
+        nodes = self.store.register_node({"node_id": "n1", "name": "桌面", "url": "http://x:8188",
+                                          "families": ["moss"], "models": {"moss": ["m.pt"]},
+                                          "gpu": "RTX 3090", "vram_gb": 24, "has_loras": True})
+        self.assertEqual(len(nodes), 1)
+        self.assertTrue(nodes[0]["online"])
+        self.assertEqual(nodes[0]["families"], ["moss"])
+        self.assertEqual(self.store.list_nodes(online_within=-1)[0]["online"], False)
+
+    def test_has_active_run(self):
+        self.assertFalse(self.store.has_active_run())
+        self.store.create_run(_run_payload())
+        self.assertTrue(self.store.has_active_run())
+
+
+# ---------------------------------------------------------------- 中转
+
+class RelayTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.store = testrun.Store(str(self.tmp / "relay.db"),
+                                   results_dir=str(self.tmp / "results"),
+                                   lora_cache_dir=str(self.tmp / "loras"))
+        self.addCleanup(self.store.close)
+
+    def test_auth_and_hello(self):
+        server = testrun.RelayServer(self.store, token="tok")
+        status, _ctype, body = server.handle("GET", "/relay/hello")
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["auth_required"])
+        status, _ctype, _body = server.handle("GET", "/relay/runs")
+        self.assertEqual(status, 401)
+        status, _ctype, body = server.handle("GET", "/relay/runs",
+                                             headers={"X-CFT-Token": "tok"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["runs"], [])
+
+    def test_http_roundtrip_with_client(self):
+        httpd, base, _server = _start_relay(self.store, token="tok")
+        self.addCleanup(_stop_httpd, httpd)
+        client = testrun.RelayClient(base, "tok")
+        self.assertTrue(client.ping()["ok"])
+        nodes = client.register_node({"node_id": "n1", "name": "桌面", "url": "http://x:8188",
+                                      "families": ["moss"], "models": {"moss": ["m.pt"]},
+                                      "has_loras": True})
+        self.assertEqual(nodes[0]["node_id"], "n1")
+        detail = client.create_run(_run_payload())
+        self.assertEqual(detail["run"]["id"], "run-moss")
+        self.assertEqual(len(client.list_runs()), 1)
+        self.assertEqual(client.get_run("run-moss")["run"]["progress"]["total"], 4)
+        self.assertIsNone(client.get_run("missing"))
+        jobs = client.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})
+        self.assertEqual(len(jobs), 1)
+        job = jobs[0]
+        self.assertEqual(client.heartbeat(job["id"], "n1")["run_status"], "running")
+        uploaded = client.upload_result("run-moss", job["filename"], TINY_PNG)
+        self.assertEqual(uploaded["size"], len(TINY_PNG))
+        self.assertEqual(client.fetch_result("run-moss", job["filename"]), TINY_PNG)
+        client.complete_job(job["id"], "n1", {"filename": job["filename"],
+                                              "image_sha256": uploaded["sha256"],
+                                              "width": 1, "height": 1, "duration_ms": 3,
+                                              "prompt_id": "p1"})
+        mark = client.set_mark("run-moss", job["lora_key"], "keep", "好", 100, "n1")
+        self.assertEqual(mark["mark"], "keep")
+        self.assertEqual(client.marks("run-moss")[0]["mark"], "keep")
+        html = client.export_gallery("run-moss")
+        self.assertIn(job["filename"], html)
+        self.assertIn("基线（无 LoRA）", html)
+        self.assertTrue(client.has_active_run())
+
+    def test_lora_cache_from_source(self):
+        calls = []
+
+        def source(name_b64):
+            calls.append(name_b64)
+            return b"LORA-BYTES"
+
+        httpd, base, _server = _start_relay(self.store, lora_source=source)
+        self.addCleanup(_stop_httpd, httpd)
+        client = testrun.RelayClient(base)
+        name = "folder/a.safetensors"
+        data = client.fetch_lora(testrun.lora_key(name), name, "n1")
+        self.assertEqual(data, b"LORA-BYTES")
+        data2 = client.fetch_lora(testrun.lora_key(name), name, "n1")
+        self.assertEqual(data2, b"LORA-BYTES")
+        self.assertEqual(len(calls), 1)
+
+    def test_lora_pull_from_source_node(self):
+        received = {}
+
+        class NodeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                received["path"] = self.path
+                received["token"] = self.headers.get("X-CFT-Token")
+                self.send_response(200)
+                self.send_header("Content-Length", "5")
+                self.end_headers()
+                self.wfile.write(b"LORA!")
+
+        node_httpd = ThreadingHTTPServer(("127.0.0.1", 0), NodeHandler)
+        threading.Thread(target=node_httpd.serve_forever, daemon=True).start()
+        self.addCleanup(_stop_httpd, node_httpd)
+        node_url = "http://127.0.0.1:%d" % node_httpd.server_address[1]
+        self.store.register_node({"node_id": "desk", "name": "桌面", "url": node_url,
+                                  "has_loras": True})
+        httpd, base, _server = _start_relay(self.store, token="tok")
+        self.addCleanup(_stop_httpd, httpd)
+        client = testrun.RelayClient(base, "tok")
+        name = "x.safetensors"
+        data = client.fetch_lora(testrun.lora_key(name), name, "worker")
+        self.assertEqual(data, b"LORA!")
+        self.assertEqual(received["token"], "tok")
+        self.assertIn("/cft/testrun/lora?p=", received["path"])
+
+    def test_relay_worker_end_to_end(self):
+        comfy = FakeComfy(str(self.tmp / "comfy_out"))
+        self.addCleanup(comfy.close)
+        lora_bytes = b"LORA-FILE"
+        httpd, base, _server = _start_relay(self.store, lora_source=lambda n: lora_bytes)
+        self.addCleanup(_stop_httpd, httpd)
+        client = testrun.RelayClient(base)
+        client.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        cache_dir = str(self.tmp / "worker_cache")
+        worker = testrun.Worker(
+            client, comfy.base, "w1", output_dir=str(self.tmp / "comfy_out"),
+            results_dir=str(self.tmp / "worker_out"), lora_cache_dir=cache_dir,
+            lora_lookup=lambda name: None,
+            capabilities_fn=lambda: {"families": ["moss"], "models": {"moss": ["m.pt"]}},
+            yield_to_manual=False, sleep=lambda s: None)
+        self.assertTrue(worker.tick())
+        detail = client.get_run("run-moss")
+        self.assertEqual(detail["jobs"][0]["status"], "done")
+        self.assertEqual(detail["jobs"][0]["error"], "")
+        graph = comfy.submitted[0]["prompt"]
+        stack = next(n for n in graph.values() if n["class_type"] == "CftLoraStack")
+        entries = json.loads(stack["inputs"]["loras_json"])
+        self.assertTrue(entries[0]["name"].startswith("cfttest_"))
+        self.assertTrue(os.path.isfile(os.path.join(cache_dir, entries[0]["name"])))
+        self.assertEqual(client.fetch_result("run-moss", detail["jobs"][0]["filename"]), TINY_PNG)
+
+
+# ---------------------------------------------------------------- Worker
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.out = self.tmp / "out"
+        self.store = testrun.LocalStore(data_dir=str(self.tmp / "data"),
+                                        output_dir=str(self.out),
+                                        lora_cache_dir=str(self.tmp / "cache"))
+        self.addCleanup(self.store.close)
+        self.comfy = FakeComfy(str(self.out))
+        self.addCleanup(self.comfy.close)
+
+    def _worker(self, **kw):
+        opts = dict(output_dir=str(self.out), results_dir=str(self.out / "cft_test"),
+                    lora_lookup=lambda name: "C:/fake/" + name,
+                    capabilities_fn=lambda: {"families": ["moss"], "models": {"moss": ["m.pt"]}},
+                    yield_to_manual=True, sleep=lambda s: None)
+        opts.update(kw)
+        return testrun.Worker(self.store, self.comfy.base, "n1", **opts)
+
+    def test_tick_completes_and_renames_output(self):
+        self.store.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        worker = self._worker()
+        self.assertTrue(worker.tick())
+        job = self.store.get_run("run-moss")["jobs"][0]
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["filename"], "a__real__s42.png")
+        target = self.out / "cft_test" / "run-moss" / "a__real__s42.png"
+        self.assertTrue(target.is_file())
+        self.assertEqual(target.read_bytes(), TINY_PNG)
+        self.assertEqual(job["width"], 1)
+        self.assertEqual(job["height"], 1)
+        self.assertEqual(job["image_sha256"], __import__("hashlib").sha256(TINY_PNG).hexdigest())
+        graph = self.comfy.submitted[0]["prompt"]
+        save = next(n for n in graph.values() if n["class_type"] == "SaveImage")
+        self.assertEqual(save["inputs"]["filename_prefix"], "cft_test/run-moss/a__real__s42")
+
+    def test_yield_to_manual_when_queue_busy(self):
+        self.store.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        self.comfy.busy = True
+        self.assertFalse(self._worker().tick())
+        self.assertEqual(self.store.get_run("run-moss")["jobs"][0]["status"], "pending")
+        self.comfy.busy = False
+        self.assertTrue(self._worker(yield_to_manual=False).tick())
+
+    def test_node_errors_retry_then_failed(self):
+        self.store.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        self.comfy.fail = "node_errors"
+        worker = self._worker()
+        worker.tick()
+        job = self.store.get_run("run-moss")["jobs"][0]
+        self.assertEqual(job["status"], "pending")
+        self.assertIn("ComfyUI 拒绝工作流", job["error"])
+        worker.tick()
+        job = self.store.get_run("run-moss")["jobs"][0]
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("bad model", job["error"])
+
+    def test_exec_error_message(self):
+        self.store.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        self.comfy.fail = "exec_error"
+        self._worker().tick()
+        job = self.store.get_run("run-moss")["jobs"][0]
+        self.assertEqual(job["status"], "pending")
+        self.assertIn("UNETLoader", job["error"])
+        self.assertIn("missing model", job["error"])
+
+    def test_cancel_interrupts_own_prompt(self):
+        self.store.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        self.comfy.delay = 5.0
+        worker = self._worker()
+        with patch.object(testrun_worker, "HEARTBEAT_EVERY", 0.01):
+            thread = threading.Thread(target=worker.tick)
+            thread.start()
+            deadline = time.time() + 5
+            while not self.comfy.submitted and time.time() < deadline:
+                time.sleep(0.02)
+            self.store.run_action("run-moss", "cancel")
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(self.comfy.interrupted)
+        self.assertEqual(self.comfy.interrupted[0]["prompt_id"], "p1")
+        self.assertEqual(self.store.get_run("run-moss")["jobs"][0]["status"], "skipped")
+
+    def test_timeout_interrupts(self):
+        self.store.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        self.comfy.delay = 5.0
+        worker = self._worker(timeout=0.05, sleep=lambda s: time.sleep(0.01))
+        worker.tick()
+        job = self.store.get_run("run-moss")["jobs"][0]
+        self.assertEqual(job["status"], "pending")
+        self.assertIn("超时", job["error"])
+        self.assertEqual(self.comfy.interrupted[0]["prompt_id"], "p1")
+
+
+# ---------------------------------------------------------------- Manager
+
+class ManagerTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.patches = [
+            patch.object(testrun.state, "data_dir", return_value=str(self.tmp / "data")),
+            patch.object(testrun_store, "_default_output_dir", return_value=str(self.tmp / "out")),
+            patch.object(testrun_store, "_default_lora_cache_dir", return_value=str(self.tmp / "cache")),
+            patch.object(testrun.Manager, "capabilities", return_value=FAKE_CAPS),
+            patch.object(testrun.Manager, "_infer_template", return_value="moss"),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        (self.tmp / "data").mkdir(parents=True, exist_ok=True)
+        os.environ["CFT_TESTRUN_DISABLE_WORKER"] = "1"
+        self.addCleanup(os.environ.pop, "CFT_TESTRUN_DISABLE_WORKER", None)
+        self.mgr = testrun.Manager()
+        self.addCleanup(self._close_mgr)
+
+    def _close_mgr(self):
+        self.mgr.stop_worker()
+        local = getattr(self.mgr, "_local", None)
+        if local is not None:
+            local.close()
+            self.mgr._local = None
+
+    def test_create_run_and_detail(self):
+        detail = self.mgr.create_run({
+            "loras": ["a.safetensors", "b.safetensors"], "template_id": "moss",
+            "prompts": {"real": "R", "cartoon": "C"}, "seed": 7, "strength": 0.7,
+            "steps": 4, "cfg": 1.0, "width": 1024, "height": 1024})
+        run = detail["run"]
+        self.assertEqual(run["template_id"], "moss")
+        self.assertEqual(run["params"]["base_model"],
+                         "moss加速\\moss_image_sft_int8_convrot.safetensors")
+        self.assertEqual(run["params"]["clip_name"], "qwen3.5_9b_int8_convrot.safetensors")
+        self.assertEqual(run["params"]["vae_name"], "flux2-vae.safetensors")
+        self.assertEqual(len(detail["jobs"]), 6)
+        self.assertEqual(run["progress"]["total"], 6)
+        listed = self.mgr.list_runs()
+        self.assertEqual(listed[0]["id"], run["id"])
+        self.assertEqual(self.mgr.run_detail(run["id"])["run"]["template_label"],
+                         "MOSS Image（Flux.2 系）")
+
+    def test_create_run_validation(self):
+        with self.assertRaises(ValueError):
+            self.mgr.create_run({"loras": []})
+        with self.assertRaises(ValueError):
+            self.mgr.create_run({"loras": ["a.safetensors"], "template_id": "nope"})
+        with self.assertRaises(ValueError):
+            self.mgr.create_run({"loras": ["a.safetensors"], "template_id": "h3"})
+        with self.assertRaises(ValueError):
+            self.mgr.create_run({"loras": ["a.safetensors"], "template_id": "moss",
+                                 "base_model": "not-in-list.pt"})
+        with self.assertRaises(ValueError):
+            self.mgr.create_run({"loras": ["a.safetensors"], "template_id": "moss",
+                                 "prompts": {"real": "", "cartoon": "C"}})
+
+    def test_export_gallery_and_marks(self):
+        detail = self.mgr.create_run({"loras": ["a.safetensors"], "template_id": "moss",
+                                      "prompts": {"real": "R", "cartoon": "C"}})
+        run_id = detail["run"]["id"]
+        store = self.mgr.local_store()
+        jobs = store.claim_jobs("n1", 1, ["moss"], FAKE_CAPS["models"])
+        job = jobs[0]
+        target = self.tmp / "out" / "cft_test" / run_id / job["filename"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(TINY_PNG)
+        store.complete_job(job["id"], "n1", {"filename": job["filename"], "image_sha256": "x",
+                                             "width": 1, "height": 1, "duration_ms": 1,
+                                             "prompt_id": "p1"})
+        self.mgr.set_mark(run_id, job["lora_key"], "keep", "好")
+        detail = self.mgr.run_detail(run_id)
+        done = next(j for j in detail["jobs"] if j["status"] == "done")
+        self.assertIn("/cft/testrun/image?", done["image_url"])
+        self.assertIn("/cft/testrun/thumb?", done["thumb_url"])
+        self.assertEqual(done["mark"], "keep")
+        exported = self.mgr.export_gallery(run_id)
+        self.assertTrue(os.path.isfile(exported["path"]))
+        html = Path(exported["path"]).read_text(encoding="utf-8")
+        self.assertIn(job["filename"], html)
+        self.assertIn("基线（无 LoRA）", html)
+        self.assertIn("keep", html)
+        self.assertEqual(self.mgr.image_bytes(run_id, job["filename"]), TINY_PNG)
+
+    def test_sync_run_from_relay(self):
+        relay_store = testrun.Store(str(self.tmp / "relay.db"),
+                                    results_dir=str(self.tmp / "relay_results"),
+                                    lora_cache_dir=str(self.tmp / "relay_loras"))
+        self.addCleanup(relay_store.close)
+        httpd, base, _server = _start_relay(relay_store)
+        self.addCleanup(_stop_httpd, httpd)
+        client = testrun.RelayClient(base)
+        detail = client.create_run(_run_payload(loras=("a.safetensors",), baseline=False))
+        run_id = detail["run"]["id"]
+        job = client.claim_jobs("n1", 1, ["moss"], {"moss": ["m.pt"]})[0]
+        client.upload_result(run_id, job["filename"], TINY_PNG)
+        client.complete_job(job["id"], "n1", {"filename": job["filename"],
+                                              "image_sha256": "x", "width": 1, "height": 1,
+                                              "duration_ms": 1, "prompt_id": "p1"})
+        with patch.object(self.mgr, "store", return_value=client):
+            self.assertEqual(self.mgr.sync_run(run_id), 1)
+            local = self.tmp / "out" / "cft_test" / run_id / job["filename"]
+            self.assertTrue(local.is_file())
+            self.assertEqual(self.mgr.image_bytes(run_id, job["filename"]), TINY_PNG)
+            self.assertEqual(self.mgr.sync_run(run_id), 0)
+
+
+# ---------------------------------------------------------------- 路由
+
+class _Resp(dict):
+    def __init__(self, data, status=200, body=None, content_type=None, headers=None):
+        super().__init__(data=data, status=status, body=body,
+                         content_type=content_type, headers=headers or {})
+
+
+class _Web(types.ModuleType):
+    def json_response(self, data=None, status=200, **kw):
+        return _Resp(data, status, **kw)
+
+    def Response(self, body=b"", content_type="", headers=None, status=200):  # noqa: N802
+        return _Resp({}, status, body=body, content_type=content_type, headers=headers or {})
+
+
+class _Routes:
+    def __init__(self):
+        self.registered = {}
+
+    def _decorator(self, method):
+        def deco(path):
+            def wrap(fn):
+                self.registered[(method, path)] = fn
+                return fn
+            return wrap
+        return deco
+
+    def get(self, path):
+        return self._decorator("GET")(path)
+
+    def post(self, path):
+        return self._decorator("POST")(path)
+
+
+class _FolderPaths(types.ModuleType):
+    def __init__(self, root):
+        super().__init__("folder_paths")
+        self.root = Path(root)
+        for sub in ("user", "temp", "output", "loras"):
+            (self.root / sub).mkdir(parents=True, exist_ok=True)
+        self.files = {"loras": {}}
+        self.folder_names_and_paths = {"loras": ([str(self.root / "loras")], set())}
+
+    def get_user_directory(self):
+        return str(self.root / "user")
+
+    def get_temp_directory(self):
+        return str(self.root / "temp")
+
+    def get_output_directory(self):
+        return str(self.root / "output")
+
+    def get_filename_list(self, kind):
+        return list(self.files.get(kind) or {})
+
+    def get_full_path(self, kind, rel):
+        return (self.files.get(kind) or {}).get(rel)
+
+    def get_folder_paths(self, kind):
+        return [str(self.root / kind)] if (self.root / kind).is_dir() else []
+
+
+class _Req:
+    def __init__(self, body=None, query=None, method="POST", headers=None, match_info=None):
+        self._body = json.dumps(body).encode("utf-8") if body is not None else b""
+        self.rel_url = types.SimpleNamespace(query=query or {})
+        self.method = method
+        self.headers = headers or {}
+        self.match_info = match_info or {}
+
+    async def read(self):
+        return self._body
+
+
+class _Nodes(types.ModuleType):
+    def __init__(self):
+        super().__init__("nodes")
+
+        class _LoraLoader:
+            def load_lora(self, model, clip, name, sm, sc):
+                return (model, clip)
+
+        self.LoraLoader = _LoraLoader
+
+
+class RouteTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        saved = {}
+        for name in ("folder_paths", "nodes", "aiohttp", "aiohttp.web", "server",
+                     "cft_lora_picker", "cft_image_picker", "testrun", "test_templates", "state"):
+            saved[name] = sys.modules.get(name)
+        self._saved = saved
+        self.addCleanup(self._restore)
+        os.environ["CFT_TESTRUN_DISABLE_WORKER"] = "1"
+        self.addCleanup(os.environ.pop, "CFT_TESTRUN_DISABLE_WORKER", None)
+        sys.modules["folder_paths"] = _FolderPaths(self.root)
+        sys.modules["nodes"] = _Nodes()
+        web = _Web("aiohttp.web")
+        aiohttp = types.ModuleType("aiohttp")
+        aiohttp.web = web
+        sys.modules["aiohttp"] = aiohttp
+        sys.modules["aiohttp.web"] = web
+        self.routes = _Routes()
+        server = types.ModuleType("server")
+        server.PromptServer = types.SimpleNamespace(instance=types.SimpleNamespace(routes=self.routes))
+        sys.modules["server"] = server
+        self.pkg = self.root / "cft_lora_picker"
+        shutil.copytree(LORA, self.pkg, ignore=shutil.ignore_patterns("__pycache__", "data"))
+        sys.path.insert(0, str(self.root))
+        self.addCleanup(sys.path.remove, str(self.root))
+        for name in [k for k in list(sys.modules) if k.startswith("cft_")]:
+            sys.modules.pop(name, None)
+        self.pkg_mod = importlib.import_module("cft_lora_picker")
+        self.testrun = self.pkg_mod.testrun
+        self.patch = patch.object(self.testrun.Manager, "capabilities", return_value=FAKE_CAPS)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.testrun.manager().stop_worker()
+        self.addCleanup(self._close_manager)
+
+    def _close_manager(self):
+        mgr = self.testrun.manager()
+        mgr.stop_worker()
+        local = getattr(mgr, "_local", None)
+        if local is not None:
+            local.close()
+            mgr._local = None
+
+    def _restore(self):
+        for name, mod in self._saved.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod
+
+    def call(self, method, path, body=None, query=None, headers=None, match_info=None):
+        handler = self.routes.registered.get((method, path))
+        self.assertIsNotNone(handler, "路由未注册：%s %s" % (method, path))
+        return asyncio.run(handler(_Req(body, query, method, headers, match_info)))
+
+    def _add_lora(self, name="a.safetensors"):
+        path = self.root / "loras" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"LORA")
+        sys.modules["folder_paths"].files["loras"][name] = str(path)
+        return name
+
+    def test_state_and_templates(self):
+        state = self.call("GET", "/cft/testrun/state")
+        self.assertTrue(state["data"]["ok"])
+        self.assertEqual(state["data"]["mode"], "local")
+        self.assertTrue(state["data"]["node"]["id"])
+        tpl = self.call("GET", "/cft/testrun/templates")
+        items = {t["id"]: t for t in tpl["data"]["templates"]}
+        self.assertTrue(items["moss"]["auto_model"])
+        self.assertEqual(items["moss"]["models"], FAKE_CAPS["available"]["unet"])
+        self.assertFalse(items["h3"]["supported"])
+
+    def test_runs_create_list_get_action_mark(self):
+        name = self._add_lora()
+        created = self.call("POST", "/cft/testrun/runs", {
+            "loras": [name], "template_id": "moss",
+            "prompts": {"real": "R", "cartoon": "C"}, "seed": 42})
+        self.assertTrue(created["data"]["ok"], created["data"])
+        detail = created["data"]["run"]
+        run_id = detail["run"]["id"]
+        self.assertEqual(len(detail["jobs"]), 4)
+        listed = self.call("GET", "/cft/testrun/runs")
+        self.assertEqual(listed["data"]["runs"][0]["id"], run_id)
+        got = self.call("GET", "/cft/testrun/run", query={"id": run_id})
+        self.assertEqual(got["data"]["run"]["run"]["id"], run_id)
+        self.assertEqual(self.call("GET", "/cft/testrun/run", query={"id": "nope"})["status"], 404)
+        paused = self.call("POST", "/cft/testrun/run/action", {"id": run_id, "action": "pause"})
+        self.assertEqual(paused["data"]["run"]["run"]["status"], "paused")
+        bad = self.call("POST", "/cft/testrun/run/action", {"id": run_id, "action": "nope"})
+        self.assertEqual(bad["status"], 400)
+        key = detail["jobs"][0]["lora_key"]
+        marked = self.call("POST", "/cft/testrun/mark", {"run": run_id, "lora_key": key,
+                                                         "mark": "keep"})
+        self.assertEqual(marked["data"]["mark"]["mark"], "keep")
+        bad_mark = self.call("POST", "/cft/testrun/mark", {"run": run_id, "lora_key": key,
+                                                           "mark": "nope"})
+        self.assertEqual(bad_mark["status"], 400)
+        got = self.call("GET", "/cft/testrun/run", query={"id": run_id})
+        self.assertEqual(got["data"]["run"]["marks_map"][key]["mark"], "keep")
+        invalid = self.call("POST", "/cft/testrun/runs", {"loras": []})
+        self.assertEqual(invalid["status"], 400)
+
+    def test_image_thumb_export_gallery(self):
+        name = self._add_lora()
+        detail = self.call("POST", "/cft/testrun/runs", {
+            "loras": [name], "template_id": "moss",
+            "prompts": {"real": "R", "cartoon": "C"}})["data"]["run"]
+        run_id = detail["run"]["id"]
+        store = self.testrun.manager().local_store()
+        job = store.claim_jobs("n1", 1, ["moss"], FAKE_CAPS["models"])[0]
+        target = self.root / "output" / "cft_test" / run_id / job["filename"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(TINY_PNG)
+        store.complete_job(job["id"], "n1", {"filename": job["filename"], "image_sha256": "x",
+                                             "width": 1, "height": 1, "duration_ms": 1,
+                                             "prompt_id": "p1"})
+        img = self.call("GET", "/cft/testrun/image", query={"run": run_id, "file": job["filename"]})
+        self.assertEqual(img["body"], TINY_PNG)
+        self.assertEqual(img["content_type"], "image/png")
+        missing = self.call("GET", "/cft/testrun/image", query={"run": run_id, "file": "no.png"})
+        self.assertEqual(missing["status"], 404)
+        thumb = self.call("GET", "/cft/testrun/thumb", query={"run": run_id, "file": job["filename"]})
+        self.assertEqual(thumb["content_type"], "image/jpeg")
+        self.assertTrue(thumb["body"])
+        exported = self.call("GET", "/cft/testrun/export", query={"run": run_id})
+        self.assertTrue(exported["data"]["ok"])
+        self.assertTrue(os.path.isfile(exported["data"]["path"]))
+        gallery = self.call("GET", "/cft/testrun/gallery", query={"run": run_id})
+        self.assertEqual(gallery["content_type"], "text/html")
+        self.assertIn(job["filename"], gallery["body"].decode("utf-8"))
+
+    def test_lora_route_and_token(self):
+        name = self._add_lora("folder/a.safetensors")
+        p = base64.urlsafe_b64encode(name.encode()).decode().rstrip("=")
+        got = self.call("GET", "/cft/testrun/lora", query={"p": p})
+        self.assertEqual(got["body"], b"LORA")
+        saved = self.call("POST", "/cft/testrun/settings",
+                          {"settings": {"testrun_relay_token": "tok", "testrun_node_name": "桌面"}})
+        self.assertEqual(saved["data"]["settings"]["testrun_node_name"], "桌面")
+        denied = self.call("GET", "/cft/testrun/lora", query={"p": p})
+        self.assertEqual(denied["status"], 403)
+        ok = self.call("GET", "/cft/testrun/lora", query={"p": p}, headers={"X-CFT-Token": "tok"})
+        self.assertEqual(ok["body"], b"LORA")
+
+    def test_loras_hides_testrun_cache(self):
+        self._add_lora("real.safetensors")
+        cache = self.root / "loras" / "cfttest_abc123_x.safetensors"
+        cache.write_bytes(b"LORA")
+        sys.modules["folder_paths"].files["loras"]["cfttest_abc123_x.safetensors"] = str(cache)
+        data = self.call("GET", "/cft/loras")
+        names = [it["name"] for it in data["data"]["items"]]
+        self.assertIn("real.safetensors", names)
+        self.assertNotIn("cfttest_abc123_x.safetensors", names)
+
+    def test_relay_wildcard(self):
+        hello = self.call("GET", "/cft/testrun/relay/{tail:.*}", query={},
+                          match_info={"tail": "hello"})
+        self.assertEqual(hello["status"], 200)
+        self.assertTrue(json.loads(hello["body"])["ok"])
+        reg = self.call("POST", "/cft/testrun/relay/{tail:.*}",
+                        {"node_id": "n1", "name": "桌面", "families": ["moss"]},
+                        match_info={"tail": "nodes/register"})
+        self.assertEqual(reg["status"], 200)
+        self.assertEqual(json.loads(reg["body"])["nodes"][0]["node_id"], "n1")
+        nodes = self.call("GET", "/cft/testrun/nodes")
+        self.assertEqual(nodes["data"]["nodes"][0]["node_id"], "n1")
+
+
+if __name__ == "__main__":
+    unittest.main()

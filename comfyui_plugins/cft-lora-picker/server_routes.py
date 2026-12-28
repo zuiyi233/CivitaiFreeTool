@@ -543,8 +543,16 @@ async def _handle_hello(request):
     })
 
 
+def _public_settings(cfg):
+    """设置回给前端时脱敏中转口令（只暴露是否已设置，见 /cft/testrun/state 的 has_token）。"""
+    out = dict(cfg)
+    if out.get("testrun_relay_token"):
+        out["testrun_relay_token"] = ""
+    return out
+
+
 async def _handle_settings_get(request):
-    return web.json_response({"ok": True, "settings": state.config()})
+    return web.json_response({"ok": True, "settings": _public_settings(state.config())})
 
 
 async def _handle_settings_post(request):
@@ -555,7 +563,14 @@ async def _handle_settings_post(request):
     allowed = {k: patch[k] for k in state.CONFIG_DEFAULTS if k in patch}
     if "preflight" in allowed and allowed["preflight"] not in state.PREFLIGHT_MODES:
         return web.json_response({"ok": False, "msg": "preflight 只能是 off / warn / strict"}, status=400)
-    return web.json_response({"ok": True, "settings": state.update_config(allowed)})
+    saved = state.update_config(allowed)
+    if any(str(k).startswith("testrun_") for k in allowed):
+        try:
+            from . import testrun
+            testrun.manager().restart_worker()
+        except Exception as exc:
+            state.record_error("testrun-settings", exc)
+    return web.json_response({"ok": True, "settings": _public_settings(saved)})
 
 
 async def _handle_diag(request):
@@ -842,8 +857,14 @@ def register_routes():
     routes.post("/cft/deps/queue/action")(_handle_queue_action)
     routes.get("/cft/cache")(_handle_cache)
     routes.post("/cft/cache")(_handle_cache)
+    try:
+        from . import testrun_routes
+        testrun_routes.register(routes)
+    except Exception as exc:
+        state.record_error("testrun-routes", exc)
+        print("[cft-lora-picker] 批量试跑路由注册失败：%s" % exc)
     print("[cft-lora-picker] 路由已注册：/cft/loras /cft/preview /cft/detail /cft/refcases "
           "/cft/refthumb /cft/reveal /cft/translate /cft/check /cft/deps/* /cft/thumb "
           "/cft/hello /cft/settings /cft/diag /cft/preflight /cft/report /cft/snapshots* "
-          "/cft/presets* /cft/cache")
+          "/cft/presets* /cft/cache /cft/testrun/*")
 

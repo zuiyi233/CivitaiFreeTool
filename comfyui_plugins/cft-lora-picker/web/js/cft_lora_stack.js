@@ -6,6 +6,7 @@
 // 经典的两级向上会落到 /extensions/scripts/ 404；同级包 ANIMA_BOOSTER / BSS_FLSampler 同款。
 import { app } from "../../../scripts/app.js";
 import { openPicker, ensurePickerData } from "./cft_lora_picker.js";
+import { openTestRun } from "./cft_testrun.js";
 import { aliasKey, analyzeLoraRefs, moveEntry } from "./cft_picker_logic.js";
 
 // 节点里的 chips 只显示英文 lora_name，导入别人的工作流时对不上中文库。
@@ -394,6 +395,7 @@ function setupNode(node) {
       '<div class="cft-ls-empty">尚未选择 LoRA —— 点下方按钮打开选择器（多选）</div>'}</div>
       <div class="cft-ls-foot">
         <button class="pick">🔍 从库中选择</button>
+        <button class="testrun" title="批量试跑：每个 LoRA 两张（真实版 + 卡通版）">⚡ 批量试跑</button>
         <button class="chain">→ 展开为标准链</button></div>`;
     el.querySelectorAll(".del").forEach(b => b.addEventListener("click", () => {
       const l = getList(); l.splice(+b.dataset.i, 1); setList(l);
@@ -479,6 +481,17 @@ function setupNode(node) {
       });
     });
     el.querySelector(".pick").addEventListener("click", open);
+    el.querySelector(".testrun").addEventListener("click", () => {
+      const names = getList().filter(e => e && e.name && e.on !== false).map(e => e.name);
+      if (!names.length) { toast("没有可测试的 LoRA", "先在节点里选择 LoRA，或在选择器里勾选后点「批量试跑」"); return; }
+      openTestRun({
+        loras: names,
+        onInsert: (name) => {
+          const l = getList();
+          if (!l.some(e => e && e.name === name)) { l.push({ name, sm: 0.8, sc: 0.8 }); setList(l); }
+        },
+      }).catch(e => console.error("[cft-lora-picker]", e));
+    });
     el.querySelector(".chain").addEventListener("click", () => expandChain(node, getList()));
     w.render = render;
     w.computeSize = () => [0, el.scrollHeight + 6];
