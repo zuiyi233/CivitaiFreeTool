@@ -171,6 +171,21 @@ def test_large_size_hint_segments_instead_of_fallback(server, tmp_path):
     assert leftovers(dest) == []
 
 
+def test_unknown_size_probes_then_segments_with_fallback(server, tmp_path):
+    dest = tmp_path / "unknown-size.mp4"
+    calls = []
+
+    def fallback():
+        calls.append(1)
+        return True
+
+    res = make_fetcher().fetch(opener(), server, str(dest), size_hint=0, fallback=fallback)
+    assert res["ok"] and res["segments"] == 4
+    assert calls == []
+    assert dest.read_bytes() == DATA
+    assert leftovers(dest) == []
+
+
 def test_fallback_shares_global_budget(server, tmp_path):
     dest = tmp_path / "budget.mp4"
     fetcher = make_fetcher(budget=1)

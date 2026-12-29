@@ -346,8 +346,8 @@ class SegmentedFetcher(object):
               cancel=None, size_hint=0, fallback=None):
         """下载 url 到 dest（原子替换）。返回 {ok, reason, bytes, segments, error}。
 
-        reason: "" | "too_large" | "canceled" | "failed"。已知体积小于分段阈值（或未知体积）
-        且提供了 fallback 时直接走 fallback（单连接下载，同样占全局预算）；否则 HEAD 探测，
+        reason: "" | "too_large" | "canceled" | "failed"。已知体积小于分段阈值且提供了 fallback
+        时直接走 fallback（单连接下载，同样占全局预算）；体积未知或 ≥ segment_min 时 HEAD 探测，
         支持 Range 且 ≥ segment_min 走分段并发，其余走 fallback 或内置单连接下载。"""
         headers = {"User-Agent": UA, "Referer": "https://civitai.com/", **(headers or {})}
         if cancel is not None and cancel.is_set():
@@ -355,7 +355,7 @@ class SegmentedFetcher(object):
         hint = max(0, int(size_hint or 0))
         if max_bytes and hint > max_bytes:
             return {"ok": False, "reason": "too_large", "bytes": 0, "segments": 0, "error": "超过体积上限"}
-        if fallback is not None and hint < self.segment_min:
+        if fallback is not None and 0 < hint < self.segment_min:
             return self._run_fallback(fallback, cancel)
         probe = self._probe(opener, url, headers, cancel)
         if not probe["ok"]:

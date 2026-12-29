@@ -415,6 +415,11 @@ def test_gallery_download_workers_clamp():
     assert webui._gallery_download_connections({"gallery_download_connections": 1}) == 4
     assert webui._gallery_download_connections({"gallery_download_connections": "bad"}) == 64
     assert webui._gallery_download_connections({"gallery_download_connections": 32}) == 32
+    assert webui._gallery_meta_workers({}) == 4
+    assert webui._gallery_meta_workers({"gallery_meta_workers": 99}) == 8
+    assert webui._gallery_meta_workers({"gallery_meta_workers": 0}) == 4
+    assert webui._gallery_meta_workers({"gallery_meta_workers": "bad"}) == 4
+    assert webui._gallery_meta_workers({"gallery_meta_workers": 1}) == 1
 
 
 def test_gallery_index_helpers(tmp_path):
@@ -480,7 +485,7 @@ def test_gallery_archive_parallel_download_and_cross_model_dedup(tmp_path):
     a = make_api({"models_dirs": [str(models)], "gallery_download_workers": 4})
 
     def item(i):
-        return {"id": i, "type": "image", "index": i,
+        return {"id": i, "type": "image", "index": i, "size": 12345,
                 "url": "https://image.civitai.com/b/%08d-0000-0000-0000-000000000000/original=true/f%d.jpg" % (i, i),
                 "ext": "jpg"}
 

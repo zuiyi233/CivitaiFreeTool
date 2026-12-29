@@ -106,6 +106,7 @@ DEFAULTS = {
     "gallery_nsfw_all": True,
     "gallery_download_workers": 24,     # 社区 Gallery 同时下载的条目数（1-64）
     "gallery_download_connections": 64, # 社区 Gallery 全局连接预算（4-128）；单文件分段 Range + 多条目并发共享
+    "gallery_meta_workers": 4,          # 社区 Gallery 元数据（tRPC 按作者查询）并发数（1-8）
     "gen_metadata": True,               # 下载完成后自动生成 json/info
     "download_cover": True,             # 下载完成后自动下载封面
     "update_keep_old": "keep",           # 更新下载完成后旧版处理：keep=保留（默认）/ delete=移入回收站（可还原）
@@ -468,7 +469,7 @@ def normalize_ui_preferences(cfg):
     cfg['archive_gallery']=cfg.get('archive_gallery',True) is not False
     cfg['gallery_include_videos']=cfg.get('gallery_include_videos',True) is not False
     cfg['gallery_nsfw_all']=cfg.get('gallery_nsfw_all',True) is not False
-    for _key,_default,_lo,_hi in (("gallery_top_authors",20,1,100),("gallery_per_author",10,1,50),("gallery_download_workers",24,1,64),("gallery_download_connections",64,4,128)):
+    for _key,_default,_lo,_hi in (("gallery_top_authors",20,1,100),("gallery_per_author",10,1,50),("gallery_download_workers",24,1,64),("gallery_download_connections",64,4,128),("gallery_meta_workers",4,1,8)):
         try: cfg[_key]=max(_lo,min(_hi,int(cfg.get(_key,_default))))
         except (TypeError,ValueError,OverflowError): cfg[_key]=_default
     cfg['comfyui_root']=str(cfg.get('comfyui_root') or '').strip()

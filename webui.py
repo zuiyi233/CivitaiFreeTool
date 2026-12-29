@@ -548,6 +548,16 @@ def _gallery_download_connections(cfg):
     return max(4, min(128, n))
 
 
+def _gallery_meta_workers(cfg):
+    """社区 Gallery 元数据（tRPC 按作者查询）并发数（config.gallery_meta_workers，默认 4，1–8）。
+    每条 query 约 1–2s，串行 20 个作者要 30–60s 且几乎不占带宽；并发 4 约 2 req/s。"""
+    try:
+        n = int((cfg or {}).get("gallery_meta_workers", 4) or 4)
+    except (TypeError, ValueError, OverflowError):
+        n = 4
+    return max(1, min(8, n))
+
+
 def _gallery_manifest_files(root):
     """模型根下所有 `<主干>_gallery.json` 清单（去重索引补种用）。"""
     out = []
@@ -2083,7 +2093,9 @@ class Api(related_api.RelatedApiMixin):
             gallery = gallery_archive.fetch_gallery(
                 client, model_id, version_id, top_authors=top_authors, per_author=per_author,
                 browsing_level=browsing_level, include_videos=include_videos,
-                site_base=self._site_base())
+                site_base=self._site_base(),
+                client_factory=lambda: self._new_api(),
+                author_workers=_gallery_meta_workers(cfg))
         except Exception as e:
             self.log_error("gallery", "抓取社区 Gallery 失败（已跳过，不影响下载）: %s" % e)
             stats["msg"] = "抓取社区 Gallery 失败：%s" % str(e)[:120]
@@ -2209,16 +2221,31 @@ class Api(related_api.RelatedApiMixin):
                                   % max(1, cap // (1024 * 1024)))
             img_cap = _image_cap_bytes(cfg)
 
+            def fetch_image_single(url, timeout, meta):
+                ok = _download_image_limited(
+                    url, dest, timeout=timeout, proxy=proxy, verify=verify,
+                    max_bytes=img_cap, deadline=deadline, meta=meta, cancel=cancel)
+                if ok or (cancel is not None and cancel.is_set()):
+                    return ok
+                if (meta.get("reason") or "error") != "error":
+                    return ok
+                if deadline is not None and time.monotonic() > deadline - 3:
+                    return ok
+                time.sleep(0.6)
+                if cancel is not None and cancel.is_set():
+                    return False
+                return _download_image_limited(
+                    url, dest, timeout=timeout, proxy=proxy, verify=verify,
+                    max_bytes=img_cap, deadline=deadline, meta=meta, cancel=cancel)
+
             def fetch_image(url, size_hint):
                 meta = {}
                 res = fetcher.fetch(
                     opener, url, dest,
                     headers={"User-Agent": gallery_download.UA, "Referer": "https://civitai.com/"},
                     max_bytes=img_cap, deadline=deadline, cancel=cancel, size_hint=size_hint,
-                    fallback=lambda: _download_image_limited(
-                        url, dest, timeout=min(20, max(5, int(left))), proxy=proxy,
-                        verify=verify, max_bytes=img_cap, deadline=deadline, meta=meta,
-                        cancel=cancel))
+                    fallback=lambda: fetch_image_single(
+                        url, min(20, max(5, int(left))), meta))
                 return res, meta
 
             res, meta = fetch_image(entry["url"], int(entry.get("size") or 0))

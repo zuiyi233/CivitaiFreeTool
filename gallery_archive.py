@@ -24,6 +24,7 @@ PAGE_LIMIT = 100
 DEFAULT_TOP_AUTHORS = 20
 DEFAULT_PER_AUTHOR = 10
 DEFAULT_MAX_PAGES = 5
+DEFAULT_META_WORKERS = 4
 MANIFEST_SUFFIX = "_gallery.json"
 FILE_TAG = "_gallery_"
 _IMAGE_EXTS = ("jpg", "jpeg", "png", "webp", "gif", "avif", "bmp")
@@ -181,11 +182,40 @@ def normalize_item(item, author="", site_base="https://civitai.com"):
     }
 
 
+def _query_author_items(client, model_id, version_id, authors, per, browsing_level,
+                        client_factory=None, author_workers=DEFAULT_META_WORKERS):
+    """逐作者取前 per 条：有 client_factory 时按 author_workers 并发（每线程独立客户端），
+    结果顺序与 authors 一致；没有工厂或只 1 个作者时串行用传入的 client。"""
+    if not authors:
+        return []
+    workers = max(1, _positive_int(author_workers, DEFAULT_META_WORKERS))
+    if client_factory is None or workers <= 1 or len(authors) == 1:
+        return [fetch_author_items(client, model_id, version_id, author, limit=per,
+                                   browsing_level=browsing_level) for author in authors]
+    import concurrent.futures
+
+    def query(author):
+        try:
+            return fetch_author_items(client_factory(), model_id, version_id, author,
+                                      limit=per, browsing_level=browsing_level)
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)[:160], "items": []}
+
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(workers, len(authors)),
+            thread_name_prefix="cft-gallery-meta") as pool:
+        return list(pool.map(query, authors))
+
+
 def fetch_gallery(client, model_id, version_id="", top_authors=DEFAULT_TOP_AUTHORS,
                   per_author=DEFAULT_PER_AUTHOR, max_pages=DEFAULT_MAX_PAGES,
                   browsing_level=BROWSING_LEVEL_ALL, include_videos=True,
-                  site_base="https://civitai.com"):
-    """收集前 top_authors 个不同作者 × 每人前 per_author 条（图片+视频）。不抛错。"""
+                  site_base="https://civitai.com", client_factory=None,
+                  author_workers=DEFAULT_META_WORKERS):
+    """收集前 top_authors 个不同作者 × 每人前 per_author 条（图片+视频）。不抛错。
+
+    client_factory 给定时逐作者查询并发执行（每个作者一条 tRPC query 约 1–2s，
+    串行 20 个作者要 30–60s；并发数由 author_workers 控制，默认 4）。"""
     out = {"status": "bad_id", "error": "", "authors": [], "pages": 0, "scanned": 0,
            "author_status": {}, "items": []}
     first = collect_top_authors(client, model_id, version_id, top_authors=top_authors,
@@ -196,9 +226,9 @@ def fetch_gallery(client, model_id, version_id="", top_authors=DEFAULT_TOP_AUTHO
         return out
     per = max(1, _positive_int(per_author, DEFAULT_PER_AUTHOR))
     seen_ids = set()
-    for author in out["authors"]:
-        res = fetch_author_items(client, model_id, version_id, author, limit=per,
-                                 browsing_level=browsing_level)
+    results = _query_author_items(client, model_id, version_id, out["authors"], per,
+                                  browsing_level, client_factory, author_workers)
+    for author, res in zip(out["authors"], results):
         out["author_status"][author] = res["status"]
         if res["status"] != "ok":
             if not out["error"]:

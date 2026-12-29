@@ -342,7 +342,7 @@ class CivitaiAPI:
             out.update(status="shape", error="入参无法序列化: %s" % str(e)[:200])
             return out
         try:
-            body = self._request(url, retries=1)
+            body = self._request(url, retries=2)
         except CivitaiError as e:
             code = getattr(e, "status", None)
             status = {401: "unauthorized", 403: "unauthorized",

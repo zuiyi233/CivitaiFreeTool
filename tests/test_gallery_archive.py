@@ -129,6 +129,27 @@ def test_fetch_gallery_takes_per_author_and_keeps_images_and_videos():
     assert out["author_status"] == {"A": "ok", "B": "ok"}
 
 
+def test_fetch_gallery_parallel_author_queries_keep_order():
+    class SlowClient(FakeClient):
+        def __init__(self, pages=None, by_author=None, status="ok", error=""):
+            super().__init__(pages=pages, by_author=by_author, status=status, error=error)
+
+        def trpc_query(self, procedure, payload):
+            time.sleep(0.05)
+            return super().trpc_query(procedure, payload)
+
+    by_author = {"A": [item(10, "A"), item(11, "A", "video")], "B": [item(20, "B")]}
+    first = SlowClient(pages=[{"items": [item(1, "A"), item(2, "B")], "nextCursor": None}],
+                       by_author=by_author)
+    out = gallery_archive.fetch_gallery(
+        first, 140686, 155933, top_authors=2, per_author=2,
+        client_factory=lambda: SlowClient(by_author=by_author), author_workers=2)
+    assert out["status"] == "ok" and out["authors"] == ["A", "B"]
+    assert [(x["author"], x["id"], x["type"]) for x in out["items"]] == [
+        ("A", 10, "image"), ("A", 11, "video"), ("B", 20, "image")]
+    assert out["author_status"] == {"A": "ok", "B": "ok"}
+
+
 def test_fetch_gallery_can_exclude_videos():
     client = FakeClient(
         pages=[{"items": [item(1, "A")], "nextCursor": None}],
