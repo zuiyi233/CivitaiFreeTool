@@ -22,8 +22,8 @@ import urllib.request
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CivitaiFreeTool/1.4"
 CHUNK = 256 * 1024
 DEFAULT_BUDGET = 64
-DEFAULT_SEGMENT_MIN = 4 * 1024 * 1024
-DEFAULT_MAX_SEGMENTS = 8
+DEFAULT_SEGMENT_MIN = 2 * 1024 * 1024
+DEFAULT_MAX_SEGMENTS = 16
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_RETRIES = 3
 RETRY_STATUS = (408, 425, 429, 500, 502, 503, 504)
@@ -299,12 +299,15 @@ class SegmentedFetcher(object):
         finally:
             self._sem.release()
 
-    @staticmethod
-    def _run_fallback(fallback):
+    def _run_fallback(self, fallback, cancel=None):
+        if not self._acquire(cancel):
+            return {"ok": False, "reason": "canceled", "bytes": 0, "segments": 1, "error": "已取消"}
         try:
             ok = bool(fallback())
         except Exception as exc:
             return {"ok": False, "reason": "failed", "bytes": 0, "segments": 1, "error": str(exc)[:160]}
+        finally:
+            self._sem.release()
         return {"ok": ok, "reason": "" if ok else "failed", "bytes": 0, "segments": 1,
                 "error": "" if ok else "下载失败"}
 
@@ -312,27 +315,28 @@ class SegmentedFetcher(object):
               cancel=None, size_hint=0, fallback=None):
         """下载 url 到 dest（原子替换）。返回 {ok, reason, bytes, segments, error}。
 
-        reason: "" | "too_large" | "canceled" | "failed"。小文件/不支持 Range/探测失败时
-        走 fallback（调用方传单连接下载）或内置单连接下载。"""
+        reason: "" | "too_large" | "canceled" | "failed"。已知体积小于分段阈值（或未知体积）
+        且提供了 fallback 时直接走 fallback（单连接下载，同样占全局预算）；否则 HEAD 探测，
+        支持 Range 且 ≥ segment_min 走分段并发，其余走 fallback 或内置单连接下载。"""
         headers = {"User-Agent": UA, "Referer": "https://civitai.com/", **(headers or {})}
         if cancel is not None and cancel.is_set():
             return {"ok": False, "reason": "canceled", "bytes": 0, "segments": 0, "error": "已取消"}
         hint = max(0, int(size_hint or 0))
         if max_bytes and hint > max_bytes:
             return {"ok": False, "reason": "too_large", "bytes": 0, "segments": 0, "error": "超过体积上限"}
-        if fallback is not None and 0 < hint < self.segment_min:
-            return self._run_fallback(fallback)
+        if fallback is not None and hint < self.segment_min:
+            return self._run_fallback(fallback, cancel)
         probe = self._probe(opener, url, headers, cancel)
         if not probe["ok"]:
             if fallback is not None:
-                return self._run_fallback(fallback)
+                return self._run_fallback(fallback, cancel)
             return self._single_stream(opener, url, dest, headers, max_bytes, deadline, cancel)
         size = probe["size"]
         if max_bytes and size > max_bytes:
             return {"ok": False, "reason": "too_large", "bytes": 0, "segments": 0, "error": "超过体积上限"}
         if not probe["accept_ranges"] or size <= 0 or size < self.segment_min:
             if fallback is not None:
-                return self._run_fallback(fallback)
+                return self._run_fallback(fallback, cancel)
             return self._single_stream(opener, url, dest, headers, max_bytes, deadline, cancel)
         return self._segmented(opener, url, dest, headers, size, deadline, cancel)
 

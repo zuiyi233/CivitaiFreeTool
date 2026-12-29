@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -317,6 +318,93 @@ def test_run_download_failure_is_recorded_not_raised(tmp_path):
     assert [x["status"] for x in manifest["items"]] == ["failed", "failed"]
     assert all(x["error"] for x in manifest["items"])
     assert a.log_error.called
+
+
+class _RangeServer:
+    """本地 Range 服务器：给 _gallery_archive_run 的分段图片路径做端到端验证（零外网）。"""
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.requests = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _serve(self, with_body):
+                rng = self.headers.get("Range")
+                outer.requests.append((self.command, rng))
+                if rng and rng.startswith("bytes="):
+                    start_s, _, end_s = rng[6:].partition("-")
+                    start = int(start_s)
+                    end = int(end_s) if end_s else len(outer.payload) - 1
+                    end = min(end, len(outer.payload) - 1)
+                    chunk = outer.payload[start:end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, len(outer.payload)))
+                else:
+                    chunk = outer.payload
+                    self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                if with_body:
+                    try:
+                        self.wfile.write(chunk)
+                    except OSError:
+                        pass
+
+            def do_HEAD(self):
+                self._serve(False)
+
+            def do_GET(self):
+                self._serve(True)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def test_run_segments_large_image_with_range_requests(tmp_path):
+    payload = b"\x89PNG\r\n\x1a\n" + b"\x00" * (3 * 1024 * 1024 - 8)
+    srv = _RangeServer(payload)
+    try:
+        a = make_api(client=FakeClient(
+            pages=[{"items": [item(1, "A")], "nextCursor": None}],
+            by_author={"A": [item(10, "A", "image", name="img_10.png",
+                                  metadata={"size": len(payload)})]}))
+        with patch.object(gallery_archive, "CDN_BASE", srv.url):
+            stats = a._gallery_archive_run(make_task(), str(tmp_path / "demo"), "140686", "155933")
+        assert stats["downloaded"] == 1 and stats["failed"] == 0
+        assert (tmp_path / "demo_gallery_001.png").read_bytes() == payload
+        ranges = [r for cmd, r in srv.requests if cmd == "GET" and r]
+        assert len(ranges) >= 2
+        assert not list(tmp_path.glob("*.tmp*"))
+    finally:
+        srv.close()
+
+
+def test_run_segmented_image_rejects_non_image_payload(tmp_path):
+    payload = b"<html>" + b"x" * (3 * 1024 * 1024 - 6)
+    srv = _RangeServer(payload)
+    try:
+        a = make_api(client=FakeClient(
+            pages=[{"items": [item(1, "A")], "nextCursor": None}],
+            by_author={"A": [item(10, "A", "image", name="img_10.png",
+                                  metadata={"size": len(payload)})]}))
+        with patch.object(gallery_archive, "CDN_BASE", srv.url):
+            stats = a._gallery_archive_run(make_task(), str(tmp_path / "demo"), "140686", "155933")
+        assert stats["downloaded"] == 0 and stats["failed"] == 1
+        assert not (tmp_path / "demo_gallery_001.png").exists()
+        manifest = json.loads((tmp_path / "demo_gallery.json").read_text(encoding="utf-8"))
+        assert "不是图片" in manifest["items"][0]["error"]
+    finally:
+        srv.close()
 
 
 def test_run_api_failure_logs_and_writes_nothing(tmp_path):

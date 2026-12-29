@@ -2145,6 +2145,20 @@ class Api(related_api.RelatedApiMixin):
             except OSError:
                 pass
 
+        def drop_file(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+        def image_file_ok(path):
+            from gui import _is_image_bytes
+            try:
+                with open(path, "rb") as fh:
+                    return _is_image_bytes(fh.read(32))
+            except OSError:
+                return False
+
         def process(entry, dest):
             if cancel is not None and cancel.is_set():
                 return "skipped", "已取消"
@@ -2188,29 +2202,43 @@ class Api(related_api.RelatedApiMixin):
                     return "skipped", "已取消"
                 return "failed", ("视频下载失败（可能超过单条上限 %dMB）"
                                   % max(1, cap // (1024 * 1024)))
-            with fetcher.slot():
+            img_cap = _image_cap_bytes(cfg)
+
+            def fetch_image(url, size_hint):
                 meta = {}
-                ok = _download_image_limited(entry["url"], dest, timeout=min(60, max(5, int(left))),
-                                             proxy=proxy, verify=verify,
-                                             max_bytes=_image_cap_bytes(cfg),
-                                             deadline=deadline, meta=meta)
-                if ok:
-                    record(entry, dest)
-                    return "downloaded", ""
-                if meta.get("reason") == "too_large":
-                    tier_url = _image_display_fallback(entry["url"], cfg)
-                    if tier_url and tier_url != entry["url"]:
-                        meta2 = {}
-                        ok = _download_image_limited(
-                            tier_url, dest, timeout=min(60, max(5, int(left))), proxy=proxy,
-                            verify=verify, max_bytes=_image_cap_bytes(cfg), deadline=deadline,
-                            meta=meta2)
-                        if ok:
-                            record(entry, dest)
-                            return "downscaled", ""
-                        return "failed", "原图超过体积上限，显示档也没取到"
-                    return "failed", "原图超过体积上限，且无法改用显示档"
-                return "failed", _image_download_note(meta, cfg)
+                res = fetcher.fetch(
+                    opener, url, dest,
+                    headers={"User-Agent": gallery_download.UA, "Referer": "https://civitai.com/"},
+                    max_bytes=img_cap, deadline=deadline, cancel=cancel, size_hint=size_hint,
+                    fallback=lambda: _download_image_limited(
+                        url, dest, timeout=min(60, max(5, int(left))), proxy=proxy,
+                        verify=verify, max_bytes=img_cap, deadline=deadline, meta=meta))
+                return res, meta
+
+            res, meta = fetch_image(entry["url"], int(entry.get("size") or 0))
+            if res.get("ok"):
+                if int(res.get("segments") or 1) > 1 and not image_file_ok(dest):
+                    drop_file(dest)
+                    return "failed", "分段下载内容不是图片（已丢弃）"
+                record(entry, dest)
+                return "downloaded", ""
+            if res.get("reason") == "canceled":
+                return "skipped", "已取消"
+            if res.get("reason") == "too_large" or meta.get("reason") == "too_large":
+                tier_url = _image_display_fallback(entry["url"], cfg)
+                if tier_url and tier_url != entry["url"]:
+                    res2, _meta2 = fetch_image(tier_url, 0)
+                    if res2.get("ok"):
+                        if int(res2.get("segments") or 1) > 1 and not image_file_ok(dest):
+                            drop_file(dest)
+                            return "failed", "显示档内容不是图片（已丢弃）"
+                        record(entry, dest)
+                        return "downscaled", ""
+                    if res2.get("reason") == "canceled":
+                        return "skipped", "已取消"
+                    return "failed", "原图超过体积上限，显示档也没取到"
+                return "failed", "原图超过体积上限，且无法改用显示档"
+            return "failed", _image_download_note(meta, cfg)
 
         workers = _gallery_download_workers(cfg)
         total_items = len(entries)
