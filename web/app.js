@@ -7980,6 +7980,7 @@ async function init() {
   addUrlRow();
   dlRefresh();
   dlPollLoop();
+  if (typeof mmGalleryBackfillSync === "function") mmGalleryBackfillSync();
   setInterval(updateDlScheduleHint, 30000);
   setInterval(rpRefresh, 2000);
   setStatus("就绪");
@@ -10840,7 +10841,21 @@ async function mmGalleryBackfillPoll() {
     setStatus(CFTI18n.t("models.galleryBackfillFailed", { msg: String((e && e.message) || e) }));
   }
 }
+async function mmGalleryBackfillSync() {
+  try {
+    const raw = await api.call("gallery_backfill_state");
+    const st = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    if (st.running) {
+      mmGalleryBackfillRunning = true;
+      mmGalleryBackfillSetButton();
+      mmGalleryBackfillPoll();
+      return true;
+    }
+  } catch (e) { /* 桌面端未就绪时静默 */ }
+  return false;
+}
 async function mmGalleryBackfill() {
+  if (!mmGalleryBackfillRunning && await mmGalleryBackfillSync()) return;
   if (mmGalleryBackfillRunning) {
     try {
       const raw = await api.call("gallery_backfill_cancel");
