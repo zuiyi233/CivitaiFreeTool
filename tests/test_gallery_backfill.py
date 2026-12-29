@@ -510,9 +510,11 @@ def test_gallery_archive_parallel_download_and_cross_model_dedup(tmp_path):
         assert active["max"] >= 2
         assert progress_calls and progress_calls[-1] == (6, 6)
         assert (dir_a / "model_a_gallery.json").is_file()
+        (dir_b / "model_b_gallery_005.jpg.tmp").write_bytes(b"stale")
         stats_b = a._gallery_archive_run(None, str(model_b.with_suffix("")), "2", "")
         assert stats_b["downloaded"] == 1 and stats_b["duplicate"] == 2 and stats_b["failed"] == 0
         assert len(downloads) == 7
+        assert not (dir_b / "model_b_gallery_005.jpg.tmp").exists()
         assert ((dir_b / "model_b_gallery_005.jpg").read_bytes()
                 == (dir_a / "model_a_gallery_005.jpg").read_bytes())
         manifest_b = json.loads((dir_b / "model_b_gallery.json").read_text(encoding="utf-8"))

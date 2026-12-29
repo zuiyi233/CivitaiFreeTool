@@ -2125,9 +2125,17 @@ class Api(related_api.RelatedApiMixin):
             except OSError:
                 return False
 
+        def drop_tmp(dest):
+            try:
+                if os.path.isfile(dest + ".tmp"):
+                    os.unlink(dest + ".tmp")
+            except OSError:
+                pass
+
         def process(entry, dest):
             if os.path.isfile(dest) and os.path.getsize(dest) > 0:
                 record(entry, dest)
+                drop_tmp(dest)
                 return "exists", ""
             if _is_reparse_path(dest) or os.path.islink(dest):
                 return "skipped", "落点是指向别处的链接，未跟随"
@@ -2146,6 +2154,7 @@ class Api(related_api.RelatedApiMixin):
                 if src and os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dest)):
                     if link_existing(src, dest):
                         record(entry, dest)
+                        drop_tmp(dest)
                         return "duplicate", ""
             if kind == "video":
                 ok = _download_video(entry["url"], dest, timeout=min(180, max(5, int(left))),
