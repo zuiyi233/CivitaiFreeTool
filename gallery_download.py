@@ -19,6 +19,8 @@ import time
 import urllib.error
 import urllib.request
 
+import http_retry
+
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CivitaiFreeTool/1.4"
 CHUNK = 256 * 1024
 READ_CHUNK = 64 * 1024
@@ -32,16 +34,10 @@ RETRY_STATUS = (408, 425, 429, 500, 502, 503, 504)
 
 
 def _retry_after(headers):
-    try:
-        raw = headers.get("Retry-After") if headers is not None else None
-    except Exception:
-        raw = None
-    if not raw:
+    wait = http_retry.retry_after(headers)
+    if wait is None:
         return None
-    try:
-        return max(0.0, min(30.0, float(str(raw).strip())))
-    except (TypeError, ValueError):
-        return None
+    return max(0.0, min(30.0, wait))
 
 
 def _content_range_start(value):
@@ -155,7 +151,7 @@ class SegmentedFetcher(object):
                     resp = opener.open(req, timeout=self.timeout)
                 except urllib.error.HTTPError as exc:
                     errors.append("HTTP %d" % exc.code)
-                    if exc.code in RETRY_STATUS and attempt < self.retries:
+                    if (exc.code in RETRY_STATUS or 500 <= exc.code < 600) and attempt < self.retries:
                         attempt += 1
                         retry_wait = _retry_after(exc.headers)
                         if retry_wait is None:
@@ -168,7 +164,9 @@ class SegmentedFetcher(object):
                             errors.append("HTTP %d" % resp.status)
                             if attempt < self.retries:
                                 attempt += 1
-                                retry_wait = min(8.0, 0.5 * (2 ** attempt))
+                                retry_wait = _retry_after(resp.headers)
+                                if retry_wait is None:
+                                    retry_wait = min(8.0, 0.5 * (2 ** attempt))
                             else:
                                 return False
                         else:

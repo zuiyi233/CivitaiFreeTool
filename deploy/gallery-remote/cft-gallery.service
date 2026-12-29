@@ -1,0 +1,31 @@
+[Unit]
+Description=CivitaiFreeTool Community Gallery Remote Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cft
+Group=cft
+WorkingDirectory=/opt/cft-gallery
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/cft-gallery/cft-gallery-agent --config /opt/cft-gallery/config.json run
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/cft-gallery
+CapabilityBoundingSet=
+LockPersonality=true
+LimitNOFILE=4096
+MemoryMax=2G
+# 24 download workers × up to 16 segment threads each + pool/monitor/main ≈ 410 threads at peak
+TasksMax=1024
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
