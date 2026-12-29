@@ -127,7 +127,7 @@ def test_gallery_backfill_start_runs_and_writes_manifest(tmp_path):
     rows = [{"path": str(m1), "name": "m1"}, {"path": str(m2), "name": "m2"}]
     calls = []
 
-    def fake_archive(task, base, mid, vid, progress=None):
+    def fake_archive(task, base, mid, vid, progress=None, cancel=None):
         calls.append((base, mid, vid))
         Path(base + "_gallery.json").write_text(json.dumps({"total": 1}), encoding="utf-8")
         Path(base + "_gallery_1.jpg").write_bytes(b"img")
@@ -157,7 +157,7 @@ def test_gallery_backfill_start_counts_failures(tmp_path):
     (tmp_path / "m1.civitai.info").write_text(json.dumps({"modelId": 10}), encoding="utf-8")
     rows = [{"path": str(m1), "name": "m1"}]
 
-    def fake_archive(task, base, mid, vid, progress=None):
+    def fake_archive(task, base, mid, vid, progress=None, cancel=None):
         return {"total": 0, "downloaded": 0, "downscaled": 0, "exists": 0,
                 "skipped": 0, "failed": 0, "msg": "empty"}
 
@@ -190,7 +190,7 @@ def test_gallery_backfill_start_rejects_concurrent_run(tmp_path):
     gate = threading.Event()
     entered = threading.Event()
 
-    def fake_archive(task, base, mid, vid, progress=None):
+    def fake_archive(task, base, mid, vid, progress=None, cancel=None):
         entered.set()
         gate.wait(5)
         return {"total": 0, "downloaded": 0, "downscaled": 0, "exists": 0,
@@ -223,7 +223,7 @@ def test_gallery_backfill_cancel_stops_between_targets(tmp_path):
     gate = threading.Event()
     calls = []
 
-    def fake_archive(task, base, mid, vid, progress=None):
+    def fake_archive(task, base, mid, vid, progress=None, cancel=None):
         calls.append(base)
         entered.set()
         gate.wait(5)
@@ -405,11 +405,16 @@ def test_lib_import_testrun_errors(tmp_path):
 # ---------------------------------------------------------------- 并发下载与跨模型去重
 
 def test_gallery_download_workers_clamp():
-    assert webui._gallery_download_workers({}) == 8
-    assert webui._gallery_download_workers({"gallery_download_workers": 99}) == 16
-    assert webui._gallery_download_workers({"gallery_download_workers": 0}) == 8
-    assert webui._gallery_download_workers({"gallery_download_workers": "bad"}) == 8
+    assert webui._gallery_download_workers({}) == 24
+    assert webui._gallery_download_workers({"gallery_download_workers": 999}) == 64
+    assert webui._gallery_download_workers({"gallery_download_workers": 0}) == 24
+    assert webui._gallery_download_workers({"gallery_download_workers": "bad"}) == 24
     assert webui._gallery_download_workers({"gallery_download_workers": 3}) == 3
+    assert webui._gallery_download_connections({}) == 64
+    assert webui._gallery_download_connections({"gallery_download_connections": 999}) == 128
+    assert webui._gallery_download_connections({"gallery_download_connections": 1}) == 4
+    assert webui._gallery_download_connections({"gallery_download_connections": "bad"}) == 64
+    assert webui._gallery_download_connections({"gallery_download_connections": 32}) == 32
 
 
 def test_gallery_index_helpers(tmp_path):

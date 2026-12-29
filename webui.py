@@ -527,13 +527,23 @@ def _video_cap_bytes(cfg):
 
 
 def _gallery_download_workers(cfg):
-    """社区 Gallery 单模型并发下载数（config.gallery_download_workers，默认 8，1–16）。
-    C 站 CDN 单连接只有 ~85KB/s，并发多条流才跑得起来。"""
+    """社区 Gallery 同时下载的条目数（config.gallery_download_workers，默认 24，1–64）。"""
     try:
-        n = int((cfg or {}).get("gallery_download_workers", 8) or 8)
+        n = int((cfg or {}).get("gallery_download_workers", 24) or 24)
     except (TypeError, ValueError, OverflowError):
-        n = 8
-    return max(1, min(16, n))
+        n = 24
+    return max(1, min(64, n))
+
+
+def _gallery_download_connections(cfg):
+    """社区 Gallery 全局连接预算（config.gallery_download_connections，默认 64，4–128）。
+    单文件多 Range 连接（IDM 风格）+ 多条目并发共享这一份预算；实测 64 条约 13–18MB/s，
+    128 条时代理/CDN 开始断流，默认 64。"""
+    try:
+        n = int((cfg or {}).get("gallery_download_connections", 64) or 64)
+    except (TypeError, ValueError, OverflowError):
+        n = 64
+    return max(4, min(128, n))
 
 
 def _gallery_manifest_files(root):
@@ -2039,9 +2049,10 @@ class Api(related_api.RelatedApiMixin):
                 gallery_archive.save_index(self._gallery_index_path(), idx)
             return idx
 
-    def _gallery_archive_run(self, task, base, model_id, version_id, progress=None):
-        """社区 Gallery 归档执行体：抓取 → 并行下载/去重（同窝）→ 写 `<主干>_gallery.json`。"""
+    def _gallery_archive_run(self, task, base, model_id, version_id, progress=None, cancel=None):
+        """社区 Gallery 归档执行体：抓取 → 并行分段下载/去重（同窝）→ 写 `<主干>_gallery.json`。"""
         import gallery_archive
+        import gallery_download
         cfg = self.cfg or {}
         stats = {"total": 0, "downloaded": 0, "exists": 0, "failed": 0, "skipped": 0,
                  "downscaled": 0, "duplicate": 0, "authors": 0, "msg": ""}
@@ -2101,6 +2112,8 @@ class Api(related_api.RelatedApiMixin):
         index_data = self._gallery_archive_index()
         index_lock = self._gallery_index_lock
         dirty = [False]
+        fetcher = gallery_download.get_fetcher(_gallery_download_connections(cfg))
+        opener = civitai_api.build_opener(proxy, verify)
 
         def record(entry, dest):
             try:
@@ -2133,6 +2146,8 @@ class Api(related_api.RelatedApiMixin):
                 pass
 
         def process(entry, dest):
+            if cancel is not None and cancel.is_set():
+                return "skipped", "已取消"
             if os.path.isfile(dest) and os.path.getsize(dest) > 0:
                 record(entry, dest)
                 drop_tmp(dest)
@@ -2157,35 +2172,45 @@ class Api(related_api.RelatedApiMixin):
                         drop_tmp(dest)
                         return "duplicate", ""
             if kind == "video":
-                ok = _download_video(entry["url"], dest, timeout=min(180, max(5, int(left))),
-                                     proxy=proxy, verify=verify, max_bytes=_video_cap_bytes(cfg),
-                                     deadline=deadline)
+                cap = _video_cap_bytes(cfg)
+                res = fetcher.fetch(
+                    opener, entry["url"], dest,
+                    headers={"User-Agent": gallery_download.UA, "Referer": "https://civitai.com/"},
+                    max_bytes=cap, deadline=deadline, cancel=cancel,
+                    size_hint=int(entry.get("size") or 0),
+                    fallback=lambda: _download_video(
+                        entry["url"], dest, timeout=min(180, max(5, int(left))),
+                        proxy=proxy, verify=verify, max_bytes=cap, deadline=deadline))
+                if res.get("ok"):
+                    record(entry, dest)
+                    return "downloaded", ""
+                if res.get("reason") == "canceled":
+                    return "skipped", "已取消"
+                return "failed", ("视频下载失败（可能超过单条上限 %dMB）"
+                                  % max(1, cap // (1024 * 1024)))
+            with fetcher.slot():
+                meta = {}
+                ok = _download_image_limited(entry["url"], dest, timeout=min(60, max(5, int(left))),
+                                             proxy=proxy, verify=verify,
+                                             max_bytes=_image_cap_bytes(cfg),
+                                             deadline=deadline, meta=meta)
                 if ok:
                     record(entry, dest)
                     return "downloaded", ""
-                return "failed", ("视频下载失败（可能超过单条上限 %dMB）"
-                                  % max(1, _video_cap_bytes(cfg) // (1024 * 1024)))
-            meta = {}
-            ok = _download_image_limited(entry["url"], dest, timeout=min(60, max(5, int(left))),
-                                         proxy=proxy, verify=verify, max_bytes=_image_cap_bytes(cfg),
-                                         deadline=deadline, meta=meta)
-            if ok:
-                record(entry, dest)
-                return "downloaded", ""
-            if meta.get("reason") == "too_large":
-                tier_url = _image_display_fallback(entry["url"], cfg)
-                if tier_url and tier_url != entry["url"]:
-                    meta2 = {}
-                    ok = _download_image_limited(
-                        tier_url, dest, timeout=min(60, max(5, int(left))), proxy=proxy,
-                        verify=verify, max_bytes=_image_cap_bytes(cfg), deadline=deadline,
-                        meta=meta2)
-                    if ok:
-                        record(entry, dest)
-                        return "downscaled", ""
-                    return "failed", "原图超过体积上限，显示档也没取到"
-                return "failed", "原图超过体积上限，且无法改用显示档"
-            return "failed", _image_download_note(meta, cfg)
+                if meta.get("reason") == "too_large":
+                    tier_url = _image_display_fallback(entry["url"], cfg)
+                    if tier_url and tier_url != entry["url"]:
+                        meta2 = {}
+                        ok = _download_image_limited(
+                            tier_url, dest, timeout=min(60, max(5, int(left))), proxy=proxy,
+                            verify=verify, max_bytes=_image_cap_bytes(cfg), deadline=deadline,
+                            meta=meta2)
+                        if ok:
+                            record(entry, dest)
+                            return "downscaled", ""
+                        return "failed", "原图超过体积上限，显示档也没取到"
+                    return "failed", "原图超过体积上限，且无法改用显示档"
+                return "failed", _image_download_note(meta, cfg)
 
         workers = _gallery_download_workers(cfg)
         total_items = len(entries)
@@ -2235,6 +2260,9 @@ class Api(related_api.RelatedApiMixin):
         if dirty[0]:
             with index_lock:
                 gallery_archive.save_index(self._gallery_index_path(), index_data)
+        if cancel is not None and cancel.is_set():
+            stats["msg"] = "已取消（本轮未写清单，下次补抓从缺失条目继续）"
+            return stats
         manifest = gallery_archive.build_manifest(
             model_id, version_id, authors=gallery.get("authors") or [], items=entries,
             top_authors=top_authors, per_author=per_author, browsing_level=browsing_level,
@@ -2399,7 +2427,11 @@ class Api(related_api.RelatedApiMixin):
                     try:
                         with self._GALLERY_GATE:
                             stats = self._gallery_archive_run(None, base, mid, vid,
-                                                              progress=on_progress)
+                                                              progress=on_progress,
+                                                              cancel=reg["cancel"])
+                        if reg["cancel"].is_set() and not os.path.isfile(base + "_gallery.json"):
+                            st["msg"] = "已取消（完成 %d/%d）" % (idx - 1, len(targets))
+                            break
                         landed = (int(stats.get("downloaded") or 0)
                                   + int(stats.get("downscaled") or 0)
                                   + int(stats.get("exists") or 0)
