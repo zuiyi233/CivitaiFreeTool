@@ -40,7 +40,7 @@ python scripts/symbol-map.py --audit    # 候选符号排名，给人工挑选�
 | Python 引用方文件（含 tests/scripts/skills） | 371 |
 | JS 文件（TypeScript AST） | 110 |
 | CSS / HTML 文件 | 55 / 8 |
-| 模块级符号总数 | 2920 |
+| 模块级符号总数 | 2923 |
 | 表内条目（人工判据） | 43 |
 | 手工镜像组 | 12（其中 ⚠ 1 组，断裂/漂移 0 组，未验 0 组） |
 | 第八节自动索引行 | 70 |
@@ -334,7 +334,7 @@ python scripts/symbol-map.py --audit    # 候选符号排名，给人工挑选�
 | LEGACY_DIR_SUFFIX | example_media.py | 29-29 | `media_cache.py:147`(orphan_images_dirs)、`model_archive.py:24`、`model_integrity.py:795`(cleanup_plan)、`vision_api.py:401`(_frame_index_of)、`webui.py:475`(_legacy_video_file) | 模块级数据，5 个进口方；改签名/形状要回看这些调用点 |
 | VIDEO_EXTS | example_media.py | 34-34 | `automation_api.py:237`(_countable_frame_rows)、`image_gallery.py:216`、`media_cache.py:134`(orphan_images_dirs)、`model_archive.py:124`(frame_suffixes)、`model_deps.py:23` | 模块级数据，5 个进口方；改签名/形状要回看这些调用点 |
 | frame_name | example_media.py | 44-44 | `model_manager.py:208`(rename_model_bundle)、`tests/test_download_routing.py:1267`(test_enqueue_blocks_too_long_path)、`tests/test_example_media.py:35`(test_frame_name_keeps_two_digit_index_tail)、`vision_api.py:461`(_find_local_frame)、`webui.py:465`(_frame_file) | 函数，5 个进口方；改签名/形状要回看这些调用点 |
-| retry_after | http_retry.py | 51-51 | `civitai_api.py:242`(_request)、`downloader.py:2278`(run)、`gallery_download.py:37`(_retry_after)、`gallery_pipeline.py:188`(_open_with_retry)、`tests/test_http_retry.py:31`(test_retry_after_seconds_and_date) | 函数，5 个进口方；改签名/形状要回看这些调用点 |
+| retry_after | http_retry.py | 51-51 | `civitai_api.py:242`(_request)、`downloader.py:2278`(run)、`gallery_download.py:39`(_retry_after)、`gallery_pipeline.py:188`(_open_with_retry)、`tests/test_http_retry.py:31`(test_retry_after_seconds_and_date) | 函数，5 个进口方；改签名/形状要回看这些调用点 |
 | open_exclusive_tmp | image_gallery.py | 288-288 | `gallery_pipeline.py:232`(download_image_limited)、`gui.py:2348`(_download_image)、`tests/test_video_thumb.py:96`(test_tmp_goes_through_the_shared_exclusive_helper)、`video_thumb.py:190`(_write_atomic)、`webui.py:376`(_download_video) | 函数，5 个进口方；改签名/形状要回看这些调用点 |
 | read_bytes | image_gallery.py | 614-614 | `tests/test_gallery_cache_favorites.py:23`(test_original_and_preview_survive_offline_restart)、`tests/test_gallery_display_tier.py:68`(test_video_bytes_never_enter_pil_path)、`tests/test_image_gallery.py:72`(test_original_bytes_preserved_and_preview_does_not_write)、`tests/test_v314_repairs.py:16`(test_default_cache_reuse_and_set_cover)、`webui.py:6046`(save_gallery_image) | 函数，5 个进口方；改签名/形状要回看这些调用点 |
 | match_ref | model_deps.py | 266-266 | `model_usage.py:314`(build_report)、`tests/test_model_deps.py:56`(test_exact_name_stem_and_sidecar_hash)、`tests/test_name_alias.py:119`(test_english_reference_hits_renamed_chinese_file)、`webui.py:12061`(library_dependency_report)、`workflow_env_lock.py:329`(diff_lock) | 函数，5 个进口方；改签名/形状要回看这些调用点 |
@@ -350,7 +350,7 @@ python scripts/symbol-map.py --audit    # 候选符号排名，给人工挑选�
 | STATE_FILES | app_state.py | 30-30 | `state_schema.py:22`、`tests/test_browser_ext_state.py:308`(test_history_file_is_in_backup_and_migration_lists)、`tests/test_state_schema.py:35`(test_manifest_covers_all_non_secret_state_files)、`webui.py:2974`(storage_report) | 模块级数据，4 个进口方；改签名/形状要回看这些调用点 |
 | audit | app_state.py | 216-216 | `backup_health.py:237`(health_report)、`diagnostics.py:129`(build_support_package)、`tests/test_app_state.py:89`(test_audit_reports_valid_corrupt_and_recoverable)、`webui.py:2626`(app_state_audit) | 函数，4 个进口方；改签名/形状要回看这些调用点 |
 
-共扫描模块级符号 2920 个，其中 541 个有 ≥2 个进口方，表里列出前 70 个。
+共扫描模块级符号 2923 个，其中 541 个有 ≥2 个进口方，表里列出前 70 个。
 
 ## 解析限制
 

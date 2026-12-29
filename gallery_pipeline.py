@@ -548,8 +548,11 @@ def run_archive(cfg, target_dir, trunk, model_id, version_id,
                 return "downloaded", ""
             if res.get("reason") == "canceled":
                 return "skipped", "已取消"
-            return "failed", ("视频下载失败（可能超过单条上限 %dMB）"
-                              % max(1, cap // (1024 * 1024)))
+            if res.get("reason") == "too_large":
+                return "failed", ("视频超过单条上限 %dMB"
+                                  % max(1, cap // (1024 * 1024)))
+            detail = str(res.get("error") or "").strip()[:80]
+            return "failed", ("视频下载失败：%s" % detail) if detail else "视频下载失败"
         img_cap = image_cap_bytes(cfg)
 
         def fetch_image_single(url, timeout, meta):

@@ -30,6 +30,8 @@ DEFAULT_SEGMENT_MIN = 2 * 1024 * 1024
 DEFAULT_MAX_SEGMENTS = 16
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_RETRIES = 3
+MAX_STALL_RECONNECTS = 20
+STALL_RECONNECT_DELAY = 0.05
 RETRY_STATUS = (408, 425, 429, 500, 502, 503, 504)
 
 
@@ -38,6 +40,16 @@ def _retry_after(headers):
     if wait is None:
         return None
     return max(0.0, min(30.0, wait))
+
+
+def _is_stall_error(exc):
+    """轮询超时会让 socket 读对象失效（后续读抛 OSError / SSLWantReadError），统一当作可续传断流。"""
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, OSError):
+        text = str(exc).lower()
+        return "timed out" in text or "did not complete" in text
+    return False
 
 
 def _content_range_start(value):
@@ -135,6 +147,8 @@ class SegmentedFetcher(object):
                 pass
             have = 0
         attempt = 0
+        stalls = 0
+        last_progress = time.monotonic()
         while have < expected:
             if cancel is not None and cancel.is_set():
                 return False
@@ -175,7 +189,7 @@ class SegmentedFetcher(object):
                                 errors.append("Content-Range 与分段起点不一致")
                                 return False
                             self._set_poll_timeout(resp)
-                            last_data = time.monotonic()
+                            stalled = False
                             with open(path, "ab" if have else "wb") as fh:
                                 while have < expected:
                                     if cancel is not None and cancel.is_set():
@@ -185,16 +199,25 @@ class SegmentedFetcher(object):
                                         return False
                                     try:
                                         chunk = resp.read1(min(READ_CHUNK, expected - have))
-                                    except TimeoutError:
-                                        if time.monotonic() - last_data > self.timeout:
+                                    except Exception as exc:
+                                        if not _is_stall_error(exc):
                                             raise
-                                        continue
+                                        if time.monotonic() - last_progress > self.timeout:
+                                            raise TimeoutError("读取超时")
+                                        stalled = True
+                                        break
                                     if not chunk:
                                         break
-                                    last_data = time.monotonic()
+                                    last_progress = time.monotonic()
                                     fh.write(chunk)
                                     have += len(chunk)
-                            if have < expected:
+                            if stalled and have < expected:
+                                stalls += 1
+                                if stalls > MAX_STALL_RECONNECTS:
+                                    errors.append("连接多次超时")
+                                    return False
+                                retry_wait = STALL_RECONNECT_DELAY
+                            elif have < expected:
                                 errors.append("分段提前结束（%d/%d 字节）" % (have, expected))
                                 attempt += 1
                                 if attempt > self.retries:
@@ -278,29 +301,91 @@ class SegmentedFetcher(object):
         if not self._acquire(cancel):
             return {"ok": False, "reason": "canceled", "bytes": 0, "segments": 1, "error": "已取消"}
         try:
-            req = urllib.request.Request(url, headers=headers)
-            with opener.open(req, timeout=self.timeout) as resp, open(tmp, "wb") as fh:
-                self._set_poll_timeout(resp)
-                got = 0
-                last_data = time.monotonic()
-                while True:
-                    if cancel is not None and cancel.is_set():
-                        raise InterruptedError("canceled")
-                    if deadline is not None and time.monotonic() > deadline:
-                        raise TimeoutError("超时")
-                    try:
-                        chunk = resp.read1(READ_CHUNK)
-                    except TimeoutError:
-                        if time.monotonic() - last_data > self.timeout:
-                            raise TimeoutError("超时")
-                        continue
-                    if not chunk:
-                        break
-                    last_data = time.monotonic()
-                    got += len(chunk)
-                    if max_bytes and got > max_bytes:
-                        raise ValueError("too_large")
-                    fh.write(chunk)
+            got = 0
+            attempt = 0
+            stalls = 0
+            last_progress = time.monotonic()
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError("canceled")
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("超时")
+                req_headers = dict(headers)
+                if got > 0:
+                    req_headers["Range"] = "bytes=%d-" % got
+                req = urllib.request.Request(url, headers=req_headers)
+                stalled = False
+                expected_total = 0
+                retry_wait = None
+                try:
+                    resp = opener.open(req, timeout=self.timeout)
+                    with resp:
+                        status = int(getattr(resp, "status", 200) or 200)
+                        try:
+                            clen = int(resp.headers.get("Content-Length") or 0)
+                        except (TypeError, ValueError):
+                            clen = 0
+                        if status == 206:
+                            parsed = _content_range_start(resp.headers.get("Content-Range"))
+                            if not parsed:
+                                raise IOError("Content-Range 缺失")
+                            if got > 0 and parsed[0] != got:
+                                raise IOError("Content-Range 与续传起点不一致")
+                            expected_total = parsed[2]
+                        elif status == 200:
+                            if got > 0:
+                                got = 0
+                            expected_total = clen if clen > 0 else 0
+                        else:
+                            raise IOError("HTTP %d" % status)
+                        self._set_poll_timeout(resp)
+                        with open(tmp, "ab" if got else "wb") as fh:
+                            while True:
+                                if cancel is not None and cancel.is_set():
+                                    raise InterruptedError("canceled")
+                                if deadline is not None and time.monotonic() > deadline:
+                                    raise TimeoutError("超时")
+                                try:
+                                    chunk = resp.read1(READ_CHUNK)
+                                except Exception as exc:
+                                    if not _is_stall_error(exc):
+                                        raise
+                                    if time.monotonic() - last_progress > self.timeout:
+                                        raise TimeoutError("超时")
+                                    stalled = True
+                                    break
+                                if not chunk:
+                                    break
+                                last_progress = time.monotonic()
+                                got += len(chunk)
+                                if max_bytes and got > max_bytes:
+                                    raise ValueError("too_large")
+                                fh.write(chunk)
+                except (ValueError, InterruptedError):
+                    raise
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in RETRY_STATUS and not (500 <= exc.code < 600):
+                        raise
+                    attempt += 1
+                    if attempt > self.retries:
+                        raise
+                    retry_wait = _retry_after(exc.headers)
+                    if retry_wait is None:
+                        retry_wait = min(8.0, 0.5 * (2 ** attempt))
+                except Exception as exc:
+                    attempt += 1
+                    if attempt > self.retries:
+                        raise
+                    retry_wait = min(8.0, 0.5 * (2 ** attempt))
+                if retry_wait is not None:
+                    self._sleep(retry_wait, cancel)
+                    continue
+                if not stalled and (expected_total == 0 or got >= expected_total):
+                    break
+                stalls += 1
+                if stalls > MAX_STALL_RECONNECTS:
+                    raise TimeoutError("连接多次超时")
+                self._sleep(STALL_RECONNECT_DELAY, cancel)
             if got < 1024:
                 raise IOError("内容过小")
             os.replace(tmp, dest)

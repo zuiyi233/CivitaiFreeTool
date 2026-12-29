@@ -27,6 +27,7 @@ class RangeHandler(BaseHTTPRequestHandler):
     fail_first = 0
     slow = False
     stall = False
+    cut_first = 0
     requests = []
     lock = threading.Lock()
 
@@ -72,7 +73,21 @@ class RangeHandler(BaseHTTPRequestHandler):
             self._write(cls.data)
 
     def _write(self, chunk):
-        if type(self).stall:
+        cls = type(self)
+        if cls.cut_first > 0 and len(chunk) > 65536:
+            with cls.lock:
+                cut = cls.cut_first > 0
+                if cut:
+                    cls.cut_first -= 1
+            if cut:
+                try:
+                    self.wfile.write(chunk[:32768])
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.6)
+                return
+        if cls.stall:
             time.sleep(10)
             return
         if type(self).slow:
@@ -104,6 +119,7 @@ def server():
     RangeHandler.fail_first = 0
     RangeHandler.slow = False
     RangeHandler.stall = False
+    RangeHandler.cut_first = 0
     RangeHandler.requests = []
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -290,6 +306,41 @@ def test_stalled_read_times_out_and_cleans_up(server, tmp_path):
     res = make_fetcher(timeout=1.0, retries=1).fetch(opener(), server, str(dest))
     assert not res["ok"] and res["reason"] == "failed"
     assert leftovers(dest) == []
+
+
+def test_poll_timeout_reconnects_and_resumes_segments(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(gallery_download, "POLL_TIMEOUT", 0.05)
+    RangeHandler.cut_first = 4
+    dest = tmp_path / "resume.mp4"
+    res = make_fetcher(timeout=5.0, retries=1).fetch(opener(), server, str(dest))
+    assert res["ok"], res
+    assert dest.read_bytes() == DATA
+    assert leftovers(dest) == []
+    gets = [rng for cmd, rng in RangeHandler.requests if cmd == "GET" and rng]
+    assert len(gets) >= 8
+
+
+def test_single_stream_resumes_after_poll_timeout(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(gallery_download, "POLL_TIMEOUT", 0.05)
+    RangeHandler.cut_first = 1
+    dest = tmp_path / "single.mp4"
+    res = make_fetcher(timeout=5.0)._single_stream(
+        opener(), server, str(dest), {"User-Agent": "test"}, 0, None, None)
+    assert res["ok"], res
+    assert dest.read_bytes() == DATA
+    gets = [rng for cmd, rng in RangeHandler.requests if cmd == "GET"]
+    assert gets[0] is None and gets[1] == "bytes=32768-"
+
+
+def test_single_stream_restarts_when_server_ignores_range(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(gallery_download, "POLL_TIMEOUT", 0.05)
+    RangeHandler.range_enabled = False
+    RangeHandler.cut_first = 1
+    dest = tmp_path / "single-restart.mp4"
+    res = make_fetcher(timeout=5.0)._single_stream(
+        opener(), server, str(dest), {"User-Agent": "test"}, 0, None, None)
+    assert res["ok"], res
+    assert dest.read_bytes() == DATA
 
 
 def test_get_fetcher_is_shared_per_budget():
