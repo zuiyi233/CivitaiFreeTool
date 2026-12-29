@@ -16,7 +16,7 @@ JSON_NAMES = ('user_config.json','download_tasks.json','download_history.json','
               'jobs.json','repair_sessions.json','storage_move_journal.json',
               'operation_journal.json','saved_searches.json','recent_searches.json',
               'comfy_install_journal.json','app_trash.json','state_schema.json',
-              'storage_history.json')
+              'storage_history.json','gallery_archive_index.json')
 DATA_NAMES = tuple(name+suffix for name in JSON_NAMES for suffix in ('','.bak')) + (
     'history_assets','detail_thumb_cache','gallery_cache','error.log',
     'job_engine.sqlite3','job_engine.sqlite3-wal','job_engine.sqlite3-shm',

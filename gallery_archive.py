@@ -7,7 +7,9 @@
 本模块只做纯逻辑：tRPC 查询、分页收集作者、条目归一化、命名与 manifest 结构；
 下载与落盘守卫在 webui.Api._gallery_archive_run（复用现有下载助手与守卫）。
 """
+import json
 import os
+import re
 import time
 import urllib.parse
 
@@ -292,3 +294,127 @@ def build_manifest(model_id, version_id="", authors=None, items=None, fetched_at
         "authors": list(authors or []),
         "items": list(items or []),
     }
+
+
+# ---------------------------------------------------------------- 跨模型去重索引
+# 同一张图/同一个视频常出现在多个模型的社区 Gallery 里（同一 C 站 image id，或同一媒体 uuid）。
+# 索引记录「id / uuid → 已落盘的本地文件」，归档时命中就硬链接/复制过去，不再重复下载。
+
+INDEX_VERSION = 1
+_URL_UUID_RE = re.compile(r"image\.civitai\.com/[^/]+/([0-9a-fA-F-]{36})/")
+
+
+def media_uuid(url):
+    """CDN 直链里的媒体 uuid（同一媒体文件在不同模型下的直链 uuid 相同）。"""
+    m = _URL_UUID_RE.search(str(url or ""))
+    return m.group(1).lower() if m else ""
+
+
+def item_keys(item):
+    """条目的去重键：C 站 image id（主）+ 媒体 uuid（兜底）。"""
+    item = item if isinstance(item, dict) else {}
+    keys = []
+    image_id = item.get("id")
+    if image_id is not None and str(image_id).strip():
+        keys.append("id:" + str(image_id).strip())
+    uuid = media_uuid(item.get("url"))
+    if uuid:
+        keys.append("uuid:" + uuid)
+    return keys
+
+
+def new_index():
+    return {"v": INDEX_VERSION, "items": {}}
+
+
+def load_index(path):
+    """读去重索引；缺失/损坏回空索引（索引只是加速缓存，丢了最多多下一次）。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return new_index()
+    if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
+        return new_index()
+    data["v"] = INDEX_VERSION
+    return data
+
+
+def save_index(path, index):
+    """原子落盘（同目录 .tmp + os.replace）。"""
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(index, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def index_lookup(index, item):
+    """按 id / uuid 查已落盘副本；文件不在了就当没命中。"""
+    items = (index or {}).get("items") or {}
+    for key in item_keys(item):
+        hit = items.get(key)
+        if not isinstance(hit, dict):
+            continue
+        path = str(hit.get("path") or "")
+        if not path:
+            continue
+        try:
+            ok = os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            ok = False
+        if ok:
+            return hit
+    return None
+
+
+def index_record(index, item, path, size=0):
+    """记录已落盘副本（id / uuid 两个键都写）。返回写入的条目。"""
+    items = index.setdefault("items", {})
+    entry = {"path": os.path.abspath(str(path)), "size": int(size or 0),
+             "type": str((item or {}).get("type") or "image"),
+             "url": str((item or {}).get("url") or ""), "at": time.time()}
+    for key in item_keys(item):
+        items[key] = entry
+    return entry
+
+
+def seed_index_from_manifest(index, manifest_path):
+    """把已有 `_gallery.json` 里落盘过的条目补进索引（老归档也能被去重命中）。返回新增条数。"""
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(manifest, dict):
+        return 0
+    directory = os.path.dirname(os.path.abspath(manifest_path))
+    added = 0
+    for item in manifest.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("status") not in ("downloaded", "downscaled", "exists", "duplicate"):
+            continue
+        name = str(item.get("file") or "")
+        if not name:
+            continue
+        fp = os.path.join(directory, name)
+        try:
+            size = os.path.getsize(fp)
+        except OSError:
+            continue
+        if size <= 0:
+            continue
+        before = len(index.setdefault("items", {}))
+        index_record(index, item, fp, size)
+        if len(index["items"]) > before:
+            added += 1
+    return added

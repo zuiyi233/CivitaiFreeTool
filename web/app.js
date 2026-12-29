@@ -10827,7 +10827,7 @@ async function mmGalleryBackfillPoll() {
       mmGalleryBackfillSetButton();
       setStatus(CFTI18n.t("models.galleryBackfillProgress", {
         done: st.done || 0, total: st.total || 0, ok: st.succeeded || 0, failed: st.failed || 0,
-        current: st.current ? " · " + st.current : "",
+        current: st.current ? " · " + st.current + (st.detail ? "（" + st.detail + "）" : "") : "",
       }));
       mmGalleryBackfillTimer = setTimeout(mmGalleryBackfillPoll, 1200);
       return;

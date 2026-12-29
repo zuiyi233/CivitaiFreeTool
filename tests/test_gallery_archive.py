@@ -6,7 +6,9 @@
 """
 import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -175,6 +177,15 @@ def test_gallery_filename_and_manifest_shape():
 
 
 # ---------------------------------------------------------------- webui 接入
+
+@pytest.fixture(autouse=True)
+def _isolated_app_dir(monkeypatch):
+    """去重索引落盘在 config.APP_DIR：每个用例用独立目录，不写仓库根也不串用例。"""
+    app = tempfile.mkdtemp(prefix="cft-gallery-app-")
+    monkeypatch.setattr(config, "APP_DIR", app)
+    yield app
+    shutil.rmtree(app, ignore_errors=True)
+
 
 def make_api(cfg=None, client=None):
     a = webui.Api.__new__(webui.Api)

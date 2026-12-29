@@ -526,6 +526,29 @@ def _video_cap_bytes(cfg):
     return image_gallery.video_limit_bytes(cfg or {})
 
 
+def _gallery_download_workers(cfg):
+    """社区 Gallery 单模型并发下载数（config.gallery_download_workers，默认 8，1–16）。
+    C 站 CDN 单连接只有 ~85KB/s，并发多条流才跑得起来。"""
+    try:
+        n = int((cfg or {}).get("gallery_download_workers", 8) or 8)
+    except (TypeError, ValueError, OverflowError):
+        n = 8
+    return max(1, min(16, n))
+
+
+def _gallery_manifest_files(root):
+    """模型根下所有 `<主干>_gallery.json` 清单（去重索引补种用）。"""
+    out = []
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                if name.endswith("_gallery.json"):
+                    out.append(os.path.join(dirpath, name))
+    except OSError:
+        return out
+    return out
+
+
 _THUMB_SIZE_MIN, _THUMB_SIZE_MAX = 64, 1024
 
 
@@ -1991,12 +2014,37 @@ class Api(related_api.RelatedApiMixin):
         threading.Thread(target=_run, daemon=True).start()
         return {"ok": True, "started": True}
 
-    def _gallery_archive_run(self, task, base, model_id, version_id):
-        """社区 Gallery 归档执行体：抓取 → 逐条下载（同窝）→ 写 `<主干>_gallery.json`。"""
+    def _gallery_index_path(self):
+        return os.path.join(config.APP_DIR, "gallery_archive_index.json")
+
+    def _gallery_archive_index(self):
+        """跨模型 Gallery 去重索引（懒建；首次从已有 `_gallery.json` 补种）。"""
+        lock = getattr(self, "_gallery_index_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._gallery_index_lock = lock
+        with lock:
+            idx = getattr(self, "_gallery_index", None)
+            if idx is not None:
+                return idx
+            import gallery_archive
+            idx = gallery_archive.load_index(self._gallery_index_path())
+            seeded = False
+            for root in self._models_roots():
+                for manifest in _gallery_manifest_files(root):
+                    if gallery_archive.seed_index_from_manifest(idx, manifest):
+                        seeded = True
+            self._gallery_index = idx
+            if seeded:
+                gallery_archive.save_index(self._gallery_index_path(), idx)
+            return idx
+
+    def _gallery_archive_run(self, task, base, model_id, version_id, progress=None):
+        """社区 Gallery 归档执行体：抓取 → 并行下载/去重（同窝）→ 写 `<主干>_gallery.json`。"""
         import gallery_archive
         cfg = self.cfg or {}
         stats = {"total": 0, "downloaded": 0, "exists": 0, "failed": 0, "skipped": 0,
-                 "downscaled": 0, "authors": 0, "msg": ""}
+                 "downscaled": 0, "duplicate": 0, "authors": 0, "msg": ""}
         target_dir = os.path.dirname(os.path.abspath(base))
         if not _fill_root_writable(target_dir):
             stats["msg"] = "模型目录不可写，或是指向别处的链接，已跳过社区 Gallery"
@@ -2049,71 +2097,135 @@ class Api(related_api.RelatedApiMixin):
             entry["status"] = "pending"
             entry["error"] = ""
             entries.append(entry)
+
+        index_data = self._gallery_archive_index()
+        index_lock = self._gallery_index_lock
+        dirty = [False]
+
+        def record(entry, dest):
+            try:
+                size = os.path.getsize(dest)
+            except OSError:
+                size = 0
+            if size <= 0:
+                return
+            with index_lock:
+                gallery_archive.index_record(index_data, entry, dest, size)
+            dirty[0] = True
+
+        def link_existing(src, dst):
+            try:
+                os.link(src, dst)
+                return True
+            except OSError:
+                pass
+            try:
+                shutil.copy2(src, dst)
+                return True
+            except OSError:
+                return False
+
+        def process(entry, dest):
             if os.path.isfile(dest) and os.path.getsize(dest) > 0:
-                entry["status"] = "exists"
-                stats["exists"] += 1
-                continue
+                record(entry, dest)
+                return "exists", ""
             if _is_reparse_path(dest) or os.path.islink(dest):
-                entry["status"] = "skipped"
-                entry["error"] = "落点是指向别处的链接，未跟随"
-                stats["skipped"] += 1
-                continue
+                return "skipped", "落点是指向别处的链接，未跟随"
             left = deadline - time.monotonic()
             if left <= 1:
-                entry["status"] = "timeout"
-                entry["error"] = "超出总时限 %ds，未下载" % int(self._GALLERY_TOTAL_BUDGET_S)
-                stats["skipped"] += 1
-                continue
+                return "timeout", "超出总时限 %ds，未下载" % int(self._GALLERY_TOTAL_BUDGET_S)
+            kind = entry.get("type") or "image"
             enough, note = _fill_free_space_ok(
                 target_dir, cfg, "video" if kind == "video" else "image")
             if not enough:
-                entry["status"] = "skipped"
-                entry["error"] = note
-                stats["skipped"] += 1
-                continue
+                return "skipped", note
+            with index_lock:
+                hit = gallery_archive.index_lookup(index_data, entry)
+            if hit:
+                src = str(hit.get("path") or "")
+                if src and os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dest)):
+                    if link_existing(src, dest):
+                        record(entry, dest)
+                        return "duplicate", ""
             if kind == "video":
-                ok = _download_video(item["url"], dest, timeout=min(180, max(5, int(left))),
+                ok = _download_video(entry["url"], dest, timeout=min(180, max(5, int(left))),
                                      proxy=proxy, verify=verify, max_bytes=_video_cap_bytes(cfg),
                                      deadline=deadline)
                 if ok:
-                    entry["status"] = "downloaded"
-                    stats["downloaded"] += 1
-                else:
-                    entry["status"] = "failed"
-                    entry["error"] = ("视频下载失败（可能超过单条上限 %dMB）"
-                                      % max(1, _video_cap_bytes(cfg) // (1024 * 1024)))
-                    stats["failed"] += 1
-                continue
+                    record(entry, dest)
+                    return "downloaded", ""
+                return "failed", ("视频下载失败（可能超过单条上限 %dMB）"
+                                  % max(1, _video_cap_bytes(cfg) // (1024 * 1024)))
             meta = {}
-            ok = _download_image_limited(item["url"], dest, timeout=min(60, max(5, int(left))),
+            ok = _download_image_limited(entry["url"], dest, timeout=min(60, max(5, int(left))),
                                          proxy=proxy, verify=verify, max_bytes=_image_cap_bytes(cfg),
                                          deadline=deadline, meta=meta)
             if ok:
-                entry["status"] = "downloaded"
-                stats["downloaded"] += 1
-            elif meta.get("reason") == "too_large":
-                tier_url = _image_display_fallback(item["url"], cfg)
-                if tier_url and tier_url != item["url"]:
+                record(entry, dest)
+                return "downloaded", ""
+            if meta.get("reason") == "too_large":
+                tier_url = _image_display_fallback(entry["url"], cfg)
+                if tier_url and tier_url != entry["url"]:
                     meta2 = {}
                     ok = _download_image_limited(
                         tier_url, dest, timeout=min(60, max(5, int(left))), proxy=proxy,
                         verify=verify, max_bytes=_image_cap_bytes(cfg), deadline=deadline,
                         meta=meta2)
                     if ok:
-                        entry["status"] = "downscaled"
-                        stats["downscaled"] += 1
-                    else:
-                        entry["status"] = "failed"
-                        entry["error"] = "原图超过体积上限，显示档也没取到"
-                        stats["failed"] += 1
-                else:
-                    entry["status"] = "failed"
-                    entry["error"] = "原图超过体积上限，且无法改用显示档"
-                    stats["failed"] += 1
+                        record(entry, dest)
+                        return "downscaled", ""
+                    return "failed", "原图超过体积上限，显示档也没取到"
+                return "failed", "原图超过体积上限，且无法改用显示档"
+            return "failed", _image_download_note(meta, cfg)
+
+        workers = _gallery_download_workers(cfg)
+        total_items = len(entries)
+        done_items = 0
+
+        def report(entry):
+            nonlocal done_items
+            done_items += 1
+            if progress is not None:
+                try:
+                    progress(done_items, total_items, entry.get("file") or "")
+                except Exception:
+                    pass
+
+        if total_items and workers > 1:
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(workers, total_items),
+                    thread_name_prefix="cft-gallery") as pool:
+                pending = {pool.submit(process, entry,
+                                       os.path.join(target_dir, entry["file"])): entry
+                           for entry in entries}
+                for fut in concurrent.futures.as_completed(pending):
+                    entry = pending[fut]
+                    try:
+                        entry["status"], entry["error"] = fut.result()
+                    except Exception as exc:
+                        entry["status"], entry["error"] = "failed", str(exc)[:120]
+                    report(entry)
+        else:
+            for entry in entries:
+                try:
+                    entry["status"], entry["error"] = process(
+                        entry, os.path.join(target_dir, entry["file"]))
+                except Exception as exc:
+                    entry["status"], entry["error"] = "failed", str(exc)[:120]
+                report(entry)
+
+        for entry in entries:
+            status = entry.get("status")
+            if status in ("downloaded", "downscaled", "exists", "duplicate"):
+                stats[status] += 1
+            elif status in ("skipped", "timeout"):
+                stats["skipped"] += 1
             else:
-                entry["status"] = "failed"
-                entry["error"] = _image_download_note(meta, cfg)
                 stats["failed"] += 1
+        if dirty[0]:
+            with index_lock:
+                gallery_archive.save_index(self._gallery_index_path(), index_data)
         manifest = gallery_archive.build_manifest(
             model_id, version_id, authors=gallery.get("authors") or [], items=entries,
             top_authors=top_authors, per_author=per_author, browsing_level=browsing_level,
@@ -2124,11 +2236,11 @@ class Api(related_api.RelatedApiMixin):
             self.log_error("gallery", "Gallery 清单写入失败（不影响下载）: %s" % e)
         if stats["failed"]:
             self.log_error("gallery", "社区 Gallery 归档（模型ID %s）：%d 条失败 / %d 条成功 / "
-                           "%d 条已存在 / %d 条跳过"
-                           % (model_id, stats["failed"], stats["downloaded"],
+                           "%d 条去重 / %d 条已存在 / %d 条跳过"
+                           % (model_id, stats["failed"], stats["downloaded"], stats["duplicate"],
                               stats["exists"], stats["skipped"]))
-        stats["msg"] = ("社区 Gallery：%d 位作者，%d 条（新落 %d，显示档 %d，已有 %d，跳过 %d，失败 %d）"
-                        % (stats["authors"], stats["total"], stats["downloaded"],
+        stats["msg"] = ("社区 Gallery：%d 位作者，%d 条（新落 %d，去重 %d，显示档 %d，已有 %d，跳过 %d，失败 %d）"
+                        % (stats["authors"], stats["total"], stats["downloaded"], stats["duplicate"],
                            stats["downscaled"], stats["exists"], stats["skipped"], stats["failed"]))
         return stats
 
@@ -2139,7 +2251,7 @@ class Api(related_api.RelatedApiMixin):
         if reg is None:
             reg = {"lock": threading.Lock(), "running": False, "cancel": threading.Event(),
                    "state": {"running": False, "total": 0, "done": 0, "succeeded": 0, "failed": 0,
-                             "skipped": 0, "current": "", "msg": "", "results": [],
+                             "skipped": 0, "current": "", "detail": "", "msg": "", "results": [],
                              "started_at": 0.0}}
             self._gallery_backfill = reg
         return reg
@@ -2257,7 +2369,7 @@ class Api(related_api.RelatedApiMixin):
             reg["cancel"].clear()
             st = reg["state"]
             st.update({"running": True, "total": len(targets), "done": 0, "succeeded": 0, "failed": 0,
-                       "skipped": 0, "current": "", "msg": "准备补抓社区 Gallery…",
+                       "skipped": 0, "current": "", "detail": "", "msg": "准备补抓社区 Gallery…",
                        "results": [], "started_at": time.time()})
 
         def work():
@@ -2269,13 +2381,20 @@ class Api(related_api.RelatedApiMixin):
                     base = os.path.splitext(path)[0]
                     name = os.path.basename(path)
                     st["current"] = name
+                    st["detail"] = ""
                     st["msg"] = "补抓 %d/%d：%s" % (idx, len(targets), name)
+
+                    def on_progress(done_items, total_items, _name=""):
+                        st["detail"] = "%d/%d 条" % (done_items, total_items)
+
                     try:
                         with self._GALLERY_GATE:
-                            stats = self._gallery_archive_run(None, base, mid, vid)
+                            stats = self._gallery_archive_run(None, base, mid, vid,
+                                                              progress=on_progress)
                         landed = (int(stats.get("downloaded") or 0)
                                   + int(stats.get("downscaled") or 0)
-                                  + int(stats.get("exists") or 0))
+                                  + int(stats.get("exists") or 0)
+                                  + int(stats.get("duplicate") or 0))
                         ok = (os.path.isfile(base + "_gallery.json")
                               and int(stats.get("total") or 0) > 0 and landed > 0)
                         if ok:
@@ -2286,6 +2405,7 @@ class Api(related_api.RelatedApiMixin):
                             "path": path, "name": name, "ok": ok,
                             "total": int(stats.get("total") or 0),
                             "downloaded": int(stats.get("downloaded") or 0),
+                            "duplicate": int(stats.get("duplicate") or 0),
                             "exists": int(stats.get("exists") or 0),
                             "failed": int(stats.get("failed") or 0),
                             "skipped": int(stats.get("skipped") or 0),
@@ -2297,6 +2417,7 @@ class Api(related_api.RelatedApiMixin):
                     if len(st["results"]) > 200:
                         st["results"] = st["results"][-200:]
                     st["done"] = idx
+                    st["detail"] = ""
                     if idx < len(targets) and not reg["cancel"].is_set():
                         time.sleep(0.4)
                 else:
@@ -2304,6 +2425,7 @@ class Api(related_api.RelatedApiMixin):
             finally:
                 st["running"] = False
                 st["current"] = ""
+                st["detail"] = ""
                 reg["running"] = False
 
         threading.Thread(target=work, daemon=True).start()

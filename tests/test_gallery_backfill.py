@@ -127,7 +127,7 @@ def test_gallery_backfill_start_runs_and_writes_manifest(tmp_path):
     rows = [{"path": str(m1), "name": "m1"}, {"path": str(m2), "name": "m2"}]
     calls = []
 
-    def fake_archive(task, base, mid, vid):
+    def fake_archive(task, base, mid, vid, progress=None):
         calls.append((base, mid, vid))
         Path(base + "_gallery.json").write_text(json.dumps({"total": 1}), encoding="utf-8")
         Path(base + "_gallery_1.jpg").write_bytes(b"img")
@@ -143,6 +143,7 @@ def test_gallery_backfill_start_runs_and_writes_manifest(tmp_path):
         st = wait_backfill(a)
     assert st["ok"] is True
     assert st["succeeded"] == 1 and st["failed"] == 0 and st["done"] == 1
+    assert st["detail"] == ""
     assert len(st["results"]) == 1 and st["results"][0]["ok"]
     assert calls == [(str(tmp_path / "m1"), "10", "11")]
     assert (tmp_path / "m1_gallery.json").is_file()
@@ -156,7 +157,7 @@ def test_gallery_backfill_start_counts_failures(tmp_path):
     (tmp_path / "m1.civitai.info").write_text(json.dumps({"modelId": 10}), encoding="utf-8")
     rows = [{"path": str(m1), "name": "m1"}]
 
-    def fake_archive(task, base, mid, vid):
+    def fake_archive(task, base, mid, vid, progress=None):
         return {"total": 0, "downloaded": 0, "downscaled": 0, "exists": 0,
                 "skipped": 0, "failed": 0, "msg": "empty"}
 
@@ -189,7 +190,7 @@ def test_gallery_backfill_start_rejects_concurrent_run(tmp_path):
     gate = threading.Event()
     entered = threading.Event()
 
-    def fake_archive(task, base, mid, vid):
+    def fake_archive(task, base, mid, vid, progress=None):
         entered.set()
         gate.wait(5)
         return {"total": 0, "downloaded": 0, "downscaled": 0, "exists": 0,
@@ -222,7 +223,7 @@ def test_gallery_backfill_cancel_stops_between_targets(tmp_path):
     gate = threading.Event()
     calls = []
 
-    def fake_archive(task, base, mid, vid):
+    def fake_archive(task, base, mid, vid, progress=None):
         calls.append(base)
         entered.set()
         gate.wait(5)
@@ -399,3 +400,124 @@ def test_lib_import_testrun_errors(tmp_path):
     (comfy / "output" / "cft_test").mkdir()
     res = json.loads(b.lib_import_testrun("nope"))
     assert not res["ok"] and "不存在" in res["msg"]
+
+
+# ---------------------------------------------------------------- 并发下载与跨模型去重
+
+def test_gallery_download_workers_clamp():
+    assert webui._gallery_download_workers({}) == 8
+    assert webui._gallery_download_workers({"gallery_download_workers": 99}) == 16
+    assert webui._gallery_download_workers({"gallery_download_workers": 0}) == 8
+    assert webui._gallery_download_workers({"gallery_download_workers": "bad"}) == 8
+    assert webui._gallery_download_workers({"gallery_download_workers": 3}) == 3
+
+
+def test_gallery_index_helpers(tmp_path):
+    import gallery_archive
+    idx = gallery_archive.new_index()
+    url = ("https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/"
+           "4d78c103-3517-46d4-a071-bbcd76849122/original=true/a.png")
+    item = {"id": 123, "type": "image", "url": url}
+    assert gallery_archive.media_uuid(url) == "4d78c103-3517-46d4-a071-bbcd76849122"
+    assert gallery_archive.item_keys(item) == ["id:123", "uuid:4d78c103-3517-46d4-a071-bbcd76849122"]
+    assert gallery_archive.index_lookup(idx, item) is None
+    fp = tmp_path / "x.png"
+    fp.write_bytes(b"abc")
+    gallery_archive.index_record(idx, item, str(fp), 3)
+    hit = gallery_archive.index_lookup(idx, {"id": 123})
+    assert hit and hit["path"] == str(fp)
+    hit2 = gallery_archive.index_lookup(idx, {"id": 999, "url": url})
+    assert hit2 and hit2["path"] == str(fp)
+    fp.unlink()
+    assert gallery_archive.index_lookup(idx, item) is None
+    idx_path = tmp_path / "gallery_archive_index.json"
+    assert gallery_archive.save_index(str(idx_path), idx)
+    loaded = gallery_archive.load_index(str(idx_path))
+    assert "id:123" in loaded["items"]
+    assert gallery_archive.load_index(str(tmp_path / "missing.json"))["items"] == {}
+
+
+def test_seed_index_from_manifest(tmp_path):
+    import gallery_archive
+    mdir = tmp_path / "m"
+    mdir.mkdir()
+    (mdir / "m_gallery_001.jpg").write_bytes(b"img")
+    manifest = {"items": [
+        {"id": 11, "type": "image",
+         "url": "https://image.civitai.com/b/11111111-1111-1111-1111-111111111111/original=true/a.jpg",
+         "file": "m_gallery_001.jpg", "status": "downloaded"},
+        {"id": 12, "type": "image",
+         "url": "https://image.civitai.com/b/22222222-2222-2222-2222-222222222222/original=true/b.jpg",
+         "file": "m_gallery_002.jpg", "status": "failed"},
+        {"id": 13, "type": "video",
+         "url": "https://image.civitai.com/b/33333333-3333-3333-3333-333333333333/original=true/c.mp4",
+         "file": "m_gallery_003.mp4", "status": "downloaded"},
+    ]}
+    (mdir / "m_gallery.json").write_text(json.dumps(manifest), encoding="utf-8")
+    idx = gallery_archive.new_index()
+    assert gallery_archive.seed_index_from_manifest(idx, str(mdir / "m_gallery.json")) == 1
+    assert "id:11" in idx["items"]
+    assert "id:12" not in idx["items"] and "id:13" not in idx["items"]
+
+
+def test_gallery_archive_parallel_download_and_cross_model_dedup(tmp_path):
+    import threading
+    import gallery_archive
+    models = tmp_path / "models"
+    dir_a = models / "A"
+    dir_b = models / "B"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    model_a = dir_a / "model_a.safetensors"
+    model_b = dir_b / "model_b.safetensors"
+    model_a.write_bytes(b"w")
+    model_b.write_bytes(b"w")
+    a = make_api({"models_dirs": [str(models)], "gallery_download_workers": 4})
+
+    def item(i):
+        return {"id": i, "type": "image", "index": i,
+                "url": "https://image.civitai.com/b/%08d-0000-0000-0000-000000000000/original=true/f%d.jpg" % (i, i),
+                "ext": "jpg"}
+
+    items_a = [item(i) for i in range(1, 7)]
+    items_b = [item(5), item(6), item(7)]
+    galleries = {
+        "1": {"status": "ok", "authors": ["x"], "items": items_a, "error": ""},
+        "2": {"status": "ok", "authors": ["y"], "items": items_b, "error": ""},
+    }
+    active = {"now": 0, "max": 0}
+    lock = threading.Lock()
+    downloads = []
+
+    def fake_image(url, dest, **kw):
+        with lock:
+            active["now"] += 1
+            active["max"] = max(active["max"], active["now"])
+            downloads.append(url)
+        time.sleep(0.05)
+        Path(dest).write_bytes(b"img-" + url.encode("utf-8")[-12:])
+        with lock:
+            active["now"] -= 1
+        return True
+
+    progress_calls = []
+    with patch.object(webui.Api, "_new_api", return_value=object()),          patch.object(gallery_archive, "fetch_gallery",
+                      side_effect=lambda client, mid, vid, **kw: galleries[mid]),          patch.object(webui, "_download_image_limited", side_effect=fake_image),          patch.object(webui, "_download_video",
+                      side_effect=lambda url, dest, **kw: (Path(dest).write_bytes(b"vid"), True)[1]),          patch.object(config, "APP_DIR", str(tmp_path)):
+        stats_a = a._gallery_archive_run(None, str(model_a.with_suffix("")), "1", "",
+                                         progress=lambda d, t, n="": progress_calls.append((d, t)))
+        assert stats_a["downloaded"] == 6 and stats_a["duplicate"] == 0 and stats_a["failed"] == 0
+        assert active["max"] >= 2
+        assert progress_calls and progress_calls[-1] == (6, 6)
+        assert (dir_a / "model_a_gallery.json").is_file()
+        stats_b = a._gallery_archive_run(None, str(model_b.with_suffix("")), "2", "")
+        assert stats_b["downloaded"] == 1 and stats_b["duplicate"] == 2 and stats_b["failed"] == 0
+        assert len(downloads) == 7
+        assert ((dir_b / "model_b_gallery_005.jpg").read_bytes()
+                == (dir_a / "model_a_gallery_005.jpg").read_bytes())
+        manifest_b = json.loads((dir_b / "model_b_gallery.json").read_text(encoding="utf-8"))
+        assert [x["status"] for x in manifest_b["items"]] == ["duplicate", "duplicate", "downloaded"]
+        idx_file = tmp_path / "gallery_archive_index.json"
+        assert idx_file.is_file()
+        saved = json.loads(idx_file.read_text(encoding="utf-8"))
+        assert "id:7" in saved["items"] and "id:1" in saved["items"]
