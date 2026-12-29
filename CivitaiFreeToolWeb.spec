@@ -17,7 +17,7 @@ a = Analysis(
                    # （vision_api、ai_content 都是这么进去的）。漏了的后果不是启动报错，
                    # 而是用户机器上「补帧/体检」那一档在打包产物里 ImportError。
                    'example_media', 'modelspec_meta', 'related_models', 'model_catalog',
-                   'related_api'],
+                   'related_api', 'gallery_pipeline'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
