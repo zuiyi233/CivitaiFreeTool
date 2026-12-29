@@ -26,6 +26,7 @@ class RangeHandler(BaseHTTPRequestHandler):
     range_enabled = True
     fail_first = 0
     slow = False
+    stall = False
     requests = []
     lock = threading.Lock()
 
@@ -71,6 +72,9 @@ class RangeHandler(BaseHTTPRequestHandler):
             self._write(cls.data)
 
     def _write(self, chunk):
+        if type(self).stall:
+            time.sleep(10)
+            return
         if type(self).slow:
             step = 64 * 1024
             for i in range(0, len(chunk), step):
@@ -99,6 +103,7 @@ def server():
     RangeHandler.range_enabled = True
     RangeHandler.fail_first = 0
     RangeHandler.slow = False
+    RangeHandler.stall = False
     RangeHandler.requests = []
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -239,6 +244,36 @@ def test_cancel_stops_and_cleans_up(server, tmp_path):
     assert not t.is_alive()
     assert result.get("reason") == "canceled"
     assert not dest.exists()
+    assert leftovers(dest) == []
+
+
+def test_cancel_aborts_stalled_segment_reads(server, tmp_path):
+    RangeHandler.stall = True
+    dest = tmp_path / "stalled.mp4"
+    fetcher = make_fetcher(timeout=15.0)
+    cancel = threading.Event()
+    result = {}
+
+    def work():
+        result.update(fetcher.fetch(opener(), server, str(dest), cancel=cancel))
+
+    t = threading.Thread(target=work)
+    t.start()
+    time.sleep(0.5)
+    t0 = time.time()
+    cancel.set()
+    t.join(5)
+    assert not t.is_alive()
+    assert time.time() - t0 < 3.0
+    assert result.get("reason") == "canceled"
+    assert leftovers(dest) == []
+
+
+def test_stalled_read_times_out_and_cleans_up(server, tmp_path):
+    RangeHandler.stall = True
+    dest = tmp_path / "stall-timeout.mp4"
+    res = make_fetcher(timeout=1.0, retries=1).fetch(opener(), server, str(dest))
+    assert not res["ok"] and res["reason"] == "failed"
     assert leftovers(dest) == []
 
 

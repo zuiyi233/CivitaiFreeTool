@@ -21,10 +21,12 @@ import urllib.request
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CivitaiFreeTool/1.4"
 CHUNK = 256 * 1024
+READ_CHUNK = 64 * 1024
+POLL_TIMEOUT = 0.5
 DEFAULT_BUDGET = 64
 DEFAULT_SEGMENT_MIN = 2 * 1024 * 1024
 DEFAULT_MAX_SEGMENTS = 16
-DEFAULT_TIMEOUT = 30.0
+DEFAULT_TIMEOUT = 15.0
 DEFAULT_RETRIES = 3
 RETRY_STATUS = (408, 425, 429, 500, 502, 503, 504)
 
@@ -80,6 +82,17 @@ class SegmentedFetcher(object):
                 return False
             if self._sem.acquire(timeout=0.2):
                 return True
+
+    @staticmethod
+    def _set_poll_timeout(resp):
+        """把读阶段的 socket 超时压到 POLL_TIMEOUT，让取消/超时每 0.5s 可感知。"""
+        sock = getattr(getattr(resp, "fp", None), "raw", None)
+        sock = getattr(sock, "_sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(POLL_TIMEOUT)
+            except OSError:
+                pass
 
     def _probe(self, opener, url, headers, cancel):
         info = {"ok": False, "size": 0, "accept_ranges": False}
@@ -163,6 +176,8 @@ class SegmentedFetcher(object):
                             if not parsed or parsed[0] != start + have:
                                 errors.append("Content-Range 与分段起点不一致")
                                 return False
+                            self._set_poll_timeout(resp)
+                            last_data = time.monotonic()
                             with open(path, "ab" if have else "wb") as fh:
                                 while have < expected:
                                     if cancel is not None and cancel.is_set():
@@ -170,9 +185,15 @@ class SegmentedFetcher(object):
                                     if deadline is not None and time.monotonic() > deadline:
                                         errors.append("超时")
                                         return False
-                                    chunk = resp.read(min(CHUNK, expected - have))
+                                    try:
+                                        chunk = resp.read1(min(READ_CHUNK, expected - have))
+                                    except TimeoutError:
+                                        if time.monotonic() - last_data > self.timeout:
+                                            raise
+                                        continue
                                     if not chunk:
                                         break
+                                    last_data = time.monotonic()
                                     fh.write(chunk)
                                     have += len(chunk)
                             if have < expected:
@@ -261,15 +282,23 @@ class SegmentedFetcher(object):
         try:
             req = urllib.request.Request(url, headers=headers)
             with opener.open(req, timeout=self.timeout) as resp, open(tmp, "wb") as fh:
+                self._set_poll_timeout(resp)
                 got = 0
+                last_data = time.monotonic()
                 while True:
                     if cancel is not None and cancel.is_set():
                         raise InterruptedError("canceled")
                     if deadline is not None and time.monotonic() > deadline:
                         raise TimeoutError("超时")
-                    chunk = resp.read(CHUNK)
+                    try:
+                        chunk = resp.read1(READ_CHUNK)
+                    except TimeoutError:
+                        if time.monotonic() - last_data > self.timeout:
+                            raise TimeoutError("超时")
+                        continue
                     if not chunk:
                         break
+                    last_data = time.monotonic()
                     got += len(chunk)
                     if max_bytes and got > max_bytes:
                         raise ValueError("too_large")
@@ -308,6 +337,8 @@ class SegmentedFetcher(object):
             return {"ok": False, "reason": "failed", "bytes": 0, "segments": 1, "error": str(exc)[:160]}
         finally:
             self._sem.release()
+        if not ok and cancel is not None and cancel.is_set():
+            return {"ok": False, "reason": "canceled", "bytes": 0, "segments": 1, "error": "已取消"}
         return {"ok": ok, "reason": "" if ok else "failed", "bytes": 0, "segments": 1,
                 "error": "" if ok else "下载失败"}
 

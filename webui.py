@@ -355,7 +355,7 @@ _POSTER_VIDEO_DEADLINE_S = 90                # 单条取帧预算：超了就跳
 
 
 def _download_video(url, dest, timeout=180, proxy=None, verify=True, max_bytes=100 * 1024 * 1024, deadline=None,
-                    progress=None):
+                    progress=None, cancel=None):
     """流式下载视频到本地（.tmp + 原子替换；过大/过小/失败返回 False）。与 _download_image（PIL 校验版）不同，
     视频无法用图片 magic bytes 校验，以体积下限兜底。
     max_bytes 的默认值与 config.video_max_mb 同口径（100MB）——不留一个比设置更大的暗档。
@@ -379,6 +379,8 @@ def _download_video(url, dest, timeout=180, proxy=None, verify=True, max_bytes=1
             while True:
                 if deadline is not None and time.monotonic() > deadline:
                     raise TimeoutError("video download deadline exceeded")
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError("video download canceled")
                 chunk = r.read(256 * 1024)
                 if not chunk:
                     break
@@ -701,7 +703,7 @@ def _ensure_local_videos(base, images, proxy=None, verify=True, limit=None, max_
 
 
 def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_bytes=None, deadline=None,
-                            meta=None):
+                            meta=None, cancel=None):
     """流式下载图片到本地（.tmp + 原子替换；超限/过小/非图片格式返回 False）。
 
     与 gui._download_image 的唯一区别是体积上限：上限来自 config.image_max_mb，超了直接丢弃，
@@ -746,6 +748,8 @@ def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_
                 while True:
                     if deadline is not None and time.monotonic() > deadline:
                         raise TimeoutError("image download deadline exceeded")
+                    if cancel is not None and cancel.is_set():
+                        raise InterruptedError("image download canceled")
                     chunk = r.read(256 * 1024)
                     if not chunk:
                         break
@@ -2193,8 +2197,9 @@ class Api(related_api.RelatedApiMixin):
                     max_bytes=cap, deadline=deadline, cancel=cancel,
                     size_hint=int(entry.get("size") or 0),
                     fallback=lambda: _download_video(
-                        entry["url"], dest, timeout=min(180, max(5, int(left))),
-                        proxy=proxy, verify=verify, max_bytes=cap, deadline=deadline))
+                        entry["url"], dest, timeout=min(30, max(5, int(left))),
+                        proxy=proxy, verify=verify, max_bytes=cap, deadline=deadline,
+                        cancel=cancel))
                 if res.get("ok"):
                     record(entry, dest)
                     return "downloaded", ""
@@ -2211,8 +2216,9 @@ class Api(related_api.RelatedApiMixin):
                     headers={"User-Agent": gallery_download.UA, "Referer": "https://civitai.com/"},
                     max_bytes=img_cap, deadline=deadline, cancel=cancel, size_hint=size_hint,
                     fallback=lambda: _download_image_limited(
-                        url, dest, timeout=min(60, max(5, int(left))), proxy=proxy,
-                        verify=verify, max_bytes=img_cap, deadline=deadline, meta=meta))
+                        url, dest, timeout=min(20, max(5, int(left))), proxy=proxy,
+                        verify=verify, max_bytes=img_cap, deadline=deadline, meta=meta,
+                        cancel=cancel))
                 return res, meta
 
             res, meta = fetch_image(entry["url"], int(entry.get("size") or 0))
