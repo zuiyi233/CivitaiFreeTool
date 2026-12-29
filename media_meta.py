@@ -35,7 +35,9 @@ MAX_EBML_LEAF_BYTES = 4 * 1024 * 1024    # 单个叶子元素体上限：更大�
 # 提取语义版本：这层一变，老行就必须重解析才能拿到新字段（media_library 据此决定要不要
 # 把 meta_mtime 清零重扫）。v2 = §15.1 的参数按字段名回收 + stts 帧率。
 # v3 = EBML（webm/mkv）：Info 时长 + 视频轨 DefaultDuration 帧率与宽高 + Tags 里的 comment JSON。
-EXTRACT_VERSION = 3
+# v4 = ComfyUI 工作流：CftLoraStack 的 loras_json 进 LoRA 列表；TextEncodeQwenImage21 正/负面词；
+#      SamplerCustomAdvanced + Flux2Scheduler（Krea 2 / Flux.2 Klein）的 seed / cfg / steps / 尺寸。
+EXTRACT_VERSION = 4
 
 IMAGE_EXTS = (".png", ".webp", ".jpg", ".jpeg", ".gif")
 

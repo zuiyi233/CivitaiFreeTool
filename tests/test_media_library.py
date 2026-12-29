@@ -1680,11 +1680,14 @@ class ExtractVersionTests(LibraryCase):
         self.make("d.mkv")
         self.scan()
         self.calls.clear()
-        self._force_old_version(int(self.NEW_VER) - 1)              # 只跨过「定向」那一版
-        result = self.scan()
+        import media_meta
+        scoped = min(media_library._EXTRACT_SCOPED_REPARSE)          # 定向版本（3 = webm/mkv）
+        self._force_old_version(scoped - 1)                          # 只跨过「定向」那一版
+        with patch.object(media_meta, "EXTRACT_VERSION", scoped):
+            result = self.scan()
         self.assertEqual(result["reparse"], 2)
         self.assertEqual(sorted(os.path.basename(p) for p in self.calls), ["c.webm", "d.mkv"])
-        self.assertEqual(self._version(), self.NEW_VER)
+        self.assertEqual(self._version(), str(scoped))
 
     def test_stale_stmt_falls_back_to_whole_library_across_unscoped_version(self):
         """跨过整库级版本（哪怕同时跨过定向版本）必须回到整库口径：宁可多标不可漏标。"""
