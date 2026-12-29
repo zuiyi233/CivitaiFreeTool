@@ -355,6 +355,256 @@ def _image_download_note(meta, cfg, deadline_note="超出单帧时限，下次�
 
 # ---------------------------------------------------------------- 主流程
 
+def _build_entries(items, target_dir, trunk):
+    entries = []
+    for item in items or []:
+        try:
+            idx = int(item.get("index") or (len(entries) + 1))
+        except (TypeError, ValueError):
+            idx = len(entries) + 1
+        dest = os.path.join(target_dir,
+                            gallery_archive.gallery_filename(trunk, idx, item.get("ext")))
+        entry = dict(item)
+        entry["file"] = os.path.basename(dest)
+        entry["status"] = "pending"
+        entry["error"] = ""
+        entries.append(entry)
+    return entries
+
+
+def _write_archive_manifest(target_dir, manifest_path, manifest, entries, cancel):
+    """写 manifest；取消时不写并清理本轮临时文件。返回 (wrote, cancelled)。"""
+    if cancel is not None and cancel.is_set():
+        _cleanup_entry_temps(target_dir, entries)
+        return False, True
+    wrote = _save_json_atomic(manifest_path, manifest)
+    if cancel is not None and cancel.is_set():
+        if wrote:
+            try:
+                os.unlink(manifest_path)
+            except OSError:
+                pass
+        _cleanup_entry_temps(target_dir, entries)
+        return wrote, True
+    return wrote, False
+
+
+class _ArchiveJob:
+    """单模型归档的条目下载执行器（run_archive 内部使用）。"""
+
+    def __init__(self, cfg, target_dir, trunk, *, index, index_lock, dirty, fetcher, opener,
+                 proxy, verify, cancel, deadline, budget, helper_download_image,
+                 helper_download_video, safe_text):
+        self.cfg = cfg
+        self.target_dir = target_dir
+        self.trunk = trunk
+        self.index = index
+        self.index_lock = index_lock
+        self.dirty = dirty
+        self.fetcher = fetcher
+        self.opener = opener
+        self.proxy = proxy
+        self.verify = verify
+        self.cancel = cancel
+        self.deadline = deadline
+        self.budget = budget
+        self.helper_download_image = helper_download_image
+        self.helper_download_video = helper_download_video
+        self.safe_text = safe_text
+
+    def record(self, entry, dest):
+        try:
+            size = os.path.getsize(dest)
+        except OSError:
+            size = 0
+        if size <= 0:
+            return
+        with self.index_lock:
+            gallery_archive.index_record(self.index, entry, dest, size)
+        self.dirty[0] = True
+
+    @staticmethod
+    def link_existing(src, dst):
+        try:
+            os.link(src, dst)
+            return True
+        except OSError:
+            pass
+        try:
+            shutil.copy2(src, dst)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def drop_tmp(dest):
+        try:
+            if os.path.lexists(dest + ".tmp") and not os.path.isdir(dest + ".tmp"):
+                os.unlink(dest + ".tmp")
+        except OSError:
+            pass
+
+    @staticmethod
+    def drop_file(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def image_file_ok(path):
+        try:
+            with open(path, "rb") as fh:
+                return _is_image_bytes(fh.read(32))
+        except OSError:
+            return False
+
+    def _download_video(self, entry, dest, left):
+        cap = video_cap_bytes(self.cfg)
+        res = self.fetcher.fetch(
+            self.opener, entry["url"], dest,
+            headers={"User-Agent": gallery_download.UA, "Referer": "https://civitai.com/"},
+            max_bytes=cap, deadline=self.deadline, cancel=self.cancel,
+            size_hint=int(entry.get("size") or 0),
+            fallback=lambda: self.helper_download_video(
+                entry["url"], dest, timeout=min(30, max(5, int(left))),
+                proxy=self.proxy, verify=self.verify, max_bytes=cap,
+                deadline=self.deadline, cancel=self.cancel))
+        if res.get("ok"):
+            self.record(entry, dest)
+            return "downloaded", ""
+        if res.get("reason") == "canceled":
+            return "skipped", "已取消"
+        if res.get("reason") == "too_large":
+            return "failed", ("视频超过单条上限 %dMB" % max(1, cap // (1024 * 1024)))
+        detail = str(res.get("error") or "").strip()[:80]
+        return "failed", ("视频下载失败：%s" % detail) if detail else "视频下载失败"
+
+    def _fetch_image_single(self, url, dest, timeout, meta, img_cap):
+        ok = self.helper_download_image(
+            url, dest, timeout=timeout, proxy=self.proxy, verify=self.verify,
+            max_bytes=img_cap, deadline=self.deadline, meta=meta, cancel=self.cancel)
+        if ok or (self.cancel is not None and self.cancel.is_set()):
+            return ok
+        if (meta.get("reason") or "error") != "error":
+            return ok
+        if meta.get("retryable") is False:
+            return ok
+        if self.deadline is not None and time.monotonic() > self.deadline - 3:
+            return ok
+        if not _sleep_cancelable(0.6, self.cancel):
+            return False
+        if self.cancel is not None and self.cancel.is_set():
+            return False
+        return self.helper_download_image(
+            url, dest, timeout=timeout, proxy=self.proxy, verify=self.verify,
+            max_bytes=img_cap, deadline=self.deadline, meta=meta, cancel=self.cancel)
+
+    def _fetch_image(self, url, dest, size_hint, left):
+        meta = {}
+        img_cap = image_cap_bytes(self.cfg)
+        timeout = min(20, max(5, int(left)))
+        res = self.fetcher.fetch(
+            self.opener, url, dest,
+            headers={"User-Agent": gallery_download.UA, "Referer": "https://civitai.com/"},
+            max_bytes=img_cap, deadline=self.deadline, cancel=self.cancel, size_hint=size_hint,
+            fallback=lambda: self._fetch_image_single(url, dest, timeout, meta, img_cap))
+        return res, meta
+
+    def _download_image(self, entry, dest, left):
+        res, meta = self._fetch_image(entry["url"], dest, int(entry.get("size") or 0), left)
+        if res.get("ok"):
+            if int(res.get("segments") or 1) > 1 and not self.image_file_ok(dest):
+                self.drop_file(dest)
+                return "failed", "分段下载内容不是图片（已丢弃）"
+            self.record(entry, dest)
+            return "downloaded", ""
+        if res.get("reason") == "canceled":
+            return "skipped", "已取消"
+        if res.get("reason") == "too_large" or meta.get("reason") == "too_large":
+            tier_url = _image_display_fallback(entry["url"], self.cfg)
+            if tier_url and tier_url != entry["url"]:
+                res2, _meta2 = self._fetch_image(tier_url, dest, 0, left)
+                if res2.get("ok"):
+                    if int(res2.get("segments") or 1) > 1 and not self.image_file_ok(dest):
+                        self.drop_file(dest)
+                        return "failed", "显示档内容不是图片（已丢弃）"
+                    self.record(entry, dest)
+                    return "downscaled", ""
+                if res2.get("reason") == "canceled":
+                    return "skipped", "已取消"
+                return "failed", "原图超过体积上限，显示档也没取到"
+            return "failed", "原图超过体积上限，且无法改用显示档"
+        return "failed", _image_download_note(meta, self.cfg)
+
+    def process(self, entry, dest):
+        if self.cancel is not None and self.cancel.is_set():
+            return "skipped", "已取消"
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            self.record(entry, dest)
+            self.drop_tmp(dest)
+            return "exists", ""
+        if _is_reparse_path(dest) or os.path.islink(dest):
+            return "skipped", "落点是指向别处的链接，未跟随"
+        left = self.deadline - time.monotonic()
+        if left <= 1:
+            return "timeout", "超出总时限 %ds，未下载" % int(self.budget)
+        kind = entry.get("type") or "image"
+        enough, note = _fill_free_space_ok(self.target_dir, self.cfg,
+                                           "video" if kind == "video" else "image")
+        if not enough:
+            return "skipped", note
+        with self.index_lock:
+            hit = gallery_archive.index_lookup(self.index, entry)
+        if hit:
+            src = str(hit.get("path") or "")
+            if src and os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dest)):
+                if self.link_existing(src, dest):
+                    self.record(entry, dest)
+                    self.drop_tmp(dest)
+                    return "duplicate", ""
+        if kind == "video":
+            return self._download_video(entry, dest, left)
+        return self._download_image(entry, dest, left)
+
+    def run(self, entries, progress=None):
+        workers = download_workers(self.cfg)
+        total_items = len(entries)
+        done_items = 0
+
+        def report(entry):
+            nonlocal done_items
+            done_items += 1
+            if progress is not None:
+                try:
+                    progress(done_items, total_items, entry.get("file") or "")
+                except Exception:
+                    pass
+
+        if total_items and workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(workers, total_items),
+                    thread_name_prefix="cft-gallery") as pool:
+                pending = {pool.submit(self.process, entry,
+                                       os.path.join(self.target_dir, entry["file"])): entry
+                           for entry in entries}
+                for fut in concurrent.futures.as_completed(pending):
+                    entry = pending[fut]
+                    try:
+                        entry["status"], entry["error"] = fut.result()
+                    except Exception as exc:
+                        entry["status"], entry["error"] = "failed", self.safe_text(exc)[:120]
+                    report(entry)
+        else:
+            for entry in entries:
+                try:
+                    entry["status"], entry["error"] = self.process(
+                        entry, os.path.join(self.target_dir, entry["file"]))
+                except Exception as exc:
+                    entry["status"], entry["error"] = "failed", self.safe_text(exc)[:120]
+                report(entry)
+
+
 def run_archive(cfg, target_dir, trunk, model_id, version_id,
                 progress=None, cancel=None, log=None, *,
                 index=None, index_lock=None, index_path=None,
@@ -439,212 +689,23 @@ def run_archive(cfg, target_dir, trunk, model_id, version_id,
     started = time.monotonic()
     budget = float(total_budget_s if total_budget_s is not None else TOTAL_BUDGET_S)
     deadline = started + max(1.0, budget)
-    entries = []
-    for item in gallery.get("items") or []:
-        try:
-            idx = int(item.get("index") or (len(entries) + 1))
-        except (TypeError, ValueError):
-            idx = len(entries) + 1
-        dest = os.path.join(target_dir,
-                            gallery_archive.gallery_filename(trunk, idx, item.get("ext")))
-        entry = dict(item)
-        entry["file"] = os.path.basename(dest)
-        entry["status"] = "pending"
-        entry["error"] = ""
-        entries.append(entry)
+    entries = _build_entries(gallery.get("items") or [], target_dir, trunk)
 
     lock = index_lock if index_lock is not None else threading.RLock()
     idx_path = index_path if index_path is not None else cfg.get("gallery_index_path")
     if index is None:
         index = gallery_archive.load_index(idx_path) if idx_path else gallery_archive.new_index()
     dirty = [False]
-
-    fetcher = fetcher or gallery_download.get_fetcher(download_connections(cfg))
-    opener = civitai_api.build_opener(proxy, verify)
-    helper_download_image = download_image or download_image_limited
-    helper_download_video = download_video or download_video_limited
-
-    def record(entry, dest):
-        try:
-            size = os.path.getsize(dest)
-        except OSError:
-            size = 0
-        if size <= 0:
-            return
-        with lock:
-            gallery_archive.index_record(index, entry, dest, size)
-        dirty[0] = True
-
-    def link_existing(src, dst):
-        try:
-            os.link(src, dst)
-            return True
-        except OSError:
-            pass
-        try:
-            shutil.copy2(src, dst)
-            return True
-        except OSError:
-            return False
-
-    def drop_tmp(dest):
-        try:
-            if os.path.lexists(dest + ".tmp") and not os.path.isdir(dest + ".tmp"):
-                os.unlink(dest + ".tmp")
-        except OSError:
-            pass
-
-    def drop_file(path):
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-
-    def image_file_ok(path):
-        try:
-            with open(path, "rb") as fh:
-                return _is_image_bytes(fh.read(32))
-        except OSError:
-            return False
-
-    def process(entry, dest):
-        if cancel is not None and cancel.is_set():
-            return "skipped", "已取消"
-        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
-            record(entry, dest)
-            drop_tmp(dest)
-            return "exists", ""
-        if _is_reparse_path(dest) or os.path.islink(dest):
-            return "skipped", "落点是指向别处的链接，未跟随"
-        left = deadline - time.monotonic()
-        if left <= 1:
-            return "timeout", "超出总时限 %ds，未下载" % int(budget)
-        kind = entry.get("type") or "image"
-        enough, note = _fill_free_space_ok(target_dir, cfg, "video" if kind == "video" else "image")
-        if not enough:
-            return "skipped", note
-        with lock:
-            hit = gallery_archive.index_lookup(index, entry)
-        if hit:
-            src = str(hit.get("path") or "")
-            if src and os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dest)):
-                if link_existing(src, dest):
-                    record(entry, dest)
-                    drop_tmp(dest)
-                    return "duplicate", ""
-        if kind == "video":
-            cap = video_cap_bytes(cfg)
-            res = fetcher.fetch(
-                opener, entry["url"], dest,
-                headers={"User-Agent": gallery_download.UA, "Referer": "https://civitai.com/"},
-                max_bytes=cap, deadline=deadline, cancel=cancel,
-                size_hint=int(entry.get("size") or 0),
-                fallback=lambda: helper_download_video(
-                    entry["url"], dest, timeout=min(30, max(5, int(left))),
-                    proxy=proxy, verify=verify, max_bytes=cap, deadline=deadline,
-                    cancel=cancel))
-            if res.get("ok"):
-                record(entry, dest)
-                return "downloaded", ""
-            if res.get("reason") == "canceled":
-                return "skipped", "已取消"
-            if res.get("reason") == "too_large":
-                return "failed", ("视频超过单条上限 %dMB"
-                                  % max(1, cap // (1024 * 1024)))
-            detail = str(res.get("error") or "").strip()[:80]
-            return "failed", ("视频下载失败：%s" % detail) if detail else "视频下载失败"
-        img_cap = image_cap_bytes(cfg)
-
-        def fetch_image_single(url, timeout, meta):
-            ok = helper_download_image(
-                url, dest, timeout=timeout, proxy=proxy, verify=verify,
-                max_bytes=img_cap, deadline=deadline, meta=meta, cancel=cancel)
-            if ok or (cancel is not None and cancel.is_set()):
-                return ok
-            if (meta.get("reason") or "error") != "error":
-                return ok
-            if meta.get("retryable") is False:
-                return ok
-            if deadline is not None and time.monotonic() > deadline - 3:
-                return ok
-            if not _sleep_cancelable(0.6, cancel):
-                return False
-            if cancel is not None and cancel.is_set():
-                return False
-            return helper_download_image(
-                url, dest, timeout=timeout, proxy=proxy, verify=verify,
-                max_bytes=img_cap, deadline=deadline, meta=meta, cancel=cancel)
-
-        def fetch_image(url, size_hint):
-            meta = {}
-            res = fetcher.fetch(
-                opener, url, dest,
-                headers={"User-Agent": gallery_download.UA, "Referer": "https://civitai.com/"},
-                max_bytes=img_cap, deadline=deadline, cancel=cancel, size_hint=size_hint,
-                fallback=lambda: fetch_image_single(
-                    url, min(20, max(5, int(left))), meta))
-            return res, meta
-
-        res, meta = fetch_image(entry["url"], int(entry.get("size") or 0))
-        if res.get("ok"):
-            if int(res.get("segments") or 1) > 1 and not image_file_ok(dest):
-                drop_file(dest)
-                return "failed", "分段下载内容不是图片（已丢弃）"
-            record(entry, dest)
-            return "downloaded", ""
-        if res.get("reason") == "canceled":
-            return "skipped", "已取消"
-        if res.get("reason") == "too_large" or meta.get("reason") == "too_large":
-            tier_url = _image_display_fallback(entry["url"], cfg)
-            if tier_url and tier_url != entry["url"]:
-                res2, _meta2 = fetch_image(tier_url, 0)
-                if res2.get("ok"):
-                    if int(res2.get("segments") or 1) > 1 and not image_file_ok(dest):
-                        drop_file(dest)
-                        return "failed", "显示档内容不是图片（已丢弃）"
-                    record(entry, dest)
-                    return "downscaled", ""
-                if res2.get("reason") == "canceled":
-                    return "skipped", "已取消"
-                return "failed", "原图超过体积上限，显示档也没取到"
-            return "failed", "原图超过体积上限，且无法改用显示档"
-        return "failed", _image_download_note(meta, cfg)
-
-    workers = download_workers(cfg)
-    total_items = len(entries)
-    done_items = 0
-
-    def report(entry):
-        nonlocal done_items
-        done_items += 1
-        if progress is not None:
-            try:
-                progress(done_items, total_items, entry.get("file") or "")
-            except Exception:
-                pass
-
-    if total_items and workers > 1:
-        with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(workers, total_items),
-                thread_name_prefix="cft-gallery") as pool:
-            pending = {pool.submit(process, entry,
-                                   os.path.join(target_dir, entry["file"])): entry
-                       for entry in entries}
-            for fut in concurrent.futures.as_completed(pending):
-                entry = pending[fut]
-                try:
-                    entry["status"], entry["error"] = fut.result()
-                except Exception as exc:
-                    entry["status"], entry["error"] = "failed", safe_text(exc)[:120]
-                report(entry)
-    else:
-        for entry in entries:
-            try:
-                entry["status"], entry["error"] = process(
-                    entry, os.path.join(target_dir, entry["file"]))
-            except Exception as exc:
-                entry["status"], entry["error"] = "failed", safe_text(exc)[:120]
-            report(entry)
+    job = _ArchiveJob(
+        cfg, target_dir, trunk,
+        index=index, index_lock=lock, dirty=dirty,
+        fetcher=fetcher or gallery_download.get_fetcher(download_connections(cfg)),
+        opener=civitai_api.build_opener(proxy, verify),
+        proxy=proxy, verify=verify, cancel=cancel, deadline=deadline, budget=budget,
+        helper_download_image=download_image or download_image_limited,
+        helper_download_video=download_video or download_video_limited,
+        safe_text=safe_text)
+    job.run(entries, progress)
 
     for entry in entries:
         status = entry.get("status")
@@ -666,21 +727,12 @@ def run_archive(cfg, target_dir, trunk, model_id, version_id,
     manifest = gallery_archive.build_manifest(
         model_id, version_id, authors=gallery.get("authors") or [], items=entries,
         top_authors=top_authors, per_author=per_author, browsing_level=browsing_level,
-        include_videos=include_videos, status="ok", error=gallery.get("error") or "")
-    if cancel is not None and cancel.is_set():
-        _cleanup_entry_temps(target_dir, entries)
-        stats["msg"] = "已取消（本轮未写清单，下次补抓从缺失条目继续）"
-        return stats
-    wrote_manifest = _save_json_atomic(manifest_path, manifest)
-    if not wrote_manifest:
+        include_videos=include_videos, status="ok", error=gallery.get("error") or "",
+        source="civitai", site_base=site)
+    wrote, cancelled = _write_archive_manifest(target_dir, manifest_path, manifest, entries, cancel)
+    if not wrote and not cancelled:
         emit("Gallery 清单写入失败（不影响下载）: %s" % manifest_path)
-    if cancel is not None and cancel.is_set():
-        if wrote_manifest:
-            try:
-                os.unlink(manifest_path)
-            except OSError:
-                pass
-        _cleanup_entry_temps(target_dir, entries)
+    if cancelled:
         stats["msg"] = "已取消（本轮未写清单，下次补抓从缺失条目继续）"
         return stats
     if stats["failed"]:

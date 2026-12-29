@@ -1,8 +1,23 @@
 # 社区 Gallery 远端采集服务器方案（预案）
 
-状态：草案（待评审）· 适用：CivitaiFreeTool（CFT）社区 Gallery 补抓 · 2026-12-29
+状态：已实施 Phase 1 + Phase 2（CFT 侧）；2026-12-29 更新分工定案 · 适用：CivitaiFreeTool（CFT）社区 Gallery 补抓
 
-> 配套文档：**`docs/gallery-remote-server-context.md`**（给对接方 AI 的项目基础信息与接口契约：模块 API、数据格式、配置项、依赖闭包、不变量、示例代码、踩坑与测试方法）。发给对方项目时两份一起发。
+> 配套文档：**`docs/gallery-remote-server-context.md`**（给对接方 AI 的项目基础信息与接口契约：模块 API、数据格式、配置项、依赖闭包、不变量、示例代码、踩坑与测试方法）· **`docs/gallery-remote-artifact-contract.md`**（产物契约 v1：交接目录、bundle/manifest 字段、来源字段、适配器校验与映射指引）。
+
+## 0. 职责边界与实施状态（2026-12-29 定案）
+
+| 项目 | 负责什么 |
+|---|---|
+| **主项目（统一图库）** | 统一资产模型、图库存储与冷热分层、索引去重、来源注册、多来源采集编排、各来源适配器（含 CFT 来源适配器）、提示词/分类/父系关系、API、前端浏览与检索、读取性能层 |
+| **CFT（本项目）** | Civitai 社区 Gallery 的采集能力：远端 agent、下载管线、产物包（`bundle.json` + manifest + sha256 + 来源字段）、队列与 CLI、SSH 派发/拉取到交接目录；保持自己的模型/版本视角 |
+
+- **图库唯一事实源在主项目**：CFT 不做统一资产库、跨来源去重、提示词分类/父系、搜索浏览前端、媒体存储/缩略图/缓存/读取优化、多来源总调度；也不在 CFT 内做「归位到模型目录 / 合并本地 `_gallery.json` / 入库」（原 §6.2 第 4 步归主项目适配器）。
+- **CFT 交付给主项目的入口**：`docs/gallery-remote-artifact-contract.md` 定义的产物契约与交接目录 `<APP_DIR>/gallery_remote_inbox/<server_id>/<mid>_<vid>/`（校验通过才落位）。主项目加一个「CFT 来源适配器」，校验 bundle 后映射为统一资产即可，不需要依赖 CFT 代码。
+- **三台服务器仍部署 CFT 这套 agent 包**，采集回来的包由 CFT 桌面端拉到交接目录，再由主项目适配器消费。
+- **实施状态**：
+  - Phase 1（已实现，提交 `7150ed57` / `7f0a1f06` / `2187bfe1`）：`gallery_pipeline.py`、`gallery_agent.py`、`gallery_agent_store.py`、`cft-gallery-agent`、`deploy/gallery-remote/`；下载轮询超时重连续传修复。
+  - Phase 2 CFT 侧（已实现）：`gallery_remote.py`（SSH 派发/状态/拉取 + tar 安全解包 + bundle 校验 + 同步游标）、桌面 RPC `gallery_remote_status / gallery_remote_dispatch / gallery_remote_pull`、产物契约 v1（bundle `contract_version=1`、manifest `source/site_base/model_url/version_url`、条目 `media_uuid`）；`gallery_backfill_scan(include_failed)` / `gallery_backfill_start(retry_failed)` 支持重跑失败条目。
+  - 未做/待办：真实 Linux 服务器上执行 `install.sh` 与 SSH 冒烟（用户决定先不做）；桌面端「远端补抓」可视化面板（当前经 RPC/脚本使用）；主项目侧 CFT 来源适配器（主项目范围）。
 
 ## 1. 背景与目标
 
@@ -178,21 +193,20 @@ ssh server-a cft-gallery cancel
 3. 记录分发账 `gallery_dispatch_state.json`：`{mid_vid: {server, submitted_at}}`；
 4. 某台离线/失败：本机把该台 `pending/failed` 任务重新分配给其他在线服务器（幂等，服务器按 `(mid, vid)` 去重）。
 
-### 6.2 拉取与归位（gallery_pull）
+### 6.2 拉取到交接目录（gallery_pull）
 
-触发：桌面端启动后延迟 N 秒自动执行（可关）、面板手动按钮、CLI 子命令。
+> 分工定案（§0）后，CFT 侧只做到「校验通过的交接目录」；原第 4 步「归位到模型目录 / 合并本地清单 / 更新本地索引 / 入库」归主项目 CFT 来源适配器，CFT 不做。
 
-流程：
+触发：桌面端 RPC `gallery_remote_pull(servers=None, limit=0)`（可脚本/主项目调用；当前无 UI 面板）。
 
-1. 逐台读取 `/artifacts`（或 `status --json`），与本地同步游标 `gallery_remote_sync.json` 比对，得到未同步的 `(server, mid, vid)`；
-2. `rsync -az --partial` 拉取 `artifacts/<mid>_<vid>/` 到本地暂存 `staging/<mid>_<vid>/`；
-3. 按 `bundle.json` 校验每个文件大小 + sha256，不一致则重拉；
-4. 归位：
-   - 用 `model_id` 在本机扫描缓存 / `_gallery_model_ids` 反查模型路径（`mid` 唯一匹配；多个模型同 mid 时按版本/路径全部归位或按配置只归位匹配 version 的）；
-   - 本地模型存在：以本地模型主干 `trunk` 重新生成文件名（`<trunk>_gallery_NNN.<ext>`），改写 manifest 的 `items[].file`；写入前查本地 `gallery_archive_index.json`：命中同 image id / uuid 且文件存在 → 硬链接/跳过，不重复占盘；本地已有 `_gallery.json` → 按 image id 合并 items（保留已有状态，取更完整者）；原子写 `<主干>_gallery.json`；更新本地索引并落盘；
-   - 本地模型不存在：产物移入 `待归位/<mid>_<vid>/`（保留 manifest + 文件），等模型下载/扫描到后再归位（同一套归位函数）；
-5. 记录同步游标 `{server_id: {mid_vid: {synced_at, bundle_sha256}}}`；
-6. 服务器数据不删：可重复拉取（幂等）；本机误删也能从服务器恢复。
+流程（已实现于 `gallery_remote.py`）：
+
+1. 逐台 `ssh ... cft-gallery artifacts --json`，与本地同步游标 `gallery_remote_sync.json` 比对（按 `bundle_sha256`），得到未同步/已更新的 `(server, mid, vid)`；
+2. `ssh ... tar -C /var/lib/cft-gallery/artifacts -cf - <mid>_<vid>` 流式拉取到 `_staging/` 并安全解包（只接受 `<key>/<文件名>` 普通文件，拒绝路径穿越/链接/非常规条目）；
+3. 按 `bundle.json` 校验每个文件大小 + sha256、manifest 一致、无多余文件、`contract_version` 受支持；不一致则进 `_failed/` 并记录失败；
+4. 校验通过后原子移动到交接目录 `<inbox>/<server_id>/<mid>_<vid>/`（`<inbox>` 默认 `<APP_DIR>/gallery_remote_inbox`，可配置 `gallery_remote_inbox_dir`），供主项目适配器读取（契约见 `docs/gallery-remote-artifact-contract.md`）；
+5. 记录同步游标 `{server_id: {artifacts: {mid_vid: {synced_at, bundle_sha256, files, bytes, item_count}}}}`；
+6. 服务器数据不删：可重复拉取（幂等）；本机误删也能从服务器恢复；远端包更新（`bundle_sha256` 变化）时重新拉取并整体替换交接目录对应包。
 
 ### 6.3 本机与服务器的 SSH 约定
 
@@ -236,11 +250,11 @@ ssh server-a cft-gallery cancel
 
 ## 11. 分阶段实施
 
-| 阶段 | 内容 | 验收 |
-|---|---|---|
-| Phase 1（MVP） | 抽 `gallery_pipeline.py`（桌面端回归不变）；服务器 `agent.py`（SQLite 队列、单机运行、产物 `mid_vid`、bundle.json）；本机 `gallery_dispatch.py` + `gallery_pull.py`（SSH 提交/rsync 拉取/归位/合并/索引） | 单台服务器跑 20 个模型 → 本机 pull 归位，结果与桌面端直接抓取一致（manifest/文件名/去重/索引）；重复 pull 幂等；取消无残留 |
-| Phase 2（三台 + UI） | 三台并行分发、失败重派、磁盘水位；桌面端「远端补抓」面板（提交/进度/同步按钮）；开机自动 pull | 三台同时跑，单机状态可见；关掉一台其任务可重派；本机开机自动汇总 |
-| Phase 3（增强） | 三台互通时的中心调度/共享索引（可选）、按 429 自适应降并发、统计报表、失败模型补跑 | 吞吐与稳定性达标，429 退避日志可查 |
+| 阶段 | 内容 | 验收 | 状态 |
+|---|---|---|---|
+| Phase 1（MVP） | 抽 `gallery_pipeline.py`（桌面端回归不变）；服务器 `agent.py`（SQLite 队列、单机运行、产物 `mid_vid`、bundle.json）；本机 `gallery_remote.py`（SSH 提交/状态/tar 拉取到交接目录/校验） | 单台服务器跑模型 → 本机 pull 到交接目录并校验通过；重复 pull 幂等；取消无残留 | 已实现（`7150ed57` / `7f0a1f06` / `2187bfe1`；真实服务器部署待安排） |
+| Phase 2（三台 + 契约） | 三台并行分发、失败重派、磁盘水位；交接目录 + 产物契约 v1（bundle `contract_version`/来源字段）；桌面 RPC `gallery_remote_*`；主项目 CFT 来源适配器（主项目侧） | 三台同时跑，单机状态可见；关掉一台其任务可重派；主项目适配器能校验并映射交接目录产物 | CFT 侧已实现；真实服务器冒烟与主项目适配器待做；桌面 UI 面板未做 |
+| Phase 3（增强） | 三台互通时的中心调度/共享索引（可选）、按 429 自适应降并发、统计报表、失败模型补跑 | 吞吐与稳定性达标，429 退避日志可查 | 待做（`gallery_backfill_start(retry_failed=True)` 已支持桌面侧重跑失败条目） |
 
 ## 12. 接口草案（供对接项目参考）
 
@@ -251,10 +265,10 @@ artifacts/<mid>_<vid>/
   m<mid>_v<vid>_gallery.json        # 与桌面端 _gallery.json 同结构（v/model_id/version_id/fetched_at/items/...）
   m<mid>_v<vid>_gallery_001.jpg     # 媒体文件（编号与 manifest items[].index 对应）
   m<mid>_v<vid>_gallery_002.mp4
-  bundle.json                       # {server_id, model_id, version_id, created_at, files:[{name,size,sha256}]}
+  bundle.json                       # {contract_version, source, server_id, model_id, version_id, manifest, site_base, created_at, files:[{name,size,sha256}]}
 ```
 
-`bundle.json` 不回传到桌面 `<主干>_gallery.json`；桌面端归位时按本地主干重命名并改写 `items[].file`。
+完整字段表、来源字段与适配器映射步骤见 `docs/gallery-remote-artifact-contract.md`（产物契约 v1）。`bundle.json` 不回传到桌面 `<主干>_gallery.json`；CFT 拉取只做校验并落到交接目录，映射为统一资产由主项目适配器负责。
 
 ### 12.2 任务条目
 

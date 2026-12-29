@@ -18,7 +18,9 @@ import time
 
 import gallery_archive
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+CONTRACT_VERSION = 1
+SOURCE_NAME = "civitai-community-gallery"
 STATES = ("pending", "running", "done", "failed", "cancelled")
 BUNDLE_NAME = "bundle.json"
 LANDED_STATUSES = ("downloaded", "downscaled", "exists", "duplicate")
@@ -634,6 +636,17 @@ def verify_bundle(artifact_dir):
         manifest_name = "m%s_v%s%s" % (model_id, version_id, gallery_archive.MANIFEST_SUFFIX)
         if manifest_name not in names:
             errors.append("bundle 未包含 manifest：%s" % manifest_name)
+        manifest_field = bundle.get("manifest")
+        if manifest_field is not None and str(manifest_field) != manifest_name:
+            errors.append("bundle.manifest 与 model_id/version_id 不一致")
+    contract_version = bundle.get("contract_version")
+    if contract_version is not None:
+        if (isinstance(contract_version, bool) or not isinstance(contract_version, int)
+                or contract_version < 1 or contract_version > CONTRACT_VERSION):
+            errors.append("不支持的 contract_version：%r" % (contract_version,))
+    source = bundle.get("source")
+    if source is not None and str(source) != SOURCE_NAME:
+        errors.append("bundle.source 不是 %s" % SOURCE_NAME)
     return (not errors), errors
 
 
@@ -689,9 +702,13 @@ def build_bundle(artifact_dir, server_id, model_id, version_id, now=None):
             raise BundleError("产物文件缺失：%s" % name)
         files.append({"name": name, "size": os.path.getsize(path), "sha256": sha256_file(path)})
     bundle = {
+        "contract_version": CONTRACT_VERSION,
+        "source": SOURCE_NAME,
         "server_id": str(server_id or ""),
         "model_id": model_id,
         "version_id": version_id,
+        "manifest": manifest_name,
+        "site_base": str(manifest.get("site_base") or ""),
         "created_at": _now(now),
         "files": files,
     }
@@ -729,6 +746,9 @@ def list_artifacts(data_dir, verify=False):
             "artifact_dir": "artifacts/%s" % dname,
             "trunk": trunk,
             "manifest": manifest_name,
+            "contract_version": bundle.get("contract_version"),
+            "source": bundle.get("source") or "",
+            "site_base": bundle.get("site_base") or "",
             "created_at": bundle.get("created_at"),
             "files": files,
             "file_count": len(files),

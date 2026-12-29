@@ -108,6 +108,58 @@ def test_gallery_backfill_scan_lists_missing(tmp_path):
     assert not out["items"][1]["has_ids"]
 
 
+def test_gallery_backfill_retry_failed_items(tmp_path):
+    a = make_api()
+    m_partial = tmp_path / "partial.safetensors"
+    m_partial.write_bytes(b"x")
+    (tmp_path / "partial.civitai.info").write_text(
+        json.dumps({"modelId": 20, "versionId": 21}), encoding="utf-8")
+    (tmp_path / "partial_gallery.json").write_text(json.dumps({
+        "model_id": "20", "version_id": "21",
+        "items": [{"index": 1, "status": "downloaded"}, {"index": 2, "status": "failed"}],
+    }), encoding="utf-8")
+    (tmp_path / "partial_gallery_001.jpg").write_bytes(b"img")
+    m_done = tmp_path / "done.safetensors"
+    m_done.write_bytes(b"x")
+    (tmp_path / "done.civitai.info").write_text(
+        json.dumps({"modelId": 30, "versionId": 31}), encoding="utf-8")
+    (tmp_path / "done_gallery.json").write_text(json.dumps({
+        "model_id": "30", "version_id": "31",
+        "items": [{"index": 1, "status": "downloaded"}],
+    }), encoding="utf-8")
+    (tmp_path / "done_gallery_001.jpg").write_bytes(b"img")
+    rows = [{"path": str(m_partial), "name": "partial"},
+            {"path": str(m_done), "name": "done"}]
+
+    with patch.object(webui.Api, "_scan_rows_payload", return_value=rows):
+        default = json.loads(a.gallery_backfill_scan())
+        assert default["missing"] == 0 and default["retryable"] == 1
+        out = json.loads(a.gallery_backfill_scan(True))
+    assert out["missing"] == 1 and out["retryable"] == 1
+    assert [x["name"] for x in out["items"]] == ["partial"]
+    assert out["items"][0]["failed_items"] == 1 and out["items"][0]["retryable"] is True
+
+    calls = []
+
+    def fake_archive(task, base, mid, vid, progress=None, cancel=None):
+        calls.append((base, mid, vid))
+        Path(base + "_gallery.json").write_text(json.dumps({
+            "items": [{"index": 1, "status": "exists"}, {"index": 2, "status": "downloaded"}],
+        }), encoding="utf-8")
+        return {"total": 2, "downloaded": 1, "downscaled": 0, "exists": 1,
+                "skipped": 0, "failed": 0, "msg": "ok"}
+
+    with patch.object(webui.Api, "_scan_rows_payload", return_value=rows), \
+         patch.object(webui.Api, "_gallery_archive_run", side_effect=fake_archive):
+        skipped = json.loads(a.gallery_backfill_start())
+        assert not skipped["ok"]
+        started = json.loads(a.gallery_backfill_start(retry_failed=True))
+        assert started["ok"] and started["total"] == 1
+        st = wait_backfill(a)
+    assert calls == [(str(tmp_path / "partial"), "20", "21")]
+    assert st["succeeded"] == 1 and st["failed"] == 0
+
+
 # ---------------------------------------------------------------- 启动 / 状态 / 取消
 
 def test_gallery_backfill_start_requires_api_key(tmp_path):

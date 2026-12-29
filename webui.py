@@ -356,58 +356,14 @@ _POSTER_VIDEO_DEADLINE_S = 90                # 单条取帧预算：超了就跳
 
 def _download_video(url, dest, timeout=180, proxy=None, verify=True, max_bytes=100 * 1024 * 1024, deadline=None,
                     progress=None, cancel=None):
-    """流式下载视频到本地（.tmp + 原子替换；过大/过小/失败返回 False）。与 _download_image（PIL 校验版）不同，
-    视频无法用图片 magic bytes 校验，以体积下限兜底。
-    max_bytes 的默认值与 config.video_max_mb 同口径（100MB）——不留一个比设置更大的暗档。
-    deadline 是 time.monotonic() 的绝对截止点：socket 级 timeout 只在两次 read 之间生效，
-    一条每次吐一点字节的慢流能永远不触发它，必须按墙钟斩断（补帧按帧预算传进来）。"""
-    import urllib.request
-    import image_gallery
-    tmp = dest + ".tmp"
-    created = False
-    try:
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CivitaiFreeTool/1.4",
-            "Referer": "https://civitai.com/",
-        })
-        opener = civitai_api.build_opener(proxy, verify)
-        got = 0
-        # 独占创建：目录/链接形态的预置 .tmp 直接拒绝；上次中断留下的普通 .tmp 由 helper 清掉重来
-        fd = image_gallery.open_exclusive_tmp(tmp)
-        created = True
-        with opener.open(req, timeout=timeout) as r, os.fdopen(fd, "wb") as f:
-            while True:
-                if deadline is not None and time.monotonic() > deadline:
-                    raise TimeoutError("video download deadline exceeded")
-                if cancel is not None and cancel.is_set():
-                    raise InterruptedError("video download canceled")
-                chunk = r.read(256 * 1024)
-                if not chunk:
-                    break
-                got += len(chunk)
-                if got > max_bytes:
-                    raise ValueError("video too large")
-                f.write(chunk)
-                if progress is not None:
-                    # 每 256KB 报一次：补帧的行不能整片下完才动一下，用户看到的"卡住"多半是没在动
-                    try:
-                        progress(got)
-                    except Exception:
-                        pass
-        if got < 1024:
-            os.unlink(tmp)
-            return False
-        os.replace(tmp, dest)
-        return True
-    except Exception:
-        # 只清自己创建的那个 fd 对应的临时文件。无条件 `os.path.exists(tmp) and unlink` 会把
-        # 独占创建刚拒绝掉的别人的文件删掉——守卫就变成了静默删除。
-        if created:
-            try:
-                os.unlink(tmp)
-            except Exception:
-                pass
-        return False
+    """流式下载视频到本地（.tmp + 原子替换；过大/过小/失败返回 False）。
+
+    实现唯一来源是 gallery_pipeline.download_video_limited（429/5xx 退避重试 + 独占 .tmp 守卫），
+    桌面端与远端采集节点共用同一份；max_bytes 默认与 config.video_max_mb 同口径（100MB）。"""
+    import gallery_pipeline
+    return gallery_pipeline.download_video_limited(
+        url, dest, timeout=timeout, proxy=proxy, verify=verify, max_bytes=max_bytes,
+        deadline=deadline, progress=progress, cancel=cancel)
 
 
 def _still_poster_url(img):
@@ -716,80 +672,12 @@ def _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_
                             meta=None, cancel=None):
     """流式下载图片到本地（.tmp + 原子替换；超限/过小/非图片格式返回 False）。
 
-    与 gui._download_image 的唯一区别是体积上限：上限来自 config.image_max_mb，超了直接丢弃，
-    绝不留下半张图（半张图会让查看器解码失败并占着缓存额度）。magic bytes 校验顺带挡住
-    「.jpg 尾缀实为 mp4」这类伪装。deadline 是 time.monotonic() 的绝对截止点，
-    慢流靠 socket timeout 斩不断（见 _download_video 同一说明）。
-    meta 是可选出参：失败时写入 {"reason": "too_large"/"too_small"/"not_image"/"error", ...}，
-    调用方据此决定「原图超限就换显示档重试」并把真实原因报到界面上，而不是只说一句网络失败。"""
-    import urllib.request
-    import image_gallery
-    from gui import _is_image_bytes
-    if max_bytes is None:
-        max_bytes = _image_cap_bytes(None)
-
-    def _note(reason, **kw):
-        if meta is not None:
-            meta.clear()
-            meta.update({"reason": reason})
-            meta.update(kw)
-
-    tmp = dest + ".tmp"
-    created = False
-    try:
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CivitaiFreeTool/1.4",
-            "Referer": "https://civitai.com/",
-        })
-        opener = civitai_api.build_opener(proxy, verify)
-        got = 0
-        with opener.open(req, timeout=timeout) as r:
-            try:
-                length = int(r.headers.get("Content-Length") or 0)
-            except (TypeError, ValueError):
-                length = 0
-            if length > max_bytes:
-                _note("too_large", size=length, limit=max_bytes)
-                return False
-            # 独占创建：目录/链接形态的预置 .tmp 直接拒绝；上次中断留下的普通 .tmp 由 helper 清掉重来
-            fd = image_gallery.open_exclusive_tmp(tmp)
-            created = True
-            with os.fdopen(fd, "wb") as f:
-                while True:
-                    if deadline is not None and time.monotonic() > deadline:
-                        raise TimeoutError("image download deadline exceeded")
-                    if cancel is not None and cancel.is_set():
-                        raise InterruptedError("image download canceled")
-                    chunk = r.read(256 * 1024)
-                    if not chunk:
-                        break
-                    got += len(chunk)
-                    if got > max_bytes:
-                        _note("too_large", size=got, limit=max_bytes)
-                        raise ValueError("image too large")
-                    f.write(chunk)
-        if got < 100:
-            os.unlink(tmp)
-            _note("too_small", size=got)
-            return False
-        with open(tmp, "rb") as f:
-            head = f.read(32)
-        if not _is_image_bytes(head):
-            os.unlink(tmp)
-            _note("not_image")
-            return False
-        os.replace(tmp, dest)
-        _note("")
-        return True
-    except Exception as e:
-        if created:   # 同 _download_video：拒绝别人的 .tmp 时不能顺手把它删了
-            try:
-                os.unlink(tmp)
-            except Exception:
-                pass
-        if meta is None or not meta.get("reason"):
-            _note("deadline" if isinstance(e, TimeoutError) else "error", error=type(e).__name__)
-        return False
+    实现唯一来源是 gallery_pipeline.download_image_limited（429/5xx 退避重试 + 独占 .tmp 守卫），
+    桌面端与远端采集节点共用同一份。meta 失败原因：too_large / too_small / not_image / deadline / error。"""
+    import gallery_pipeline
+    return gallery_pipeline.download_image_limited(
+        url, dest, timeout=timeout, proxy=proxy, verify=verify, max_bytes=max_bytes,
+        deadline=deadline, meta=meta, cancel=cancel)
 
 
 def _images_fill_targets(base, images, want_videos=True, video_limit=None, want_posters=None,
@@ -2135,10 +2023,36 @@ class Api(related_api.RelatedApiMixin):
             return 0
         return count
 
-    def gallery_backfill_scan(self):
-        """列出本地缺社区 Gallery 归档的模型（只读，不发起网络请求）。"""
+    @staticmethod
+    def _gallery_manifest_status(base):
+        """读已有 `<主干>_gallery.json`：返回 (landed, failed, total)；无清单/坏清单返回 None。"""
+        path = base + "_gallery.json"
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        landed = failed = 0
+        for item in items:
+            status = str(item.get("status") or "") if isinstance(item, dict) else ""
+            if status in ("downloaded", "downscaled", "exists", "duplicate"):
+                landed += 1
+            else:
+                failed += 1
+        return landed, failed, len(items)
+
+    def gallery_backfill_scan(self, include_failed=False):
+        """列出本地缺社区 Gallery 归档的模型（只读，不发起网络请求）。
+
+        include_failed=True 时把「已有清单但含未落盘条目」的模型也列入（供重跑失败条目）。"""
         rows = self._scan_rows_payload()
         items = []
+        retryable = 0
         for row in rows:
             path = str(row.get("path") or "")
             if not path or not os.path.isfile(path):
@@ -2147,18 +2061,29 @@ class Api(related_api.RelatedApiMixin):
             manifest = base + "_gallery.json"
             has_manifest = os.path.isfile(manifest)
             files = self._gallery_sidecar_count(base)
-            if has_manifest and files > 0:
+            info = self._gallery_manifest_status(base) if has_manifest else None
+            failed_items = info[1] if info else 0
+            partial = bool(has_manifest and files > 0 and failed_items > 0)
+            if has_manifest and files > 0 and not partial:
                 continue
+            if partial:
+                retryable += 1
+                if not include_failed:
+                    continue
             mid, vid = self._gallery_model_ids(path, row)
             items.append({"path": path, "name": row.get("name") or os.path.basename(path),
                           "model_id": mid, "version_id": vid, "has_manifest": has_manifest,
-                          "gallery_files": files, "has_ids": bool(mid)})
+                          "gallery_files": files, "failed_items": failed_items,
+                          "retryable": partial, "has_ids": bool(mid)})
         return json.dumps({"ok": True, "total": len(rows), "missing": len(items),
+                           "retryable": retryable,
                            "with_ids": sum(1 for x in items if x["has_ids"]),
                            "items": items[:2000]}, ensure_ascii=False)
 
-    def gallery_backfill_start(self, paths=None, limit=0):
-        """后台批量补抓社区 Gallery（缺 _gallery.json 的旧模型）；立即返回启动结果。"""
+    def gallery_backfill_start(self, paths=None, limit=0, retry_failed=False):
+        """后台批量补抓社区 Gallery（缺 _gallery.json 的旧模型）；立即返回启动结果。
+
+        retry_failed=True 时把「已有清单但含未落盘条目」的模型也重跑一遍（已有文件计为 exists）。"""
         if not str((self.cfg or {}).get("api_key") or "").strip():
             return json.dumps({"ok": False, "msg": "未配置 Civitai API Key：无法补抓社区 Gallery"},
                               ensure_ascii=False)
@@ -2182,7 +2107,11 @@ class Api(related_api.RelatedApiMixin):
                     continue
                 base = os.path.splitext(path)[0]
                 if os.path.isfile(base + "_gallery.json") and self._gallery_sidecar_count(base) > 0:
-                    continue
+                    if not retry_failed:
+                        continue
+                    info = self._gallery_manifest_status(base)
+                    if not info or info[1] <= 0:
+                        continue
                 mid, vid = self._gallery_model_ids(path, row)
                 if not mid:
                     skipped_no_id += 1
@@ -2279,6 +2208,70 @@ class Api(related_api.RelatedApiMixin):
         reg = self._gallery_backfill_registry()
         reg["cancel"].set()
         return json.dumps({"ok": True, "msg": "已请求停止补抓"}, ensure_ascii=False)
+
+    # ===== 远端 Gallery 采集节点（SSH 派发 / 拉取到交接目录；不做统一图库入库） =====
+
+    def _gallery_remote_targets(self, paths=None, limit=0):
+        """本地未完整归档的模型 → [{model_id, version_id, path}]，跳过交接目录已有包的模型。"""
+        import gallery_remote
+        rows = self._scan_rows_payload()
+        wanted = None
+        if isinstance(paths, (list, tuple)) and paths:
+            wanted = {os.path.normcase(os.path.abspath(str(p)))
+                      for p in paths if str(p or "").strip()}
+        try:
+            limit = int(limit or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        existing = gallery_remote.inbox_keys(gallery_remote.inbox_dir(self.cfg or {}, config.APP_DIR))
+        out = []
+        for row in rows:
+            path = str(row.get("path") or "")
+            if not path or not os.path.isfile(path):
+                continue
+            if wanted is not None and os.path.normcase(os.path.abspath(path)) not in wanted:
+                continue
+            base = os.path.splitext(path)[0]
+            if os.path.isfile(base + "_gallery.json") and self._gallery_sidecar_count(base) > 0:
+                info = self._gallery_manifest_status(base)
+                if not info or info[1] <= 0:
+                    continue
+            mid, vid = self._gallery_model_ids(path, row)
+            if not mid or not str(vid or "").isdigit():
+                continue
+            if ("%s_%s" % (mid, vid)) in existing:
+                continue
+            out.append({"model_id": mid, "version_id": vid, "path": path})
+            if limit > 0 and len(out) >= limit:
+                break
+        return out
+
+    def gallery_remote_status(self):
+        """查询配置的远端采集节点状态 + 交接目录摘要（只读）。"""
+        import gallery_remote
+        return json.dumps(gallery_remote.status(self.cfg or {}, app_dir=config.APP_DIR),
+                          ensure_ascii=False)
+
+    def gallery_remote_dispatch(self, tasks=None, paths=None, limit=0):
+        """把待采集模型派发到远端节点队列。
+
+        tasks=[{model_id, version_id}] 直接派发；否则从本地未完整归档的模型里取 (mid, vid)，
+        跳过交接目录已有包的模型。返回 {ok, submitted, queued, skipped, servers, errors, invalid}。"""
+        import gallery_remote
+        if isinstance(tasks, list) and tasks:
+            payload = gallery_remote.dispatch(self.cfg or {}, tasks, app_dir=config.APP_DIR)
+        else:
+            targets = self._gallery_remote_targets(paths=paths, limit=limit)
+            payload = gallery_remote.dispatch(self.cfg or {}, targets, app_dir=config.APP_DIR)
+            payload["targets"] = len(targets)
+        return json.dumps(payload, ensure_ascii=False)
+
+    def gallery_remote_pull(self, servers=None, limit=0):
+        """拉取远端已完成产物到交接目录并按 bundle.json 逐文件校验 sha256（不做入库/合并）。"""
+        import gallery_remote
+        return json.dumps(gallery_remote.pull(self.cfg or {}, servers=servers,
+                                              app_dir=config.APP_DIR, limit=limit),
+                          ensure_ascii=False)
 
     @requires_civitai_key("json")
     def fetch_model_comments(self, model_id, version_id=""):

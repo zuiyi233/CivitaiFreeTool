@@ -1,6 +1,6 @@
 # 对接上下文：CivitaiFreeTool 社区 Gallery 项目基础信息与接口契约
 
-配套文档：`docs/gallery-remote-server-plan.md`（远端采集服务器方案）· 仓库：`zuiyi233/CivitaiFreeTool`（fork）· 分支 `feat/related-models-catalog` / `main` · 对应提交 `c73ff4d1`（2026-12-29）
+配套文档：`docs/gallery-remote-server-plan.md`（远端采集服务器方案）· `docs/gallery-remote-artifact-contract.md`（产物契约 v1：bundle/manifest/来源字段/适配器映射）· 仓库：`zuiyi233/CivitaiFreeTool`（fork）· 分支 `feat/related-models-catalog` / `main` · 对应提交 `c73ff4d1`（2026-12-29；Phase 1 实现见 `7150ed57` + `2187bfe1`）
 
 本文给「服务器端采集节点」的开发方（含 AI 助手）提供本项目的必要上下文：项目是什么、现有 Gallery 功能怎么跑、数据格式、关键模块 API、依赖闭包、不可破坏的契约、踩过的坑与测试方法。读完应能独立实现 `cft-gallery-agent` 而不需要先读整个桌面端仓库。
 

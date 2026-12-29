@@ -166,6 +166,7 @@ def normalize_item(item, author="", site_base="https://civitai.com"):
         "author": str(author or _author_of(item) or "").strip(),
         "name": name,
         "url": media_url,
+        "media_uuid": media_uuid(media_url) if media_url else "",
         "ext": _ext_for(name, kind),
         "width": _positive_int(item.get("width"), 0),
         "height": _positive_int(item.get("height"), 0),
@@ -305,12 +306,22 @@ def collect_sidecars(model_path):
 def build_manifest(model_id, version_id="", authors=None, items=None, fetched_at=None,
                    top_authors=DEFAULT_TOP_AUTHORS, per_author=DEFAULT_PER_AUTHOR,
                    browsing_level=BROWSING_LEVEL_ALL, include_videos=True, status="ok",
-                   error=""):
-    """`<主干>_gallery.json` 清单：作者顺序 + 每条的作者/点赞/页面链接/落盘文件/状态。"""
+                   error="", source="civitai", site_base="https://civitai.com"):
+    """`<主干>_gallery.json` 清单：作者顺序 + 每条的作者/点赞/页面链接/落盘文件/状态。
+
+    `source` / `site_base` / `model_url` / `version_url` 是给下游适配器用的来源字段
+    （契约见 docs/gallery-remote-artifact-contract.md）。"""
+    mid = str(model_id or "")
+    vid = str(version_id or "")
+    base = str(site_base or "https://civitai.com").rstrip("/")
     return {
         "v": 1,
-        "model_id": str(model_id or ""),
-        "version_id": str(version_id or ""),
+        "source": str(source or "civitai"),
+        "site_base": base,
+        "model_id": mid,
+        "version_id": vid,
+        "model_url": ("%s/models/%s" % (base, mid)) if mid else "",
+        "version_url": ("%s/models/%s?modelVersionId=%s" % (base, mid, vid)) if mid and vid else "",
         "fetched_at": float(fetched_at if fetched_at is not None else time.time()),
         "procedure": PROCEDURE,
         "sort": SORT,

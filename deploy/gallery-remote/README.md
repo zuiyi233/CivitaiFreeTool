@@ -66,7 +66,7 @@ ssh cft@SERVER 'cft-gallery cancel --json'
   m<mid>_v<vid>_gallery_002.mp4
 ```
 
-`bundle.json`：`{server_id, model_id, version_id, created_at, files: [{name, size, sha256}]}`。拉取端按 `bundle.json` 逐文件校验大小与 sha256；`bundle.json` 不回传到桌面 manifest。
+`bundle.json`：`{contract_version, source, server_id, model_id, version_id, manifest, site_base, created_at, files: [{name, size, sha256}]}`（契约版本 `contract_version = 1`，完整字段与来源字段见 `docs/gallery-remote-artifact-contract.md`）。拉取端按 `bundle.json` 逐文件校验大小与 sha256；`bundle.json` 不回传到桌面 manifest。
 
 ## 安全与合规
 

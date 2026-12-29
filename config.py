@@ -107,6 +107,10 @@ DEFAULTS = {
     "gallery_download_workers": 24,     # 社区 Gallery 同时下载的条目数（1-64）
     "gallery_download_connections": 64, # 社区 Gallery 全局连接预算（4-128）；单文件分段 Range + 多条目并发共享
     "gallery_meta_workers": 4,          # 社区 Gallery 元数据（tRPC 按作者查询）并发数（1-8）
+    # 远端 Gallery 采集节点（SSH 控制；服务器清单只走配置文件，不进 UI）：
+    # [{id, host, port, user, identity_file, remote_data_dir, remote_bin, enabled}]
+    "gallery_remote_servers": [],
+    "gallery_remote_inbox_dir": "",     # 拉取交接目录；空 = <APP_DIR>/gallery_remote_inbox
     "gen_metadata": True,               # 下载完成后自动生成 json/info
     "download_cover": True,             # 下载完成后自动下载封面
     "update_keep_old": "keep",           # 更新下载完成后旧版处理：keep=保留（默认）/ delete=移入回收站（可还原）
