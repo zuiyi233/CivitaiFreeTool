@@ -1,6 +1,6 @@
 # 社区 Gallery 远端采集服务器方案（预案）
 
-状态：已实施 Phase 1 + Phase 2（CFT 侧）；2026-12-29 更新分工定案 · 适用：CivitaiFreeTool（CFT）社区 Gallery 补抓
+状态：已实施 Phase 1 + Phase 2（CFT 侧）；2027-01-02 更新实施进展 · 适用：CivitaiFreeTool（CFT）社区 Gallery 补抓
 
 > 配套文档：**`docs/gallery-remote-server-context.md`**（给对接方 AI 的项目基础信息与接口契约：模块 API、数据格式、配置项、依赖闭包、不变量、示例代码、踩坑与测试方法）· **`docs/gallery-remote-artifact-contract.md`**（产物契约 v1：交接目录、bundle/manifest 字段、来源字段、适配器校验与映射指引）。
 
@@ -16,8 +16,11 @@
 - **三台服务器仍部署 CFT 这套 agent 包**，采集回来的包由 CFT 桌面端拉到交接目录，再由主项目适配器消费。
 - **实施状态**：
   - Phase 1（已实现，提交 `7150ed57` / `7f0a1f06` / `2187bfe1`）：`gallery_pipeline.py`、`gallery_agent.py`、`gallery_agent_store.py`、`cft-gallery-agent`、`deploy/gallery-remote/`；下载轮询超时重连续传修复。
-  - Phase 2 CFT 侧（已实现）：`gallery_remote.py`（SSH 派发/状态/拉取 + tar 安全解包 + bundle 校验 + 同步游标）、桌面 RPC `gallery_remote_status / gallery_remote_dispatch / gallery_remote_pull`、产物契约 v1（bundle `contract_version=1`、manifest `source/site_base/model_url/version_url`、条目 `media_uuid`）；`gallery_backfill_scan(include_failed)` / `gallery_backfill_start(retry_failed)` 支持重跑失败条目。
-  - 未做/待办：真实 Linux 服务器上执行 `install.sh` 与 SSH 冒烟（用户决定先不做）；桌面端「远端补抓」可视化面板（当前经 RPC/脚本使用）；主项目侧 CFT 来源适配器（主项目范围）。
+  - Phase 2 CFT 侧（已实现，提交 `d9e2a4ee`）：`gallery_remote.py`（SSH 派发/状态/拉取 + tar 安全解包 + bundle 校验 + 同步游标）、桌面 RPC `gallery_remote_status / gallery_remote_dispatch / gallery_remote_pull`、产物契约 v1（bundle `contract_version=1`、manifest `source/site_base/model_url/version_url`、条目 `media_uuid`）；`gallery_backfill_scan(include_failed)` / `gallery_backfill_start(retry_failed)` 支持重跑失败条目；桌面端 `run_archive` 拆分与单流下载助手合并为 `gallery_pipeline` 单一实现。
+  - 本机桌面补抓进展（2027-01-02）：12-29 23:24 → 12-30 06:36 连续运行约 7 小时后因机器关机中断；已落盘 **1162 个模型**的 `_gallery.json`、**43,544 个媒体文件**（约 **191 GB**，分布在 `D:\C站`、`D:\ComfyUI_Mie_2026_V8.0\ComfyUI\models`、`E:\loras`）。2027-01-02 03:15 恢复补抓：剩余 **543 个模型**（338 个缺归档 + 205 个旧清单含失败条目重试；另有 239 个模型缺模型 ID 无法补抓）。
+  - 已知衔接缺口：本机补抓产物直接落**模型同窝侧车**（`<本地主干>_gallery.json` + 媒体文件），不写交接目录；交接目录 `<APP_DIR>/gallery_remote_inbox` 只用于远端节点拉取（当前未配置 `gallery_remote_servers`，目录为空）。主项目适配器可先按契约文档 §1.1 扫描模型同窝清单；若只接受交接目录包，需在 CFT 增加「本地导出为 bundle 包」步骤（待主项目最新契约确认）。
+  - 主项目已迭代多个版本，其最新导入契约/路径/接口尚未同步到本仓库（CFT 侧仍按契约 v1 输出）；对齐前不要假设主项目已消费这些产物。
+  - 未做/待办：真实 Linux 服务器上执行 `install.sh` 与 SSH 冒烟（用户决定先不做）；桌面端「远端补抓」可视化面板（当前经 RPC/脚本使用）；主项目侧 CFT 来源适配器（主项目范围）；本地产物导出到交接目录（如需）。
 
 ## 1. 背景与目标
 

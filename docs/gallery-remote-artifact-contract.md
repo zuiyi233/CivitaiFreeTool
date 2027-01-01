@@ -1,6 +1,6 @@
 # CFT 社区 Gallery 产物契约（供主项目适配器对接）
 
-状态：v1 定案 · 2026-12-29 · 产出方：CivitaiFreeTool（CFT）社区 Gallery 采集能力 · 消费方：主项目（统一图库）CFT 来源适配器
+状态：v1 定案 · 2026-12-29（2027-01-02 补充本地补抓产物形态）· 产出方：CivitaiFreeTool（CFT）社区 Gallery 采集能力 · 消费方：主项目（统一图库）CFT 来源适配器
 
 > 分工边界（2026-12-29 定案）：**CFT 只负责采集与产物包**——远端 agent、下载管线、`bundle.json` + manifest + sha256 + 来源字段、队列与 CLI、SSH 派发/拉取到交接目录；**统一资产模型、图库存储、索引去重、来源注册、多来源编排、提示词/分类/父系、API、前端与读性能层都在主项目**。CFT 不写统一图库，也不做跨来源去重。
 
@@ -39,6 +39,23 @@ CFT 侧入口（桌面端 `/api/rpc`，脚本/主项目也可直接调用）：
 | `gallery_remote_pull(servers=None, limit=0)` | 拉取新产物到交接目录并按 `bundle.json` 逐文件校验 |
 
 服务器端 CLI（SSH，零入站端口）：`cft-gallery submit --json -` / `status --json` / `artifacts --json [--verify]` / `cancel --json`。
+
+### 1.1 本地补抓产物（模型同窝侧车）
+
+桌面端本机「补抓社区 Gallery」/下载完成后归档不走远端包，直接把**同一份 manifest（`v=1`，含 §3 的全部来源字段）** 写到模型权重同窝，文件名用本地模型主干 `<trunk>`（= 模型文件名去掉扩展名）：
+
+```
+<模型同窝>/
+  <trunk>_gallery.json              # 清单，结构同 §3（source/site_base/model_url/version_url/authors/items）
+  <trunk>_gallery_001.jpg
+  <trunk>_gallery_002.mp4
+  ...
+```
+
+- 没有 `bundle.json`（非远端包）；`items[].file` 是本地文件名 `<trunk>_gallery_NNN.<ext>`，`model_id`/`version_id` 以 manifest 为准。
+- 适配器消费建议：扫描模型根目录下的 `*_gallery.json`（跳过 `.tmp`/`.seg*`）；只取 `items[].status ∈ {downloaded, downscaled, exists, duplicate}` 且 `file` 实际存在的条目；去重键同样用 `civitai:image:<id>` / `civitai:media:<uuid>`；无 `bundle_sha256`，幂等可用 `(model_id, version_id, manifest.fetched_at, item.id, file size/mtime)`。
+- 2027-01-02 本机现状：已落盘 1162 份本地清单、43,544 个媒体文件（约 191 GB），分布在 `D:\C站`、`D:\ComfyUI_Mie_2026_V8.0\ComfyUI\models`、`E:\loras`；剩余 543 个模型补抓中。
+- 若主项目适配器只接受 §1 的交接目录包：CFT 需增加一个本地导出步骤，把 `<trunk>_gallery.json` + 媒体重命名为 `m<mid>_v<vid>_gallery_NNN.<ext>` 并生成 `bundle.json`（含 sha256）写入交接目录——待主项目确认最新契约后实现。
 
 ---
 

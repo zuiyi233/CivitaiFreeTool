@@ -1,6 +1,6 @@
 # 对接上下文：CivitaiFreeTool 社区 Gallery 项目基础信息与接口契约
 
-配套文档：`docs/gallery-remote-server-plan.md`（远端采集服务器方案）· `docs/gallery-remote-artifact-contract.md`（产物契约 v1：bundle/manifest/来源字段/适配器映射）· 仓库：`zuiyi233/CivitaiFreeTool`（fork）· 分支 `feat/related-models-catalog` / `main` · 对应提交 `c73ff4d1`（2026-12-29；Phase 1 实现见 `7150ed57` + `2187bfe1`）
+配套文档：`docs/gallery-remote-server-plan.md`（远端采集服务器方案）· `docs/gallery-remote-artifact-contract.md`（产物契约 v1：bundle/manifest/来源字段/适配器映射）· 仓库：`zuiyi233/CivitaiFreeTool`（fork）· 分支 `feat/related-models-catalog` / `main` · 当前提交 `d9e2a4ee`（2027-01-02；Phase 1 `7150ed57`/`7f0a1f06`/`2187bfe1`，Phase 2 `d9e2a4ee`）
 
 本文给「服务器端采集节点」的开发方（含 AI 助手）提供本项目的必要上下文：项目是什么、现有 Gallery 功能怎么跑、数据格式、关键模块 API、依赖闭包、不可破坏的契约、踩过的坑与测试方法。读完应能独立实现 `cft-gallery-agent` 而不需要先读整个桌面端仓库。
 
@@ -11,7 +11,7 @@
 **CivitaiFreeTool（CFT）** 是一个 Windows 本地桌面工具（Python 3.12 + pywebview + PyInstaller，以标准库为主），用于下载/管理 Civitai 模型、查看与归档示例图、社区 Gallery 等；本 fork 的桌面版本轨为 2.17.0。仓库里的 Gallery 相关模块是**纯 Python 标准库、无桌面依赖**，可直接在 Linux 服务器上复用。
 
 - 仓库地址：`https://github.com/zuiyi233/CivitaiFreeTool`（fork；`origin` 即此仓库）
-- 拉代码：`git clone -b feat/related-models-catalog https://github.com/zuiyi233/CivitaiFreeTool.git`（或直接取提交 `c73ff4d1` 的这几个文件，见 §6 依赖闭包）
+- 拉代码：`git clone -b feat/related-models-catalog https://github.com/zuiyi233/CivitaiFreeTool.git`（或直接取提交 `d9e2a4ee` 的这几个文件，见 §6 依赖闭包）
 - 运行环境：桌面端 Windows + Python 3.12；服务器端建议 Linux + Python 3.10+，**零第三方依赖**（`sqlite3`、`urllib`、`http.server`、`threading`、`concurrent.futures`、`hashlib`、`json` 等标准库即可）
 - 与 Gallery 相关的提交（按时间）：
   - `b8230e4e` 社区 Gallery 并发下载 + 跨模型去重
@@ -20,6 +20,11 @@
   - `54a9cb88` 取消即时生效（0.5s 轮询读 + 回退单连接可取消）
   - `34a467cf` 元数据按作者并发查询（默认 4 路）+ 无体积媒体先 HEAD 探测再分段
   - `c73ff4d1` 远端采集服务器方案文档
+  - `dbdf299e` 对接上下文文档
+  - `7150ed57` Phase 1：`gallery_pipeline.py` + `gallery_agent.py` + `gallery_agent_store.py` + `cft-gallery-agent` + `deploy/gallery-remote/`（TasksMax=1024、SIGTERM/SIGINT 优雅停止）
+  - `7f0a1f06` 打包显式包含 `gallery_pipeline`
+  - `2187bfe1` 下载轮询超时后重连续传（修复大文件/视频约半数失败）
+  - `d9e2a4ee` Phase 2：产物契约 v1（`contract_version=1`、来源字段、`media_uuid`）+ `gallery_remote.py`（SSH 派发/拉取交接）+ `gallery_remote_*` RPC + `retry_failed` + 重构
 
 ---
 
@@ -29,13 +34,16 @@
 
 | RPC 方法 | 作用 |
 |---|---|
-| `gallery_backfill_scan` | 只读扫描本地缺归档的模型。返回 `{ok, total, missing, with_ids, items:[{path, name, model_id, version_id, has_manifest, gallery_files, has_ids}]}`（items 截断 2000 条） |
-| `gallery_backfill_start(paths=[], limit=0)` | 后台线程批量补抓；`paths=[]` 表示全部缺失模型，`limit>0` 限制前 N 个。返回 `{ok, started, total, skipped_no_id}` |
+| `gallery_backfill_scan(include_failed=False)` | 只读扫描本地缺归档的模型。返回 `{ok, total, missing, retryable, with_ids, items:[{path, name, model_id, version_id, has_manifest, gallery_files, failed_items, retryable, has_ids}]}`（items 截断 2000 条）；`include_failed=True` 时把已有清单但含未落盘条目的模型也列入 |
+| `gallery_backfill_start(paths=[], limit=0, retry_failed=False)` | 后台线程批量补抓；`paths=[]` 表示全部缺失模型，`limit>0` 限制前 N 个；`retry_failed=True` 时含失败条目的模型也重跑（已有文件计 `exists`）。返回 `{ok, started, total, skipped_no_id}` |
 | `gallery_backfill_state` | `{ok, running, total, done, succeeded, failed, skipped, current, detail, msg, results, started_at}`；`results[-50:]` 每条 `{path, name, ok, total, downloaded, duplicate, exists, failed, skipped, msg}` |
 | `gallery_backfill_cancel` | 置取消事件；当前模型不写清单、清理 `.tmp/.seg`，循环在模型间退出 |
+| `gallery_remote_status()` | 远端节点状态 + 交接目录摘要（`gallery_remote.py`） |
+| `gallery_remote_dispatch(tasks=None, paths=None, limit=0)` | 派发 `(model_id, version_id)` 到远端队列（未配置 `gallery_remote_servers` 时返回错误） |
+| `gallery_remote_pull(servers=None, limit=0)` | 拉取远端已完成产物到交接目录并按 `bundle.json` 校验 |
 | `get_config` | 读取当前配置（含 `api_key` 等，服务器侧不要暴露给前端） |
 
-单模型归档流程（`webui.Api._gallery_archive_run`，待抽离为 `gallery_pipeline.run_archive`）：
+单模型归档流程（`gallery_pipeline.run_archive`；`webui.Api._gallery_archive_run` 已改为薄包装，见 §7）：
 
 1. 读配置 `cfg`，构造 `client = CivitaiAPI(api_key, 20, proxy, verify, site_base=site_domain)`；
 2. `gallery_archive.fetch_gallery(client, mid, vid, top_authors, per_author, browsing_level, include_videos, site_base, client_factory=..., author_workers=4)` 拿元数据（每线程独立 `CivitaiAPI` 实例，因为同一 client 的 `_request` 有锁会串行）；
@@ -162,7 +170,7 @@
 - 桌面端索引文件在 `config.APP_DIR/gallery_archive_index.json`（用户机器为 `L:\CivitaiFreeTool-main\dist\gallery_archive_index.json`，当前约 9800 键），已列入 `app_state.py#STATE_FILES` 与 `data_storage.py#JSON_NAMES`。
 - 服务器端每台维护自己的 `index.json`（同格式）；命中其它模型已下载文件就硬链接（`os.link`，失败回退 `shutil.copy2`），不重复下载。
 
-### 4.4 服务器产物包（新增，草案）
+### 4.4 服务器产物包（契约 v1，已实现）
 
 ```
 artifacts/<mid>_<vid>/
@@ -174,9 +182,13 @@ artifacts/<mid>_<vid>/
 
 ```json
 {
+  "contract_version": 1,
+  "source": "civitai-community-gallery",
   "server_id": "srv-a",
   "model_id": "2458426",
   "version_id": "2836417",
+  "manifest": "m2458426_v2836417_gallery.json",
+  "site_base": "https://civitai.com",
   "created_at": 1798540612.37,
   "files": [
     {"name": "m2458426_v2836417_gallery.json", "size": 12345, "sha256": "…"},
@@ -307,7 +319,7 @@ delay(attempt, wait_after=None, base=1.0, cap=30.0, jitter=0.25) -> float
 request_with_retry(request, opener=None, attempts=4, timeout=30, ...) -> (body, headers)
 ```
 
-### 5.5 单流下载回退助手（目前在 `webui.py`，抽离时搬进 `gallery_pipeline.py`）
+### 5.5 单流下载回退助手（已实现于 `gallery_pipeline.py`；`webui.py` 同名函数改为委托它，单一实现）
 
 ```python
 _download_image_limited(url, dest, timeout=60, proxy=None, verify=True, max_bytes=None,
@@ -478,9 +490,11 @@ python -m pytest tests/test_gallery_download.py tests/test_gallery_archive.py te
 
 ## 12. 对接清单（服务器端开发方交付物）
 
-- [ ] `gallery_pipeline.py` 抽离（或等桌面端先抽离后同步）；`run_archive(cfg, target_dir, trunk, mid, vid, progress, cancel, log) -> stats`
-- [ ] `cft-gallery-agent`：SQLite 队列（`pending/running/done/failed/cancelled`，租约 + 重试 + 幂等）、产物目录 `artifacts/<mid>_<vid>/`（manifest + 媒体 + `bundle.json` 带 sha256）、`index.json` 去重硬链接、磁盘水位暂停、状态快照 `state.json`
-- [ ] CLI（`submit --json -` / `status --json` / `artifacts --json` / `cancel`）或回环 HTTP（`/health`、`/tasks`、`/state`、`/cancel`、`/artifacts`），仅通过 SSH 或 `ssh -L` 隧道访问
-- [ ] 部署：`install.sh` + `cft-gallery.service`（systemd），Python 3.10+ 标准库，无 pip 依赖；`config.json` 权限 600
-- [ ] 本机侧（桌面端项目负责，可协同）：`gallery_dispatch`（三台切分分发、失败重派）、`gallery_pull`（rsync + sha256 校验 + 按 mid 归位 + 合并 manifest + 更新索引 + 游标）、桌面端「远端补抓」面板与开机自动 pull
-- [ ] 测试：队列状态机/租约/重试、sha256 校验、归位合并、取消清理、合规参数检查（连接数 ≤ 预算、429 退避日志）
+> 2027-01-02 状态：以下交付物均已实现并合入 `d9e2a4ee`；真实服务器部署/SSH 冒烟按用户决定暂缓。契约与适配器映射见 `docs/gallery-remote-artifact-contract.md`。
+
+- [x] `gallery_pipeline.py` 抽离；`run_archive(cfg, target_dir, trunk, mid, vid, progress, cancel, log, *, ...) -> stats`（桌面端 `webui.Api._gallery_archive_run` 为薄包装）
+- [x] `cft-gallery-agent`：SQLite 队列（`pending/running/done/failed/cancelled`，租约 + 重试 + 幂等）、产物目录 `artifacts/<mid>_<vid>/`（manifest + 媒体 + `bundle.json` 带 sha256）、`index.json` 去重硬链接、磁盘水位暂停、状态快照 `state.json`（`VERSION = "0.2.0"`，`CONTRACT_VERSION = 1`）
+- [x] CLI（`submit --json -` / `status --json` / `artifacts --json [--verify]` / `cancel --json` / `run [--once]`），仅通过 SSH 访问，零入站端口（方式 A）
+- [x] 部署：`install.sh` + `cft-gallery.service`（systemd，`TasksMax=1024`），Python 3.10+ 标准库，无 pip 依赖；`config.json` 权限 600
+- [x] 本机侧（CFT 桌面端）：`gallery_remote.py`（`dispatch` 三台哈希分发 + 失败改投、`status`、`pull` tar 流 + 安全解包 + sha256 校验 + 交接目录 + 游标）；**不**在 CFT 做归位/合并清单/入库（按 2026-12-29 分工归主项目适配器）
+- [x] 测试：队列状态机/租约/重试、sha256 校验、取消清理、交接目录拉取/篡改拒绝/幂等、SSH argv/JSON 解析、合规参数检查（`tests/test_gallery_pipeline.py`、`tests/test_gallery_remote_agent.py`、`tests/test_gallery_remote.py`）
